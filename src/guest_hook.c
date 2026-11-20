@@ -67,10 +67,34 @@ static const uint8_t stub_call_absolute[] = {0xff, 0x15, 0x02, 0, 0, 0, 0xeb, 0x
 static const uint8_t stub_jmp_absolute[] = {0xff, 0x25, 0, 0, 0, 0};                 /* jmp [rip+0]; the address follows */
 static const uint8_t stub_return[] = {0xff, 0x25, 0, 0, 0, 0}; /* jmp [rip+0]; the address follows */
 
+/* After the handler: flags and the skip slot dropped, then the jump table entry of the opcode left in rbx; the hooked
+ * index itself goes to the entry's original target, since its table entry now leads back here. */
+static const uint8_t stub_table_dispatch[] = {
+    0x9d,                         /* popfq */
+    0x48, 0x8d, 0x64, 0x24, 0x08, /* lea rsp, [rsp+8] */
+    0x48, 0xb9,                   /* mov rcx, imm64 (the table) */
+};
+static const uint8_t stub_table_compare[] = {0x48, 0x81, 0xfb}; /* cmp rbx, imm32 (the hooked index) */
+static const uint8_t stub_table_original[] = {
+    0x75, 0x0c, /* jne table */
+    0x48, 0xb8, /* mov rax, imm64 (the original target) */
+};
+static const uint8_t stub_table_jump[] = {
+    0xff, 0xe0,             /* jmp rax */
+    0x48, 0x63, 0x04, 0x99, /* table: movsxd rax, [rcx+rbx*4] */
+    0x48, 0x01, 0xc8,       /* add rax, rcx */
+    0xff, 0xe0,             /* jmp rax */
+};
+
 size_t guest_hook_stub_size(void) {
     const size_t used = sizeof(stub_save) + 8 + sizeof(stub_call) + sizeof(stub_skip_call) + GUEST_HOOK_MAX_LENGTH +
                         sizeof(stub_return) + 8;
     return (used + STUB_ALIGN - 1) / STUB_ALIGN * STUB_ALIGN;
+}
+
+size_t guest_hook_table_stub_size(void) {
+    return sizeof(stub_save) + 8 + sizeof(stub_call) + sizeof(stub_table_dispatch) + 8 + sizeof(stub_table_compare) + 4 +
+           sizeof(stub_table_original) + 8 + sizeof(stub_table_jump);
 }
 
 static int is_relative_branch(const GuestHook *hook) {
@@ -163,5 +187,37 @@ GuestHookStatus guest_hooks_install(uint8_t *image, uint64_t size, uint64_t entr
         memcpy(site + 1, &rel, 4);
         memset(site + 5, 0x90, hook->length - 5u);
     }
+    return GUEST_HOOK_OK;
+}
+
+GuestHookStatus guest_hook_install_table_entry(uint8_t *image, uint64_t size, uint32_t table, uint32_t entries,
+                                               uint32_t index, uint32_t expected_target, GuestHookHandler handler,
+                                               uint8_t *stub, size_t stub_size) {
+    if (!handler || index >= entries) return GUEST_HOOK_BAD_HOOK;
+    if ((uint64_t)table + 4ull * entries > size) return GUEST_HOOK_OUT_OF_RANGE;
+    int32_t entry;
+    memcpy(&entry, image + table + 4ull * index, 4);
+    if ((int64_t)table + entry != (int64_t)expected_target) return GUEST_HOOK_MISMATCH;
+    if (stub_size < guest_hook_stub_size()) return GUEST_HOOK_NO_ROOM;
+    const int64_t distance = (int64_t)(intptr_t)stub - (int64_t)(intptr_t)(image + table);
+    if (distance > INT32_MAX || distance < INT32_MIN) return GUEST_HOOK_NO_ROOM;
+    if (guest_hook_table_stub_size() > guest_hook_stub_size()) return GUEST_HOOK_NO_ROOM;
+    const uint64_t handler_address = (uint64_t)(uintptr_t)handler;
+    const uint64_t table_address = (uint64_t)(uintptr_t)(image + table);
+    const uint64_t original_address = (uint64_t)(uintptr_t)(image + expected_target);
+    uint8_t *at = stub;
+    at = emit(at, stub_save, sizeof(stub_save));
+    at = emit(at, &handler_address, 8);
+    at = emit(at, stub_call, sizeof(stub_call));
+    at = emit(at, stub_table_dispatch, sizeof(stub_table_dispatch));
+    at = emit(at, &table_address, 8);
+    at = emit(at, stub_table_compare, sizeof(stub_table_compare));
+    at = emit(at, &index, 4);
+    at = emit(at, stub_table_original, sizeof(stub_table_original));
+    at = emit(at, &original_address, 8);
+    at = emit(at, stub_table_jump, sizeof(stub_table_jump));
+    memset(at, 0xcc, (size_t)(stub + guest_hook_stub_size() - at));
+    const int32_t rel = (int32_t)distance;
+    memcpy(image + table + 4ull * index, &rel, 4);
     return GUEST_HOOK_OK;
 }

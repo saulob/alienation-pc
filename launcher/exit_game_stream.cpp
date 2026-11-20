@@ -13,6 +13,7 @@
 #include "exit_game_script.h"
 #include "online_status_script.h"
 #include "runtime.h"
+#include "script_hook.h"
 #include "utf8.h"
 
 namespace {
@@ -62,6 +63,9 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
     const auto fail = [&](const std::string &why) {
         if (wanted & ALN_SCRIPT_EXIT_GAME) SetDetail(out->exit_game, sizeof(out->exit_game), why);
         if (wanted & ALN_SCRIPT_ONLINE_STATUS) SetDetail(out->online_status, sizeof(out->online_status), why);
+        if (wanted & ALN_SCRIPT_CHEATS) SetDetail(out->cheats, sizeof(out->cheats), why);
+        script_traps_reset();
+        out->cheat_mask = 0;
     };
     const auto started = std::chrono::steady_clock::now();
     const ExitGameScriptSite *site = exit_game_script_site(build_key);
@@ -95,6 +99,12 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
     size_t size = site->dsize;
     int applied = 0;
     const char *why = "";
+    const ScriptBuild *script_build = script_hook_build(build_key);
+    unsigned cheat_sites = 0;
+    if (wanted & ALN_SCRIPT_CHEATS) {
+        cheat_sites = script_sites_verify(bytecode.data(), site->dsize, script_build, script_build_cheats(script_build), &why);
+        if (!cheat_sites) SetDetail(out->cheats, sizeof(out->cheats), why);
+    }
     if (wanted & ALN_SCRIPT_EXIT_GAME) {
         const size_t patched = exit_game_script_patch(bytecode.data(), bytecode.size(), site, &why);
         if (patched) size = patched, applied |= ALN_SCRIPT_EXIT_GAME;
@@ -104,6 +114,11 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         const size_t patched = online_status_script_patch(bytecode.data(), size, bytecode.size(), &why);
         if (patched) size = patched, applied |= ALN_SCRIPT_ONLINE_STATUS;
         else SetDetail(out->online_status, sizeof(out->online_status), why);
+    }
+    if (cheat_sites) {
+        out->cheat_mask = script_sites_apply(bytecode.data(), size, script_build, cheat_sites);
+        if (out->cheat_mask) applied |= ALN_SCRIPT_CHEATS;
+        else SetDetail(out->cheats, sizeof(out->cheats), "a site changed after the other script patches");
     }
     if (!applied) return;
     bytecode.resize(size);
@@ -132,4 +147,6 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
                       std::to_string(capacity) + " bytes, " + std::to_string(elapsed) + " ms)");
     if (applied & ALN_SCRIPT_ONLINE_STATUS)
         SetDetail(out->online_status, sizeof(out->online_status), "the network status box shows Alienation PC's online state");
+    if (applied & ALN_SCRIPT_CHEATS)
+        SetDetail(out->cheats, sizeof(out->cheats), "player script sites verified and trapped");
 }

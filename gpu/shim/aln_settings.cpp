@@ -96,6 +96,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         if (const int scancode = aln_key_from_name(value.c_str()); scancode != 0) {
             v.window_mode_key = scancode;
         }
+    } else if (key == aln_key_actions[ALN_KEY_HOTKEY_CHEATS].ini_key) {
+        if (const int scancode = aln_key_from_name(value.c_str()); scancode != 0) {
+            v.cheat_menu_key = scancode;
+        }
     }
 }
 

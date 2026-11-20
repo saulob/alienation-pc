@@ -86,6 +86,7 @@ set(ALN_RUNTIME_SOURCES
     src/runtime_aln.c
     src/runtime_audio.c
     src/runtime_audio3d.c
+    src/runtime_cheats.cpp
     src/runtime_content.c
     src/runtime_eventflag.c
     src/runtime_fiber.c
@@ -109,6 +110,7 @@ set(ALN_RUNTIME_SOURCES
     src/runtime_time.c
     src/runtime_users.c
     src/runtime_webapi.cpp
+    src/script_hook.cpp
     src/online_status.c
     src/skip_intro.c
     src/stepper_diag.c)
@@ -226,6 +228,16 @@ target_include_directories(aln-skip-intro-tests PRIVATE src)
 target_compile_options(aln-skip-intro-tests PRIVATE -Wall -Wextra -Werror)
 
 # Focused tests of the Issue5Diag stepper sites, hook and accounting (tools/test.ps1); not part of the default build.
+# Cheat hooks in the Stated bytecode: site verification, traps, the trap handler on a synthetic interpreter, the table
+# stub; the prepared builds' real bytecode when present.
+add_executable(aln-script-hook-tests EXCLUDE_FROM_ALL tests/script_hook_tests.cpp src/script_hook.cpp src/guest_hook.c
+    src/runtime_cheats.cpp launcher/exit_game_script.c)
+set_target_properties(aln-script-hook-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-script-hook-tests PRIVATE src launcher)
+target_compile_definitions(aln-script-hook-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_compile_options(aln-script-hook-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-script-hook-tests PRIVATE ZLIB::ZLIB)
+
 add_executable(aln-stepper-diag-tests EXCLUDE_FROM_ALL tests/stepper_diag_tests.c src/stepper_diag.c src/guest_hook.c)
 target_include_directories(aln-stepper-diag-tests PRIVATE src)
 target_compile_options(aln-stepper-diag-tests PRIVATE -Wall -Wextra -Werror)

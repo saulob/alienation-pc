@@ -128,6 +128,8 @@ int runtime_system_event_push(const void *event, size_t size);
  * imports are bound. */
 void runtime_online_configure(const char *settings_file, const char *user_dir, const char *build);
 int runtime_online_active(void);
+/* Online Play as the settings and ALN_ONLINE ask for it, even when the game stays offline (no identity, unknown build). */
+int runtime_online_requested(void);
 /* The process is ending: the room and the lobby link are left cleanly (a second at most), so the squad and the friends see
  * the player go at once instead of after the lobby's grace period. */
 void runtime_online_leave(void);

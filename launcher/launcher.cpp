@@ -27,6 +27,7 @@
 #include "trg/platform.h"
 
 #include "aln_accent.h"
+#include "aln_cheats.h"
 #include "aln_png.h"
 #include "aln_displays.h"
 #include "aln_graphics.h"
@@ -379,6 +380,7 @@ private:
         PollInstall();
         PollUpdate();
         PollOnline();
+        KeepCheatsOffOnline();
         NormalizeGraphicsCard();
         NormalizeGraphicsSettings();
         if (play_.starting() && ImGui::GetTime() - play_started_ >= kPlayFeedbackSeconds) {
@@ -662,6 +664,8 @@ private:
         case PageId::kGameplay:
             return {name, "Frame rate, readouts and startup options.", [this](trg::Ui& ui) { PageGameplay(ui); },
                     nullptr, nullptr};
+        case PageId::kCheats:
+            return {name, cheats::kLauncherPageSubtitle, [this](trg::Ui& ui) { PageCheats(ui); }, nullptr, nullptr};
         case PageId::kControls:
             return {name, "Controller and keyboard.", [this](trg::Ui& ui) { PageControls(ui); }, nullptr, nullptr};
         case PageId::kOnline:
@@ -991,6 +995,46 @@ private:
             ui.Toggle("Allow overlay programs", kAllowOverlayProgramsHelp, kAllowOverlayProgramsKey, false, "Off", "On");
         }
         ui.EndRows();
+    }
+
+    void PageCheats(trg::Ui& ui) {
+        if (OnlinePlayRequested(settings_)) {
+            ui.Help(cheats::kOnlineLockoutText);
+            ui.EndRows();
+            return;
+        }
+        std::string help = Tr(cheats::kLauncherHelp);
+        if (const size_t at = help.find("F10"); at != std::string::npos) {
+            help.replace(at, 3, KeyDisplayName(SavedKey(settings_, ALN_KEY_HOTKEY_CHEATS)));
+        }
+        ui.Help(help.c_str());
+        ui.Spacer(6);
+        const uint32_t supported = build_ ? cheats::SupportedCheats(BuildKey(*build_)) : 0;
+        if (supported == 0) {
+            ui.Help(build_ ? (std::string(Tr("Cheats are not available for ")) + build_->label + ".").c_str()
+                           : "Cheats are available once a supported game build is installed.");
+            ui.Spacer(4);
+        }
+        for (const cheats::CheatInfo& cheat : cheats::kCheats) {
+            ImGui::BeginDisabled((supported & cheats::Bit(cheat.cheat)) == 0);
+            if (cheat.toggle()) {
+                ui.Toggle(cheat.label, cheat.help, cheat.key, false, "Off", "On");
+            } else {
+                std::vector<trg::Option> choices;
+                for (const cheats::Choice& choice : cheat.choices) {
+                    choices.push_back({choice.saved, choice.label});
+                }
+                ui.Combo(cheat.label, cheat.help, cheat.key, cheats::OffSaved(cheat.cheat), choices);
+            }
+            ImGui::EndDisabled();
+        }
+        ui.EndRows();
+    }
+
+    void KeepCheatsOffOnline() {
+        if (OnlinePlayRequested(settings_) && TurnCheatsOff(settings_)) {
+            Log("cheats turned off for Online Play");
+        }
     }
 
     void PageControls(trg::Ui& ui) {

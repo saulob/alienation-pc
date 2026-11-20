@@ -68,6 +68,14 @@ GuestHookStatus guest_hooks_install(uint8_t *image, uint64_t size, uint64_t entr
                                     const GuestHook *hooks, size_t count, uint8_t *stubs, size_t stubs_size,
                                     size_t *bad);
 
+/* Points entry `index` of a jump table of rel32 offsets (relative to the table) at a stub that runs `handler` and then
+ * jumps through the same table with the opcode the handler left in rbx; rbx == `index` goes to `expected_target`, the
+ * entry's original target. */
+size_t guest_hook_table_stub_size(void);
+GuestHookStatus guest_hook_install_table_entry(uint8_t *image, uint64_t size, uint32_t table, uint32_t entries,
+                                               uint32_t index, uint32_t expected_target, GuestHookHandler handler,
+                                               uint8_t *stub, size_t stub_size);
+
 #ifdef __cplusplus
 }
 #endif

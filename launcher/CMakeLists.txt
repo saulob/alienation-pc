@@ -146,6 +146,15 @@ target_link_libraries(aln-paths-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-paths-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-paths-tests PRIVATE -Wall -Wextra)
 
+# Cheats: the one list, saved and session values, the Online Play lock (settings and ALN_ONLINE), the F10 and Options
+# menu models, the hotkey and the hook arithmetic; no window, no game.
+add_executable(aln-cheats-tests EXCLUDE_FROM_ALL ../tests/cheats_tests.cpp ../src/runtime_cheats.cpp)
+target_include_directories(aln-cheats-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/shim)
+target_compile_definitions(aln-cheats-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(aln-cheats-tests PRIVATE aln_launcher_core)
+set_target_properties(aln-cheats-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-cheats-tests PRIVATE -Wall -Wextra -Werror)
+
 # Focused tests of the Bug Report page's logic, on synthetic logs in temporary folders: no window, no network.
 add_executable(aln-incident-tests EXCLUDE_FROM_ALL ../tests/incident_tests.cpp)
 target_compile_definitions(aln-incident-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

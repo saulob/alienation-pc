@@ -122,6 +122,11 @@ private:
 // skipped once. A game that is not ready always shows it: it is where the files are installed.
 bool LauncherWanted(bool game_ready, bool show_setting, bool shift_held, bool skip_once);
 
+// Online Play as the game will see it: the saved setting with ALN_ONLINE applied.
+bool OnlinePlayRequested(const LauncherSettings& settings);
+// Online Play keeps every saved cheat Off. True when a setting changed (pending until Save).
+bool TurnCheatsOff(trg::SettingsStore& settings);
+
 // The "Settings:" lines of the run log (aln_log_settings_summary).
 std::string SettingsSummary(const LauncherSettings& settings, const GameBuild* build, const AlnRunSettings* run);
 

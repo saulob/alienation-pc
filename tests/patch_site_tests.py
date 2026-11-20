@@ -250,6 +250,168 @@ def registered_natives(image):
     return found
 
 
+SCRIPT_DISPATCH = re.compile(rb'\x4d\x89\xf3\x41\x0f\xb6\x1b\x4d\x8d\x73\x01\x48\x83\xfb\x74\x0f\x87....\x48\x8d\x05(....)'
+                             rb'\x41\xbc\xff\xff\xff\xff\x48\x89\xc1\x48\x63\x04\x99\x48\x01\xc8\xff\xe0', re.S)
+SCRIPT_TRAP_HANDLER = bytes.fromhex('498b82980000004c89d3488b')
+SCRIPT_FRAME_HANDLERS = {0x08: bytes.fromhex('498b8a98000000410fb74301488bb530fcffff'),
+                         0x17: bytes.fromhex('4963829000000048b9ffffffffffffff00418b7b0131f6498b84c28000000048'
+                                             '21c84c8b4010488b4018')}
+SCRIPT_TRAP = 0x44
+SCRIPT_SITE_COUNTS = {'HEALTH_FLOOR': 4, 'RUSH_KEEP': 4, 'MAGAZINE_KEEP': 4, 'MOVE_SPEED': 1, 'COOLDOWN_GRENADE': 1,
+                      'COOLDOWN_ABILITY': 1, 'LEVEL_CHECK': 1, 'XP_TICK': 1, 'POINTS_PLAYER': 1, 'POINTS_MENU': 1,
+                      'DAMAGE_SCALE': 27}
+# The game's own XP multiplier, `_money.pocket_multiplier`: the write that grows it from XP, the HUD's store of the
+# displayed number, the HUD helper that reads the field, and the player property defaults (money_use_pocket false,
+# money_multiplier_max 5.0) that make the one-step increment valid.
+NATIVE_XP = {
+    'CUSA00062-1.00': {'grow': 0x1924d4, 'hud': 0x2805d8, 'helper': 0x2800df, 'use_pocket': 0x5a501b, 'cap': 0x5a5080},
+    'CUSA00062-1.06': {'grow': 0x1d026a, 'hud': 0x2891cc, 'helper': 0x288c52, 'use_pocket': 0x41056d, 'cap': 0x4105d2},
+    'CUSA04430-1.00': {'grow': 0x19d0b6, 'hud': 0x288829, 'helper': 0x288330, 'use_pocket': 0x5b2f5b, 'cap': 0x5b2fc0},
+}
+POCKET_MULTIPLIER, HUD_MULTIPLIER, MONEY_USE_POCKET, MONEY_MULTIPLIER_MAX = 0x2cdfb381, 0x21003b84, 0xf4f4ad02, 0x90258bb6
+# The VM's equality (called by the `eq` opcode handler at +0x44): heap strings (type 0x1c) by the name hash at +0x14,
+# then by the text at +0x20. Names are such strings, so the cheat handler must compare them this way.
+SCRIPT_STRING_EQUAL = bytes.fromhex('8b4e1485c9740b8b571485d2740439ca753c4883c7204883c620')
+
+
+def script_tables():
+    """build -> (dispatch, table, trap handler, code base, code size, player constant, [(action, offset, opcode, before, window)])"""
+    source = (ROOT / 'src' / 'script_hook.cpp').read_text(encoding='utf-8')
+    arrays = {}
+    for name, body in re.findall(r'constexpr ScriptSite (\w+)\[\] = \{(.*?)\n\};', source, re.S):
+        arrays[name] = [(a, int(o, 16), int(op, 16), int(b), w) for a, o, op, b, w in
+                        re.findall(r'\{SCRIPT_ACTION_(\w+), (0x[0-9a-f]+)u, (0x[0-9a-f]+), (\d+), "([0-9a-f]+)"\}', body)]
+    builds = {}
+    for row in re.findall(r'\{"(CUSA\d+-\d\.\d+)", (0x[0-9a-f]+)u, (0x[0-9a-f]+)u, (0x[0-9a-f]+)u, (0x[0-9a-f]+)u, '
+                          r'(0x[0-9a-f]+)u, (\d+), (\w+), ', source):
+        build, *numbers, sites = row
+        builds[build] = tuple(int(x, 0) for x in numbers) + (arrays.get(sites, []),)
+    return builds
+
+
+def check_script_interpreter(label, image, build, spans):
+    """The Stated interpreter the cheat traps rely on: its dispatch, opcode table, the trap opcode's handler and frame."""
+    row = script_tables().get(build)
+    check(row is not None, f'{label}: no script hook row')
+    if not row:
+        return
+    dispatch, table, handler = row[:3]
+    code = bytes(image[:0x1e90000])
+    found = [m.start() for m in SCRIPT_DISPATCH.finditer(code)]
+    check(found == [dispatch], f'{label}: the script dispatch is not the single one at {dispatch:#x}')
+    check(dispatch + 0x1c + dword(image, dispatch + 0x18) == table, f'{label}: the opcode table moved')
+    target = lambda op: table + dword(image, table + 4 * op)
+    check(target(SCRIPT_TRAP) == handler and bytes(image[handler:handler + 12]) == SCRIPT_TRAP_HANDLER,
+          f'{label}: the trap opcode handler differs')
+    for op, pattern in SCRIPT_FRAME_HANDLERS.items():
+        check(bytes(image[target(op):target(op) + len(pattern)]) == pattern, f'{label}: opcode {op:#x} handler differs')
+    spans.append((table + 4 * SCRIPT_TRAP, table + 4 * SCRIPT_TRAP + 4))
+    equal_call = target(0x2c) + 0x44
+    check(image[equal_call] == 0xe8, f'{label}: the eq handler does not call the VM equality')
+    equal = equal_call + 5 + struct.unpack_from('<i', image, equal_call + 1)[0]
+    check(bytes(image[equal:equal + 0x400]).find(SCRIPT_STRING_EQUAL) > 0,
+          f'{label}: the VM equality no longer compares heap strings by hash and text')
+    check_script_resolver(label, image, build, table)
+
+
+def check_script_resolver(label, image, build, table):
+    """The machine reference resolver and the interpreter context it reads, as src/script_hook.cpp ports them."""
+    source = (ROOT / 'src' / 'script_hook.cpp').read_text(encoding='utf-8')
+    row = re.search(r'\{"' + re.escape(build) + r'",.*?std::size\(\w+\),\s*(0x[0-9a-f]+)u, (0x[0-9a-f]+)u, \d+, \d+\}', source, re.S)
+    pattern = re.search(r'kResolverPattern\[\] = "([0-9a-f?]+)"', source)
+    context = re.search(r'kContextSetupBytes\[\] =\s*"([0-9a-f]+)"\s*"([0-9a-f]+)"', source)
+    check(row and pattern and context, f'{label}: no resolver row or pattern')
+    if not (row and pattern and context):
+        return
+    interpreter, resolver = int(row.group(1), 16), int(row.group(2), 16)
+    text = pattern.group(1)
+    body = bytes(image[resolver:resolver + len(text) // 2])
+    check(all(text[2 * i] == '?' or int(text[2 * i:2 * i + 2], 16) == body[i] for i in range(len(body))),
+          f'{label}: the machine resolver differs at {resolver:#x}')
+    setup = bytes.fromhex(context.group(1) + context.group(2))
+    check(bytes(image[interpreter + 0x95:interpreter + 0x95 + len(setup)]) == setup, f'{label}: interpreter context differs')
+    getf = table + dword(image, table + 4 * 0x11)
+    check(image[getf + 0x1c] == 0xe8 and getf + 0x21 + dword(image, getf + 0x1d) == resolver,
+          f'{label}: getf does not call the resolver')
+
+
+def script_lengths():
+    lengths = [1] * 0x75 + [0] * (0x100 - 0x75)
+    for op in (0x00, 0x06, 0x0a, 0x0b, 0x0d, 0x0e, 0x0f, 0x3c, 0x3d, 0x3e, 0x3f):
+        lengths[op] = 2
+    for op in [0x08, 0x0c, 0x1f] + list(range(0x48, 0x75)):
+        lengths[op] = 3
+    for op in (0x05, 0x07, 0x09, 0x10, 0x11, 0x12, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x34, 0x35):
+        lengths[op] = 5
+    return lengths
+
+
+def check_script_sites(label, build, code_block):
+    """Every cheat site of the build is an instruction of its bytecode, its window exact and unique, the trap unused."""
+    row = script_tables().get(build)
+    if not row:
+        return
+    _, _, _, base, size, player, sites = row
+    check(struct.unpack_from('<2I', code_block, 0x14) == (base, size), f'{label}: script code layout differs')
+    code = code_block[base:base + size]
+    lengths = script_lengths()
+    starts, pc = set(), 0
+    while pc < size and lengths[code[pc]] and code[pc] != SCRIPT_TRAP:
+        starts.add(pc)
+        pc += lengths[code[pc]]
+    check(pc == size, f'{label}: the script code does not decode, or already holds the trap opcode')
+    names, table = struct.unpack_from('<2I', code_block, 0x1c)
+    name_offset = struct.unpack_from('<I', code_block, table + 8 * player + 4)[0]
+    check(code_block[name_offset:code_block.index(b'\0', name_offset)] == b'AN.Player.Player_Character',
+          f'{label}: constant {player} is not the player machine')
+    source = (ROOT / 'src' / 'script_hook.cpp').read_text(encoding='utf-8')
+    active = re.search(r'\{"' + re.escape(build) + r'",.*?u, (\d+), (\d+)\}', source, re.S)
+    active_offset = struct.unpack_from('<I', code_block, table + 8 * int(active.group(1)) + 4)[0] if active else 0
+    check(bool(active) and code_block[active_offset:code_block.index(b'\0', active_offset)] == b'charging',
+          f'{label}: the ability state constant is not "charging"')
+    enemy_offset = struct.unpack_from('<I', code_block, table + 8 * int(active.group(2)) + 4)[0] if active else 0
+    check(bool(active) and code_block[enemy_offset:code_block.index(b'\0', enemy_offset)] == b'alien',
+          f'{label}: the enemy tag constant is not "alien"')
+    counts = {}
+    for action, offset, opcode, before, window in sites:
+        w = bytes.fromhex(window)
+        counts[action] = counts.get(action, 0) + 1
+        check(offset in starts and code[offset] == opcode and code[offset - before:offset - before + len(w)] == w,
+              f'{label}: script site {offset:#x} differs')
+        check(code.count(w) == 1, f'{label}: script site {offset:#x} is ambiguous')
+    check(counts == SCRIPT_SITE_COUNTS, f'{label}: script sites {counts}')
+    check(len({offset for _, offset, *_ in sites}) == len(sites), f'{label}: two script sites share an instruction')
+    check_native_xp(label, build, code, lengths, starts, {offset for _, offset, *_ in sites})
+
+
+def check_native_xp(label, build, code, lengths, starts, trapped):
+    native = NATIVE_XP.get(build)
+    check(native is not None, f'{label}: no native XP multiplier sites')
+    if not native:
+        return
+    order = sorted(starts)
+    operand = lambda at: struct.unpack_from('<I', code, at + 1)[0]
+    previous = lambda at: order[order.index(at) - 1]
+    for name, at in native.items():
+        check(at in starts, f'{label}: native XP site {name} {at:#x} is not an instruction')
+        check(at not in trapped, f'{label}: native XP site {name} {at:#x} collides with a trap')
+    check(code[native['grow']] == 0x14 and operand(native['grow']) == POCKET_MULTIPLIER,
+          f'{label}: the XP growth write is not setf pocket_multiplier')
+    check(code[native['hud']] == 0x19 and operand(native['hud']) == HUD_MULTIPLIER,
+          f'{label}: the HUD store is not setv Multiplier')
+    reads = [at for at in order if native['helper'] <= at < native['helper'] + 0x80 and code[at] == 0x11
+             and operand(at) == POCKET_MULTIPLIER]
+    check(len(reads) == 1, f'{label}: the HUD helper does not read pocket_multiplier once')
+    check(code[native['use_pocket']] == 0x14 and operand(native['use_pocket']) == MONEY_USE_POCKET
+          and code[previous(native['use_pocket'] - 0)] == 0x0b and code[previous(previous(native['use_pocket']))] == 0x03,
+          f'{label}: money_use_pocket is not false by default')
+    two = previous(previous(native['cap']))
+    check(code[native['cap']] == 0x14 and operand(native['cap']) == MONEY_MULTIPLIER_MAX and code[two] == 0x05
+          and code[two + 1:two + 5] == bytes.fromhex('0000a040'), f'{label}: money_multiplier_max is not 5.0 by default')
+    writers = [at for at in order if code[at] == 0x14 and operand(at) == POCKET_MULTIPLIER]
+    check(len(writers) == 7 and native['grow'] in writers, f'{label}: pocket_multiplier has {len(writers)} writers')
+
+
 def check_exit_game(label, image, build, spans):
     site = table_row((ROOT / 'src' / 'exit_game.c').read_text(encoding='utf-8'), build, 10)
     check(site is not None, f'{label}: no Exit Game hook site')
@@ -378,6 +540,7 @@ def check_build(label, folder, source, skip_source, build, resolution_name, fram
     check_menu_buttons(label, image, build, spans)
     check_online_status(label, image, build, spans)
     check_stepper_diag(label, image, build, spans)
+    check_script_interpreter(label, image, build, spans)
     spans.sort()
     check(all(a[1] <= b[0] for a, b in zip(spans, spans[1:])), f'{label}: patch sites overlap')
     for at in HEAP_LITERALS:
@@ -402,6 +565,7 @@ def check_local_coop(label, build, stream, offset, zsize, dsize):
     payload = stream.read(zsize)
     code = payload if zsize == dsize else zlib.decompress(payload)
     check_status_script(label, code)
+    check_script_sites(label, build, code)
     offered = b'menu__missions__squad_join_local' in code and b'local_user_join' in code
     check(offered == (feature_parity.PARITY[build]['Local co-op'][0] == feature_parity.SUPPORTED),
           f'{label}: the menus {"offer" if offered else "do not offer"} local co-op, unlike the parity table')

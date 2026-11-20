@@ -146,6 +146,25 @@ Xbox, PlayStation and other controllers that SDL3 knows work without setup, and 
 
 Local co-op plays **offline**: the game itself leaves online play when a local player joins. CUSA00062 1.00 and CUSA04430 1.00 do not have it.
 
+## Cheats (0.2.0, in development)
+
+The launcher has a **Cheats** page and the game has a **Cheats** menu on **F10**. F10 is a configurable port hotkey on
+the Controls page, and the F1 Options menu has the same page. The cheats are:
+
+- Infinite Health, Infinite Ammo, Infinite Rush and Fast Cooldowns (Off / On)
+- Add 10 Ability Points, Level Up (+1 Level) and Add XP Multiplier (+1x), one-shot actions in the in-game menus; each
+  use of the last one raises the game's own XP multiplier (shown next to LEVEL) by 1x
+- Movement Speed (Off / 2x / 4x)
+- Damage Multiplier (Off / 2x / 4x / 6x / 10x / 100x)
+
+All settings are **Off** by default. The launcher saves the settings, not the actions; F10 changes last only for the
+running session. They are
+meant for offline and local play: **Online Play** (the launcher switch or `ALN_ONLINE`) keeps every cheat Off, and F10
+then only says so.
+
+**Status:** every row hooks the game's own scripts on all three builds, verified against the game files. All but
+Add XP Multiplier (+1x) are confirmed in play. Details: [docs/CHEATS.md](docs/CHEATS.md).
+
 ## Bug Report
 
 The launcher has a built-in **Bug Report** page.
@@ -202,7 +221,7 @@ The executable is `build\cmake\clang64\bin\alienation.exe`. Start it yourself; t
 
 ## Testing
 
-`tools\test.ps1` is the one focused validation command: it builds the test targets (incrementally) and runs every headless suite in sections (build and parity, core runtime, memory, graphics patches, controller and UI, game patches, save data, local multiplayer, online multiplayer, backend, packaging and install, final static checks), prints PASS or FAIL for each with the real output of a failing one, and ends with the totals; the exit code is non-zero if anything failed or a dependency is missing. It needs the project `.venv` (`tools\setup.ps1 -InstallPython`), Node.js 22.13 or later and the prepared games in `game\prepared`; `-Packages <folder>` also checks your real `.pkg` files (read only), `-List` lists the suites and `-Detail` shows passing output. No game, launcher window, controller, audio or production service is used; real gameplay is still tested by hand. `-Release` also checks the packaged artifacts in `dist\`.
+`tools\test.ps1` is the one focused validation command: it builds the test targets (incrementally) and runs every headless suite in sections (build and parity, core runtime, memory, graphics patches, controller and UI, game patches, cheats, save data, local multiplayer, online multiplayer, backend, packaging and install, final static checks), prints PASS or FAIL for each with the real output of a failing one, and ends with the totals; the exit code is non-zero if anything failed or a dependency is missing. It needs the project `.venv` (`tools\setup.ps1 -InstallPython`), Node.js 22.13 or later and the prepared games in `game\prepared`; `-Packages <folder>` also checks your real `.pkg` files (read only), `-List` lists the suites and `-Detail` shows passing output. No game, launcher window, controller, audio or production service is used; real gameplay is still tested by hand. `-Release` also checks the packaged artifacts in `dist\`.
 
 ## Building (Linux) and packaging
 

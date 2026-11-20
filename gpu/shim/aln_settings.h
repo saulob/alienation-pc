@@ -49,8 +49,9 @@ struct Values {
     // cadence the present thread runs (0: none).
     std::atomic<int> frame_rate{60};
     std::atomic<double> display_refresh_hz{0.0};
-    // The window mode switch as an SDL scancode (aln_keys.h).
+    // The window mode switch and the Cheats menu as SDL scancodes (aln_keys.h).
     std::atomic<int> window_mode_key{SDL_SCANCODE_F11};
+    std::atomic<int> cheat_menu_key{SDL_SCANCODE_F10};
 };
 
 Values& Get();

@@ -1,0 +1,114 @@
+/* Cheat hooks inside the game's Stated bytecode. Verified instructions of the player machine are marked in the
+ * guest's copy of the bytecode with an opcode the compiler never emits; the interpreter's jump table entry for that
+ * opcode runs script_trap_handler, which applies the cheat to the VM state and resumes the original instruction.
+ * Names in the VM are heap strings (type 0x1c), not the machine handles 0x0e / 0x10: identity checks compare them as
+ * the interpreter does. */
+#ifndef ALN_SCRIPT_HOOK_H
+#define ALN_SCRIPT_HOOK_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "guest_hook.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    SCRIPT_ACTION_HEALTH_FLOOR = 1, /* setf hitpoints: the player's own health component never goes down */
+    SCRIPT_ACTION_RUSH_KEEP,        /* setv rush_cooldown_timer: the timer never goes up */
+    SCRIPT_ACTION_MAGAZINE_KEEP,    /* setf current_ammo: a player-owned weapon's magazine is not used up */
+    SCRIPT_ACTION_MOVE_SPEED,       /* the player's locomotion speed multiplier on top, before it is returned */
+    SCRIPT_ACTION_COOLDOWN_GRENADE, /* an equipment slot's per-frame refill on top: it fills faster */
+    SCRIPT_ACTION_COOLDOWN_ABILITY, /* the "charging" ability's ready check: its charge_phase fills a step per frame */
+    SCRIPT_ACTION_XP_TICK,          /* the player's per-tick XP credit: where the one-shot actions are carried out */
+    SCRIPT_ACTION_LEVEL_CHECK,      /* the game's level-up check: a pending Level Up meets the threshold once */
+    SCRIPT_ACTION_POINTS_PLAYER,    /* the player's unused ability point count starts with the session bonus */
+    SCRIPT_ACTION_POINTS_MENU,      /* the talent menu's copy of that count */
+    SCRIPT_ACTION_DAMAGE_SCALE,     /* setf hitpoints of an enemy's health step: a local player's hit removes N times */
+} ScriptAction;
+
+typedef struct {
+    ScriptAction action;
+    uint32_t offset;     /* from the code base */
+    uint8_t opcode;      /* the instruction's own opcode */
+    uint8_t before;      /* bytes of `window` before the instruction */
+    const char *window;  /* hex, unique in the build's code */
+} ScriptSite;
+
+typedef struct {
+    const char *build;
+    uint32_t dispatch, table, trap_handler; /* eboot image offsets */
+    uint32_t code_base, code_size;          /* bytecode header words 5 and 6 */
+    uint16_t player_const;                  /* constant of "AN.Player.Player_Character" */
+    const ScriptSite *sites;
+    size_t site_count;
+    uint32_t interpreter, resolver;         /* eboot image offsets */
+    uint16_t charging_const;                /* constant of the ability state "charging" */
+    uint16_t enemy_tag_const;               /* constant of the enemy tag "alien" */
+} ScriptBuild;
+
+typedef enum {
+    SCRIPT_OWNER_UNKNOWN = 0, /* a reference that does not resolve, a cycle or a chain too long */
+    SCRIPT_OWNER_OTHER,       /* the chain ends at a machine that is not a player */
+    SCRIPT_OWNER_PLAYER,      /* the machine is AN.Player.Player_Character */
+    SCRIPT_OWNER_PLAYER_OWNED /* its owner chain reaches AN.Player.Player_Character */
+} ScriptOwnership;
+
+enum { SCRIPT_OWNER_MAX_DEPTH = 4 };
+
+enum {
+    SCRIPT_TRAP_OPCODE = 0x44,
+    SCRIPT_OPCODE_COUNT = 0x75,
+};
+
+const ScriptBuild *script_hook_build(const char *build);
+
+/* The aln::cheats::Cheat bits a site serves. */
+unsigned script_site_cheat_bit(ScriptAction action);
+/* The cheats all of whose sites are in the build's table. */
+unsigned script_build_cheats(const ScriptBuild *build);
+
+/* Checks the inflated bytecode: header, names, an instruction sweep (every site on an instruction boundary, the trap
+ * opcode never emitted), each window exact and unique, sites distinct. Returns the cheats of `wanted` whose every site
+ * verifies; `why` names the first failure. */
+unsigned script_sites_verify(const uint8_t *bytecode, size_t size, const ScriptBuild *build, unsigned wanted,
+                             const char **why);
+
+/* Writes the trap opcode at the sites of `cheats` (their windows are checked again first) and makes them the active
+ * traps of the handler. Returns the cheats trapped. */
+unsigned script_sites_apply(uint8_t *bytecode, size_t size, const ScriptBuild *build, unsigned cheats);
+unsigned script_traps_active(void);
+/* The cheats the verified interpreter supports: those that follow `owner` need the resolver to have verified. */
+unsigned script_owner_cheats(void);
+/* Whether owner checks may run: script_hook_install sets it from script_resolver_verify. */
+void script_resolver_set_verified(int verified);
+void script_traps_reset(void);
+
+/* Checks the interpreter of the eboot image and points the trap opcode's table entry at the handler. */
+int script_interpreter_verify(const uint8_t *image, uint64_t size, const ScriptBuild *build, const char **why);
+size_t script_hook_stub_bytes(void);
+int script_hook_install(uint8_t *image, uint64_t size, const char *build, uint8_t *stubs, size_t stubs_size);
+
+void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs);
+/* DEBUG_SAULO: one log line with how often each trap kind ran and changed the game's value. */
+void script_traps_debug_summary(void);
+
+/* Checks the game's machine reference resolver and the interpreter context it reads; the cheats that follow
+ * `owner` need it. */
+int script_resolver_verify(const uint8_t *image, uint64_t size, const ScriptBuild *build, const char **why);
+
+/* The game's resolver, read-only: the self table (as a VM value) of the machine a table or machine-handle value names,
+ * from the interpreter context at rbp - 0xf0; 0 for anything it would refuse. */
+uint64_t script_resolve(uint64_t context, uint64_t value);
+
+/* Follows `owner` from a self table, at most SCRIPT_OWNER_MAX_DEPTH steps, to AN.Player.Player_Character, whose
+ * state_machine must equal `player`. */
+ScriptOwnership script_classify_owner(uint64_t context, uint64_t self_table, uint64_t player);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

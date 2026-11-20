@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "aln_cheats.h"
 #include "aln_keys.h"
 #include "aln_launcher.h"
 #include "aln_resolution.h"
@@ -99,6 +100,9 @@ std::span<const ManagedSetting> ManagedSettings() {
     static const std::vector<ManagedSetting> settings = [] {
         static std::deque<std::string> default_names;
         std::vector<ManagedSetting> all(std::begin(kBaseSettings), std::end(kBaseSettings));
+        for (const cheats::CheatInfo& cheat : cheats::kCheats) {
+            all.push_back({cheat.key, cheats::OffSaved(cheat.cheat)});
+        }
         for (const AlnKeyInfo& action : aln_key_actions) {
             char name[32];
             default_names.emplace_back(aln_key_name(action.default_scancode, name, sizeof(name)));
@@ -144,7 +148,31 @@ bool IsValidSetting(std::string_view key, std::string_view value) {
     if (IsOnlineSetting(key)) {
         return IsValidOnlineSetting(key, value);
     }
+    for (const cheats::CheatInfo& cheat : cheats::kCheats) {
+        if (key == cheat.key) {
+            return std::any_of(cheat.choices.begin(), cheat.choices.end(),
+                               [&](const cheats::Choice& choice) { return value == choice.saved; });
+        }
+    }
     return true;
+}
+
+bool OnlinePlayRequested(const LauncherSettings& settings) {
+    net::OnlineConfig online = OnlineConfigOf(settings);
+    net::apply_environment(online);
+    return online.enabled;
+}
+
+bool TurnCheatsOff(trg::SettingsStore& settings) {
+    bool changed = false;
+    for (const cheats::CheatInfo& cheat : cheats::kCheats) {
+        const std::string off = cheats::OffSaved(cheat.cheat);
+        if (settings.Get(cheat.key, off) != off) {
+            settings.Set(cheat.key, off);
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 bool IsLauncherPlacementSetting(std::string_view key) {
@@ -299,6 +327,23 @@ extern "C" int aln_asian_menu_buttons(const char* settings_file) {
     return settings.GetBool(kAsianMenuButtonsKey, false) ? 1 : 0;
 }
 
+extern "C" void aln_saved_cheats(const char* settings_file, int* values, size_t count) {
+    using namespace aln;
+    static_assert(ALN_CHEAT_COUNT == cheats::kCheatCount);
+    if (!values) {
+        return;
+    }
+    const LauncherSettings settings(PathFromUtf8(settings_file ? settings_file : ""));
+    const bool online = OnlinePlayRequested(settings);
+    for (const cheats::CheatInfo& cheat : cheats::kCheats) {
+        const size_t index = cheats::Index(cheat.cheat);
+        if (index < count) {
+            values[index] = online ? cheats::OffValue(cheat.cheat)
+                                   : cheats::ValueFromSaved(cheat.cheat, settings.Get(cheat.key, cheats::OffSaved(cheat.cheat)));
+        }
+    }
+}
+
 extern "C" int aln_detailed_logging(const char* settings_file) {
     using namespace aln;
     if (!settings_file || !*settings_file) {
@@ -325,7 +370,8 @@ std::string SettingsSummary(const LauncherSettings& settings, const GameBuild* b
     net::apply_environment(online);
     line(!online.enabled ? std::string("Online Play off")
                          : "Online Play on, online protocol " + std::to_string(net::kOnlineProtocolVersion) +
-                               (online.lobby == net::kDefaultLobbyUrl ? std::string() : ", lobby override " + online.lobby));
+                               (online.lobby == net::kDefaultLobbyUrl ? std::string() : ", lobby override " + online.lobby) +
+                               ", cheats locked for Online Play");
     line(std::string("Controller prompts ") + AlnPromptStyleLabel(aln_controller_prompts_style(Utf8(settings.file()).c_str())));
 
     const std::string mode = settings.Get(kDisplayModeKey, "windowed");

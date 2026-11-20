@@ -15,6 +15,7 @@
 
 #include <SDL3/SDL.h>
 #include "aln_accent.h"
+#include "aln_cheat_menu.h"
 #include "aln_menu_input.h"
 #include "aln_options_menu.h"
 #include "localization/ui_text.h"
@@ -29,6 +30,7 @@
 #include "imgui_impl_gles3.h"
 #endif
 #include "imgui_impl_vulkan.h"
+#include "runtime_cheats.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
@@ -63,8 +65,12 @@ namespace {
 
 std::mutex imgui_mutex; // the ImGui context: window thread (input) and present thread
 bool initialized = false;
-// The Options menu (F1): open, or closing and still holding the game's input until what the menu received is released.
+// The Options menu (F1) and the Cheats menu (F10), never both: open, or closing and still holding the game's input
+// until what the menu received is released.
 std::atomic<bool> options_open{false};
+std::atomic<bool> cheat_open{false};
+bool cheat_focused = false;
+aln::cheats::MenuList cheat_list;
 aln::menu::CloseGate menu_close;
 std::bitset<ImGuiKey_NamedKey_COUNT> menu_pressed;
 std::atomic<float> display_scale{1.0f};
@@ -193,7 +199,12 @@ bool FpsCounterShown() {
 }
 
 bool MenuOpen() {
-    return options_open;
+    return options_open || cheat_open;
+}
+
+std::string KeyName(int scancode) {
+    const char* name = SDL_GetScancodeName(SDL_Scancode(scancode));
+    return name && *name ? name : "F10";
 }
 
 ImVec4 Accent() {
@@ -215,17 +226,27 @@ void TrackMenuKeys() {
     }
 }
 
+// True while a close waits for the keys the menu received to be released; then the game gets its input back.
+bool ClosingMenu() {
+    if (!menu_close.requested()) {
+        return false;
+    }
+    if (menu_close.Step(menu_pressed.any(), ImGui::GetTime())) {
+        runtime_cheat_clear_actions();
+        options_open = false;
+        cheat_open = false;
+        menu_close = {};
+        menu_pressed.reset();
+        ImGuiIO& io = ImGui::GetIO();
+        io.ClearInputKeys();
+        io.MouseDrawCursor = false;
+    }
+    return true;
+}
+
 void OptionsMenu() {
     TrackMenuKeys();
-    if (menu_close.requested()) {
-        if (menu_close.Step(menu_pressed.any(), ImGui::GetTime())) {
-            options_open = false;
-            menu_close = {};
-            menu_pressed.reset();
-            ImGuiIO& io = ImGui::GetIO();
-            io.ClearInputKeys();
-            io.MouseDrawCursor = false;
-        }
+    if (ClosingMenu()) {
         return;
     }
     if (AlnOptionsUi::Frame() == AlnOptionsUi::Result::Close) {
@@ -233,9 +254,187 @@ void OptionsMenu() {
     }
 }
 
-// F1 and the L3 + R3 chord open and close the Options menu; it stays away from the game's own dialogs.
+aln::cheats::RowText CheatRowState(const aln::cheats::MenuRow& row) {
+    const bool online = runtime_cheats_online_locked() != 0;
+    const unsigned supported = runtime_cheats_supported();
+    const aln::cheats::RowText text =
+        row.kind == aln::cheats::RowKind::Action
+            ? aln::cheats::ActionView(row.action, online, supported)
+            : aln::cheats::RowView(row.cheat, runtime_cheat_value(int(row.cheat)), online, supported);
+    return {text.state ? aln::Tr(text.state) : nullptr, text.lit};
+}
+
+void ActivateCheatRow(const aln::cheats::MenuRow& row) {
+    if (row.kind == aln::cheats::RowKind::Action) {
+        runtime_cheat_action(int(row.action));
+    } else if (aln::cheats::RowUsable(row.cheat, runtime_cheats_online_locked() != 0, runtime_cheats_supported())) {
+        runtime_cheat_change(int(row.cheat), 0);
+    }
+}
+
+// True when the row was clicked.
+bool DrawCheatRow(const aln::cheats::MenuRow& info, size_t index, bool selected, float scale, const ImVec4& accent,
+                  const ImVec4& focus, const ImVec4& dim) {
+    const float height = ImGui::GetFrameHeight() + 4.0f * scale;
+    ImGui::PushID(int(index));
+    const bool pressed = ImGui::Selectable("##row", false, ImGuiSelectableFlags_None, ImVec2(0.0f, height));
+    const ImVec2 min = ImGui::GetItemRectMin();
+    const ImVec2 max = ImGui::GetItemRectMax();
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    if (selected) {
+        draw->AddRectFilled(min, max, ImGui::GetColorU32(focus), 3.0f * scale);
+    }
+    const float pad = ImGui::GetFontSize() * 0.4f;
+    const float y = min.y + (height - ImGui::GetFontSize()) * 0.5f;
+    const aln::cheats::RowText text = CheatRowState(info);
+    draw->AddText(ImVec2(min.x + pad, y), ImGui::GetColorU32(ImGuiCol_Text), aln::Tr(info.label));
+    if (text.state != nullptr) {
+        draw->AddText(ImVec2(max.x - pad - ImGui::CalcTextSize(text.state).x, y),
+                      ImGui::GetColorU32(text.lit ? accent : dim), text.state);
+    }
+    ImGui::PopID();
+    return pressed;
+}
+
+void CheatMenuInput() {
+    const auto pressed = [](ImGuiKey key, bool repeat = false) { return ImGui::IsKeyPressed(key, repeat); };
+    const int count = int(aln::cheats::kMenuRowCount);
+    cheat_list.Clamp(count);
+    if (pressed(ImGuiKey_GamepadDpadUp, true) || pressed(ImGuiKey_GamepadLStickUp, true) || pressed(ImGuiKey_UpArrow, true)) {
+        cheat_list.Step(-1, count);
+    }
+    if (pressed(ImGuiKey_GamepadDpadDown, true) || pressed(ImGuiKey_GamepadLStickDown, true) ||
+        pressed(ImGuiKey_DownArrow, true)) {
+        cheat_list.Step(1, count);
+    }
+    if (pressed(ImGuiKey_GamepadFaceDown) || pressed(ImGuiKey_Enter) || pressed(ImGuiKey_KeypadEnter) ||
+        pressed(ImGuiKey_Space)) {
+        ActivateCheatRow(aln::cheats::kMenuRows[size_t(cheat_list.selected)]);
+    }
+}
+
+void CheatMenu() {
+    ImGuiIO& io = ImGui::GetIO();
+    TrackMenuKeys();
+    if (!menu_close.requested() && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+        menu_close.Request();
+    }
+    if (ClosingMenu()) {
+        return;
+    }
+    CheatMenuInput();
+    const ImVec4 accent = Accent();
+    const ImVec4 dim(0.64f, 0.66f, 0.76f, 1.0f);
+    const ImVec4 focus(accent.x, accent.y, accent.z, 0.42f);
+    const float scale = aln::cheats::MenuScale(display_scale, io.DisplaySize.x, ImGui::GetFontSize());
+    const float em = ImGui::GetFontSize() * scale;
+    const float margin = em * 0.8f;
+    float top = margin;
+    if (FpsCounterShown() && AlnSettings::Get().overlay_corner == 1) {
+        top = FpsCounterBox(counter_text.c_str()).box.rect.y1 + margin * 0.5f;
+    }
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float spacing = style.ItemSpacing.y * scale;
+    const float separator = std::max(style.SeparatorSize, 1.0f);
+    const float row_height = em + 2.0f * style.FramePadding.y * scale + 4.0f * scale;
+    const float body_height = aln::cheats::MenuBodyHeight(aln::cheats::kMenuRowCount, row_height, spacing);
+    const float header_height = em + spacing + separator + spacing;
+    const float footer_height = spacing + separator + spacing + em + spacing + em;
+    const float window_padding = em * 0.5f;
+    const float available_height = std::max(io.DisplaySize.y - top - margin, em);
+    const bool opening = !cheat_focused;
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - margin, top), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(em * aln::cheats::kMenuWidthEm, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(FLT_MAX, available_height));
+    if (opening) {
+        cheat_focused = true;
+        ImGui::SetNextWindowFocus();
+    }
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.04f, 0.05f, 0.11f, 0.92f));
+    ImGui::PushStyleColor(ImGuiCol_Border, accent);
+    ImGui::PushStyleColor(ImGuiCol_NavCursor, accent);
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, focus);
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, focus);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 0.7f, window_padding));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x * scale, style.FramePadding.y * scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.ItemSpacing.x * scale, spacing));
+    // No ImGui navigation: it would scroll the list on its own (the left stick scrolls the nav window every frame).
+    constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+                                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings |
+                                       ImGuiWindowFlags_NoNav;
+    if (ImGui::Begin("##aln_cheat_menu", nullptr, flags)) {
+        ImGui::SetWindowFontScale(scale);
+        ImGui::TextColored(accent, "%s", aln::Tr(aln::cheats::kMenuTitle));
+        ImGui::Separator();
+        const float body_available = available_height - window_padding * 2.0f - header_height - footer_height;
+        const float child_height = std::max(std::min(body_height, body_available), 1.0f);
+        const bool needs_scrollbar = aln::cheats::MenuNeedsScrollbar(body_height, child_height);
+        const ImGuiWindowFlags child_flags =
+            (needs_scrollbar ? ImGuiWindowFlags_AlwaysVerticalScrollbar : ImGuiWindowFlags_NoScrollbar) |
+            ImGuiWindowFlags_NoNav;
+        ImGui::BeginChild("##cheat_rows", ImVec2(0.0f, child_height), ImGuiChildFlags_None, child_flags);
+        // The child does not inherit the outer window's font scale.
+        ImGui::SetWindowFontScale(scale);
+        const int count = int(aln::cheats::kMenuRowCount);
+        ImVec2 selected_min{}, selected_max{};
+        int clicked = -1;
+        for (int i = 0; i < count; ++i) {
+            const bool selected = i == cheat_list.selected;
+            if (DrawCheatRow(aln::cheats::kMenuRows[size_t(i)], size_t(i), selected, scale, accent, focus, dim)) {
+                clicked = i;
+            }
+            if (selected) {
+                selected_min = ImGui::GetItemRectMin();
+                selected_max = ImGui::GetItemRectMax();
+            }
+        }
+        const ImDrawList* rows = ImGui::GetWindowDrawList();
+        const float scroll = ImGui::GetScrollY();
+        const float wanted = cheat_list.Resolve(scroll, ImGui::GetScrollMaxY(), selected_min.y, selected_max.y,
+                                                rows->GetClipRectMin().y, rows->GetClipRectMax().y);
+        if (wanted != scroll) {
+            ImGui::SetScrollY(wanted);
+        }
+        if (clicked >= 0) {
+            cheat_list.Click(clicked, count);
+            ActivateCheatRow(aln::cheats::kMenuRows[size_t(clicked)]);
+        }
+        ImGui::EndChild();
+        ImGui::Separator();
+        const std::string close = aln::cheats::CloseHint(KeyName(AlnSettings::Get().cheat_menu_key));
+        ImGui::TextColored(dim, "%s", aln::Tr(close).c_str());
+        ImGui::TextColored(dim, "%s", aln::Tr(aln::cheats::kMenuNote));
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(4);
+    ImGui::PopStyleColor(5);
+}
+
+void OpenCheatMenu() {
+    cheat_open = true;
+    menu_close = {};
+    menu_pressed.reset();
+    cheat_focused = false;
+    cheat_list.Open();
+    ImGui::GetIO().MouseDrawCursor = true;
+}
+
+// F10 opens and closes the cheat menu; it stays away from the game's own dialogs and the Options menu.
+void PressCheatMenuKey(bool repeat) {
+    const bool busy = text_entry_active || choice_active || loading || options_open;
+    switch (aln::cheats::MenuKeyPress(repeat, runtime_cheats_online_locked() != 0, cheat_open, busy)) {
+    case aln::cheats::MenuKeyAction::Open: OpenCheatMenu(); break;
+    case aln::cheats::MenuKeyAction::Close: menu_close.Request(); break;
+    case aln::cheats::MenuKeyAction::OnlineHint: SetNotice(aln::Tr(aln::cheats::kOnlineLockoutText)); break;
+    case aln::cheats::MenuKeyAction::None: break;
+    }
+}
+
+// F1 and the L3 + R3 chord open and close the Options menu; it stays away from the Cheats menu and the game's dialogs.
 void PressOptionsMenuKey(bool repeat) {
-    const bool busy = text_entry_active || choice_active || loading;
+    const bool busy = cheat_open || text_entry_active || choice_active || loading;
     switch (aln::menu::TogglePress(repeat, options_open, busy)) {
     case aln::menu::ToggleAction::Open:
         options_open = true;
@@ -622,6 +821,12 @@ bool HandleEvent(const SDL_Event& event) {
             }
             return true;
         }
+        if (event.key.scancode == AlnSettings::Get().cheat_menu_key) {
+            if (down) {
+                PressCheatMenuKey(event.key.repeat);
+            }
+            return true;
+        }
         if (MenuOpen() && event.key.key == SDLK_ESCAPE && down) {
             if (!event.key.repeat) {
                 menu_close.Request();
@@ -722,7 +927,7 @@ void ShowNotice(const std::string& text) {
 
 bool Visible() {
     const auto& s = AlnSettings::Get();
-    return initialized && (loading || background_total || options_open || text_entry_active || choice_active ||
+    return initialized && (loading || background_total || options_open || cheat_open || text_entry_active || choice_active ||
                            choice_retiring || s.show_fps || NoticeShown());
 }
 
@@ -731,7 +936,7 @@ void SetDisplayScale(float scale) {
 }
 
 bool CapturesInput() {
-    return options_open || text_entry_active || choice_active;
+    return options_open || cheat_open || text_entry_active || choice_active;
 }
 
 void BeginChoice(const std::string& title, const std::vector<std::string>& items,
@@ -838,6 +1043,8 @@ void BuildFrame(u32 width, u32 height, void (*new_frame)()) {
     }
     if (options_open) {
         OptionsMenu();
+    } else if (cheat_open) {
+        CheatMenu();
     }
     if (AlnSettings::Get().show_fps) {
         FpsCounter();

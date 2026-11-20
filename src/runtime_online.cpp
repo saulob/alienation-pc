@@ -64,6 +64,8 @@ extern "C" void runtime_online_configure(const char* settings_file, const char* 
 
 extern "C" int runtime_online_active(void) { return online::g_settings.enabled ? 1 : 0; }
 
+extern "C" int runtime_online_requested(void) { return online::g_settings.config.enabled ? 1 : 0; }
+
 extern "C" void runtime_online_leave(void) {
     if (online::g_settings.enabled) online::leave_for_exit();
 }

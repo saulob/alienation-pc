@@ -8,9 +8,11 @@
 
 #include <SDL3/SDL.h>
 #include "aln_accent.h"
+#include "aln_cheat_menu.h"
 #include "aln_options_menu.h"
 #include "localization/ui_text.h"
 #include "imgui.h"
+#include "runtime_cheats.h"
 
 namespace AlnOptionsUi {
 
@@ -39,7 +41,7 @@ struct PadChord {
 };
 std::map<uint32_t, PadChord> pad_chords;
 
-enum class Kind { Setting, Info };
+enum class Kind { Setting, Info, Cheat };
 
 struct RowRef {
     Kind kind;
@@ -73,6 +75,7 @@ std::string KeyName(int scancode) {
 std::vector<Info> Hotkeys() {
     const auto& settings = AlnSettings::Get();
     return {{aln::Tr("Options menu"), KeyName(AlnOptions::kKey) + "  /  L3 + R3"},
+            {aln::Tr("Cheats menu"), KeyName(settings.cheat_menu_key)},
             {aln::Tr("Display mode"), KeyName(settings.window_mode_key)},
             {aln::Tr("Frame counter"), KeyName(AlnOptions::kFrameCounterKey)}};
 }
@@ -83,7 +86,11 @@ bool Offered(const AlnOptions::Setting& setting) {
 
 std::vector<RowRef> RowsOf(Page page) {
     std::vector<RowRef> rows;
-    if (page == Page::Controls) {
+    if (page == Page::Cheats) {
+        for (size_t i = 0; i < aln::cheats::kMenuRowCount; ++i) {
+            rows.push_back({Kind::Cheat, i});
+        }
+    } else if (page == Page::Controls) {
         for (const AlnOptions::Setting& setting : AlnOptions::kSettings) {
             if (setting.page == page && Offered(setting)) {
                 rows.push_back({Kind::Setting, size_t(setting.id)});
@@ -107,8 +114,19 @@ std::string Label(const RowRef& row) {
     switch (row.kind) {
     case Kind::Setting: return aln::Tr(AlnOptions::kSettings[row.index].label);
     case Kind::Info: return Hotkeys()[row.index].label;
+    case Kind::Cheat: return aln::Tr(aln::cheats::kMenuRows[row.index].label);
     }
     return {};
+}
+
+aln::cheats::RowText CheatView(const RowRef& row) {
+    const aln::cheats::MenuRow& cheat_row = aln::cheats::kMenuRows[row.index];
+    const bool online = runtime_cheats_online_locked() != 0;
+    if (cheat_row.kind == aln::cheats::RowKind::Action) {
+        return aln::cheats::ActionView(cheat_row.action, online, runtime_cheats_supported());
+    }
+    return aln::cheats::RowView(cheat_row.cheat, runtime_cheat_value(int(cheat_row.cheat)), online,
+                                runtime_cheats_supported());
 }
 
 std::string Help(const RowRef& row) {
@@ -120,11 +138,19 @@ std::string Help(const RowRef& row) {
                    : std::string(aln::Tr(setting.help));
     }
     case Kind::Info: return {};
+    case Kind::Cheat: {
+        const aln::cheats::MenuRow& cheat_row = aln::cheats::kMenuRows[row.index];
+        return cheat_row.kind == aln::cheats::RowKind::Action ? std::string()
+                                                               : aln::Tr(aln::cheats::Info(cheat_row.cheat).help);
+    }
     }
     return {};
 }
 
 std::string NoteOf(Page page) {
+    if (page == Page::Cheats && runtime_cheats_supported() == 0) {
+        return aln::Tr("Cheats are not available for this game build.");
+    }
     return aln::Tr(AlnOptions::PageNote(page));
 }
 
@@ -145,6 +171,15 @@ void Change(const RowRef& row, int direction) {
         break;
     }
     case Kind::Info: break;
+    case Kind::Cheat: {
+        const aln::cheats::MenuRow& cheat_row = aln::cheats::kMenuRows[row.index];
+        if (cheat_row.kind == aln::cheats::RowKind::Cheat) {
+            runtime_cheat_change(int(cheat_row.cheat), direction);
+        } else if (direction == 0) {
+            runtime_cheat_action(int(cheat_row.action));
+        }
+        break;
+    }
     }
 }
 
@@ -242,7 +277,7 @@ void DrawRows(const std::vector<RowRef>& rows, int visible, const ImVec4& accent
         }
         const float y = min.y + (height - ImGui::GetFontSize()) * 0.5f;
         std::string value;
-        const bool lit = selected;
+        bool lit = selected;
         bool steppable = false;
         const std::string label = Label(row);
         draw->AddText(ImVec2(min.x + pad, y), ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
@@ -262,6 +297,12 @@ void DrawRows(const std::vector<RowRef>& rows, int visible, const ImVec4& accent
             break;
         }
         case Kind::Info: value = Hotkeys()[row.index].value; break;
+        case Kind::Cheat: {
+            const aln::cheats::RowText view = CheatView(row);
+            value = view.state ? aln::Tr(view.state) : "";
+            lit = view.lit;
+            break;
+        }
         }
         const float value_w = ImGui::CalcTextSize(value.c_str()).x;
         draw->AddText(ImVec2(max.x - pad - value_w, y), ImGui::GetColorU32(lit ? accent : kDim),
@@ -412,7 +453,7 @@ Result Frame() {
     const ImGuiStyle& style = ImGui::GetStyle();
     const float scales = std::max(style.FontScaleMain * style.FontScaleDpi, 0.01f);
     const float em = std::max(ImGui::GetFontSize(), io.DisplaySize.y * kFontShareOfHeight);
-    const AlnOptions::PageList pages = AlnOptions::VisiblePages();
+    const AlnOptions::PageList pages = AlnOptions::VisiblePages(runtime_cheats_online_locked() != 0);
     const int recovered = AlnOptions::RecoverPage(pages, state.page);
     if (pages.pages[size_t(recovered)] != state.page) {
         SelectPage(pages.pages[size_t(recovered)]);

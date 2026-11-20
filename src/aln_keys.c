@@ -29,6 +29,7 @@ const AlnKeyInfo aln_key_actions[ALN_KEY_COUNT] = {
     {"key_options", "Options (Start)", SDL_SCANCODE_RETURN},
     {"key_touchpad_left", "Touchpad left (Back)", SDL_SCANCODE_TAB},
     {"key_touchpad_right", "Touchpad right", SDL_SCANCODE_BACKSPACE},
+    {"hotkey_cheats_menu", "Cheats menu", SDL_SCANCODE_F10},
     {"hotkey_window_mode", "Window mode", SDL_SCANCODE_F11},
 };
 

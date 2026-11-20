@@ -25,18 +25,21 @@ inline constexpr int kKey = SDL_SCANCODE_F1;
 inline constexpr int kFrameCounterKey = SDL_SCANCODE_F2;
 inline constexpr char kTitle[] = "OPTIONS";
 
-enum class Page { Display, Graphics, Gameplay, Controls };
-inline constexpr std::array kPages{Page::Display, Page::Graphics, Page::Gameplay, Page::Controls};
+enum class Page { Display, Graphics, Gameplay, Controls, Cheats };
+inline constexpr std::array kPages{Page::Display, Page::Graphics, Page::Gameplay, Page::Controls, Page::Cheats};
 
 struct PageList {
     std::array<Page, kPages.size()> pages{};
     size_t count = 0;
 };
 
-constexpr PageList VisiblePages() {
+// The Cheats page is offered only while Online Play is off.
+constexpr PageList VisiblePages(bool online_locked) {
     PageList list;
     for (const Page page : kPages) {
-        list.pages[list.count++] = page;
+        if (page != Page::Cheats || !online_locked) {
+            list.pages[list.count++] = page;
+        }
     }
     return list;
 }
@@ -62,6 +65,7 @@ constexpr const char* PageName(Page page) {
     case Page::Graphics: return "Graphics";
     case Page::Gameplay: return "Gameplay";
     case Page::Controls: return "Controls";
+    case Page::Cheats: return "Cheats";
     }
     return "";
 }
@@ -76,6 +80,8 @@ constexpr const char* PageNote(Page page) {
         return "";
     case Page::Controls:
         return "Keyboard bindings, controller prompts and port hotkeys are launcher-only.";
+    case Page::Cheats:
+        return "Session only: nothing here is saved to the launcher.";
     }
     return "";
 }

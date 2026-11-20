@@ -9,12 +9,14 @@
 extern "C" {
 #endif
 
-enum { ALN_SCRIPT_EXIT_GAME = 1, ALN_SCRIPT_ONLINE_STATUS = 2 };
+enum { ALN_SCRIPT_EXIT_GAME = 1, ALN_SCRIPT_ONLINE_STATUS = 2, ALN_SCRIPT_CHEATS = 4 };
 
 typedef struct {
     int applied; // the ALN_SCRIPT_* patches the registered overlay holds; 0: nothing registered
     char exit_game[160];
     char online_status[160];
+    char cheats[160];
+    unsigned cheat_mask; // the cheats whose script sites are trapped (aln_cheats.h bits)
 } AlnScriptPatches;
 
 // Registers one overlay with every `wanted` patch that applies; each text says what happened to its patch.

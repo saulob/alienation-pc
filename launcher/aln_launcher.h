@@ -72,6 +72,11 @@ int aln_skip_intro(const char *settings_file);
 /* Asian Menu Buttons: 1 when Circle confirms in the menus. */
 int aln_asian_menu_buttons(const char *settings_file);
 
+/* The saved cheat values in aln_cheats.h order, Off for a missing or invalid line. Online Play in the settings or
+ * ALN_ONLINE makes every value Off. */
+#define ALN_CHEAT_COUNT 6
+void aln_saved_cheats(const char *settings_file, int *values, size_t count);
+
 /* What the loader decided for this run: the parts of the "Settings:" log lines the settings file alone does not say. */
 typedef struct AlnRunSettings {
     const char *game_build;        /* label; NULL for an unknown build */

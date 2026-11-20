@@ -19,6 +19,8 @@
 #include "aln_resolution.h"
 #include "skip_intro.h"
 #include "stepper_diag.h"
+#include "runtime_cheats.h"
+#include "script_hook.h"
 #include "exit_game.h"
 #include "online_status.h"
 #include "exit_game_stream.h"
@@ -432,7 +434,8 @@ static int sfo_value(const char *path, const char *key, char *text, size_t text_
 }
 /* Each script patch goes in with its hooks: the bytecode is patched only when the hooked code is the known one. */
 static void install_scripts(const char *app0, const char *build_key, uint8_t *code, uint64_t size, uint8_t *exit_stubs,
-                            size_t exit_stubs_size, uint8_t *status_stubs, size_t status_stubs_size) {
+                            size_t exit_stubs_size, uint8_t *status_stubs, size_t status_stubs_size,
+                            uint8_t *cheat_stubs, size_t cheat_stubs_size) {
     const ExitGameSite *site = exit_game_site(build_key);
     const char *why = "";
     int wanted = 0;
@@ -440,9 +443,15 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
     else printf("Exit Game: unavailable: %s\n", why);
     if (online_status_install(code, size, build_key, runtime_online_status, status_stubs, status_stubs_size))
         wanted |= ALN_SCRIPT_ONLINE_STATUS;
+    if (cheat_stubs_size && script_hook_install(code, size, build_key, cheat_stubs, cheat_stubs_size))
+        wanted |= ALN_SCRIPT_CHEATS;
     if (!wanted) return;
     AlnScriptPatches patches;
     aln_script_stream_install(app0, build_key, wanted, &patches);
+    if (wanted & ALN_SCRIPT_CHEATS) {
+        runtime_cheats_set_supported(patches.cheat_mask & script_owner_cheats());
+        printf("Cheats: script sites %s%s\n", patches.cheat_mask ? "" : "unavailable: ", patches.cheats);
+    }
     if (wanted & ALN_SCRIPT_ONLINE_STATUS)
         printf("Online status: %s%s\n", patches.applied & ALN_SCRIPT_ONLINE_STATUS ? "" : "unavailable: ",
                patches.online_status);
@@ -673,6 +682,12 @@ int main(int argc, char **argv) {
         trophy_runtime_configure(app0, user_dir ? user_dir : "user");
     }
     if (!check_imports) runtime_online_configure(settings_file, user_dir ? user_dir : "user", known_build ? build_key : NULL);
+    runtime_cheats_set_online(runtime_online_requested());
+    {
+        int saved_cheats[ALN_CHEAT_COUNT];
+        aln_saved_cheats(settings_file,saved_cheats,ALN_CHEAT_COUNT);
+        runtime_cheats_start(saved_cheats,ALN_CHEAT_COUNT,0);
+    }
     alngpu_register_kernel();
 #ifdef _WIN32
     SYSTEM_INFO system_info; GetSystemInfo(&system_info); page_size = system_info.dwPageSize;
@@ -787,7 +802,9 @@ int main(int argc, char **argv) {
     const size_t exit_game_bytes = known_build ? exit_game_stub_bytes() : 0;
     const size_t status_bytes = known_build ? online_status_stub_bytes() : 0;
     const size_t stepper_bytes = known_build ? stepper_diag_stub_bytes() : 0;
-    const size_t all_hook_bytes = skip_intro_bytes + exit_game_bytes + status_bytes + stepper_bytes;
+    const size_t cheat_bytes = known_build && !runtime_cheats_online_locked() && runtime_cheats_supported_for(build_key)
+                                   ? script_hook_stub_bytes() : 0;
+    const size_t all_hook_bytes = skip_intro_bytes + exit_game_bytes + status_bytes + stepper_bytes + cheat_bytes;
     const size_t hook_bytes = all_hook_bytes ? round_page(all_hook_bytes) : 0;
     /* The hook stubs follow the image, within a jump of it. */
     image = allocate(round_page(size) + hook_bytes);
@@ -935,7 +952,9 @@ int main(int argc, char **argv) {
     }
     if (known_build)
         install_scripts(app0,build_key,image,size,image+round_page(size)+skip_intro_bytes,exit_game_bytes,
-                        image+round_page(size)+skip_intro_bytes+exit_game_bytes,status_bytes);
+                        image+round_page(size)+skip_intro_bytes+exit_game_bytes,status_bytes,
+                        image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes,cheat_bytes);
+    runtime_cheats_log_state();
     if (known_build)
         stepper_diag_install(image,size,build_key,game_build.label,
                              image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes,stepper_bytes);
