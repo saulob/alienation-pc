@@ -332,6 +332,147 @@ void TestOnlineLock() {
   CHECK(runtime_cheat_value(int(Cheat::DamageMultiplier)) == 100);
 }
 
+// Only a local human with a slot of the four local seats changes gameplay; anything unproven fails closed.
+void TestLocalPlayerModel() {
+  CHECK(kLocalPlayerSlots == 4 && kActionSlot == 0);
+  for (int slot = -2; slot < 8; ++slot) {
+    CHECK(ValidSlot(slot) == (slot >= 0 && slot < 4));
+    CHECK(ClassifyPlayer(Ownership::Local, slot) == (ValidSlot(slot) ? UnitKind::LocalHuman : UnitKind::Unknown));
+    CHECK(ClassifyPlayer(Ownership::NonLocal, slot) == UnitKind::NonLocalPlayer);
+    CHECK(ClassifyPlayer(Ownership::Unknown, slot) == UnitKind::Unknown);
+    CHECK(IsActionTarget(UnitKind::LocalHuman, slot) == (slot == 0));
+    for (const UnitKind kind : {UnitKind::Unknown, UnitKind::Other, UnitKind::Enemy, UnitKind::NonLocalPlayer}) {
+      CHECK(!IsLocalHuman(kind) && !IsActionTarget(kind, slot));
+    }
+  }
+  CHECK(IsLocalHuman(UnitKind::LocalHuman));
+  CHECK(!IsLocalHuman(static_cast<UnitKind>(200)));
+}
+
+// The effective Online Play setting (the saved switch with ALN_ONLINE applied) is what locks the runtime.
+void TestEffectiveOnlineLocksRuntime() {
+  const std::array<int, kCheatCount> on = AllOnValues();
+  const int add = int(Action::AddAbilityPoints);
+  for (const bool saved : {false, true}) {
+    for (const char* env : {static_cast<const char*>(nullptr), "0", "1"}) {
+      SetEnv("ALN_ONLINE", env);
+      aln::net::OnlineConfig config;
+      config.enabled = saved;
+      aln::net::apply_environment(config);
+      const bool effective = env ? std::string(env) == "1" : saved;
+      CHECK(config.enabled == effective);
+      runtime_cheats_set_online(config.enabled ? 1 : 0);
+      runtime_cheats_start(on.data(), on.size(), kAll);
+      runtime_cheat_action(add);
+      CHECK(runtime_cheats_online_locked() == (effective ? 1 : 0));
+      CHECK(runtime_cheats_hooks_wanted("CUSA00062-1.06") == (effective ? 0 : 1));
+      CHECK(runtime_cheat_action_pending(add) == (effective ? 0 : 1));
+      CHECK(runtime_cheat_unit_applies(int(UnitKind::LocalHuman)) == (effective ? 0 : 1));
+      CHECK(runtime_cheat_action_target(int(UnitKind::LocalHuman), 0) == (effective ? 0 : 1));
+      for (const CheatInfo& info : kCheats) {
+        CHECK((runtime_cheat_value(int(info.cheat)) == OffValue(info.cheat)) == effective);
+      }
+    }
+  }
+  SetEnv("ALN_ONLINE", nullptr);
+  runtime_cheats_set_online(0);
+}
+
+int64_t g_clock_ms = 5000;
+int64_t FakeClock() { return g_clock_ms; }
+
+// Level Up and Add XP Multiplier: one press is one application for each local slot, in any order.
+void TestActionRoundModel() {
+  CHECK(DeliversPerSlot(Action::LevelUp) && DeliversPerSlot(Action::AddXpMultiplier));
+  CHECK(!DeliversPerSlot(Action::AddAbilityPoints));
+
+  ObservedSlots seen;
+  CHECK(seen.Active(0) == 0 && seen.Stale(0) == 0);
+  seen.Seen(0, 100);
+  seen.Seen(2, 100);
+  seen.Seen(4, 100);
+  seen.Seen(-1, 100);
+  CHECK(seen.Active(100 + kSlotStaleMs) == 0x5u && seen.Stale(100 + kSlotStaleMs) == 0);
+  CHECK(seen.Active(101 + kSlotStaleMs) == 0 && seen.Stale(101 + kSlotStaleMs) == 0x5u);
+  seen.Clear();
+  CHECK(seen.Active(100) == 0);
+
+  ActionRound round;
+  CHECK(round.Pending() == 0 && !round.Take(0));
+  CHECK(round.Request(0x3u) == 0x3u);
+  CHECK(round.Take(1) && !round.Take(1) && round.Pending() == 0x1u);
+  round.Learn(1);
+  CHECK(round.Pending() == 0x1u);
+  round.Learn(3);
+  round.Learn(4);
+  CHECK(round.Pending() == 0x9u);
+  CHECK(round.Take(3) && round.Take(0) && round.Pending() == 0);
+  round.Learn(2);
+  CHECK(round.Pending() == 0);
+  CHECK(round.Request(0x2u) == 0x2u && round.Pending(1) && !round.Pending(0));
+  CHECK(round.Request(0x2u) == 0x2u);
+  CHECK(round.Take(1) && round.Take(1) && !round.Take(1));
+  CHECK(!round.Take(-1) && !round.Take(4));
+  round.Request(0xfu);
+  round.Drop(0x6u);
+  CHECK(round.Pending() == 0x9u);
+  round.Clear();
+  CHECK(round.Pending() == 0 && !round.Take(0));
+}
+
+void TestRuntimeRounds() {
+  runtime_cheats_set_online(0);
+  runtime_cheats_set_clock(FakeClock);
+  runtime_cheats_start(nullptr, 0, kAll);
+  const int level = int(Action::LevelUp), xp = int(Action::AddXpMultiplier), add = int(Action::AddAbilityPoints);
+  runtime_cheat_action(level);
+  CHECK(runtime_cheat_action_slots(level) == 0 && !runtime_cheat_action_pending(level));
+  runtime_cheat_observe_slot(0);
+  runtime_cheat_observe_slot(1);
+  runtime_cheat_observe_slot(9);
+  runtime_cheat_action(level);
+  CHECK(runtime_cheat_action_slots(level) == 0x3u && runtime_cheat_action_slots(xp) == 0);
+  CHECK(runtime_cheat_action_pending(level) && !runtime_cheat_action_pending(xp));
+  CHECK(!runtime_cheat_take_action(level));
+  CHECK(runtime_cheat_action_pending_slot(level, 1) && !runtime_cheat_action_pending_slot(level, 2));
+  CHECK(runtime_cheat_take_action_slot(level, 1) && !runtime_cheat_take_action_slot(level, 1));
+  CHECK(!runtime_cheat_take_action_slot(xp, 0) && !runtime_cheat_take_action_slot(add, 0));
+  CHECK(runtime_cheat_action_slots(level) == 0x1u);
+  runtime_cheat_clear_actions();
+  CHECK(runtime_cheat_action_slots(level) == 0);
+
+  runtime_cheat_action(xp);
+  g_clock_ms += 2 * kSlotStaleMs;
+  runtime_cheat_observe_slot(0);
+  CHECK(runtime_cheat_action_slots(xp) == 0x1u);
+
+  runtime_cheats_start(nullptr, 0, kAll);
+  runtime_cheat_observe_slot(2);
+  runtime_cheat_action(level);
+  runtime_cheat_action(xp);
+  runtime_cheats_set_online(1);
+  CHECK(runtime_cheat_action_slots(level) == 0 && runtime_cheat_action_slots(xp) == 0);
+  CHECK(!runtime_cheat_action_pending(level) && !runtime_cheat_take_action_slot(level, 2));
+  runtime_cheat_observe_slot(2);
+  runtime_cheat_action(level);
+  runtime_cheats_set_online(0);
+  CHECK(runtime_cheat_action_slots(level) == 0 && runtime_cheat_action_slots(xp) == 0);
+
+  runtime_cheats_start(nullptr, 0, kAllCheats);
+  runtime_cheat_observe_slot(0);
+  runtime_cheat_action(level);
+  CHECK(runtime_cheat_action_slots(level) == 0 && !runtime_cheat_take_action_slot(level, 0));
+  runtime_cheats_set_clock(nullptr);
+}
+
+// The local co-op group of tools\test.ps1: the slot model, the effective Online setting and the action rounds.
+void RunCoop() {
+  TestLocalPlayerModel();
+  TestEffectiveOnlineLocksRuntime();
+  TestActionRoundModel();
+  TestRuntimeRounds();
+}
+
 void TestSavedSettingsAndOnline(const fs::path& temp) {
   const fs::path file = temp / "alienation.ini";
   SetEnv("ALN_ONLINE", nullptr);
@@ -766,8 +907,13 @@ void TestSingleDefinition() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+  if (argc > 1 && std::string(argv[1]) == "--coop") {
+    RunCoop();
+    std::printf("local co-op: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+  }
   const fs::path temp =
       fs::temp_directory_path() /
       ("aln-cheats-tests-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -779,6 +925,7 @@ int main() {
   TestSession();
   TestRuntimeSession();
   TestOnlineLock();
+  RunCoop();
   TestSavedSettingsAndOnline(temp);
   TestSessionNeverWrites(temp);
   TestLauncherOnlineClearsSaved(temp);

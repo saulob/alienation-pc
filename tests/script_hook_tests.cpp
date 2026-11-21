@@ -58,6 +58,7 @@ constexpr uint32_t kStateMachine = 0x4d8a5b4cu, kHealthComponent = 0x6314b388u, 
                    kReloadPhase = 0xc5ed1f72u, kLocalPlayer = 0x66a45c0fu, kArmor = 0xbe6dbdf4u,
                    kUpgradeLevel = 0xe0b744b0u, kActivePoints = 0x822f07ecu, kPassivePoints = 0x65127afbu,
                    kPlayerData = 0xa894e9a4u, kStats = 0xf5086742u, kCumulativeXp = 0x1a1232b0u;
+constexpr uint32_t kPlayerIdx = 0x3e8d78ddu;
 constexpr uint32_t kMoney = 0xd80e3428u, kPocketMultiplier = 0x2cdfb381u, kPocketMax = 0xdcd16402u,
                    kPocketIsMax = 0xbcab3081u, kUsePocket = 0x8ec68b15u;
 constexpr uint64_t kTrue = 0x0400000000000001ull, kFalse = 0x0400000000000000ull;
@@ -121,7 +122,7 @@ Fixture MakeBytecode(std::vector<uint8_t> code, const char* player = "AN.Player.
                          "rockets",    "items",         "state_machine", "_health",  "hitpoints",
                          "rush_cooldown_timer", "name", "current_charges", "owner", "_charges", "current_ammo",
                          "state",      "charge_phase", "bullets_per_charge", "ammo_replenish_rate", "reload_phase",
-                         "is_local_player", "_armor", "upgrade_level", "active_points", "passive_points",
+                         "is_local_player", "player_idx", "_armor", "upgrade_level", "active_points", "passive_points",
                          "player_data", "stats", "cumulative_xp", "charging", "_money", "pocket_multiplier", "pocket_multiplier_max", "pocket_multiplier_is_max",
                          "use_pocket", "tag", "from",
                          "min_hitpoints"};
@@ -129,7 +130,7 @@ Fixture MakeBytecode(std::vector<uint8_t> code, const char* player = "AN.Player.
                              0x104u,      0x105u,      kStateMachine, kHealthComponent, kHitpoints,
                              kRushTimer,  kName,       kCurrentCharges, kOwner, kCharges, kCurrentAmmo,
                              kAbilityState, kChargePhase, kBulletsPerCharge, kReplenishRate, kReloadPhase,
-                             kLocalPlayer, kArmor, kUpgradeLevel, kActivePoints, kPassivePoints,
+                             kLocalPlayer, kPlayerIdx, kArmor, kUpgradeLevel, kActivePoints, kPassivePoints,
                              kPlayerData, kStats, kCumulativeXp, kChargingHash, kMoney, kPocketMultiplier, kPocketMax, kPocketIsMax,
                              kUsePocket, kTag, kFrom,
                              kMinHitpoints};
@@ -433,6 +434,7 @@ struct Vm {
                               {kStateMachine, 0, S(machine_name)},
                               {kHealthComponent, 0, health.Value()},
                               {kLocalPlayer, 0, kTrue},
+                              {kPlayerIdx, 0, I(0)},
                               {kPlayerData, 0, player_data.Value()},
                               {kMoney, 0, money.Value()},
                               {kArmor, 0, armor.Value()}};
@@ -556,6 +558,8 @@ int HudMultiplier(const Vm& vm) { return int(AsFloat(vm.money.entries[0].value))
 int AwardFactor(const Vm& vm) { return int(AsFloat(vm.money.entries[0].value)); }
 
 void PressXp(Vm& vm, int ticks = 1) {
+  vm.Push({I(0)});
+  vm.Run(kTickSite);
   runtime_cheat_action(int(aln::cheats::Action::AddXpMultiplier));
   for (int i = 0; i < ticks; ++i) {
     vm.Push({I(0)});
@@ -607,11 +611,13 @@ void TestHandlerNativeXp() {
   }
   {
     // Another player's machine, a remote copy: the press is kept for the local player and nothing changes.
+    Vm local;
+    local.Push({I(0)});
+    local.Run(kTickSite);
     Vm remote;
     remote.self.Field(kLocalPlayer) = kFalse;
     PressXp(remote);
     CHECK(HudMultiplier(remote) == 3 && runtime_cheat_action_pending(xp));
-    Vm local;
     local.Push({I(0)});
     local.Run(kTickSite);
     CHECK(HudMultiplier(local) == 4 && !runtime_cheat_action_pending(xp));
@@ -625,7 +631,8 @@ void TestHandlerNativeXp() {
     fields.erase(std::remove_if(fields.begin(), fields.end(), [](const Entry& e) { return e.hash == kMoney; }), fields.end());
     bare.self.Set(fields);
     PressXp(bare);
-    CHECK(!runtime_cheat_action_pending(xp));
+    CHECK(runtime_cheat_action_pending(xp));
+    runtime_cheat_clear_actions();
     // Pocket mode is not the default path: refused.
     Vm pocket;
     pocket.money.Field(kUsePocket) = kTrue;
@@ -842,9 +849,12 @@ struct Weapon {
   Vm vm;
   Table charges;
 
-  explicit Weapon(uint64_t owner) {
-    engine.tables[1][0].Set({{kStateMachine, 0, S(kPlayerHash)}});
-    engine.tables[1][1].Set({{kStateMachine, 0, S(kPlayerHash)}});
+  explicit Weapon(uint64_t owner, int slot = 0, uint64_t local = kTrue) {
+    for (int buffer = 0; buffer < 2; ++buffer) {
+      std::vector<Entry> player{{kStateMachine, 0, S(kPlayerHash)}, {kLocalPlayer, 0, local}, {kPlayerIdx, 0, I(slot)}};
+      std::sort(player.begin(), player.end(), [](const Entry& a, const Entry& b) { return a.hash < b.hash; });
+      engine.tables[1][buffer].Set(player);
+    }
     engine.tables[6][0].Set({{kStateMachine, 0, S(0x6666u)}});
     engine.tables[6][1].Set({{kStateMachine, 0, S(0x6666u)}});
     std::memcpy(vm.frame.data() + vm.frame.size() - 0xf0, engine.context.data(), engine.context.size());
@@ -1165,12 +1175,13 @@ struct DamageScene {
   static constexpr uint64_t kHandle = 0x1000000000000000ull;
   static uint64_t Ref(uint32_t slot) { return kHandle | Engine::Handle(slot, Engine::kScene, 3); }
 
-  explicit DamageScene(uint64_t tag = 0) {
+  explicit DamageScene(uint64_t tag = 0, int attacker_slot = 0, uint64_t attacker_local = kTrue) {
     for (int buffer = 0; buffer < 2; ++buffer) {
-      std::vector<Entry> player{{kStateMachine, 0, S(kPlayerHash)}, {kLocalPlayer, 0, kTrue}};
+      std::vector<Entry> player{{kStateMachine, 0, S(kPlayerHash)}, {kLocalPlayer, 0, attacker_local},
+                                {kPlayerIdx, 0, I(attacker_slot)}};
       std::sort(player.begin(), player.end(), [](const Entry& a, const Entry& b) { return a.hash < b.hash; });
       engine.tables[1][buffer].Set(player);
-      std::vector<Entry> remote{{kStateMachine, 0, S(kPlayerHash)}, {kLocalPlayer, 0, kFalse}};
+      std::vector<Entry> remote{{kStateMachine, 0, S(kPlayerHash)}, {kLocalPlayer, 0, kFalse}, {kPlayerIdx, 0, I(1)}};
       std::sort(remote.begin(), remote.end(), [](const Entry& a, const Entry& b) { return a.hash < b.hash; });
       engine.tables[5][buffer].Set(remote);
       engine.tables[6][buffer].Set({{kStateMachine, 0, S(0x6666u)}});
@@ -1273,6 +1284,686 @@ void TestHandlerDamage() {
   }
 }
 
+// Four local players. A seat is the raw `player_idx` and `is_local_player` values of a player machine; 0 removes the field.
+struct Seat {
+  uint64_t index, local;
+};
+Seat LocalSeat(int slot) { return {I(slot), kTrue}; }
+Seat NonLocalSeat(int slot) { return {I(slot), kFalse}; }
+
+void ApplySeat(Table& table, const Seat& seat) {
+  std::vector<Entry> entries;
+  for (const Entry& e : table.entries) {
+    if (e.hash != kPlayerIdx && e.hash != kLocalPlayer) entries.push_back(e);
+  }
+  if (seat.index) entries.push_back({kPlayerIdx, 0, seat.index});
+  if (seat.local) entries.push_back({kLocalPlayer, 0, seat.local});
+  std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.hash < b.hash; });
+  table.Set(entries);
+}
+
+void ApplySeat(Engine& engine, const Seat& seat) {
+  ApplySeat(engine.tables[1][0], seat);
+  ApplySeat(engine.tables[1][1], seat);
+}
+
+void StartAllOn() {
+  runtime_cheats_set_online(0);
+  std::array<int, aln::cheats::kCheatCount> saved{};
+  for (const auto& info : aln::cheats::kCheats) saved[aln::cheats::Index(info.cheat)] = info.choices.back().value;
+  saved[aln::cheats::Index(Cheat::MovementSpeed)] = 2;
+  saved[aln::cheats::Index(Cheat::DamageMultiplier)] = 4;
+  runtime_cheats_start(saved.data(), saved.size(), kScriptCheats);
+}
+
+const uint64_t kWeaponOwner = 0x1000000000000000ull | Engine::Handle(1, Engine::kScene, 3);
+
+// Whether each cheat changed the game's value for a player machine (or a weapon, or an attacker) with this seat.
+bool HealthChanged(const Seat& seat) {
+  Vm vm;
+  ApplySeat(vm.self, seat);
+  vm.Push({F(60.0f), vm.health.Value()});
+  vm.Run(kHealthSite);
+  return AsFloat(vm.stack[0]) == 100.0f;
+}
+
+bool RushChanged(const Seat& seat) {
+  Vm vm;
+  ApplySeat(vm.self, seat);
+  vm.Push({F(8.0f)});
+  vm.Run(kRushSite);
+  return AsFloat(vm.stack[0]) == 0.0f;
+}
+
+bool MovementChanged(const Seat& seat) {
+  Vm vm;
+  ApplySeat(vm.self, seat);
+  vm.Push({F(1.25f)});
+  vm.Run(kMoveSite);
+  return AsFloat(vm.stack[0]) == 2.5f;
+}
+
+bool GrenadeChanged(const Seat& seat) {
+  Vm vm;
+  ApplySeat(vm.self, seat);
+  Table slot;
+  slot.Set({{kReplenishRate, 0, F(4.0f)}, {kReloadPhase, 0, F(0.2f)}});
+  vm.Push({slot.Value(), 0x0200000000000000ull, F(0.0006f)});
+  vm.Run(kGrenadeSite);
+  return AsFloat(vm.stack[2]) > 0.0119f;
+}
+
+bool AbilityChanged(const Seat& seat) {
+  Vm vm;
+  ApplySeat(vm.self, seat);
+  Table status;
+  status.Set({{kChargePhase, 0, F(0.0f)}, {kAbilityState, 0, vm.constants[7]}, {kBulletsPerCharge, 0, I(3)}});
+  vm.Push({I(0), status.Value()});
+  vm.Run(kAbilitySite);
+  return AsFloat(status.Field(kChargePhase)) > 0.0f;
+}
+
+bool AmmoChanged(const Seat& seat) {
+  Weapon weapon(kWeaponOwner);
+  ApplySeat(weapon.engine, seat);
+  return weapon.Fire(I(11)) == I(12);
+}
+
+bool DamageChanged(const Seat& seat) {
+  DamageScene scene;
+  ApplySeat(scene.engine, seat);
+  return scene.Hit(100.0f, DamageScene::Ref(2)) == 600.0f;
+}
+
+struct Probe {
+  const char* name;
+  bool (*changed)(const Seat&);
+};
+constexpr Probe kProbes[] = {{"health", HealthChanged},   {"rush", RushChanged},       {"movement", MovementChanged},
+                             {"grenade", GrenadeChanged}, {"ability", AbilityChanged}, {"ammo", AmmoChanged},
+                             {"damage", DamageChanged}};
+
+void TestClassification() {
+  using aln::cheats::UnitKind;
+  Vm vm;
+  const uint64_t self = reinterpret_cast<uint64_t>(&vm.self);
+  const uint64_t player = vm.constants[1];
+  const auto kind = [&](const Seat& seat, int* slot = nullptr) {
+    ApplySeat(vm.self, seat);
+    return script_classify_player(self, player, slot);
+  };
+  for (int slot = 0; slot < 4; ++slot) {
+    int found = -2;
+    CHECK(kind(LocalSeat(slot), &found) == int(UnitKind::LocalHuman) && found == slot);
+    CHECK(kind(NonLocalSeat(slot), &found) == int(UnitKind::NonLocalPlayer) && found == slot);
+  }
+  // An empty or unreadable seat, an invalid slot and an unknown owner are never local.
+  CHECK(kind({0, kTrue}) == int(UnitKind::Unknown));
+  CHECK(kind({I(4), kTrue}) == int(UnitKind::Unknown));
+  CHECK(kind({I(-1), kTrue}) == int(UnitKind::Unknown));
+  CHECK(kind({I(100), kTrue}) == int(UnitKind::Unknown));
+  CHECK(kind({F(1.0f), kTrue}) == int(UnitKind::Unknown));
+  CHECK(kind({S(7u), kTrue}) == int(UnitKind::Unknown));
+  CHECK(kind({I(0), 0}) == int(UnitKind::Unknown));
+  CHECK(kind({I(0), I(1)}) == int(UnitKind::Unknown));
+  CHECK(kind({I(0), 0x0200000000000000ull}) == int(UnitKind::Unknown));
+  CHECK(kind({0, 0}) == int(UnitKind::Unknown));
+  // A machine that is not the player, a stale or missing table.
+  ApplySeat(vm.self, LocalSeat(1));
+  CHECK(script_classify_player(self, S(0x1234u), nullptr) == int(UnitKind::Other));
+  CHECK(script_classify_player(0, player, nullptr) == int(UnitKind::Other));
+  Vm stale;
+  stale.self.Field(kStateMachine) = 0x0200000000000000ull;
+  CHECK(script_classify_player(reinterpret_cast<uint64_t>(&stale.self), player, nullptr) == int(UnitKind::Other));
+}
+
+void TestFourLocalPlayersGlobalCheats() {
+  StartAllOn();
+  for (const Probe& probe : kProbes) {
+    for (int slot = 0; slot < 4; ++slot) {
+      if (!probe.changed(LocalSeat(slot))) std::printf("  %s: local slot %d\n", probe.name, slot);
+      CHECK(probe.changed(LocalSeat(slot)));
+      if (probe.changed(NonLocalSeat(slot))) std::printf("  %s: non-local slot %d\n", probe.name, slot);
+      CHECK(!probe.changed(NonLocalSeat(slot)));
+    }
+    for (const Seat& seat : {Seat{0, kTrue}, Seat{I(4), kTrue}, Seat{I(-1), kTrue}, Seat{I(0), 0}, Seat{I(0), I(1)}, Seat{0, 0}}) {
+      CHECK(!probe.changed(seat));
+    }
+  }
+  // Enemies and other machines that share the code stay as the game made them.
+  Vm enemy(0x22222222u);
+  enemy.Push({F(60.0f), enemy.health.Value()});
+  enemy.Run(kHealthSite);
+  CHECK(AsFloat(enemy.stack[0]) == 60.0f);
+  Vm enemy_move(0x77777777u);
+  enemy_move.Push({F(1.0f)});
+  enemy_move.Run(kMoveSite);
+  CHECK(AsFloat(enemy_move.stack[0]) == 1.0f);
+}
+
+void TestMixedSeats() {
+  StartAllOn();
+  // P1 and P2 local, P3 AI, P4 remote (neither has the local flag).
+  const std::array<Seat, 4> seats = {LocalSeat(0), LocalSeat(1), NonLocalSeat(2), NonLocalSeat(3)};
+  for (const Probe& probe : kProbes) {
+    for (size_t i = 0; i < seats.size(); ++i) {
+      CHECK(probe.changed(seats[i]) == (i < 2));
+    }
+  }
+  runtime_cheats_set_online(1);
+  for (const Probe& probe : kProbes) {
+    for (const Seat& seat : seats) CHECK(!probe.changed(seat));
+    for (int slot = 0; slot < 4; ++slot) CHECK(!probe.changed(LocalSeat(slot)));
+  }
+  runtime_cheats_set_online(0);
+  for (const Probe& probe : kProbes) {
+    for (int slot = 0; slot < 4; ++slot) CHECK(!probe.changed(LocalSeat(slot)));
+  }
+}
+
+void TestDamageSources() {
+  StartAllOn();
+  for (int slot = 0; slot < 4; ++slot) {
+    DamageScene scene(0, slot, kTrue);
+    CHECK(scene.Hit(100.0f, DamageScene::Ref(2)) == 600.0f);
+    CHECK(scene.Hit(50.0f, DamageScene::Ref(3)) == 400.0f);
+    CHECK(scene.Hit(25.0f, DamageScene::Ref(1)) == 300.0f);
+    DamageScene remote(0, slot, kFalse);
+    CHECK(remote.Hit(100.0f, DamageScene::Ref(2)) == 900.0f);
+    CHECK(remote.Hit(100.0f, DamageScene::Ref(1)) == 800.0f);
+  }
+  DamageScene scene;
+  CHECK(scene.Hit(100.0f, DamageScene::Ref(6)) == 900.0f);
+  CHECK(scene.Hit(100.0f, DamageScene::Ref(5)) == 800.0f);
+  CHECK(scene.Hit(100.0f, DamageScene::Ref(7)) == 700.0f);
+}
+
+void TestWeaponOwners() {
+  StartAllOn();
+  for (int slot = 0; slot < 4; ++slot) {
+    Weapon local(kWeaponOwner, slot, kTrue);
+    CHECK(local.Fire(I(11)) == I(12));
+    Weapon remote(kWeaponOwner, slot, kFalse);
+    CHECK(remote.Fire(I(11)) == I(11));
+  }
+  Weapon enemy(0x1000000000000000ull | Engine::Handle(6, Engine::kScene, 3));
+  CHECK(enemy.Fire(I(11)) == I(11));
+  Weapon unowned(0x0200000000000000ull);
+  CHECK(unowned.Fire(I(11)) == I(11));
+  Weapon stale(0x1000000000000000ull | Engine::Handle(1, Engine::kScene, 4));
+  CHECK(stale.Fire(I(11)) == I(11));
+  Weapon unknown(kWeaponOwner);
+  ApplySeat(unknown.engine, {0, 0});
+  CHECK(unknown.Fire(I(11)) == I(11));
+}
+
+// Level Up and Add XP Multiplier reach every local human once. A party is four machines; a slot is either a local human,
+// a non-local player (remote or AI), unreadable, or absent (never runs).
+enum class Member { Local, NonLocal, Unreadable, Absent };
+
+struct Party {
+  std::array<Vm, 4> p;
+  std::array<Member, 4> member;
+
+  explicit Party(std::array<Member, 4> kinds) : member(kinds) {
+    for (int slot = 0; slot < 4; ++slot) {
+      Seat seat = LocalSeat(slot);
+      if (kinds[size_t(slot)] == Member::NonLocal) seat = NonLocalSeat(slot);
+      if (kinds[size_t(slot)] == Member::Unreadable) seat = {0, 0};
+      ApplySeat(p[size_t(slot)].self, seat);
+    }
+  }
+
+  bool Runs(int slot) const { return member[size_t(slot)] != Member::Absent; }
+  void Tick(int slot) {
+    if (!Runs(slot)) return;
+    p[size_t(slot)].Push({I(0)});
+    p[size_t(slot)].Run(kTickSite);
+  }
+  void TickAll() {
+    for (int slot = 0; slot < 4; ++slot) Tick(slot);
+  }
+  // One game frame of a player: the XP tick, then the level check. True when the check raised the XP to the threshold.
+  bool LevelFrame(int slot) {
+    if (!Runs(slot)) return false;
+    Tick(slot);
+    Vm& vm = p[size_t(slot)];
+    PushLevelCheck(vm, {I(0), I(2000), I(29)}, vm.armor.Value());
+    vm.Run(kLevelSite);
+    return vm.stack[8] == I(2000);
+  }
+  int Multiplier(int slot) { return int(AsFloat(p[size_t(slot)].money.Field(kPocketMultiplier))); }
+  void SetMultiplier(int slot, float value) { p[size_t(slot)].money.Field(kPocketMultiplier) = F(value); }
+};
+
+const int kLevelAction = int(aln::cheats::Action::LevelUp);
+const int kXpAction = int(aln::cheats::Action::AddXpMultiplier);
+int64_t g_now_ms = 1000;
+int64_t FakeNow() { return g_now_ms; }
+
+constexpr std::array<Member, 4> kAllLocal = {Member::Local, Member::Local, Member::Local, Member::Local};
+
+// Each slot of `order` runs `frames` frames; returns how many times each slot's level check applied the action.
+std::array<int, 4> RunLevelFrames(Party& party, std::initializer_list<int> order, int frames = 3) {
+  std::array<int, 4> applied{};
+  for (int frame = 0; frame < frames; ++frame) {
+    for (const int slot : order) applied[size_t(slot)] += party.LevelFrame(slot) ? 1 : 0;
+  }
+  return applied;
+}
+
+void StartRounds() {
+  StartOnly(Cheat::InfiniteHealth, 0);
+  runtime_cheats_set_clock(FakeNow);
+  g_now_ms = 1000;
+}
+
+void TestLevelUpRounds() {
+  using Counts = std::array<int, 4>;
+  StartRounds();
+  {
+    Party party({Member::Local, Member::Absent, Member::Absent, Member::Absent});
+    party.TickAll();
+    runtime_cheat_action(kLevelAction);
+    CHECK(runtime_cheat_action_slots(kLevelAction) == 0x1u);
+    CHECK((RunLevelFrames(party, {0}) == Counts{1, 0, 0, 0}));
+    CHECK(runtime_cheat_action_slots(kLevelAction) == 0 && !runtime_cheat_action_pending(kLevelAction));
+  }
+  StartRounds();
+  {
+    Party party({Member::Local, Member::Local, Member::Absent, Member::Absent});
+    party.TickAll();
+    runtime_cheat_action(kLevelAction);
+    CHECK(runtime_cheat_action_slots(kLevelAction) == 0x3u);
+    CHECK((RunLevelFrames(party, {0, 1}) == Counts{1, 1, 0, 0}));
+    CHECK(!runtime_cheat_action_pending(kLevelAction));
+  }
+  StartRounds();
+  {
+    Party party(kAllLocal);
+    party.TickAll();
+    runtime_cheat_action(kLevelAction);
+    CHECK(runtime_cheat_action_slots(kLevelAction) == 0xfu);
+    CHECK((RunLevelFrames(party, {3, 1, 0, 2}) == Counts{1, 1, 1, 1}));
+    CHECK(!runtime_cheat_action_pending(kLevelAction));
+    // A second press is a second level, once more for each.
+    runtime_cheat_action(kLevelAction);
+    CHECK((RunLevelFrames(party, {1, 0, 3, 2}) == Counts{1, 1, 1, 1}));
+  }
+  StartRounds();
+  {
+    // P1 runs many frames before anyone else: one level for P1, the others stay pending.
+    Party party(kAllLocal);
+    party.TickAll();
+    runtime_cheat_action(kLevelAction);
+    CHECK((RunLevelFrames(party, {0}, 100) == Counts{1, 0, 0, 0}));
+    CHECK(runtime_cheat_action_slots(kLevelAction) == 0xeu);
+    CHECK((RunLevelFrames(party, {2, 3, 1}) == Counts{0, 1, 1, 1}));
+    CHECK(runtime_cheat_action_slots(kLevelAction) == 0);
+  }
+  StartRounds();
+  {
+    // P3 is at the level cap: it is handled without a level, the others level normally.
+    Party party(kAllLocal);
+    party.p[2].armor.Field(kUpgradeLevel) = I(29);
+    party.TickAll();
+    runtime_cheat_action(kLevelAction);
+    CHECK((RunLevelFrames(party, {0, 1, 2, 3}) == Counts{1, 1, 0, 1}));
+    CHECK(runtime_cheat_action_slots(kLevelAction) == 0 && party.p[2].armor.Field(kUpgradeLevel) == I(29));
+  }
+  StartRounds();
+  {
+    // Remote or AI, unreadable and absent slots never take part.
+    Party party({Member::Local, Member::NonLocal, Member::Unreadable, Member::Absent});
+    party.TickAll();
+    runtime_cheat_action(kLevelAction);
+    CHECK(runtime_cheat_action_slots(kLevelAction) == 0x1u);
+    CHECK((RunLevelFrames(party, {3, 2, 1, 0}) == Counts{1, 0, 0, 0}));
+    CHECK(!runtime_cheat_action_pending(kLevelAction));
+  }
+  StartRounds();
+  {
+    // A slot that stops running is dropped from the round; the others still finish it.
+    Party party(kAllLocal);
+    party.TickAll();
+    runtime_cheat_action(kLevelAction);
+    g_now_ms += 300;
+    party.Tick(0);
+    party.Tick(1);
+    g_now_ms += 300;
+    CHECK((RunLevelFrames(party, {0, 1}) == Counts{1, 1, 0, 0}));
+    CHECK(!runtime_cheat_action_pending(kLevelAction));
+    // Only slots seen recently join the next press.
+    runtime_cheat_action(kLevelAction);
+    CHECK(runtime_cheat_action_slots(kLevelAction) == 0x3u);
+    runtime_cheat_clear_actions();
+  }
+  StartRounds();
+  {
+    // Online Play: a press is refused, and a round in progress is dropped for the slots still pending.
+    Party party(kAllLocal);
+    party.TickAll();
+    runtime_cheats_set_online(1);
+    runtime_cheat_action(kLevelAction);
+    CHECK(runtime_cheat_action_slots(kLevelAction) == 0);
+    CHECK((RunLevelFrames(party, {0, 1, 2, 3}) == Counts{0, 0, 0, 0}));
+    runtime_cheats_set_online(0);
+    StartRounds();
+    party.TickAll();
+    runtime_cheat_action(kLevelAction);
+    CHECK(party.LevelFrame(0) && runtime_cheat_action_slots(kLevelAction) == 0xeu);
+    runtime_cheats_set_online(1);
+    CHECK(runtime_cheat_action_slots(kLevelAction) == 0 && !runtime_cheat_action_pending(kLevelAction));
+    runtime_cheats_set_online(0);
+    CHECK((RunLevelFrames(party, {1, 2, 3, 0}) == Counts{0, 0, 0, 0}));
+  }
+  StartRounds();
+  {
+    // A new session clears the round.
+    Party party(kAllLocal);
+    party.TickAll();
+    runtime_cheat_action(kLevelAction);
+    CHECK(party.LevelFrame(0));
+    runtime_cheats_start(nullptr, 0, kScriptCheats);
+    CHECK(runtime_cheat_action_slots(kLevelAction) == 0);
+    CHECK((RunLevelFrames(party, {1, 2, 3}) == Counts{0, 0, 0, 0}));
+  }
+}
+
+void TestXpMultiplierRounds() {
+  StartRounds();
+  {
+    Party party({Member::Local, Member::Absent, Member::Absent, Member::Absent});
+    party.TickAll();
+    runtime_cheat_action(kXpAction);
+    CHECK(runtime_cheat_action_slots(kXpAction) == 0x1u);
+    party.TickAll();
+    CHECK(party.Multiplier(0) == 4 && !runtime_cheat_action_pending(kXpAction));
+    for (int i = 0; i < 20; ++i) party.TickAll();
+    CHECK(party.Multiplier(0) == 4);
+  }
+  StartRounds();
+  {
+    Party party({Member::Local, Member::Local, Member::Absent, Member::Absent});
+    party.SetMultiplier(0, 3.0f);
+    party.SetMultiplier(1, 5.0f);
+    party.TickAll();
+    runtime_cheat_action(kXpAction);
+    CHECK(runtime_cheat_action_slots(kXpAction) == 0x3u);
+    party.Tick(1);
+    CHECK(party.Multiplier(1) == 6 && party.Multiplier(0) == 3 && runtime_cheat_action_slots(kXpAction) == 0x1u);
+    party.Tick(0);
+    CHECK(party.Multiplier(0) == 4 && party.Multiplier(1) == 6 && !runtime_cheat_action_pending(kXpAction));
+  }
+  StartRounds();
+  {
+    // Four players keep their own multipliers and their own cap: only a value past the cap raises it.
+    Party party(kAllLocal);
+    const float start[4] = {3.0f, 5.0f, 2.0f, 10.0f};
+    for (int slot = 0; slot < 4; ++slot) party.SetMultiplier(slot, start[slot]);
+    party.TickAll();
+    runtime_cheat_action(kXpAction);
+    CHECK(runtime_cheat_action_slots(kXpAction) == 0xfu);
+    for (const int slot : {2, 0, 3, 1}) {
+      for (int i = 0; i < 50; ++i) party.Tick(slot);
+    }
+    CHECK(party.Multiplier(0) == 4 && party.Multiplier(1) == 6 && party.Multiplier(2) == 3 && party.Multiplier(3) == 11);
+    CHECK(AsFloat(party.p[0].money.Field(kPocketMax)) == 5.0f && party.p[0].money.Field(kPocketIsMax) == kFalse);
+    CHECK(AsFloat(party.p[2].money.Field(kPocketMax)) == 5.0f && party.p[2].money.Field(kPocketIsMax) == kFalse);
+    CHECK(AsFloat(party.p[1].money.Field(kPocketMax)) == 6.0f && party.p[1].money.Field(kPocketIsMax) == kTrue);
+    CHECK(AsFloat(party.p[3].money.Field(kPocketMax)) == 11.0f && party.p[3].money.Field(kPocketIsMax) == kTrue);
+    CHECK(!runtime_cheat_action_pending(kXpAction));
+  }
+  StartRounds();
+  {
+    Party party({Member::Local, Member::NonLocal, Member::Unreadable, Member::Absent});
+    party.TickAll();
+    runtime_cheat_action(kXpAction);
+    CHECK(runtime_cheat_action_slots(kXpAction) == 0x1u);
+    for (int i = 0; i < 3; ++i) {
+      for (const int slot : {3, 2, 1, 0}) party.Tick(slot);
+    }
+    CHECK(party.Multiplier(0) == 4 && party.Multiplier(1) == 3 && party.Multiplier(2) == 3 && party.Multiplier(3) == 3);
+  }
+  StartRounds();
+  {
+    // A slot is served only once its own multiplier was raised: a slot that cannot take it stays pending.
+    Party party(kAllLocal);
+    party.p[2].money.Field(kUsePocket) = kTrue;
+    party.TickAll();
+    runtime_cheat_action(kXpAction);
+    party.TickAll();
+    CHECK(party.Multiplier(0) == 4 && party.Multiplier(1) == 4 && party.Multiplier(2) == 3 && party.Multiplier(3) == 4);
+    CHECK(runtime_cheat_action_slots(kXpAction) == 0x4u);
+    runtime_cheat_clear_actions();
+    CHECK(runtime_cheat_action_slots(kXpAction) == 0);
+  }
+  StartRounds();
+  {
+    // One press of each action: neither touches the other's round.
+    Party party(kAllLocal);
+    party.TickAll();
+    runtime_cheat_action(kLevelAction);
+    CHECK(runtime_cheat_action_slots(kXpAction) == 0 && runtime_cheat_action_slots(kLevelAction) == 0xfu);
+    party.TickAll();
+    CHECK(party.Multiplier(0) == 3 && party.Multiplier(3) == 3 && runtime_cheat_action_slots(kLevelAction) == 0xfu);
+    runtime_cheat_action(kXpAction);
+    CHECK(runtime_cheat_action_slots(kXpAction) == 0xfu && runtime_cheat_action_slots(kLevelAction) == 0xfu);
+    CHECK(party.LevelFrame(0) && party.Multiplier(0) == 4);
+    CHECK(runtime_cheat_action_slots(kLevelAction) == 0xeu && runtime_cheat_action_slots(kXpAction) == 0xeu);
+    runtime_cheat_clear_actions();
+  }
+  StartRounds();
+  {
+    // Online Play refuses a press, and drops the slots still pending of a round in progress.
+    Party party(kAllLocal);
+    party.TickAll();
+    runtime_cheats_set_online(1);
+    runtime_cheat_action(kXpAction);
+    party.TickAll();
+    CHECK(party.Multiplier(0) == 3 && party.Multiplier(3) == 3 && runtime_cheat_action_slots(kXpAction) == 0);
+    runtime_cheats_set_online(0);
+    StartRounds();
+    party.TickAll();
+    runtime_cheat_action(kXpAction);
+    party.Tick(0);
+    CHECK(party.Multiplier(0) == 4 && runtime_cheat_action_slots(kXpAction) == 0xeu);
+    runtime_cheats_set_online(1);
+    CHECK(runtime_cheat_action_slots(kXpAction) == 0);
+    runtime_cheats_set_online(0);
+    party.TickAll();
+    CHECK(party.Multiplier(0) == 4 && party.Multiplier(1) == 3 && party.Multiplier(2) == 3 && party.Multiplier(3) == 3);
+  }
+  StartRounds();
+  {
+    Party party(kAllLocal);
+    party.TickAll();
+    runtime_cheat_action(kXpAction);
+    party.Tick(1);
+    runtime_cheats_start(nullptr, 0, kScriptCheats);
+    CHECK(runtime_cheat_action_slots(kXpAction) == 0);
+    party.TickAll();
+    CHECK(party.Multiplier(0) == 3 && party.Multiplier(1) == 4 && party.Multiplier(2) == 3);
+  }
+}
+
+// Add 10 Ability Points stays a Player 1 action; a change to that is deliberate.
+void TestAbilityPointsPlayerOne() {
+  const int add = int(aln::cheats::Action::AddAbilityPoints);
+  StartRounds();
+  Party party(kAllLocal);
+  party.TickAll();
+  runtime_cheat_action(add);
+  for (const int slot : {3, 2, 1}) {
+    party.Tick(slot);
+    CHECK(party.p[size_t(slot)].armor.Field(kActivePoints) == I(1) && runtime_cheat_action_pending(add));
+  }
+  party.Tick(0);
+  CHECK(party.p[0].armor.Field(kActivePoints) == I(6) && party.p[0].armor.Field(kPassivePoints) == I(6));
+  CHECK(!runtime_cheat_action_pending(add) && runtime_cheat_points_bonus() == 5);
+  for (int slot = 0; slot < 4; ++slot) {
+    party.p[size_t(slot)].Push({I(5), I(1), kTrue, I(99), I(0)});
+    party.p[size_t(slot)].Run(kPointsSite);
+    CHECK(party.p[size_t(slot)].stack[4] == I(slot == 0 ? 5 : 0));
+  }
+  runtime_cheats_start(nullptr, 0, kScriptCheats);
+  runtime_cheat_action(add);
+  ApplySeat(party.p[0].self, NonLocalSeat(0));
+  party.TickAll();
+  CHECK(runtime_cheat_action_pending(add) && party.p[1].armor.Field(kActivePoints) == I(1));
+  runtime_cheat_clear_actions();
+}
+
+// Four local humans with Online Play on: every cheat Off, every action refused.
+void TestFourPlayersOnline() {
+  const int add = int(aln::cheats::Action::AddAbilityPoints);
+  StartAllOn();
+  runtime_cheats_set_online(1);
+  Party party(kAllLocal);
+  party.TickAll();
+  for (const int action : {kLevelAction, kXpAction, add}) {
+    runtime_cheat_action(action);
+    CHECK(!runtime_cheat_action_pending(action));
+  }
+  for (int frame = 0; frame < 3; ++frame) {
+    for (int slot = 0; slot < 4; ++slot) {
+      CHECK(!party.LevelFrame(slot));
+      CHECK(party.Multiplier(slot) == 3 && party.p[size_t(slot)].armor.Field(kActivePoints) == I(1));
+    }
+  }
+  for (const auto& info : aln::cheats::kCheats) CHECK(runtime_cheat_value(int(info.cheat)) == aln::cheats::OffValue(info.cheat));
+  for (const Probe& probe : kProbes) {
+    for (int slot = 0; slot < 4; ++slot) CHECK(!probe.changed(LocalSeat(slot)));
+  }
+  runtime_cheats_set_online(0);
+}
+
+void TestConfiguredMultipliers() {
+  for (const int multiplier : {2, 4}) {
+    StartOnly(Cheat::MovementSpeed, multiplier);
+    for (int slot = 0; slot < 4; ++slot) {
+      Vm local;
+      ApplySeat(local.self, LocalSeat(slot));
+      local.Push({F(1.25f)});
+      local.Run(kMoveSite);
+      CHECK(AsFloat(local.stack[0]) == 1.25f * float(multiplier));
+      Vm remote;
+      ApplySeat(remote.self, NonLocalSeat(slot));
+      remote.Push({F(1.25f)});
+      remote.Run(kMoveSite);
+      CHECK(AsFloat(remote.stack[0]) == 1.25f);
+    }
+  }
+  StartOnly(Cheat::MovementSpeed, 1);
+  for (int slot = 0; slot < 4; ++slot) CHECK(!MovementChanged(LocalSeat(slot)));
+  for (const int multiplier : {2, 4, 6, 10, 100}) {
+    StartOnly(Cheat::DamageMultiplier, multiplier);
+    for (int slot = 0; slot < 4; ++slot) {
+      DamageScene local(0, slot, kTrue);
+      CHECK(local.Hit(1.0f, DamageScene::Ref(2)) == std::max(0.0f, 1000.0f - float(multiplier)));
+      DamageScene remote(0, slot, kFalse);
+      CHECK(remote.Hit(1.0f, DamageScene::Ref(2)) == 999.0f);
+    }
+  }
+}
+
+void TestActionsUnderOnline() {
+  const int add = int(aln::cheats::Action::AddAbilityPoints), level = int(aln::cheats::Action::LevelUp),
+            xp = int(aln::cheats::Action::AddXpMultiplier);
+  StartOnly(Cheat::InfiniteHealth, 0);
+  Vm p1;
+  runtime_cheat_action(add);
+  p1.Push({I(0)});
+  p1.Run(kTickSite);
+  CHECK(!runtime_cheat_action_pending(add));
+  CHECK(runtime_cheat_points_bonus() == 5);
+
+  // Online Play drops what was pending and the granted bonus, and refuses new requests.
+  runtime_cheat_action(xp);
+  runtime_cheat_action(level);
+  runtime_cheats_set_online(1);
+  CHECK(runtime_cheat_points_bonus() == 0);
+  runtime_cheat_action(add);
+  CHECK(!runtime_cheat_action_pending(xp) && !runtime_cheat_action_pending(level) && !runtime_cheat_action_pending(add));
+  runtime_cheats_set_online(0);
+  CHECK(!runtime_cheat_action_pending(xp) && !runtime_cheat_action_pending(level) && runtime_cheat_points_bonus() == 0);
+  Vm after;
+  after.Push({I(0)});
+  after.Run(kTickSite);
+  CHECK(after.stack[0] == I(0) && int(AsFloat(after.money.Field(kPocketMultiplier))) == 3);
+  after.Push({I(5), I(1), kTrue, I(99), I(0)});
+  after.Run(kPointsSite);
+  CHECK(after.stack[4] == I(0));
+
+  // A press made while Online Play is on never executes later.
+  runtime_cheats_set_online(1);
+  runtime_cheat_action(xp);
+  runtime_cheat_action(level);
+  runtime_cheat_action(add);
+  runtime_cheats_set_online(0);
+  after.Push({I(0)});
+  after.Run(kTickSite);
+  CHECK(after.stack[0] == I(0) && int(AsFloat(after.money.Field(kPocketMultiplier))) == 3);
+
+  // A new session starts with no bonus.
+  runtime_cheat_action(add);
+  after.Push({I(0)});
+  after.Run(kTickSite);
+  CHECK(runtime_cheat_points_bonus() == 5);
+  runtime_cheats_start(nullptr, 0, kScriptCheats);
+  CHECK(runtime_cheat_points_bonus() == 0);
+}
+
+void TestOnlineLockout() {
+  std::array<int, aln::cheats::kCheatCount> on{};
+  for (const auto& info : aln::cheats::kCheats) on[aln::cheats::Index(info.cheat)] = info.choices.back().value;
+  // Saved values cannot bypass it.
+  runtime_cheats_set_online(1);
+  runtime_cheats_start(on.data(), on.size(), kScriptCheats);
+  for (const auto& info : aln::cheats::kCheats) CHECK(runtime_cheat_value(int(info.cheat)) == aln::cheats::OffValue(info.cheat));
+  // Neither can session changes, in any direction.
+  for (const auto& info : aln::cheats::kCheats) {
+    for (const int direction : {0, 1, -1}) CHECK(runtime_cheat_change(int(info.cheat), direction) == aln::cheats::OffValue(info.cheat));
+  }
+  for (const Probe& probe : kProbes) {
+    for (int slot = 0; slot < 4; ++slot) CHECK(!probe.changed(LocalSeat(slot)));
+  }
+  // Turning it on drops a session that was already running.
+  runtime_cheats_set_online(0);
+  runtime_cheats_start(nullptr, 0, kScriptCheats);
+  runtime_cheat_change(int(Cheat::InfiniteHealth), 0);
+  runtime_cheat_change(int(Cheat::DamageMultiplier), 0);
+  CHECK(runtime_cheat_value(int(Cheat::InfiniteHealth)) == 1 && runtime_cheat_value(int(Cheat::DamageMultiplier)) == 2);
+  runtime_cheats_set_online(1);
+  CHECK(runtime_cheat_value(int(Cheat::InfiniteHealth)) == 0 && runtime_cheat_value(int(Cheat::DamageMultiplier)) == 1);
+  runtime_cheats_set_online(0);
+  CHECK(runtime_cheat_value(int(Cheat::InfiniteHealth)) == 0 && !runtime_cheat_overridden(int(Cheat::InfiniteHealth)));
+
+  // Hooks are not installed under Online Play, and only for a build with verified sites.
+  for (const char* build : {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"}) {
+    runtime_cheats_set_online(0);
+    CHECK(runtime_cheats_hooks_wanted(build) == 1);
+    runtime_cheats_set_online(1);
+    CHECK(runtime_cheats_hooks_wanted(build) == 0);
+  }
+  runtime_cheats_set_online(0);
+  CHECK(runtime_cheats_hooks_wanted(nullptr) == 0 && runtime_cheats_hooks_wanted("") == 0 &&
+        runtime_cheats_hooks_wanted("CUSA99999-9.99") == 0);
+
+  // The runtime's own answer to "may a cheat change this unit" is the same under Online Play.
+  using aln::cheats::UnitKind;
+  for (const UnitKind kind : {UnitKind::Unknown, UnitKind::Other, UnitKind::Enemy, UnitKind::NonLocalPlayer, UnitKind::LocalHuman}) {
+    CHECK(runtime_cheat_unit_applies(int(kind)) == (kind == UnitKind::LocalHuman ? 1 : 0));
+    runtime_cheats_set_online(1);
+    CHECK(runtime_cheat_unit_applies(int(kind)) == 0 && runtime_cheat_action_target(int(kind), 0) == 0);
+    runtime_cheats_set_online(0);
+  }
+  CHECK(runtime_cheat_unit_applies(99) == 0 && runtime_cheat_unit_applies(-1) == 0);
+  CHECK(runtime_cheat_action_target(int(UnitKind::LocalHuman), 0) == 1);
+  for (const int slot : {1, 2, 3, 4, -1}) CHECK(runtime_cheat_action_target(int(UnitKind::LocalHuman), slot) == 0);
+  CHECK(runtime_cheat_action_target(int(UnitKind::NonLocalPlayer), 0) == 0);
+}
+
 void TestTableStub() {
   std::vector<uint8_t> image(0x400, 0x90);
   const uint32_t table = 0x100, target = 0x80;
@@ -1366,9 +2057,30 @@ void TestRealBytecode() {
 
 } // namespace
 
-int main() {
+// The local co-op group: four local humans, ownership, the actions' per-slot delivery and the Online lockout.
+void RunCoop() {
+  TestClassification();
+  TestFourLocalPlayersGlobalCheats();
+  TestMixedSeats();
+  TestDamageSources();
+  TestWeaponOwners();
+  TestConfiguredMultipliers();
+  TestLevelUpRounds();
+  TestXpMultiplierRounds();
+  TestAbilityPointsPlayerOne();
+  TestFourPlayersOnline();
+  TestActionsUnderOnline();
+  TestOnlineLockout();
+}
+
+int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   script_resolver_set_verified(1);
+  if (argc > 1 && std::strcmp(argv[1], "--coop") == 0) {
+    RunCoop();
+    std::printf("local co-op: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+  }
   TestBuildTables();
   TestVerify();
   TestApply();
@@ -1384,6 +2096,7 @@ int main() {
   TestHandlerLevelUp();
   TestHandlerAbilityPoints();
   TestHandlerDamage();
+  RunCoop();
   TestTableStub();
   TestRealBytecode();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);

@@ -806,7 +806,7 @@ int main(int argc, char** argv) {
     TestDetile(TileMode::Thin2DThin, 8, false, true);
     TestDetile(TileMode::Thin1DThin, 32, false, true);
     TestDetile(TileMode::Thin2DThin, 64, false, false);
-    const auto folder = argc > 1 ? std::filesystem::path(argv[1])
+    const auto folder = argc > 1 && argv[1][0] ? std::filesystem::path(argv[1])
                                  : std::filesystem::temp_directory_path() / "aln_opengl_backend_tests";
     std::filesystem::create_directories(folder);
     TestGlsl(folder);

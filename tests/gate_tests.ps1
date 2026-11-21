@@ -54,6 +54,8 @@ try {
     Check ($text -notmatch '(?i)\bwrangler\s+(deploy|publish|secret)|build\.ps1\s+-Run|\bgit\s+(push|fetch|pull|clone)\b') 'the gate deploys, runs and fetches nothing'
     Check ($text -match 'if \(\$Build\) \{\s+Sync-GpuDependencies') 'only -Build fetches the video core dependencies'
 
+    $argumentLine = [regex]::Match($text, '(?m)^\s*\$arguments = (.*)$').Groups[1].Value
+    Check ($argumentLine -eq '@()' -and $text -notmatch '\$arguments = if \(') 'a test binary without Args gets no arguments, not an empty one'
     $fromRoot = Invoke-Gate @('-List')
     $absolute = Invoke-Gate @('-List') $env:PATH $work
     Check ($fromRoot.Code -eq 0 -and $absolute.Code -eq 0) '-List works from the repository root and from another folder'

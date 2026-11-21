@@ -802,8 +802,7 @@ int main(int argc, char **argv) {
     const size_t exit_game_bytes = known_build ? exit_game_stub_bytes() : 0;
     const size_t status_bytes = known_build ? online_status_stub_bytes() : 0;
     const size_t stepper_bytes = known_build ? stepper_diag_stub_bytes() : 0;
-    const size_t cheat_bytes = known_build && !runtime_cheats_online_locked() && runtime_cheats_supported_for(build_key)
-                                   ? script_hook_stub_bytes() : 0;
+    const size_t cheat_bytes = known_build && runtime_cheats_hooks_wanted(build_key) ? script_hook_stub_bytes() : 0;
     const size_t all_hook_bytes = skip_intro_bytes + exit_game_bytes + status_bytes + stepper_bytes + cheat_bytes;
     const size_t hook_bytes = all_hook_bytes ? round_page(all_hook_bytes) : 0;
     /* The hook stubs follow the image, within a jump of it. */
@@ -824,10 +823,10 @@ int main(int argc, char **argv) {
     }
     if (!cpu_only && !alngpu_available()) puts("GPU: no video core in this build; running CPU-side only");
     else if (!cpu_only) {
-        char title[128]="Alienation", serial[16]="UNKNOWN", sfo[4096];
+        const char title[]="Alienation";
+        char serial[16]="UNKNOWN", sfo[4096];
         uint32_t attributes=0;
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
-        sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
         sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
         sfo_value(sfo,"ATTRIBUTE",NULL,0,&attributes);
         uint64_t sdk=0;

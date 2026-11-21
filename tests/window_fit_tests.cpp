@@ -202,6 +202,32 @@ void TestLauncherSourceContract() {
     CHECK(!Contains(ReadSource("src/aln_displays.h"), "FitToDisplay"));
 }
 
+size_t CountOf(const std::string& text, const std::string& needle) {
+    size_t count = 0;
+    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size())) ++count;
+    return count;
+}
+
+void TestGameTitleSourceContract() {
+    const std::string loader = ReadSource("src/loader.c");
+    CHECK(!Contains(loader, "\"TITLE\""));
+    CHECK(Contains(loader, "const char title[]=\"Alienation\";"));
+    CHECK(Contains(loader, "AlnGpuConfig gpu={title,serial,"));
+    for (const char* key : {"TITLE_ID", "ATTRIBUTE", "APP_VER", "VERSION", "CATEGORY", "SYSTEM_VER"}) {
+        CHECK(Contains(loader, std::string("sfo_value(sfo,\"") + key + "\""));
+    }
+    CHECK(Contains(ReadSource("launcher/game_profile.h"), "kGameTitle[] = \"Alienation\""));
+}
+
+void TestLauncherTitleSourceContract() {
+    const std::string launcher = ReadSource("launcher/launcher.cpp");
+    CHECK(!Contains(launcher, "\"ALIENATION"));
+    CHECK(!Contains(launcher, "kPortTitle"));
+    CHECK(Contains(launcher, "c.branding.title = kGameTitle;"));
+    CHECK(CountOf(launcher, "options.title = ") == 2);
+    CHECK(CountOf(launcher, "options.title = kGameTitle;") == 2);
+}
+
 } // namespace
 
 int main() {
@@ -218,6 +244,8 @@ int main() {
     TestMultiMonitor();
     TestWindowSourceContract();
     TestLauncherSourceContract();
+    TestGameTitleSourceContract();
+    TestLauncherTitleSourceContract();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "OK", g_failures);
     return g_failures ? 1 : 0;
 }

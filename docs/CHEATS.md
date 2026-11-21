@@ -18,6 +18,19 @@ The three actions are one-shot commands of the in-game menus (F10 and F1). They 
 nothing is saved to the launcher, each press is carried out once, and a press the game has not used yet is dropped
 when the menu closes.
 
+## Local co-op
+
+- The six toggled rows apply to **every local human player** (`player_idx` 0 to 3, `is_local_player` true), each
+  evaluated on its own. Remote players, AI-driven players, enemies and any player the port cannot identify are never
+  changed.
+- **Level Up** and **Add XP Multiplier** reach **every local human once** per press: the press makes a round over the
+  local slots that ran recently, and each slot takes its turn on its own, in any order. A player at the level cap is
+  handled without a level; a player who stops running is dropped; a slot whose multiplier cannot be raised stays
+  pending until the menu closes. Each player keeps their own multiplier.
+- **Add 10 Ability Points** is **Player 1 only** (slot 0): the shared menu does not know which player opened it. It
+  waits if Player 1 is not a local human, and also adds the bonus to the talent menu's count, which does not say whose
+  menu it is.
+
 ## Status
 
 All rows have script sites on CUSA00062 1.00, CUSA00062 1.06 and CUSA04430 1.00. The sites are checked against each
@@ -38,8 +51,9 @@ Alienation keeps these values in its **Stated** script machines (the one bytecod
   written to `stream.dat` on disk.
 - **Handler.** The interpreter's jump table entry for `0x44` runs the cheat, then the original instruction, once.
   A `0x44` that is not one of the port's sites goes to the game's own handler.
-- **Identity.** A site changes a value only for the local player's `AN.Player.Player_Character` machine
-  (`is_local_player`), or for a weapon whose `owner` chain leads to a player. Names are compared the way the
+- **Identity.** A site changes a value only for a local human's `AN.Player.Player_Character` machine
+  (`is_local_player` true and `player_idx` 0 to 3), for a weapon whose `owner` chain leads to such a player, or for
+  damage whose source resolves to one. Names are compared the way the
   interpreter does: heap strings, by name hash and then by text. Enemies and other machines that share the code are
   never changed.
 
@@ -127,7 +141,8 @@ closes, the game gets its input back only once the keys and buttons pressed in t
 Cheats are for offline and local play. Online Play is the launcher's **Online play** switch (`online_enabled`) or the
 `ALN_ONLINE` environment variable, which overrides it. While it is on:
 
-- every cheat is Off and no action can be requested; the script traps are not installed;
+- every cheat is Off and no action can be requested, and pending presses and the ability point bonus are dropped; the
+  script traps are not installed, and a trap reached anyway changes nothing;
 - the launcher writes every saved cheat back to Off, and its Cheats page shows only
   "Cheats are disabled while Online Play is enabled";
 - F10 does not open the Cheats menu; it shows that line as a notice instead;

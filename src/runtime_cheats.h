@@ -4,6 +4,7 @@
 #define ALN_RUNTIME_CHEATS_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,11 +39,31 @@ int runtime_cheat_take_action(int action);
 void runtime_cheat_clear_actions(void);
 int runtime_cheat_action_usable(int action);
 
+/* Level Up and Add XP Multiplier are delivered once to every local human slot: a press makes a round whose pending
+ * slots are those seen recently (runtime_cheat_observe_slot, called by each local human's player code). Each slot takes
+ * its own turn once, in any order. runtime_cheat_take_action does not serve these two. */
+void runtime_cheat_observe_slot(int slot);
+unsigned runtime_cheat_action_slots(int action);
+int runtime_cheat_action_pending_slot(int action, int slot);
+int runtime_cheat_take_action_slot(int action, int slot);
+/* Replaces the clock of the stale-slot rule (tests). */
+void runtime_cheats_set_clock(int64_t (*now_ms)(void));
+
+/* Whether a gameplay cheat may change a player machine of this aln::cheats::UnitKind: only a local human, never under
+ * Online Play. Every game hook asks here; nothing else decides who is local. */
+int runtime_cheat_unit_applies(int kind);
+/* The one-shot actions: only the local human in aln::cheats::kActionSlot (Player 1), never under Online Play. */
+int runtime_cheat_action_target(int kind, int slot);
+
+/* The ability points the Add Ability Points action granted this session, per tree; 0 under Online Play. */
+int runtime_cheat_points_bonus(void);
+void runtime_cheat_points_bonus_add(int points);
+
+/* Whether the cheat hooks go into a game build at all: a build with verified sites, and Online Play off. */
+int runtime_cheats_hooks_wanted(const char *build);
+
 /* The "Cheats:" log lines; returns how many cheats are effectively on. */
 int runtime_cheats_log_state(void);
-
-/* DEBUG_SAULO: called after every F10 / F1 change, so the log shows what the game hooks did so far. */
-void runtime_cheats_debug_observer(void (*observer)(void));
 
 /* The verified hooks of a game build ("CUSA00062-1.06"), aln::cheats::Bit of each cheat and action; 0 for an unknown
  * build. */

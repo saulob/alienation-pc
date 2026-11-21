@@ -92,8 +92,6 @@ size_t script_hook_stub_bytes(void);
 int script_hook_install(uint8_t *image, uint64_t size, const char *build, uint8_t *stubs, size_t stubs_size);
 
 void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs);
-/* DEBUG_SAULO: one log line with how often each trap kind ran and changed the game's value. */
-void script_traps_debug_summary(void);
 
 /* Checks the game's machine reference resolver and the interpreter context it reads; the cheats that follow
  * `owner` need it. */
@@ -102,6 +100,11 @@ int script_resolver_verify(const uint8_t *image, uint64_t size, const ScriptBuil
 /* The game's resolver, read-only: the self table (as a VM value) of the machine a table or machine-handle value names,
  * from the interpreter context at rbp - 0xf0; 0 for anything it would refuse. */
 uint64_t script_resolve(uint64_t context, uint64_t value);
+
+/* The one classifier of a player machine's self table: an aln::cheats::UnitKind (Other when the machine is not
+ * `player_name`'s player), and the slot (`player_idx`, -1 when unreadable). Only a local human with a slot 0..3 is
+ * LocalHuman; an unreadable flag or slot is Unknown. */
+int script_classify_player(uint64_t self_table, uint64_t player_name, int *slot);
 
 /* Follows `owner` from a self table, at most SCRIPT_OWNER_MAX_DEPTH steps, to AN.Player.Player_Character, whose
  * state_machine must equal `player`. */

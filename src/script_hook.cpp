@@ -38,6 +38,7 @@ constexpr uint32_t kReplenishRateHash = 0xb47374c2u;
 constexpr uint32_t kReloadPhaseHash = 0xc5ed1f72u;
 constexpr char kAbilityCharging[] = "charging";
 constexpr uint32_t kLocalPlayerHash = 0x66a45c0fu;
+constexpr uint32_t kPlayerIdxHash = 0x3e8d78ddu;
 constexpr uint32_t kArmorHash = 0xbe6dbdf4u;
 constexpr uint32_t kUpgradeLevelHash = 0xe0b744b0u;
 constexpr uint32_t kActivePointsHash = 0x822f07ecu;
@@ -71,6 +72,7 @@ constexpr struct {
                {kReplenishRateHash, "ammo_replenish_rate"},
                {kReloadPhaseHash, "reload_phase"},
                {kLocalPlayerHash, "is_local_player"},
+               {kPlayerIdxHash, "player_idx"},
                {kArmorHash, "_armor"},
                {kUpgradeLevelHash, "upgrade_level"},
                {kActivePointsHash, "active_points"},
@@ -483,10 +485,29 @@ constexpr uint64_t kBoolType = 0x0400000000000000ull;
 constexpr uint64_t kTrue = kBoolType | 1;
 constexpr uint64_t kFalse = kBoolType;
 
-// The local human player: other players' machines (local co-op guests aside) run the same code without the flag.
-bool IsLocalPlayer(const VmContext &vm) {
-    const uint64_t local = FieldSlot(vm.self, kLocalPlayerHash);
-    return IsPlayerMachine(vm) && local && Load<uint64_t>(local) == kTrue;
+struct Seat {
+    aln::cheats::UnitKind kind;
+    int slot;
+};
+
+// The one classifier of a player machine: `is_local_player` is true for every local human (co-op guests included), and
+// `player_idx` is the slot. A machine whose flag or slot cannot be read is Unknown, which no cheat touches.
+Seat ClassifyPlayerTable(uint64_t table, uint64_t player_name) {
+    using aln::cheats::Ownership;
+    using aln::cheats::UnitKind;
+    if (!IsPlayerTable(table, player_name)) return {UnitKind::Other, -1};
+    Ownership ownership = Ownership::Unknown;
+    if (const uint64_t local = FieldSlot(table, kLocalPlayerHash)) {
+        const uint64_t flag = Load<uint64_t>(local);
+        ownership = flag == kTrue ? Ownership::Local : flag == kFalse ? Ownership::NonLocal : Ownership::Unknown;
+    }
+    const uint64_t index = FieldSlot(table, kPlayerIdxHash);
+    const int slot = index && (Load<uint64_t>(index) & kTypeMask) == kIntType ? int(int32_t(uint32_t(Load<uint64_t>(index)))) : -1;
+    return {aln::cheats::ClassifyPlayer(ownership, slot), slot};
+}
+
+Seat SelfSeat(const VmContext &vm) {
+    return ClassifyPlayerTable(vm.self, Constant(vm, g_player_const));
 }
 
 uint64_t FieldTable(uint64_t table, uint32_t hash) {
@@ -503,24 +524,7 @@ int64_t IntField(uint64_t table, uint32_t hash, int64_t missing) {
     return slot && IsNumber(Load<uint64_t>(slot)) ? int64_t(NumberOf(Load<uint64_t>(slot))) : missing;
 }
 
-// DEBUG_SAULO: why a trap left the VM state alone, and one-shot proof of the trap path.
-enum class Outcome { Applied, Unchanged, CheatOff, Stack, NotPlayer, WrongTarget, NotNumber, NotPlayerOwned, OnlineLocked, Count };
-
-constexpr const char *OutcomeName(Outcome outcome) {
-    switch (outcome) {
-    case Outcome::Applied: return "applied";
-    case Outcome::Unchanged: return "no_change_needed";
-    case Outcome::CheatOff: return "cheat_off";
-    case Outcome::Stack: return "stack_too_short";
-    case Outcome::NotPlayer: return "machine_not_player";
-    case Outcome::WrongTarget: return "target_not_expected_table";
-    case Outcome::NotNumber: return "value_not_number";
-    case Outcome::NotPlayerOwned: return "machine_not_player_owned";
-    case Outcome::OnlineLocked: return "online_locked";
-    case Outcome::Count: break;
-    }
-    return "?";
-}
+enum class Outcome { Applied, Unchanged, CheatOff, Stack, NotPlayer, WrongTarget, NotNumber, NotPlayerOwned, OnlineLocked, NotLocalHuman, Count };
 
 // Keeps a decrease of the number below the target on the VM stack from happening.
 Outcome KeepNotLower(const VmContext &vm, uint64_t current_slot) {
@@ -531,10 +535,31 @@ Outcome KeepNotLower(const VmContext &vm, uint64_t current_slot) {
     return Outcome::Applied;
 }
 
+// Applied only for a local human of any slot.
+Outcome RequireLocalHuman(const VmContext &vm) {
+    const Seat seat = SelfSeat(vm);
+    if (seat.kind == aln::cheats::UnitKind::Other) return Outcome::NotPlayer;
+    return runtime_cheat_unit_applies(int(seat.kind)) ? Outcome::Applied : Outcome::NotLocalHuman;
+}
+
+// The local human slot of this machine; also the observation that keeps the slot in the action rounds.
+bool LocalSlot(const VmContext &vm, int *slot) {
+    const Seat seat = SelfSeat(vm);
+    if (!runtime_cheat_unit_applies(int(seat.kind))) return false;
+    *slot = seat.slot;
+    return true;
+}
+
+// The one player the one-shot actions change.
+bool IsActionPlayer(const VmContext &vm) {
+    const Seat seat = SelfSeat(vm);
+    return runtime_cheat_action_target(int(seat.kind), seat.slot) != 0;
+}
+
 Outcome HealthFloor(const VmContext &vm) {
     if (!runtime_cheat_value(int(Cheat::InfiniteHealth))) return Outcome::CheatOff;
     if (vm.top < vm.base + 16) return Outcome::Stack;
-    if (!IsPlayerMachine(vm)) return Outcome::NotPlayer;
+    if (const Outcome refused = RequireLocalHuman(vm); refused != Outcome::Applied) return refused;
     const uint64_t target = Load<uint64_t>(vm.top - 8);
     const uint64_t health = FieldSlot(vm.self, kHealthComponentHash);
     if (!health || Load<uint64_t>(health) != target) return Outcome::WrongTarget;
@@ -544,7 +569,7 @@ Outcome HealthFloor(const VmContext &vm) {
 Outcome RushKeep(const VmContext &vm) {
     if (!runtime_cheat_value(int(Cheat::InfiniteRush))) return Outcome::CheatOff;
     if (vm.top < vm.base + 8) return Outcome::Stack;
-    if (!IsPlayerMachine(vm)) return Outcome::NotPlayer;
+    if (const Outcome refused = RequireLocalHuman(vm); refused != Outcome::Applied) return refused;
     const uint64_t timer = FieldSlot(vm.self, kRushCooldownTimerHash);
     const uint64_t incoming = Load<uint64_t>(vm.top - 8);
     if (!timer || !IsNumber(Load<uint64_t>(timer)) || !IsNumber(incoming)) return Outcome::NotNumber;
@@ -599,26 +624,41 @@ extern "C" uint64_t script_resolve(uint64_t context, uint64_t value) {
     return table ? kTableType | table : 0;
 }
 
-extern "C" ScriptOwnership script_classify_owner(uint64_t context, uint64_t self_table, uint64_t player) {
+namespace {
+
+struct OwnerChain {
+    ScriptOwnership ownership = SCRIPT_OWNER_UNKNOWN;
+    uint64_t player = 0; ///< the player's self table when the chain reaches one
+};
+
+OwnerChain FollowOwner(uint64_t context, uint64_t self_table, uint64_t player_name) {
     std::array<uint64_t, SCRIPT_OWNER_MAX_DEPTH + 1> seen{};
     uint64_t table = self_table;
     for (size_t depth = 0; table && depth <= SCRIPT_OWNER_MAX_DEPTH; ++depth) {
-        if (std::find(seen.begin(), seen.begin() + depth, table) != seen.begin() + depth) return SCRIPT_OWNER_UNKNOWN;
+        if (std::find(seen.begin(), seen.begin() + depth, table) != seen.begin() + depth) return {};
         seen[depth] = table;
-        if (IsPlayerTable(table, player)) return depth ? SCRIPT_OWNER_PLAYER_OWNED : SCRIPT_OWNER_PLAYER;
+        if (IsPlayerTable(table, player_name))
+            return {depth ? SCRIPT_OWNER_PLAYER_OWNED : SCRIPT_OWNER_PLAYER, table};
         const uint64_t owner = FieldSlot(table, kOwnerHash);
-        if (!owner) return SCRIPT_OWNER_OTHER;
+        if (!owner) return {SCRIPT_OWNER_OTHER, 0};
         table = ResolveValue(context, Load<uint64_t>(owner));
     }
-    return SCRIPT_OWNER_UNKNOWN;
+    return {};
+}
+
+} // namespace
+
+extern "C" ScriptOwnership script_classify_owner(uint64_t context, uint64_t self_table, uint64_t player) {
+    return FollowOwner(context, self_table, player).ownership;
+}
+
+extern "C" int script_classify_player(uint64_t self_table, uint64_t player_name, int *slot) {
+    const Seat seat = ClassifyPlayerTable(self_table, player_name);
+    if (slot) *slot = seat.slot;
+    return int(seat.kind);
 }
 
 namespace {
-
-bool PlayerOwned(const VmContext &vm) {
-    return g_resolver_ready && script_classify_owner(vm.resolver_context, vm.self, Constant(vm, g_player_const)) ==
-           SCRIPT_OWNER_PLAYER_OWNED;
-}
 
 // The multiplier the player's locomotion states scale their horizontal walking velocity by; vertical velocity, rush,
 // knockback and network correction are applied elsewhere.
@@ -626,7 +666,7 @@ Outcome MoveSpeedScale(const VmContext &vm) {
     const int multiplier = runtime_cheat_value(int(Cheat::MovementSpeed));
     if (multiplier <= 1) return Outcome::CheatOff;
     if (vm.top < vm.base + 8) return Outcome::Stack;
-    if (!IsPlayerMachine(vm)) return Outcome::NotPlayer;
+    if (const Outcome refused = RequireLocalHuman(vm); refused != Outcome::Applied) return refused;
     const uint64_t speed = Load<uint64_t>(vm.top - 8);
     if (!IsNumber(speed)) return Outcome::NotNumber;
     const double value = NumberOf(speed);
@@ -643,7 +683,7 @@ constexpr double kGrenadeRefillCap = 0.25;
 Outcome GrenadeRefill(const VmContext &vm) {
     if (!runtime_cheat_value(int(Cheat::FastCooldowns))) return Outcome::CheatOff;
     if (vm.top < vm.base + 24) return Outcome::Stack;
-    if (!IsPlayerMachine(vm)) return Outcome::NotPlayer;
+    if (const Outcome refused = RequireLocalHuman(vm); refused != Outcome::Applied) return refused;
     const uint64_t slot = TableOf(Load<uint64_t>(vm.top - 24));
     if (!FieldSlot(slot, kReplenishRateHash) || !FieldSlot(slot, kReloadPhaseHash)) return Outcome::WrongTarget;
     const uint64_t progress = Load<uint64_t>(vm.top - 8);
@@ -661,7 +701,7 @@ constexpr float kAbilityRefillStep = 1.0f / 30.0f;
 Outcome AbilityRefill(const VmContext &vm) {
     if (!runtime_cheat_value(int(Cheat::FastCooldowns))) return Outcome::CheatOff;
     if (vm.top < vm.base + 8) return Outcome::Stack;
-    if (!IsPlayerMachine(vm)) return Outcome::NotPlayer;
+    if (const Outcome refused = RequireLocalHuman(vm); refused != Outcome::Applied) return refused;
     const uint64_t status = TableOf(Load<uint64_t>(vm.top - 8));
     const uint64_t state = FieldSlot(status, kAbilityStateHash);
     if (!state || !VmEqual(Load<uint64_t>(state), Constant(vm, g_charging_const)) ||
@@ -676,32 +716,21 @@ Outcome AbilityRefill(const VmContext &vm) {
     return Outcome::Applied;
 }
 
-// Points the Add Ability Points action granted this session, per tree (active and passive). The game recomputes the unused
-// points from the level schedule, talent-point items and spent upgrades; the bonus joins that sum wherever it is made.
-std::atomic<int> g_points_bonus{0};
-
-void DebugLevel(int64_t from, int64_t to, const char *note);
-void DebugPoints(int64_t before, int64_t after);
-
+// The Add Ability Points bonus (per tree, active and passive) lives in the runtime so Online Play and a new session clear
+// it. The game recomputes the unused points from the level schedule, talent-point items and spent upgrades; the bonus
+// joins that sum for Player 1 and in the talent menu's own count.
 void AddPointsNow(const VmContext &vm) {
     const uint64_t armor = FieldTable(vm.self, kArmorHash);
     const uint64_t active = FieldSlot(armor, kActivePointsHash), passive = FieldSlot(armor, kPassivePointsHash);
     const int per_tree = aln::cheats::kAbilityPointsAdded / 2;
-    g_points_bonus += per_tree;
-    if (!active || !passive || !IsNumber(Load<uint64_t>(active)) || !IsNumber(Load<uint64_t>(passive))) {
-        DebugPoints(-1, -1);  // DEBUG_SAULO
-        return;
-    }
-    const double before = NumberOf(Load<uint64_t>(active)) + NumberOf(Load<uint64_t>(passive));
+    runtime_cheat_points_bonus_add(per_tree);
+    if (!active || !passive || !IsNumber(Load<uint64_t>(active)) || !IsNumber(Load<uint64_t>(passive))) return;
     Store<uint64_t>(active, NumberLike(Load<uint64_t>(active), NumberOf(Load<uint64_t>(active)) + per_tree));
     Store<uint64_t>(passive, NumberLike(Load<uint64_t>(passive), NumberOf(Load<uint64_t>(passive)) + per_tree));
-    DebugPoints(int64_t(before), int64_t(before) + 2 * per_tree);  // DEBUG_SAULO
 }
 
 // The player's per-tick XP credit on top (0 when nothing is counted up). A pending Level Up turns a 0 into 1 so the
 // award pass, and with it the game's own level check, runs this tick; the action is taken at that check.
-void DebugXpMultiplier(const VmContext &vm, double from, double to, double max, const char *note);
-
 // The game's own XP multiplier is the float `_money.pocket_multiplier`: the HUD shows its integer part and the XP award
 // is scaled by it. One step makes it the next whole number, with the cap raised to it where the game would clamp it back.
 Outcome RaiseXpMultiplier(const VmContext &vm) {
@@ -712,12 +741,10 @@ Outcome RaiseXpMultiplier(const VmContext &vm) {
     const uint64_t use_pocket = FieldSlot(money, kUsePocketHash);
     if (!multiplier || !cap || !is_max || !use_pocket || !IsNumber(Load<uint64_t>(multiplier)) ||
         !IsNumber(Load<uint64_t>(cap))) {
-        DebugXpMultiplier(vm, 0, 0, 0, "money_fields_missing");  // DEBUG_SAULO
         return Outcome::WrongTarget;
     }
     const double before = NumberOf(Load<uint64_t>(multiplier)), limit = NumberOf(Load<uint64_t>(cap));
     if (Load<uint64_t>(use_pocket) == kTrue || !std::isfinite(before) || !std::isfinite(limit) || before < 0.0) {
-        DebugXpMultiplier(vm, before, before, limit, "unsupported_mode");  // DEBUG_SAULO
         return Outcome::WrongTarget;
     }
     const double next = std::min(std::floor(before) + 1.0, double(INT32_MAX));
@@ -725,23 +752,26 @@ Outcome RaiseXpMultiplier(const VmContext &vm) {
     Store<uint64_t>(multiplier, NumberLike(Load<uint64_t>(multiplier), next));
     Store<uint64_t>(cap, NumberLike(Load<uint64_t>(cap), raised_cap));
     Store<uint64_t>(is_max, next >= raised_cap ? kTrue : kFalse);
-    DebugXpMultiplier(vm, before, next, raised_cap, "applied");  // DEBUG_SAULO
     return Outcome::Applied;
 }
 
 Outcome XpTick(const VmContext &vm) {
     if (vm.top < vm.base + 8) return Outcome::Stack;
-    if (!IsLocalPlayer(vm)) return Outcome::NotPlayer;
+    int slot = -1;
+    if (!LocalSlot(vm, &slot)) return Outcome::NotPlayer;
+    runtime_cheat_observe_slot(slot);
     Outcome outcome = Outcome::Unchanged;
-    if (runtime_cheat_take_action(int(aln::cheats::Action::AddAbilityPoints))) {
+    if (IsActionPlayer(vm) && runtime_cheat_take_action(int(aln::cheats::Action::AddAbilityPoints))) {
         AddPointsNow(vm);
         outcome = Outcome::Applied;
     }
-    if (runtime_cheat_take_action(int(aln::cheats::Action::AddXpMultiplier)) && RaiseXpMultiplier(vm) == Outcome::Applied) {
+    const int xp = int(aln::cheats::Action::AddXpMultiplier);
+    if (runtime_cheat_action_pending_slot(xp, slot) && RaiseXpMultiplier(vm) ==Outcome::Applied &&
+        runtime_cheat_take_action_slot(xp, slot)) {
         outcome = Outcome::Applied;
     }
     const uint64_t credit = Load<uint64_t>(vm.top - 8);
-    if (runtime_cheat_action_pending(int(aln::cheats::Action::LevelUp)) && IsInt(credit) && int32_t(credit) == 0) {
+    if (runtime_cheat_action_pending_slot(int(aln::cheats::Action::LevelUp), slot) && IsInt(credit) && int32_t(credit) == 0) {
         Store<uint64_t>(vm.top - 8, kIntType | 1u);
         outcome = Outcome::Applied;
     }
@@ -751,32 +781,31 @@ Outcome XpTick(const VmContext &vm) {
 // The game's level check `threshold <= new armor XP` (threshold second, XP on top, the armor table eight below, the
 // level cap six below). A Level Up raises the XP copy to the threshold once, so the game levels up through its own path.
 Outcome LevelCheck(const VmContext &vm) {
-    if (!runtime_cheat_action_pending(int(aln::cheats::Action::LevelUp))) return Outcome::CheatOff;
+    const int action = int(aln::cheats::Action::LevelUp);
+    if (!runtime_cheat_action_pending(action)) return Outcome::CheatOff;
     if (vm.top < vm.base + 72) return Outcome::Stack;
-    if (!IsLocalPlayer(vm)) return Outcome::NotPlayer;
+    int slot = -1;
+    if (!LocalSlot(vm, &slot)) return Outcome::NotPlayer;
+    if (!runtime_cheat_action_pending_slot(action, slot)) return Outcome::Unchanged;
     const uint64_t armor = FieldTable(vm.self, kArmorHash);
     if (!armor || TableOf(Load<uint64_t>(vm.top - 72)) != armor) return Outcome::WrongTarget;
     const uint64_t xp = Load<uint64_t>(vm.top - 8), threshold = Load<uint64_t>(vm.top - 16), cap = Load<uint64_t>(vm.top - 56);
     const int64_t level = IntField(armor, kUpgradeLevelHash, -1);
     if (!IsNumber(xp) || !IsNumber(threshold) || !IsNumber(cap) || level < 0) return Outcome::NotNumber;
     if (NumberOf(threshold) <= NumberOf(xp)) return Outcome::Unchanged;
-    if (!runtime_cheat_take_action(int(aln::cheats::Action::LevelUp))) return Outcome::Unchanged;
-    if (double(level) >= NumberOf(cap)) {
-        DebugLevel(level, level, "at_level_cap");  // DEBUG_SAULO
-        return Outcome::Unchanged;
-    }
+    if (!runtime_cheat_take_action_slot(action, slot)) return Outcome::Unchanged;
+    if (double(level) >= NumberOf(cap)) return Outcome::Unchanged;
     Store<uint64_t>(vm.top - 8, threshold);
-    DebugLevel(level, level + 1, "requested");  // DEBUG_SAULO
     return Outcome::Applied;
 }
 
 // The start of the game's unused-point count (`acc = 0` on top, the tree flag below the return address): the bonus
 // is added before the level schedule, items and spent upgrades are counted, so spending it works as for earned points.
 Outcome PointsStart(const VmContext &vm, uint64_t flag_depth, bool player) {
-    const int bonus = g_points_bonus.load();
+    const int bonus = runtime_cheat_points_bonus();
     if (bonus <= 0) return Outcome::CheatOff;
     if (vm.top < vm.base + flag_depth) return Outcome::Stack;
-    if (player && !IsLocalPlayer(vm)) return Outcome::NotPlayer;
+    if (player && !IsActionPlayer(vm)) return Outcome::NotPlayer;
     const uint64_t acc = Load<uint64_t>(vm.top - 8);
     if (!IsInt(acc) || int32_t(acc) != 0 || (Load<uint64_t>(vm.top - flag_depth) & kTypeMask) != kBoolType)
         return Outcome::WrongTarget;
@@ -787,23 +816,13 @@ Outcome PointsStart(const VmContext &vm, uint64_t flag_depth, bool player) {
 // The player that `value` (a machine reference) belongs to: the machine itself or up its owner chain; 0 otherwise.
 uint64_t OwningPlayer(const VmContext &vm, uint64_t value) {
     if (!g_resolver_ready) return 0;
-    const uint64_t player = Constant(vm, g_player_const);
-    uint64_t table = ResolveValue(vm.resolver_context, value);
-    for (int depth = 0; table && depth <= SCRIPT_OWNER_MAX_DEPTH; ++depth) {
-        if (IsPlayerTable(table, player)) return table;
-        const uint64_t owner = FieldSlot(table, kOwnerHash);
-        if (!owner) return 0;
-        table = ResolveValue(vm.resolver_context, Load<uint64_t>(owner));
-    }
-    return 0;
+    return FollowOwner(vm.resolver_context, ResolveValue(vm.resolver_context, value), Constant(vm, g_player_const)).player;
 }
 
 struct DamageHit {
     double hp, min_hp, damage, scaled;
     bool lethal;
 };
-
-void DebugDamage(const VmContext &vm, const DamageHit &hit, int multiplier, const char *source);
 
 // An enemy's health step: `new = max(min_hp, hp - max(0, D))` is about to be written (H on top, new below; the frame's
 // total damage D seven below and its largest hit, whose `from` names the attacker's root owner, four below). Only the HP
@@ -832,15 +851,11 @@ Outcome DamageScale(const VmContext &vm) {
     const uint64_t source = TableOf(Load<uint64_t>(vm.top - 40));
     const uint64_t from = FieldSlot(source, kFromHash);
     const uint64_t player = from ? OwningPlayer(vm, Load<uint64_t>(from)) : 0;
-    const uint64_t local = player ? FieldSlot(player, kLocalPlayerHash) : 0;
-    if (!local || Load<uint64_t>(local) != kTrue) {
-        DebugDamage(vm, hit, multiplier, !from ? "no_source" : player ? "remote_player" : "not_player");  // DEBUG_SAULO
-        return Outcome::NotPlayerOwned;
-    }
+    const Seat attacker = ClassifyPlayerTable(player, Constant(vm, g_player_const));
+    if (!runtime_cheat_unit_applies(int(attacker.kind))) return Outcome::NotPlayerOwned;
     hit.scaled = std::max(hit.min_hp, hit.hp - hit.damage * multiplier);
     hit.lethal = hit.scaled <= 0.0;
     Store<uint64_t>(vm.top - 16, NumberLike(incoming, hit.scaled));
-    DebugDamage(vm, hit, multiplier, "local_player");  // DEBUG_SAULO
     return Outcome::Applied;
 }
 
@@ -851,7 +866,11 @@ Outcome MagazineKeep(const VmContext &vm) {
     const uint64_t charges = FieldSlot(vm.self, kChargesHash);
     const uint64_t target = Load<uint64_t>(vm.top - 8);
     if (!charges || Load<uint64_t>(charges) != target) return Outcome::WrongTarget;
-    if (!PlayerOwned(vm)) return Outcome::NotPlayerOwned;
+    if (!g_resolver_ready) return Outcome::NotPlayerOwned;
+    const OwnerChain owner = FollowOwner(vm.resolver_context, vm.self, Constant(vm, g_player_const));
+    if (owner.ownership != SCRIPT_OWNER_PLAYER_OWNED) return Outcome::NotPlayerOwned;
+    const Seat seat = ClassifyPlayerTable(owner.player, Constant(vm, g_player_const));
+    if (!runtime_cheat_unit_applies(int(seat.kind))) return Outcome::NotLocalHuman;
     return KeepNotLower(vm, FieldSlot(TableOf(target), kCurrentAmmoHash));
 }
 
@@ -1044,93 +1063,6 @@ extern "C" size_t script_hook_stub_bytes(void) {
 
 namespace {
 
-// DEBUG_SAULO: one-shot and counted proof of the live trap path; remove once Saulo confirms the cheats in game.
-constexpr const char *ActionName(ScriptAction action) {
-    switch (action) {
-    case SCRIPT_ACTION_HEALTH_FLOOR: return "health";
-    case SCRIPT_ACTION_DAMAGE_SCALE: return "enemy_damage";
-    case SCRIPT_ACTION_RUSH_KEEP: return "rush";
-    case SCRIPT_ACTION_MAGAZINE_KEEP: return "magazine";
-    case SCRIPT_ACTION_MOVE_SPEED: return "movement_speed";
-    case SCRIPT_ACTION_COOLDOWN_GRENADE: return "grenade_cooldown";
-    case SCRIPT_ACTION_COOLDOWN_ABILITY: return "ability_cooldown";
-    case SCRIPT_ACTION_XP_TICK: return "xp_tick";
-    case SCRIPT_ACTION_LEVEL_CHECK: return "level_check";
-    case SCRIPT_ACTION_POINTS_PLAYER: return "points_player";
-    case SCRIPT_ACTION_POINTS_MENU: return "points_menu";
-    }
-    return "?";
-}
-
-constexpr int kDebugActions = SCRIPT_ACTION_DAMAGE_SCALE + 1;
-
-struct DebugAction {
-    std::atomic<uint64_t> entered{0}, applied{0};
-    std::atomic<uint32_t> outcomes_logged{0};
-};
-
-std::array<DebugAction, kDebugActions> g_debug;
-std::atomic<uint64_t> g_debug_unknown{0};
-std::atomic<uint64_t> g_debug_block{0};
-std::atomic<bool> g_debug_first{false};
-const char *g_debug_build = "?";
-
-std::string MachineName(const VmContext &vm) {
-    const uint64_t slot = vm.self ? FieldSlot(vm.self, kStateMachineHash) : 0;
-    const char *text = slot ? StringText(Load<uint64_t>(slot)) : nullptr;
-    return text ? std::string(text, strnlen(text, 64)) : std::string("?");
-}
-
-size_t LiveTraps(uint64_t block) {
-    const uint64_t code = block + uint64_t(int64_t(Load<int32_t>(block + kBlockCodeOffset)));
-    size_t live = 0;
-    for (const Trap &trap : g_traps) live += Load<uint8_t>(code + trap.offset) == SCRIPT_TRAP_OPCODE;
-    return live;
-}
-
-void DebugEntered(const Trap &trap, uint64_t block, const VmContext &vm) {
-    if (!g_debug_first.exchange(true)) {
-        g_debug_block = block;
-        std::printf("DEBUG_SAULO Cheats first trap entered site=%s offset=0x%x build=%s block=0x%llx live_traps=%zu/%zu\n",
-                    ActionName(trap.action), trap.offset, g_debug_build, (unsigned long long)block, LiveTraps(block),
-                    g_traps.size());
-    } else if (g_debug_block.exchange(block) != block) {
-        std::printf("DEBUG_SAULO Cheats trap entered from another bytecode block=0x%llx live_traps=%zu/%zu\n",
-                    (unsigned long long)block, LiveTraps(block), g_traps.size());
-    }
-    DebugAction &debug = g_debug[size_t(trap.action)];
-    if (debug.entered.fetch_add(1) == 0)
-        std::printf("DEBUG_SAULO Cheats trap entered site=%s offset=0x%x machine=%s resume_opcode=0x%02x\n",
-                    ActionName(trap.action), trap.offset, MachineName(vm).c_str(), trap.opcode);
-}
-
-void DebugOutcome(const Trap &trap, Outcome outcome, const VmContext &vm) {
-    DebugAction &debug = g_debug[size_t(trap.action)];
-    if (outcome == Outcome::Applied) debug.applied.fetch_add(1);
-    const uint32_t bit = 1u << int(outcome);
-    if (outcome == Outcome::Unchanged || outcome == Outcome::CheatOff || (debug.outcomes_logged.fetch_or(bit) & bit))
-        return;
-    if (outcome == Outcome::Applied)
-        std::printf("DEBUG_SAULO Cheats trap applied site=%s offset=0x%x machine=%s\n", ActionName(trap.action),
-                    trap.offset, MachineName(vm).c_str());
-    else
-        std::printf("DEBUG_SAULO Cheats trap refused site=%s offset=0x%x machine=%s reason=%s\n",
-                    ActionName(trap.action), trap.offset, MachineName(vm).c_str(), OutcomeName(outcome));
-}
-
-void DebugSummary() {
-    std::printf("DEBUG_SAULO Cheats trap counts (entered/applied) build=%s traps=%zu", g_debug_build, g_traps.size());
-    for (int action = SCRIPT_ACTION_HEALTH_FLOOR; action < kDebugActions; ++action)
-        std::printf(" %s=%llu/%llu", ActionName(ScriptAction(action)),
-                    (unsigned long long)g_debug[size_t(action)].entered.load(),
-                    (unsigned long long)g_debug[size_t(action)].applied.load());
-    const uint64_t block = g_debug_block.load();
-    std::printf(" unknown=%llu live_traps=%zu\n", (unsigned long long)g_debug_unknown.load(),
-                block ? LiveTraps(block) : size_t(0));
-    std::fflush(stdout);
-}
-
-
 Outcome Apply(ScriptAction action, const VmContext &vm) {
     switch (action) {
     case SCRIPT_ACTION_HEALTH_FLOOR: return HealthFloor(vm);
@@ -1148,36 +1080,7 @@ Outcome Apply(ScriptAction action, const VmContext &vm) {
     return Outcome::Unchanged;
 }
 
-void DebugXpMultiplier(const VmContext &vm, double from, double to, double max, const char *note) {
-    std::printf("DEBUG_SAULO Cheats native XP multiplier %.0fx -> %.0fx (%s) field=_money.pocket_multiplier raw=%.2f->%.2f "
-                "max=%.1f player=%s\n",
-                std::floor(from), std::floor(to), note, from, to, max, MachineName(vm).c_str());
-}
-
-std::atomic<uint64_t> g_debug_damage_logged{0};
-
-void DebugDamage(const VmContext &vm, const DamageHit &hit, int multiplier, const char *source) {
-    if (g_debug_damage_logged.fetch_add(1) >= 8) return;
-    std::printf("DEBUG_SAULO Cheats damage source=%s target=%s original=%.2f multiplier=%d effective=%.2f "
-                "hp_before=%.2f expected_after=%.2f lethal=%s\n",
-                source, MachineName(vm).c_str(), hit.damage, multiplier, hit.damage * multiplier, hit.hp,
-                hit.scaled, hit.lethal ? "yes" : "no");
-}
-
-void DebugLevel(int64_t from, int64_t to, const char *note) {
-    std::printf("DEBUG_SAULO Cheats level up %lld -> %lld (%s)\n", (long long)from, (long long)to, note);
-}
-
-void DebugPoints(int64_t before, int64_t after) {
-    std::printf("DEBUG_SAULO Cheats ability points %lld -> %lld (session bonus %d per tree)\n", (long long)before,
-                (long long)after, g_points_bonus.load());
-}
-
 } // namespace
-
-extern "C" void script_traps_debug_summary(void) {
-    DebugSummary();
-}
 
 extern "C" int script_hook_install(uint8_t *image, uint64_t size, const char *build_key, uint8_t *stubs, size_t stubs_size) {
     const ScriptBuild *build = script_hook_build(build_key);
@@ -1196,10 +1099,6 @@ extern "C" int script_hook_install(uint8_t *image, uint64_t size, const char *bu
     std::printf("Cheats: script interpreter verified, trap opcode 0x%02x hooked\n", SCRIPT_TRAP_OPCODE);
     script_resolver_set_verified(script_resolver_verify(image, size, build, &why));
     if (!g_resolver_ready) std::printf("Cheats: weapon owner checks unavailable: %s\n", why);
-    // DEBUG_SAULO
-    g_debug_build = build->build;
-    std::atexit(script_traps_debug_summary);
-    runtime_cheats_debug_observer(script_traps_debug_summary);
     return 1;
 }
 
@@ -1212,12 +1111,7 @@ extern "C" void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs) {
     const uint64_t offset = regs->r11 - code;
     const auto trap = std::lower_bound(g_traps.begin(), g_traps.end(), offset,
                                        [](const Trap &t, uint64_t value) { return t.offset < value; });
-    if (!code || regs->r11 < code || trap == g_traps.end() || trap->offset != offset) {
-        if (g_debug_unknown.fetch_add(1) == 0)  // DEBUG_SAULO
-            std::printf("DEBUG_SAULO Cheats unknown trap opcode at r11=0x%llx block=0x%llx\n",
-                        (unsigned long long)regs->r11, (unsigned long long)block);
-        return;
-    }
+    if (!code || regs->r11 < code || trap == g_traps.end() || trap->offset != offset) return;
     regs->rbx = trap->opcode;
     VmContext vm{};
     vm.machine = regs->r10;
@@ -1226,8 +1120,5 @@ extern "C" void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs) {
     vm.base = Load<uint64_t>(vm.machine + kMachineStackBaseOffset);
     vm.constants = Load<uint64_t>(regs->rbp + kConstantsFrameOffset);
     vm.resolver_context = regs->rbp + kResolverFrameOffset;
-    DebugEntered(*trap, block, vm);  // DEBUG_SAULO
-    Outcome outcome = Outcome::OnlineLocked;
-    if (!runtime_cheats_online_locked()) outcome = vm.self && vm.top >= vm.base ? Apply(trap->action, vm) : Outcome::Stack;
-    DebugOutcome(*trap, outcome, vm);  // DEBUG_SAULO
+    if (!runtime_cheats_online_locked() && vm.self && vm.top >= vm.base) Apply(trap->action, vm);
 }

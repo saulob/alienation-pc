@@ -79,7 +79,6 @@ const ImVec4 kActionPressed = Rgb(0x12, 0x84, 0x77);
 const ImVec4 kActionEdge = Rgb(0xF0, 0x5A, 0x3C);
 const ImVec4 kActionLink = Rgb(0x72, 0xE6, 0xD9);
 constexpr double kPlayFeedbackSeconds = 0.4;
-constexpr char kPortTitle[] = "Alienation PC";
 constexpr char kInstallTitle[] = "Select your Alienation base game package";
 constexpr char kInstallUpdateTitle[] = "Select your Alienation update package";
 const std::string kPortUrl = std::string("https://") + kPortRepository;
@@ -590,7 +589,7 @@ private:
         c.theme = LauncherTheme();
         c.hints = "Enter  Play     Alt+F4  Quit     Ctrl+S  Save";
         c.fonts = fonts_;
-        c.branding.title = "ALIENATION";
+        c.branding.title = kGameTitle;
         c.branding.fade_into_page = false;
         c.branding.subtitle_color = kAccent;
         c.branding.subtitle_segments = {
@@ -1249,7 +1248,7 @@ private:
 AlnLauncherResult ExplainInWindow(const char* topic, const char* cause, const char* advice) {
     LauncherHost host;
     HostOptions options;
-    options.title = kPortTitle;
+    options.title = kGameTitle;
     options.width = 640;
     options.height = 300;
     options.min_width = 360;

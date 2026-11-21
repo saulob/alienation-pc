@@ -205,6 +205,44 @@ static_assert(std::size(kActions) == kActionCount);
 
 inline constexpr int kAbilityPointsAdded = 10;
 
+// Local players: the game's `player_idx` runs 0..3 and `is_local_player` is true for every local human (Player 1 and
+// the co-op guests). Only a LocalHuman changes gameplay; anything not proven local stays untouched.
+inline constexpr int kLocalPlayerSlots = 4;
+// The one-shot actions change this player only: the shared menu cannot tell which player opened it.
+inline constexpr int kActionSlot = 0;
+
+enum class UnitKind : uint8_t {
+    Unknown,        ///< a player machine whose ownership or slot is not readable
+    Other,          ///< not a player machine
+    Enemy,
+    NonLocalPlayer, ///< a remote human or an AI-driven player machine
+    LocalHuman,
+};
+
+enum class Ownership : uint8_t { Unknown, Local, NonLocal };
+
+constexpr bool ValidSlot(int slot) {
+    return slot >= 0 && slot < kLocalPlayerSlots;
+}
+
+// A player machine: not local is never local, and a local flag without a valid slot is not trusted.
+constexpr UnitKind ClassifyPlayer(Ownership ownership, int slot) {
+    switch (ownership) {
+    case Ownership::Local: return ValidSlot(slot) ? UnitKind::LocalHuman : UnitKind::Unknown;
+    case Ownership::NonLocal: return UnitKind::NonLocalPlayer;
+    case Ownership::Unknown: break;
+    }
+    return UnitKind::Unknown;
+}
+
+constexpr bool IsLocalHuman(UnitKind kind) {
+    return kind == UnitKind::LocalHuman;
+}
+
+constexpr bool IsActionTarget(UnitKind kind, int slot) {
+    return IsLocalHuman(kind) && slot == kActionSlot;
+}
+
 
 constexpr size_t Index(Action action) {
     return static_cast<size_t>(action);
@@ -240,6 +278,91 @@ public:
 
 private:
     std::array<std::atomic<uint32_t>, kActionCount> counts_{};
+};
+
+// The actions that reach every local human once (the others change Player 1 only).
+constexpr bool DeliversPerSlot(Action action) {
+    return action == Action::LevelUp || action == Action::AddXpMultiplier;
+}
+
+inline constexpr int64_t kSlotStaleMs = 500;
+
+// When each local slot last ran its player code; a slot silent for kSlotStaleMs has left.
+class ObservedSlots {
+public:
+    ObservedSlots() { Clear(); }
+
+    void Seen(int slot, int64_t now_ms) {
+        if (ValidSlot(slot)) seen_[size_t(slot)].store(now_ms, std::memory_order_relaxed);
+    }
+    uint32_t Active(int64_t now_ms) const { return Mask(now_ms, true); }
+    uint32_t Stale(int64_t now_ms) const { return Mask(now_ms, false); }
+    void Clear() {
+        for (std::atomic<int64_t>& seen : seen_) seen.store(kNever, std::memory_order_relaxed);
+    }
+
+private:
+    static constexpr int64_t kNever = INT64_MIN;
+    uint32_t Mask(int64_t now_ms, bool active) const {
+        uint32_t mask = 0;
+        for (int slot = 0; slot < kLocalPlayerSlots; ++slot) {
+            const int64_t seen = seen_[size_t(slot)].load(std::memory_order_relaxed);
+            if (seen != kNever && (now_ms - seen <= kSlotStaleMs) == active) mask |= 1u << slot;
+        }
+        return mask;
+    }
+    std::array<std::atomic<int64_t>, kLocalPlayerSlots> seen_;
+};
+
+// One action's delivery: a press is one application per local slot, each slot taking its own once.
+class ActionRound {
+public:
+    // Presses count per slot; returns the pending slots.
+    uint32_t Request(uint32_t slots) {
+        if (Pending() == 0) served_.store(0, std::memory_order_relaxed);
+        for (int slot = 0; slot < kLocalPlayerSlots; ++slot) {
+            if (slots & (1u << slot)) counts_[size_t(slot)].fetch_add(1, std::memory_order_relaxed);
+        }
+        return Pending();
+    }
+    // A slot first seen while the round is open joins it, unless it already took its turn.
+    void Learn(int slot) {
+        if (!ValidSlot(slot) || Pending() == 0 || (served_.load(std::memory_order_relaxed) & (1u << slot))) return;
+        uint32_t none = 0;
+        counts_[size_t(slot)].compare_exchange_strong(none, 1, std::memory_order_relaxed);
+    }
+    void Drop(uint32_t slots) {
+        for (int slot = 0; slot < kLocalPlayerSlots; ++slot) {
+            if (slots & (1u << slot)) counts_[size_t(slot)].store(0, std::memory_order_relaxed);
+        }
+    }
+    uint32_t Pending() const {
+        uint32_t mask = 0;
+        for (int slot = 0; slot < kLocalPlayerSlots; ++slot) {
+            if (counts_[size_t(slot)].load(std::memory_order_relaxed) != 0) mask |= 1u << slot;
+        }
+        return mask;
+    }
+    bool Pending(int slot) const { return ValidSlot(slot) && (Pending() & (1u << slot)) != 0; }
+
+    // True once per press and slot.
+    bool Take(int slot) {
+        if (!ValidSlot(slot)) return false;
+        std::atomic<uint32_t>& count = counts_[size_t(slot)];
+        uint32_t seen = count.load(std::memory_order_relaxed);
+        while (seen != 0 && !count.compare_exchange_weak(seen, seen - 1, std::memory_order_relaxed)) {
+        }
+        if (seen != 0) served_.fetch_or(1u << slot, std::memory_order_relaxed);
+        return seen != 0;
+    }
+    void Clear() {
+        Drop(~0u);
+        served_.store(0, std::memory_order_relaxed);
+    }
+
+private:
+    std::array<std::atomic<uint32_t>, kLocalPlayerSlots> counts_{};
+    std::atomic<uint32_t> served_{0};
 };
 
 // The single gate every reader passes: Online Play, or a cheat without a verified hook on this build, is Off.

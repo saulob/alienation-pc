@@ -146,6 +146,10 @@ void TestTitle() {
           "Alienation | FPS: 59.99");
     CHECK(AlnTitle::Compose({.base = "Alienation", .show_fps = false, .fps = 60.0, .presented_fps = 144.0}) ==
           "Alienation");
+    CHECK(AlnTitle::Compose({.base = "Alienation", .show_resolution = true, .width = 2560, .height = 1440}) ==
+          "Alienation | 2560x1440");
+    CHECK(AlnTitle::Compose({.base = "Alienation", .show_resolution = true, .width = 2560, .height = 1440,
+                             .show_fps = true, .fps = 60.0}) == "Alienation | 2560x1440 | FPS: 60.00");
 }
 
 // The game's frame stepper (CUSA00062 1.00 0xf1b90, 1.06 0xf48f0, CUSA04430 0xf2750): one fixed step always, more while

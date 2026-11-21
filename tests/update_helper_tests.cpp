@@ -213,7 +213,7 @@ bool IsSystemLibrary(std::string name) {
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   const std::filesystem::path updater =
-      argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path(ALN_UPDATER_EXE);
+      argc > 1 && argv[1][0] ? std::filesystem::path(argv[1]) : std::filesystem::path(ALN_UPDATER_EXE);
   ScopedEnvironment environment;
   TempDir temp;
   const std::filesystem::path helper_dir = temp.path / "helper dir";
