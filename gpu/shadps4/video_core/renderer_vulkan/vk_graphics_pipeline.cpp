@@ -64,13 +64,14 @@ GraphicsPipeline::GraphicsPipeline(
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader_,
-    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading)
+    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading,
+    std::span<const PipelineCachePolicy::Digest128> stage_spv_hashes)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_},
       fetch_shader{std::move(fetch_shader_)} {
     const auto started = Clock::now();
     const vk::Device device = instance.GetDevice();
     std::ranges::copy(infos, stages.begin());
-    BuildDescSetLayout(preloading);
+    const auto desc_digest = BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();
 
     const vk::PushConstantRange push_constants = {
@@ -200,6 +201,11 @@ GraphicsPipeline::GraphicsPipeline(
 
     boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages>
         shader_stages;
+    boost::container::static_vector<PipelineCachePolicy::Digest128, MaxShaderStages> stage_digests;
+    const auto stage_digest_for = [&](u32 idx) -> PipelineCachePolicy::Digest128 {
+        return idx < stage_spv_hashes.size() ? stage_spv_hashes[idx]
+                                             : PipelineCachePolicy::Digest128{};
+    };
     auto stage = u32(Shader::SwStage::Vertex);
     if (infos[stage]) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
@@ -207,6 +213,7 @@ GraphicsPipeline::GraphicsPipeline(
             .module = modules[stage],
             .pName = "main",
         });
+        stage_digests.push_back(stage_digest_for(stage));
     }
     stage = u32(Shader::SwStage::Geometry);
     if (infos[stage]) {
@@ -215,6 +222,7 @@ GraphicsPipeline::GraphicsPipeline(
             .module = modules[stage],
             .pName = "main",
         });
+        stage_digests.push_back(stage_digest_for(stage));
     }
     stage = u32(Shader::SwStage::TessellationControl);
     if (infos[stage]) {
@@ -223,6 +231,7 @@ GraphicsPipeline::GraphicsPipeline(
             .module = modules[stage],
             .pName = "main",
         });
+        stage_digests.push_back(stage_digest_for(stage));
     } else if (is_rect_list || is_quad_list) {
         const auto type = is_quad_list ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS;
         if (!preloading) {
@@ -234,6 +243,7 @@ GraphicsPipeline::GraphicsPipeline(
             .module = CompileSPV(sdata.tcs, instance.GetDevice()),
             .pName = "main",
         });
+        stage_digests.push_back(HashSpirv(sdata.tcs));
     }
     stage = u32(Shader::SwStage::TessellationEval);
     if (infos[stage]) {
@@ -242,6 +252,7 @@ GraphicsPipeline::GraphicsPipeline(
             .module = modules[stage],
             .pName = "main",
         });
+        stage_digests.push_back(stage_digest_for(stage));
     } else if (is_rect_list || is_quad_list) {
         if (!preloading) {
             const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
@@ -253,6 +264,7 @@ GraphicsPipeline::GraphicsPipeline(
             .module = CompileSPV(sdata.tes, instance.GetDevice()),
             .pName = "main",
         });
+        stage_digests.push_back(HashSpirv(sdata.tes));
     }
     stage = u32(Shader::SwStage::Fragment);
     if (infos[stage]) {
@@ -261,6 +273,7 @@ GraphicsPipeline::GraphicsPipeline(
             .module = modules[stage],
             .pName = "main",
         });
+        stage_digests.push_back(stage_digest_for(stage));
     } else if (runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation) {
         if (!preloading) {
             const auto& vs = runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)].hw.vs;
@@ -272,6 +285,7 @@ GraphicsPipeline::GraphicsPipeline(
             .module = CompileSPV(sdata.fragment, instance.GetDevice()),
             .pName = "main",
         });
+        stage_digests.push_back(HashSpirv(sdata.fragment));
     }
 
     const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
@@ -445,11 +459,122 @@ GraphicsPipeline::GraphicsPipeline(
     };
 
     const auto binary_directory = Storage::PipelineBinaryDirectory();
+    const auto compute_digest = [&](const vk::GraphicsPipelineCreateInfo& info) {
+        if (!desc_digest.Valid() || stage_digests.size() != shader_stages.size()) {
+            return PipelineCachePolicy::Digest128{};
+        }
+        for (const auto& d : stage_digests) {
+            if (!d.Valid()) {
+                return PipelineCachePolicy::Digest128{};
+            }
+        }
+        PipelineCachePolicy::DigestBuilder b;
+        b.Write(u8{'G'});
+        b.Write(static_cast<u32>(info.flags));
+        b.Write(desc_digest.lo);
+        b.Write(desc_digest.hi);
+        b.Write(u32(shader_stages.size()));
+        for (size_t i = 0; i < shader_stages.size(); ++i) {
+            b.Write(static_cast<u32>(shader_stages[i].stage));
+            b.Write(u8(shader_stages[i].pNext != nullptr));
+            b.Write(stage_digests[i].lo);
+            b.Write(stage_digests[i].hi);
+        }
+        b.Write(u8(info.pVertexInputState != nullptr));
+        if (info.pVertexInputState) {
+            b.Write(u32(sdata.vertex_bindings.size()));
+            for (const auto& vb : sdata.vertex_bindings) {
+                b.Write(vb.binding);
+                b.Write(vb.stride);
+                b.Write(static_cast<u32>(vb.inputRate));
+            }
+            b.Write(u32(sdata.vertex_attributes.size()));
+            for (const auto& va : sdata.vertex_attributes) {
+                b.Write(va.location);
+                b.Write(va.binding);
+                b.Write(static_cast<u32>(va.format));
+                b.Write(va.offset);
+            }
+            b.Write(u32(sdata.divisors.size()));
+            for (const auto& dv : sdata.divisors) {
+                b.Write(dv.binding);
+                b.Write(dv.divisor);
+            }
+        }
+        b.Write(static_cast<u32>(input_assembly.topology));
+        b.Write(u32(input_assembly.primitiveRestartEnable));
+        b.Write(tessellation_state.patchControlPoints);
+        b.Write(u8(viewport_info.pNext != nullptr));
+        if (viewport_info.pNext) {
+            b.Write(u32(clip_control.negativeOneToOne));
+        }
+        const auto& raster = raster_chain.get<vk::PipelineRasterizationStateCreateInfo>();
+        b.Write(u32(raster.depthClampEnable));
+        b.Write(u32(raster.rasterizerDiscardEnable));
+        b.Write(static_cast<u32>(raster.polygonMode));
+        b.Write(raster.lineWidth);
+        b.Write(u8(instance.IsProvokingVertexSupported()));
+        if (instance.IsProvokingVertexSupported()) {
+            const auto& pv =
+                raster_chain.get<vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT>();
+            b.Write(static_cast<u32>(pv.provokingVertexMode));
+        }
+        b.Write(u8(instance.IsDepthClipEnableSupported()));
+        if (instance.IsDepthClipEnableSupported()) {
+            const auto& dc =
+                raster_chain.get<vk::PipelineRasterizationDepthClipStateCreateInfoEXT>();
+            b.Write(u32(dc.depthClipEnable));
+        }
+        b.Write(static_cast<u32>(sdata.multisampling.rasterizationSamples));
+        b.Write(u32(sdata.multisampling.sampleShadingEnable));
+        b.Write(sdata.multisampling.minSampleShading);
+        b.Write(u32(sdata.multisampling.alphaToCoverageEnable));
+        b.Write(u32(sdata.multisampling.alphaToOneEnable));
+        b.Write(u8(info.pDepthStencilState != nullptr));
+        b.Write(u32(dynamic_states.size()));
+        for (const auto ds : dynamic_states) {
+            b.Write(static_cast<u32>(ds));
+        }
+        b.Write(pipeline_rendering_ci.colorAttachmentCount);
+        for (u32 i = 0; i < pipeline_rendering_ci.colorAttachmentCount; ++i) {
+            b.Write(static_cast<u32>(color_formats[i]));
+        }
+        b.Write(static_cast<u32>(pipeline_rendering_ci.depthAttachmentFormat));
+        b.Write(static_cast<u32>(pipeline_rendering_ci.stencilAttachmentFormat));
+        b.Write(u8(pipeline_rendering_ci.pNext != nullptr));
+        if (pipeline_rendering_ci.pNext) {
+            b.Write(mixed_samples.colorAttachmentCount);
+            for (u32 i = 0; i < mixed_samples.colorAttachmentCount; ++i) {
+                b.Write(static_cast<u32>(color_samples[i]));
+            }
+            b.Write(static_cast<u32>(mixed_samples.depthStencilAttachmentSamples));
+        }
+        const auto& blend = *info.pColorBlendState;
+        b.Write(u32(blend.logicOpEnable));
+        b.Write(static_cast<u32>(blend.logicOp));
+        b.Write(blend.attachmentCount);
+        for (const float c : blend.blendConstants) {
+            b.Write(c);
+        }
+        for (u32 i = 0; i < blend.attachmentCount; ++i) {
+            const auto& att = blend.pAttachments[i];
+            b.Write(u32(att.blendEnable));
+            b.Write(static_cast<u32>(att.srcColorBlendFactor));
+            b.Write(static_cast<u32>(att.dstColorBlendFactor));
+            b.Write(static_cast<u32>(att.colorBlendOp));
+            b.Write(static_cast<u32>(att.srcAlphaBlendFactor));
+            b.Write(static_cast<u32>(att.dstAlphaBlendFactor));
+            b.Write(static_cast<u32>(att.alphaBlendOp));
+            b.Write(static_cast<u32>(att.colorWriteMask));
+        }
+        return b.Finish();
+    };
     const auto create = [&](const vk::GraphicsPipelineCreateInfo& info,
                             std::string_view pass) -> vk::UniquePipeline {
         auto [result, pipe] =
             CreateCachedGraphicsPipeline(device, pipeline_cache, info, key,
-                                         instance.GetPipelineBinaryGlobalKey(), binary_directory);
+                                         instance.GetPipelineBinaryGlobalKey(), binary_directory,
+                                         compute_digest(info));
         if (result == vk::Result::eSuccess) {
             return std::move(pipe);
         }
@@ -539,7 +664,7 @@ template void GraphicsPipeline::GetVertexInputs(
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1) const;
 
-void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
+PipelineCachePolicy::Digest128 GraphicsPipeline::BuildDescSetLayout(bool preloading) {
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
     u32 binding{};
 
@@ -593,6 +718,17 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
     ASSERT_MSG(layout_result == vk::Result::eSuccess,
                "Failed to create graphics descriptor set layout: {}", vk::to_string(layout_result));
     desc_layout = std::move(layout);
+
+    PipelineCachePolicy::DigestBuilder b;
+    b.Write(u8(uses_push_descriptors));
+    b.Write(u32(bindings.size()));
+    for (const auto& entry : bindings) {
+        b.Write(entry.binding);
+        b.Write(static_cast<u32>(entry.descriptorType));
+        b.Write(entry.descriptorCount);
+        b.Write(static_cast<u32>(entry.stageFlags));
+    }
+    return b.Finish();
 }
 
 } // namespace Vulkan

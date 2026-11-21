@@ -4,8 +4,10 @@
 #include <boost/container/small_vector.hpp>
 
 #include "shader_recompiler/info.h"
+#include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
 namespace Vulkan {
@@ -14,7 +16,8 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                                  DescriptorHeap& desc_heap, const Shader::Profile& profile,
                                  vk::PipelineCache pipeline_cache, ComputePipelineKey compute_key_,
                                  const Shader::Info& info_, vk::ShaderModule module,
-                                 SerializationSupport& sdata, bool preloading /*=false*/)
+                                 SerializationSupport& sdata, bool preloading /*=false*/,
+                                 PipelineCachePolicy::Digest128 spv_hash)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache, true},
       compute_key{compute_key_} {
     auto& info = stages[int(Shader::SwStage::Compute)];
@@ -106,8 +109,27 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         .stage = shader_ci,
         .layout = *pipeline_layout,
     };
-    auto [pipeline_result, pipe] =
-        instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
+    PipelineCachePolicy::Digest128 digest{};
+    if (spv_hash.Valid()) {
+        PipelineCachePolicy::DigestBuilder b;
+        b.Write(u8{'C'});
+        b.Write(static_cast<u32>(compute_pipeline_ci.flags));
+        b.Write(u8(uses_push_descriptors));
+        b.Write(u32(bindings.size()));
+        for (const auto& entry : bindings) {
+            b.Write(entry.binding);
+            b.Write(static_cast<u32>(entry.descriptorType));
+            b.Write(entry.descriptorCount);
+            b.Write(static_cast<u32>(entry.stageFlags));
+        }
+        b.Write(u8(shader_ci.pNext != nullptr));
+        b.Write(spv_hash.lo);
+        b.Write(spv_hash.hi);
+        digest = b.Finish();
+    }
+    auto [pipeline_result, pipe] = CreateCachedComputePipeline(
+        device, pipeline_cache, compute_pipeline_ci, compute_key,
+        instance.GetPipelineBinaryGlobalKey(), Storage::PipelineBinaryDirectory(), digest);
     if (pipeline_result != vk::Result::eSuccess) {
         const auto hash = std::hash<ComputePipelineKey>{}(compute_key);
         LOG_WARNING(Render_Vulkan,

@@ -50,6 +50,7 @@ struct Program {
     struct Module {
         vk::ShaderModule module;
         Shader::StageSpecialization spec;
+        PipelineCachePolicy::Digest128 spv_hash{};
     };
     static constexpr size_t MaxPermutations = 8;
     using ModuleList = boost::container::small_vector<Module, MaxPermutations>;
@@ -68,14 +69,15 @@ struct Program {
     Program(Shader::HwStage stage, Shader::SwStage l_stage, Shader::ShaderParams params)
         : info{stage, l_stage, params} {}
 
-    void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec) {
-        modules.emplace_back(module, std::move(spec));
+    void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
+                   PipelineCachePolicy::Digest128 spv_hash = {}) {
+        modules.emplace_back(module, std::move(spec), spv_hash);
     }
 
-    void InsertPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
-                      size_t perm_idx) {
+    void InsertPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec, size_t perm_idx,
+                      PipelineCachePolicy::Digest128 spv_hash = {}) {
         modules.resize(std::max(modules.size(), perm_idx + 1)); // <-- beware of realloc
-        modules[perm_idx] = {module, std::move(spec)};
+        modules[perm_idx] = {module, std::move(spec), spv_hash};
     }
 };
 
@@ -99,6 +101,7 @@ struct PipelineSelection {
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
+    std::array<PipelineCachePolicy::Digest128, MaxShaderStages> spv_hashes{};
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
@@ -187,6 +190,7 @@ private:
     void FinishCompilations();
     void SeedWorkerCaches();
     bool CheckCacheProfile();
+    void LoadBinaryIndex();
     void ChooseWarmupMode();
     void EnableSerialBuilds(std::string_view reason);
     void PauseParallelWarmUp();
@@ -194,10 +198,17 @@ private:
     auto CreateGamePipeline(std::string_view kind, Make&& make);
     struct BackgroundWarmup;
     struct WarmStage;
-    void ReadWarmEntry(BackgroundWarmup& warm, std::vector<u8>&& data, const std::string& name);
+    bool ReadWarmEntry(BackgroundWarmup& warm, std::vector<u8>&& data, const std::string& name,
+                       bool priority);
     bool MergeWarmStage(WarmStage& stage);
     void PumpWarmUp();
     void StopWarmUp();
+    bool TryLoadProgramFromDisk(u64 pgm_hash);
+    bool TryLoadPermutationFromDisk(Program& program, u64 pgm_hash, size_t perm_idx);
+    void NoteStartupPipeline(std::string_view blob_name);
+    void FlushFastStartMetadata();
+    void MarkGameOwnedGraphics(const GraphicsPipelineKey& key);
+    void MarkGameOwnedCompute(const ComputePipelineKey& key);
     bool AsyncCompilation() const;
     bool RefreshGraphicsKey(PipelineSelection& sel);
     bool RefreshGraphicsStages(PipelineSelection& sel);
@@ -209,7 +220,8 @@ private:
                                                    std::string_view ext);
     vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                    const std::span<const u32>& code, size_t perm_idx,
-                                   Shader::Backend::Bindings& binding);
+                                   Shader::Backend::Bindings& binding,
+                                   PipelineCachePolicy::Digest128* spv_hash_out = nullptr);
     const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& sel, Shader::HwStage stage,
                                                 Shader::SwStage l_stage);
     bool FragmentClipDistanceEmulation(const AmdGpu::Regs& regs) const;
@@ -231,9 +243,12 @@ private:
     std::unique_ptr<AsyncCompiler> compiler, capture_compiler;
     std::vector<vk::UniquePipelineCache> worker_pipeline_caches;
     bool worker_caches_seeded = false;
-    struct WarmupPool;
+    bool cache_reusable = false;
     /// aln: StartBackgroundWarmUp state; owned here, deleted by StopWarmUp.
     BackgroundWarmup* background = nullptr;
+    PipelineCachePolicy::StartupOrderRecorder startup_order;
+    std::atomic<u32> on_demand_shader_restores{0};
+    std::atomic<u32> on_demand_pipeline_builds{0};
     /// aln: serial after a pipeline failed while warm-up threads built in parallel.
     PipelineCachePolicy::BuildGate build_gate;
     tsl::robin_map<GraphicsPipelineKey, std::shared_ptr<AsyncGraphicsCompilation>> pending_graphics;

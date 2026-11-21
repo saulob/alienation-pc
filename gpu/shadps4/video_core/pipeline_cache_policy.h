@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -12,11 +14,14 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -401,5 +406,483 @@ PipelineStartup ChoosePipelineStartup(const char* env_value, StartBackground&& s
     }
     return PipelineStartup::Background;
 }
+
+struct Digest128 {
+    std::uint64_t lo{};
+    std::uint64_t hi{};
+    bool operator==(const Digest128&) const = default;
+    [[nodiscard]] bool Valid() const noexcept {
+        return lo != 0 || hi != 0;
+    }
+};
+
+struct Digest128Hash {
+    std::size_t operator()(const Digest128& d) const noexcept {
+        const std::uint64_t mixed = d.lo ^ (d.hi + 0x9e3779b97f4a7c15ull + (d.lo << 6) + (d.lo >> 2));
+        return static_cast<std::size_t>(mixed);
+    }
+};
+
+class DigestBuilder {
+public:
+    void WriteBytes(std::span<const std::uint8_t> bytes) noexcept {
+        lo = Fnv1a(bytes, lo);
+        for (const auto byte : bytes) {
+            hi = (hi ^ (std::uint64_t(byte) + 0x9eu)) * 0x100000001b3ull;
+            hi ^= hi >> 27;
+        }
+        length += bytes.size();
+    }
+
+    template <typename T>
+    void Write(const T& value) noexcept {
+        static_assert(std::is_trivially_copyable_v<T>);
+        WriteBytes({reinterpret_cast<const std::uint8_t*>(&value), sizeof(value)});
+    }
+
+    [[nodiscard]] Digest128 Finish() const noexcept {
+        auto mix = [](std::uint64_t x) noexcept {
+            x ^= x >> 30;
+            x *= 0xbf58476d1ce4e5b9ull;
+            x ^= x >> 27;
+            x *= 0x94d049bb133111ebull;
+            x ^= x >> 31;
+            return x;
+        };
+        Digest128 out{mix(lo ^ length), mix(hi ^ (length * 0x9e3779b97f4a7c15ull))};
+        if (!out.Valid()) {
+            out.lo = 1;
+        }
+        return out;
+    }
+
+private:
+    std::uint64_t lo = 0xcbf29ce484222325ull;
+    std::uint64_t hi = 0x84222325cbf29ce4ull;
+    std::uint64_t length = 0;
+};
+
+constexpr std::uint32_t BinaryIndexMagic = 0x58424c41; // "ALBX"
+constexpr std::uint32_t BinaryIndexVersion = 1;
+constexpr std::size_t MaxBinaryKeyBytes = 32;
+constexpr std::size_t MaxBinaryIndexEntries = 65536;
+
+struct BinaryIndexIdentity {
+    StoreIdentity store{};
+    GpuIdentity gpu{};
+    std::uint32_t global_key_size{};
+    std::uint64_t profile_hash{};
+    std::array<std::uint8_t, MaxBinaryKeyBytes> global_key{};
+    bool operator==(const BinaryIndexIdentity&) const = default;
+};
+static_assert(std::has_unique_object_representations_v<BinaryIndexIdentity>);
+
+inline BinaryIndexIdentity MakeBinaryIndexIdentity(const StoreIdentity& store, const GpuIdentity& gpu,
+                                                   std::uint64_t profile_hash,
+                                                   std::span<const std::uint8_t> global_key) {
+    BinaryIndexIdentity id{};
+    id.store = store;
+    id.gpu = gpu;
+    id.profile_hash = profile_hash;
+    if (global_key.size() <= MaxBinaryKeyBytes) {
+        id.global_key_size = std::uint32_t(global_key.size());
+        std::copy(global_key.begin(), global_key.end(), id.global_key.begin());
+    }
+    return id;
+}
+
+enum class IndexLoadStatus { Loaded, Missing, Corrupt, Incompatible };
+
+inline std::string_view ToString(IndexLoadStatus status) {
+    switch (status) {
+    case IndexLoadStatus::Loaded:
+        return "loaded";
+    case IndexLoadStatus::Missing:
+        return "missing";
+    case IndexLoadStatus::Corrupt:
+        return "corrupt";
+    case IndexLoadStatus::Incompatible:
+        return "incompatible";
+    }
+    return "unknown";
+}
+
+struct BinaryIndexEntry {
+    Digest128 digest{};
+    std::vector<std::uint8_t> key;
+};
+
+inline std::vector<std::uint8_t> EncodeBinaryIndex(const BinaryIndexIdentity& identity,
+                                                   std::span<const BinaryIndexEntry> entries) {
+    if (!identity.global_key_size || identity.global_key_size > MaxBinaryKeyBytes ||
+        entries.size() > MaxBinaryIndexEntries) {
+        return {};
+    }
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(16 + sizeof(BinaryIndexIdentity) + entries.size() * 52 + 8);
+    Detail::Append(bytes, BinaryIndexMagic);
+    Detail::Append(bytes, BinaryIndexVersion);
+    Detail::Append(bytes, std::uint32_t(sizeof(BinaryIndexIdentity)));
+    Detail::Append(bytes, identity);
+    std::uint32_t valid_count = 0;
+    for (const auto& entry : entries) {
+        if (entry.digest.Valid() && !entry.key.empty() && entry.key.size() <= MaxBinaryKeyBytes) {
+            ++valid_count;
+        }
+    }
+    Detail::Append(bytes, valid_count);
+    for (const auto& entry : entries) {
+        if (!entry.digest.Valid() || entry.key.empty() || entry.key.size() > MaxBinaryKeyBytes) {
+            continue;
+        }
+        Detail::Append(bytes, entry.digest.lo);
+        Detail::Append(bytes, entry.digest.hi);
+        Detail::Append(bytes, std::uint32_t(entry.key.size()));
+        bytes.insert(bytes.end(), entry.key.begin(), entry.key.end());
+    }
+    const std::uint64_t checksum = Fnv1a(bytes);
+    Detail::Append(bytes, checksum);
+    return bytes;
+}
+
+inline IndexLoadStatus DecodeBinaryIndex(std::span<const std::uint8_t> bytes,
+                                         const BinaryIndexIdentity& expected,
+                                         std::vector<BinaryIndexEntry>& out) {
+    out.clear();
+    if (bytes.empty()) {
+        return IndexLoadStatus::Missing;
+    }
+    constexpr std::size_t HeaderSize = 12 + sizeof(BinaryIndexIdentity) + 4;
+    if (bytes.size() < HeaderSize + 8 || bytes.size() > MaxBlobBytes) {
+        return IndexLoadStatus::Corrupt;
+    }
+    const std::size_t payload_size = bytes.size() - 8;
+    const auto payload = bytes.first(payload_size);
+    if (Detail::At<std::uint64_t>(bytes, payload_size) != Fnv1a(payload)) {
+        return IndexLoadStatus::Corrupt;
+    }
+    if (Detail::At<std::uint32_t>(payload, 0) != BinaryIndexMagic) {
+        return IndexLoadStatus::Corrupt;
+    }
+    const auto version = Detail::At<std::uint32_t>(payload, 4);
+    const auto id_size = Detail::At<std::uint32_t>(payload, 8);
+    if (version != BinaryIndexVersion || id_size != sizeof(BinaryIndexIdentity)) {
+        return IndexLoadStatus::Incompatible;
+    }
+    const auto stored_id = Detail::At<BinaryIndexIdentity>(payload, 12);
+    if (stored_id != expected) {
+        return IndexLoadStatus::Incompatible;
+    }
+    const auto count = Detail::At<std::uint32_t>(payload, 12 + sizeof(BinaryIndexIdentity));
+    if (count > MaxBinaryIndexEntries) {
+        return IndexLoadStatus::Corrupt;
+    }
+    std::size_t offset = HeaderSize;
+    std::vector<BinaryIndexEntry> parsed;
+    parsed.reserve(std::min<std::size_t>(count, (payload_size - offset) / 21));
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if (payload_size - offset < 20) {
+            return IndexLoadStatus::Corrupt;
+        }
+        Digest128 digest{Detail::At<std::uint64_t>(payload, offset),
+                         Detail::At<std::uint64_t>(payload, offset + 8)};
+        const auto key_size = Detail::At<std::uint32_t>(payload, offset + 16);
+        offset += 20;
+        if (!digest.Valid() || !key_size || key_size > MaxBinaryKeyBytes ||
+            key_size > payload_size - offset) {
+            return IndexLoadStatus::Corrupt;
+        }
+        std::vector<std::uint8_t> key(payload.begin() + std::ptrdiff_t(offset),
+                                      payload.begin() + std::ptrdiff_t(offset + key_size));
+        offset += key_size;
+        parsed.push_back({digest, std::move(key)});
+    }
+    if (offset != payload_size) {
+        return IndexLoadStatus::Corrupt;
+    }
+    out = std::move(parsed);
+    return IndexLoadStatus::Loaded;
+}
+
+class BinaryKeyIndex {
+public:
+    IndexLoadStatus Load(std::span<const std::uint8_t> bytes, const BinaryIndexIdentity& id) {
+        std::unique_lock lock{mutex};
+        identity = id;
+        enabled = id.global_key_size != 0 && id.global_key_size <= MaxBinaryKeyBytes;
+        entries.clear();
+        dirty = false;
+        if (!enabled) {
+            return IndexLoadStatus::Incompatible;
+        }
+        std::vector<BinaryIndexEntry> parsed;
+        const auto status = DecodeBinaryIndex(bytes, id, parsed);
+        if (status == IndexLoadStatus::Loaded) {
+            entries.reserve(parsed.size());
+            for (auto& entry : parsed) {
+                entries.insert_or_assign(entry.digest, std::move(entry.key));
+            }
+        }
+        return status;
+    }
+
+    void Reset(const BinaryIndexIdentity& id) {
+        std::unique_lock lock{mutex};
+        identity = id;
+        enabled = id.global_key_size != 0 && id.global_key_size <= MaxBinaryKeyBytes;
+        entries.clear();
+        dirty = false;
+    }
+
+    [[nodiscard]] std::optional<std::vector<std::uint8_t>> Find(const Digest128& digest) const {
+        if (!digest.Valid()) {
+            return std::nullopt;
+        }
+        std::shared_lock lock{mutex};
+        if (!enabled) {
+            return std::nullopt;
+        }
+        const auto it = entries.find(digest);
+        if (it == entries.end()) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+
+    void Put(const Digest128& digest, std::span<const std::uint8_t> key) {
+        if (!digest.Valid() || key.empty() || key.size() > MaxBinaryKeyBytes) {
+            return;
+        }
+        std::unique_lock lock{mutex};
+        if (!enabled || entries.size() >= MaxBinaryIndexEntries) {
+            return;
+        }
+        const auto it = entries.find(digest);
+        if (it != entries.end() && it->second.size() == key.size() &&
+            std::equal(key.begin(), key.end(), it->second.begin())) {
+            return;
+        }
+        entries.insert_or_assign(digest, std::vector<std::uint8_t>(key.begin(), key.end()));
+        dirty = true;
+    }
+
+    bool Erase(const Digest128& digest) {
+        if (!digest.Valid()) {
+            return false;
+        }
+        std::unique_lock lock{mutex};
+        if (entries.erase(digest) == 0) {
+            return false;
+        }
+        dirty = true;
+        return true;
+    }
+
+    std::optional<std::vector<std::uint8_t>> TakeDirtySnapshot() {
+        std::unique_lock lock{mutex};
+        if (!enabled || !dirty) {
+            return std::nullopt;
+        }
+        std::vector<BinaryIndexEntry> flat;
+        flat.reserve(entries.size());
+        for (const auto& [digest, key] : entries) {
+            flat.push_back({digest, key});
+        }
+        auto bytes = EncodeBinaryIndex(identity, flat);
+        if (bytes.empty()) {
+            return std::nullopt;
+        }
+        dirty = false;
+        return bytes;
+    }
+
+    [[nodiscard]] std::size_t Size() const {
+        std::shared_lock lock{mutex};
+        return entries.size();
+    }
+
+    [[nodiscard]] bool Dirty() const {
+        std::shared_lock lock{mutex};
+        return dirty;
+    }
+
+private:
+    mutable std::shared_mutex mutex;
+    BinaryIndexIdentity identity{};
+    bool enabled = false;
+    bool dirty = false;
+    std::unordered_map<Digest128, std::vector<std::uint8_t>, Digest128Hash> entries;
+};
+
+constexpr std::uint32_t StartupOrderMagic = 0x4f424c41; // "ALBO"
+constexpr std::uint32_t StartupOrderVersion = 1;
+constexpr std::size_t MaxStartupOrderEntries = 128;
+constexpr std::size_t MaxStartupBlobNameBytes = 64;
+
+inline std::vector<std::uint8_t> EncodeStartupOrder(const StoreIdentity& identity,
+                                                    std::span<const std::string> names) {
+    std::vector<std::string_view> accepted;
+    std::unordered_set<std::string_view> seen;
+    accepted.reserve(std::min(names.size(), MaxStartupOrderEntries));
+    for (const auto& name : names) {
+        if (accepted.size() >= MaxStartupOrderEntries) {
+            break;
+        }
+        if (name.empty() || name.size() > MaxStartupBlobNameBytes || !seen.insert(name).second) {
+            continue;
+        }
+        accepted.push_back(name);
+    }
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(16 + sizeof(StoreIdentity) + accepted.size() * 24 + 8);
+    Detail::Append(bytes, StartupOrderMagic);
+    Detail::Append(bytes, StartupOrderVersion);
+    Detail::Append(bytes, std::uint32_t(sizeof(StoreIdentity)));
+    Detail::Append(bytes, identity);
+    Detail::Append(bytes, std::uint32_t(accepted.size()));
+    for (const auto name : accepted) {
+        Detail::Append(bytes, std::uint32_t(name.size()));
+        bytes.insert(bytes.end(), name.begin(), name.end());
+    }
+    const std::uint64_t checksum = Fnv1a(bytes);
+    Detail::Append(bytes, checksum);
+    return bytes;
+}
+
+inline IndexLoadStatus DecodeStartupOrder(std::span<const std::uint8_t> bytes,
+                                          const StoreIdentity& expected,
+                                          std::vector<std::string>& out) {
+    out.clear();
+    if (bytes.empty()) {
+        return IndexLoadStatus::Missing;
+    }
+    constexpr std::size_t HeaderSize = 12 + sizeof(StoreIdentity) + 4;
+    if (bytes.size() < HeaderSize + 8 || bytes.size() > MaxBlobBytes) {
+        return IndexLoadStatus::Corrupt;
+    }
+    const std::size_t payload_size = bytes.size() - 8;
+    const auto payload = bytes.first(payload_size);
+    if (Detail::At<std::uint64_t>(bytes, payload_size) != Fnv1a(payload)) {
+        return IndexLoadStatus::Corrupt;
+    }
+    if (Detail::At<std::uint32_t>(payload, 0) != StartupOrderMagic) {
+        return IndexLoadStatus::Corrupt;
+    }
+    const auto version = Detail::At<std::uint32_t>(payload, 4);
+    const auto id_size = Detail::At<std::uint32_t>(payload, 8);
+    if (version != StartupOrderVersion || id_size != sizeof(StoreIdentity)) {
+        return IndexLoadStatus::Incompatible;
+    }
+    if (Detail::At<StoreIdentity>(payload, 12) != expected) {
+        return IndexLoadStatus::Incompatible;
+    }
+    const auto count = Detail::At<std::uint32_t>(payload, 12 + sizeof(StoreIdentity));
+    if (count > MaxStartupOrderEntries) {
+        return IndexLoadStatus::Corrupt;
+    }
+    std::size_t offset = HeaderSize;
+    std::vector<std::string> parsed;
+    parsed.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if (payload_size - offset < 4) {
+            return IndexLoadStatus::Corrupt;
+        }
+        const auto len = Detail::At<std::uint32_t>(payload, offset);
+        offset += 4;
+        if (!len || len > MaxStartupBlobNameBytes || len > payload_size - offset) {
+            return IndexLoadStatus::Corrupt;
+        }
+        parsed.emplace_back(reinterpret_cast<const char*>(payload.data() + offset), len);
+        offset += len;
+    }
+    if (offset != payload_size) {
+        return IndexLoadStatus::Corrupt;
+    }
+    out = std::move(parsed);
+    return IndexLoadStatus::Loaded;
+}
+
+struct OrderedWarmup {
+    std::vector<std::string> names;
+    std::size_t priority_count{};
+};
+
+inline OrderedWarmup OrderWarmupEntries(std::span<const std::string> disk_blobs,
+                                        std::span<const std::string> startup_order) {
+    OrderedWarmup result;
+    result.names.reserve(disk_blobs.size());
+    std::unordered_set<std::string_view> available;
+    available.reserve(disk_blobs.size());
+    for (const auto& name : disk_blobs) {
+        available.insert(name);
+    }
+    std::unordered_set<std::string_view> emitted;
+    emitted.reserve(disk_blobs.size());
+    for (const auto& name : startup_order) {
+        if (available.contains(name) && emitted.insert(name).second) {
+            result.names.push_back(name);
+        }
+    }
+    result.priority_count = result.names.size();
+    for (const auto& name : disk_blobs) {
+        if (emitted.insert(name).second) {
+            result.names.push_back(name);
+        }
+    }
+    return result;
+}
+
+class StartupOrderRecorder {
+public:
+    explicit StartupOrderRecorder(std::size_t limit_ = MaxStartupOrderEntries)
+        : limit{std::min(limit_, MaxStartupOrderEntries)} {}
+
+    void SetBaseline(std::vector<std::string> baseline_) {
+        baseline = std::move(baseline_);
+        recorded.clear();
+        seen.clear();
+        saved = false;
+    }
+
+    bool Record(std::string_view name) {
+        if (recorded.size() >= limit || name.empty() || name.size() > MaxStartupBlobNameBytes) {
+            return false;
+        }
+        std::string copy{name};
+        if (!seen.insert(copy).second) {
+            return false;
+        }
+        recorded.push_back(std::move(copy));
+        return true;
+    }
+
+    [[nodiscard]] bool Full() const noexcept {
+        return recorded.size() >= limit;
+    }
+
+    [[nodiscard]] bool Dirty() const noexcept {
+        return !saved && !recorded.empty() && recorded != baseline;
+    }
+
+    std::optional<std::vector<std::uint8_t>> TakeSnapshot(const StoreIdentity& identity) {
+        if (!Dirty()) {
+            return std::nullopt;
+        }
+        saved = true;
+        baseline = recorded;
+        return EncodeStartupOrder(identity, recorded);
+    }
+
+    [[nodiscard]] const std::vector<std::string>& Recorded() const noexcept {
+        return recorded;
+    }
+
+private:
+    std::size_t limit;
+    std::vector<std::string> baseline;
+    std::vector<std::string> recorded;
+    std::unordered_set<std::string> seen;
+    bool saved = false;
+};
 
 } // namespace PipelineCachePolicy

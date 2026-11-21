@@ -47,8 +47,13 @@ public:
     ComputePipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
                     const Shader::Profile& profile, vk::PipelineCache pipeline_cache,
                     ComputePipelineKey compute_key, const Shader::Info& info,
-                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading);
+                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading,
+                    PipelineCachePolicy::Digest128 spv_hash = {});
     ~ComputePipeline();
+
+    void PublishStage(const Shader::Info* info) {
+        stages[static_cast<u32>(Shader::SwStage::Compute)] = info;
+    }
 
 private:
     ComputePipelineKey compute_key;

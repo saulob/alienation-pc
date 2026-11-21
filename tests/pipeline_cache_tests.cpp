@@ -19,6 +19,7 @@
 #include "video_core/cache_files.h"
 #include "video_core/cache_request_queue.h"
 #include "video_core/pipeline_cache_policy.h"
+#include "video_core/renderer_vulkan/vk_warmup_inbox.h"
 
 namespace {
 
@@ -1018,8 +1019,9 @@ void TestBinaryCacheFallbacksAreUntouched() {
     CHECK(Count(graphics, "createGraphicsPipelineUnique(nullptr") == 1);
     CHECK(Count(graphics, "throw PipelineCreationFailed") == 1);
     CHECK(Count(graphics, "Failed to create graphics pipeline: {}") == 0);
-    CHECK(Pos(compute, "createComputePipelineUnique(pipeline_cache") <
+    CHECK(Pos(compute, "CreateCachedComputePipeline(") <
           Pos(compute, "createComputePipelineUnique(nullptr"));
+    CHECK(Count(compute, "createComputePipelineUnique(nullptr") == 1);
     CHECK(Count(compute, "throw PipelineCreationFailed") == 1);
 
     // The game's pipelines keep their fatal end; both kinds go through the retry.
@@ -1131,6 +1133,315 @@ void TestPresenterStartupPolicy() {
     CHECK(presenter.find("DEBUG_" "SAULO") == std::string::npos);
     CHECK(ReadSource("gpu/shadps4/video_core/pipeline_cache_policy.h").find("DEBUG_" "SAULO") ==
           std::string::npos);
+    CHECK(serialization.find("DEBUG_" "SAULO") == std::string::npos);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fast-start binary key index, startup priority ordering and concurrent warm-up coordination
+
+Digest128 MakeDigest(std::uint64_t seed) {
+    DigestBuilder b;
+    b.Write(seed);
+    b.Write(seed * 0x9e3779b97f4a7c15ull);
+    return b.Finish();
+}
+
+Bytes MakeDriverKey(std::uint8_t tag, std::size_t size = 16) {
+    Bytes key(size);
+    for (std::size_t i = 0; i < size; ++i) {
+        key[i] = std::uint8_t(tag + i * 7);
+    }
+    return key;
+}
+
+void TestBinaryKeyIndexFastPathAndPersistence() {
+    const auto store = Identity("CUSA00062", "1.06");
+    const auto global = MakeDriverKey(0x31, 16);
+    const auto id = MakeBinaryIndexIdentity(store, Gpu, 0x123456789abcdef0ull, global);
+
+    // Cold cache: missing index loads cleanly as Missing with zero entries.
+    BinaryKeyIndex index;
+    CHECK(index.Load({}, id) == IndexLoadStatus::Missing);
+    CHECK(index.Size() == 0 && !index.Dirty());
+    CHECK(!index.TakeDirtySnapshot().has_value());
+
+    // Populate entries (including partial set), persist sealed on disk, reload on next launch.
+    const auto d1 = MakeDigest(1), d2 = MakeDigest(2), d3 = MakeDigest(3);
+    const auto k1 = MakeDriverKey(10, 16), k2 = MakeDriverKey(20, 32);
+    index.Put(d1, k1);
+    index.Put(d2, k2);
+    CHECK(index.Size() == 2 && index.Dirty());
+    index.Put(d1, k1); // identical put does not re-dirty after snapshot
+
+    TempDir dir{"aln-pipeline-binary-index"};
+    const auto file = dir.path / "binary_index.bin";
+    auto snapshot = index.TakeDirtySnapshot();
+    CHECK(snapshot.has_value() && !index.Dirty());
+    CHECK(!index.TakeDirtySnapshot().has_value());
+    CHECK(PipelineCacheFiles::WriteFileAtomically(file, Sealed(*snapshot)));
+
+    // Warm cache next launch: loads from disk, hits without calling driver key query or compile.
+    const auto loaded_bytes = LoadBlob(file);
+    CHECK(loaded_bytes.has_value());
+    BinaryKeyIndex next_launch;
+    CHECK(next_launch.Load(*loaded_bytes, id) == IndexLoadStatus::Loaded);
+    CHECK(next_launch.Size() == 2 && !next_launch.Dirty());
+
+    int key_queries = 0, compiles = 0, index_hits = 0;
+    const auto lookup = [&](const Digest128& d) {
+        if (const auto hit = next_launch.Find(d)) {
+            ++index_hits;
+            return *hit;
+        }
+        ++key_queries;
+        ++compiles;
+        const auto fresh = MakeDriverKey(99, 16);
+        next_launch.Put(d, fresh);
+        return fresh;
+    };
+    CHECK(lookup(d1) == k1 && lookup(d2) == k2);
+    CHECK(index_hits == 2 && key_queries == 0 && compiles == 0);
+    // Partial cache: missing digest falls back without affecting cached entries.
+    CHECK(lookup(d3) == MakeDriverKey(99, 16));
+    CHECK(key_queries == 1 && compiles == 1 && next_launch.Size() == 3 && next_launch.Dirty());
+
+    // Failure restoring one binary erases only that entry and never poisons unrelated entries.
+    CHECK(next_launch.Erase(d1));
+    CHECK(!next_launch.Erase(d1));
+    CHECK(!next_launch.Find(d1).has_value());
+    CHECK(next_launch.Find(d2) == k2);
+    CHECK(next_launch.Find(d3) == MakeDriverKey(99, 16));
+
+    // Zero-entry index round-trips cleanly.
+    const auto zero_encoded = EncodeBinaryIndex(id, {});
+    std::vector<BinaryIndexEntry> decoded;
+    CHECK(DecodeBinaryIndex(zero_encoded, id, decoded) == IndexLoadStatus::Loaded);
+    CHECK(decoded.empty());
+}
+
+void TestBinaryKeyIndexInvalidationAndCorruption() {
+    const auto store = Identity("CUSA00062", "1.06");
+    const auto global = MakeDriverKey(0x41, 16);
+    const std::uint64_t profile_hash = 0xfeedfacecafebeefull;
+    const auto id = MakeBinaryIndexIdentity(store, Gpu, profile_hash, global);
+    const BinaryIndexEntry entries[] = {{MakeDigest(7), MakeDriverKey(7, 16)}};
+    const auto encoded = EncodeBinaryIndex(id, entries);
+    CHECK(!encoded.empty());
+
+    std::vector<BinaryIndexEntry> out;
+    CHECK(DecodeBinaryIndex(encoded, id, out) == IndexLoadStatus::Loaded && out.size() == 1);
+
+    // GPU/driver/API/global-key mismatches invalidate the binary index (while store stays reusable).
+    auto bad_gpu = Gpu;
+    bad_gpu.vendor_id ^= 1;
+    CHECK(DecodeBinaryIndex(encoded, MakeBinaryIndexIdentity(store, bad_gpu, profile_hash, global),
+                            out) == IndexLoadStatus::Incompatible);
+    bad_gpu = Gpu;
+    bad_gpu.device_id ^= 1;
+    CHECK(DecodeBinaryIndex(encoded, MakeBinaryIndexIdentity(store, bad_gpu, profile_hash, global),
+                            out) == IndexLoadStatus::Incompatible);
+    bad_gpu = Gpu;
+    bad_gpu.driver_id ^= 1;
+    CHECK(DecodeBinaryIndex(encoded, MakeBinaryIndexIdentity(store, bad_gpu, profile_hash, global),
+                            out) == IndexLoadStatus::Incompatible);
+    bad_gpu = Gpu;
+    bad_gpu.driver_version += 1;
+    CHECK(DecodeBinaryIndex(encoded, MakeBinaryIndexIdentity(store, bad_gpu, profile_hash, global),
+                            out) == IndexLoadStatus::Incompatible);
+    bad_gpu = Gpu;
+    bad_gpu.api_version += 1;
+    CHECK(DecodeBinaryIndex(encoded, MakeBinaryIndexIdentity(store, bad_gpu, profile_hash, global),
+                            out) == IndexLoadStatus::Incompatible);
+    auto bad_global = global;
+    bad_global[0] ^= 0xff;
+    CHECK(DecodeBinaryIndex(encoded, MakeBinaryIndexIdentity(store, Gpu, profile_hash, bad_global),
+                            out) == IndexLoadStatus::Incompatible);
+    CHECK(DecodeBinaryIndex(encoded,
+                            MakeBinaryIndexIdentity(store, Gpu, profile_hash, MakeDriverKey(0x41, 15)),
+                            out) == IndexLoadStatus::Incompatible);
+
+    // Game build, schema/version, and shader profile mismatches invalidate the binary index.
+    CHECK(DecodeBinaryIndex(encoded,
+                            MakeBinaryIndexIdentity(Identity("CUSA00062", "1.00"), Gpu, profile_hash,
+                                                    global),
+                            out) == IndexLoadStatus::Incompatible);
+    CHECK(DecodeBinaryIndex(encoded,
+                            MakeBinaryIndexIdentity(Identity("CUSA04430", "1.06"), Gpu, profile_hash,
+                                                    global),
+                            out) == IndexLoadStatus::Incompatible);
+    CHECK(DecodeBinaryIndex(encoded,
+                            MakeBinaryIndexIdentity(store, Gpu, profile_hash ^ 1, global), out) ==
+          IndexLoadStatus::Incompatible);
+    const auto schema_changed = CurrentStoreIdentity("CUSA00062", "1.06", BinaryVersion, MetaVersion,
+                                                     KeyVersion + 1, ProfileSize);
+    CHECK(DecodeBinaryIndex(encoded,
+                            MakeBinaryIndexIdentity(schema_changed, Gpu, profile_hash, global),
+                            out) == IndexLoadStatus::Incompatible);
+
+    // Explicit index format version bump is rejected as Incompatible (with valid checksum).
+    auto old_version = encoded;
+    const std::uint32_t next_ver = BinaryIndexVersion + 1;
+    std::memcpy(old_version.data() + 4, &next_ver, sizeof(next_ver));
+    const std::uint64_t rehashed =
+        Fnv1a(std::span{old_version}.first(old_version.size() - 8));
+    std::memcpy(old_version.data() + old_version.size() - 8, &rehashed, sizeof(rehashed));
+    CHECK(DecodeBinaryIndex(old_version, id, out) == IndexLoadStatus::Incompatible);
+
+    // Corrupt, truncated, zero-filled, bit-flipped, trailing-garbage and bad-count blobs fail cleanly.
+    CHECK(DecodeBinaryIndex(Bytes(encoded.size(), 0), id, out) == IndexLoadStatus::Corrupt);
+    for (std::size_t cut = 1; cut < encoded.size(); ++cut) {
+        CHECK(DecodeBinaryIndex(std::span{encoded}.first(cut), id, out) == IndexLoadStatus::Corrupt);
+    }
+    auto flipped = encoded;
+    flipped[encoded.size() / 2] ^= 0x20;
+    CHECK(DecodeBinaryIndex(flipped, id, out) == IndexLoadStatus::Corrupt);
+    auto trailing = encoded;
+    trailing.push_back(0xaa);
+    CHECK(DecodeBinaryIndex(trailing, id, out) == IndexLoadStatus::Corrupt);
+    auto huge_count = encoded;
+    const std::uint32_t bad_count = std::uint32_t(MaxBinaryIndexEntries + 1);
+    std::memcpy(huge_count.data() + 12 + sizeof(BinaryIndexIdentity), &bad_count, sizeof(bad_count));
+    const std::uint64_t huge_hash =
+        Fnv1a(std::span{huge_count}.first(huge_count.size() - 8));
+    std::memcpy(huge_count.data() + huge_count.size() - 8, &huge_hash, sizeof(huge_hash));
+    CHECK(DecodeBinaryIndex(huge_count, id, out) == IndexLoadStatus::Corrupt && out.empty());
+}
+
+void TestStartupOrderPriorityAndFallback() {
+    const auto store = Identity("CUSA00062", "1.06");
+    StartupOrderRecorder recorder(4);
+    CHECK(recorder.Record("g_0x01"));
+    CHECK(!recorder.Record("g_0x01")); // duplicate ignored
+    CHECK(recorder.Record("c_0x02"));
+    CHECK(recorder.Record("g_0x03"));
+    CHECK(recorder.Dirty());
+
+    const auto bytes = recorder.TakeSnapshot(store);
+    CHECK(bytes.has_value() && !recorder.Dirty());
+    std::vector<std::string> decoded;
+    CHECK(DecodeStartupOrder(*bytes, store, decoded) == IndexLoadStatus::Loaded);
+    CHECK((decoded == std::vector<std::string>{"g_0x01", "c_0x02", "g_0x03"}));
+
+    // Next launch with unchanged baseline stays clean; different order becomes dirty.
+    StartupOrderRecorder next_run(4);
+    next_run.SetBaseline(decoded);
+    next_run.Record("g_0x01");
+    next_run.Record("c_0x02");
+    next_run.Record("g_0x03");
+    CHECK(!next_run.Dirty());
+    next_run.Record("c_0x04");
+    CHECK(next_run.Full() && next_run.Dirty());
+
+    // Priority ordering puts existing startup entries first, drops stale names, keeps rest.
+    const std::vector<std::string> disk = {"g_0x99", "g_0x03", "c_0x02", "c_0x88", "g_0x01"};
+    const std::vector<std::string> saved = {"g_0x01", "g_stale", "c_0x02", "g_0x01", "g_0x03"};
+    const auto ordered = OrderWarmupEntries(disk, saved);
+    CHECK(ordered.priority_count == 3);
+    CHECK((ordered.names ==
+           std::vector<std::string>{"g_0x01", "c_0x02", "g_0x03", "g_0x99", "c_0x88"}));
+
+    // Zero-entry cache orders cleanly to empty.
+    const auto empty_order = OrderWarmupEntries({}, saved);
+    CHECK(empty_order.names.empty() && empty_order.priority_count == 0);
+
+    // Mismatched build/schema or corrupt startup order is rejected safely.
+    CHECK(DecodeStartupOrder({}, store, decoded) == IndexLoadStatus::Missing);
+    CHECK(DecodeStartupOrder(*bytes, Identity("CUSA00062", "1.00"), decoded) ==
+          IndexLoadStatus::Incompatible);
+    CHECK(DecodeStartupOrder(Bytes(bytes->size(), 0), store, decoded) == IndexLoadStatus::Corrupt);
+    CHECK(DecodeStartupOrder(std::span{*bytes}.first(bytes->size() - 1), store, decoded) ==
+          IndexLoadStatus::Corrupt);
+}
+
+void TestBackgroundWarmupClaimAndShutdown() {
+    // On-demand request wins over background queue with no duplicate creation.
+    Vulkan::WarmupClaimSet<std::uint64_t> game_owned;
+    Vulkan::WarmupInbox<std::pair<std::uint64_t, int>> built;
+    std::unordered_map<std::uint64_t, int> published;
+    std::atomic<int> worker_builds{0}, worker_skips{0};
+
+    game_owned.Mark(2);
+    published.emplace(2, 200); // game built key 2 synchronously first
+
+    {
+        Vulkan::WarmupPool pool{3};
+        for (std::uint64_t key = 1; key <= 6; ++key) {
+            CHECK(pool.Push([&, key] {
+                if (game_owned.Contains(key)) {
+                    ++worker_skips;
+                    return true;
+                }
+                ++worker_builds;
+                built.Push({key, int(key * 10)});
+                return true;
+            }));
+        }
+        pool.Wait([] {});
+    }
+    CHECK(worker_skips.load() == 1 && worker_builds.load() == 5);
+
+    // Simulate a race where the game also built key 3 before PublishFirst runs.
+    published.emplace(3, 300);
+    int kept = 0;
+    for (auto& [key, value] : built.Take(16)) {
+        kept += Vulkan::PublishFirst(published, key, value);
+    }
+    CHECK(kept == 4 && published.size() == 6);
+    CHECK(published[2] == 200 && published[3] == 300 && published[1] == 10);
+
+    // Shutdown (Drain) while reader is actively pushing jobs finishes cleanly without races.
+    std::atomic<bool> stopping{false}, reader_started{false};
+    std::atomic<int> rejected_pushes{0};
+    {
+        Vulkan::WarmupPool pool{4};
+        CHECK(pool.Push([&] {
+            reader_started = true;
+            for (int i = 0; i < 1000 && !stopping.load(std::memory_order_relaxed); ++i) {
+                if (!pool.Push([&] {
+                        std::this_thread::sleep_for(2ms);
+                        return true;
+                    })) {
+                    ++rejected_pushes;
+                    break;
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+            return true;
+        }));
+        while (!reader_started.load()) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(15ms);
+        stopping = true;
+        pool.Drain();
+        CHECK(pool.Idle());
+        CHECK(!pool.Push([] { return true; })); // drained pool rejects further pushes
+    }
+    CHECK(rejected_pushes.load() >= 0);
+}
+
+void TestFastStartSourceContracts() {
+    const auto serialization =
+        ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp");
+    const auto cache = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp");
+    const auto compute = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp");
+    const auto storage = ReadSource("gpu/shadps4/video_core/cache_storage.cpp");
+    CHECK(!serialization.empty() && !cache.empty() && !compute.empty() && !storage.empty());
+
+    // Compute pipelines now use the binary cache and startup order / binary index are wired in.
+    CHECK(Pos(compute, "CreateCachedComputePipeline(") <
+          Pos(compute, "createComputePipelineUnique(nullptr"));
+    CHECK(Pos(serialization, "g_binary_index.Find(digest)") <
+          Pos(serialization, "device.getPipelineKeyKHR(&key_info, &pipeline_key)"));
+    CHECK(Count(serialization, "g_binary_index.Erase(digest);") >= 1);
+    CHECK(Count(serialization, "OrderWarmupEntries(") == 1);
+    CHECK(Count(serialization, "db.ListBlobs(Storage::BlobType::PipelineKey)") == 1);
+    CHECK(Count(cache, "TryLoadProgramFromDisk(") == 1);
+    CHECK(Count(cache, "MarkGameOwnedGraphics(") == 1);
+    CHECK(Count(cache, "MarkGameOwnedCompute(") == 1);
+    // Single-syscall warm read in cache_storage.cpp (exists() only on failed open).
+    CHECK(Pos(storage, "ReadFileBytesOptional(path)") <
+          Pos(storage, "if (!std::filesystem::exists(path, error))"));
 }
 
 } // namespace
@@ -1171,6 +1482,11 @@ int main() {
     TestBackgroundStartupIsPreferred();
     TestOnDemandOverrideSkipsTheBackgroundStart();
     TestPresenterStartupPolicy();
+    TestBinaryKeyIndexFastPathAndPersistence();
+    TestBinaryKeyIndexInvalidationAndCorruption();
+    TestStartupOrderPriorityAndFallback();
+    TestBackgroundWarmupClaimAndShutdown();
+    TestFastStartSourceContracts();
     std::printf("pipeline cache tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

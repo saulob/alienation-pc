@@ -93,7 +93,8 @@ public:
                      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                      std::optional<const Shader::Gcn::FetchShaderData> fetch_shader,
                      std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
-                     bool preloading);
+                     bool preloading,
+                     std::span<const PipelineCachePolicy::Digest128> stage_spv_hashes = {});
     ~GraphicsPipeline();
 
     // aln: switch from compiler-owned snapshots to live stage data on publication.
@@ -122,7 +123,7 @@ public:
                          u32 step_rate_1) const;
 
 private:
-    void BuildDescSetLayout(bool preloading);
+    PipelineCachePolicy::Digest128 BuildDescSetLayout(bool preloading);
 
 private:
     GraphicsPipelineKey key;

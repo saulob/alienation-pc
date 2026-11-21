@@ -64,6 +64,8 @@ public:
     [[nodiscard]] bool ConcurrentReads() const;
     /// aln: number of blobs ForEachBlob visits (the loading screen's total).
     size_t CountBlobs(BlobType type);
+    /// aln: blob names for `type` from a single directory or archive scan.
+    std::vector<std::string> ListBlobs(BlobType type);
 
     /// aln: a stored entry that cannot be used (failed its seal or its format). One warning, the rest counted.
     void ReportCorrupt(std::string_view what);

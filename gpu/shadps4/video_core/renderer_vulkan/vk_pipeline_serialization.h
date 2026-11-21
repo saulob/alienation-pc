@@ -8,6 +8,7 @@
 #include <span>
 
 #include "shader_recompiler/frontend/fetch_shader.h"
+#include "video_core/pipeline_cache_policy.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
@@ -31,10 +32,16 @@ std::optional<std::vector<Binary>> Load(const std::filesystem::path& file, const
                                         const Key& pipeline, u64 graphics_hash);
 } // namespace PipelineBinaryCache
 
+PipelineCachePolicy::Digest128 HashSpirv(std::span<const u32> spv);
+
 vk::ResultValue<vk::UniquePipeline> CreateCachedGraphicsPipeline(
     vk::Device device, vk::PipelineCache cache, const vk::GraphicsPipelineCreateInfo& info,
     const GraphicsPipelineKey& key, const vk::PipelineBinaryKeyKHR& global_key,
-    const std::filesystem::path& directory);
+    const std::filesystem::path& directory, PipelineCachePolicy::Digest128 digest = {});
+vk::ResultValue<vk::UniquePipeline> CreateCachedComputePipeline(
+    vk::Device device, vk::PipelineCache cache, const vk::ComputePipelineCreateInfo& info,
+    const ComputePipelineKey& key, const vk::PipelineBinaryKeyKHR& global_key,
+    const std::filesystem::path& directory, PipelineCachePolicy::Digest128 digest = {});
 void ReportPipelineBinaryCache();
 
 void RegisterPipelineData(const ComputePipelineKey& key,

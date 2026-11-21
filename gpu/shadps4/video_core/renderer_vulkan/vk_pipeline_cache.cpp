@@ -52,6 +52,7 @@ struct AsyncShaderCompilation {
     Shader::Backend::Bindings binding;
     vk::Device device;
     vk::ShaderModule module{};
+    PipelineCachePolicy::Digest128 spv_hash{};
     size_t permutation{};
     bool initial{};
     ~AsyncShaderCompilation() {
@@ -518,8 +519,9 @@ bool PipelineCache::QueueShader(Program& program, HwStage stage, SwStage l_stage
         DumpShader(spv, build->info.pgm_hash, build->info.hw_stage, build->permutation, "spv");
         auto patch = GetShaderPatch(build->info.pgm_hash, build->info.hw_stage,
                                     build->permutation, "spv");
-        build->module = CompileSPV(patch && EmulatorSettings.IsPatchShaders() ? *patch : spv,
-                                    instance.GetDevice());
+        const auto& used_spv = patch && EmulatorSettings.IsPatchShaders() ? *patch : spv;
+        build->spv_hash = HashSpirv(used_spv);
+        build->module = CompileSPV(used_spv, instance.GetDevice());
         build->binary = std::move(spv);
         build->ir.reset();
         compiler_pools.Recycle(std::move(build->pools));
@@ -577,7 +579,7 @@ void PipelineCache::PublishShaders(bool wait) {
             build->spec.info = &program->info;
             RegisterShaderMeta(program->info, build->spec.fetch_shader_data, build->spec,
                                perm_hash, build->permutation);
-            program->AddPermut(build->module, std::move(build->spec));
+            program->AddPermut(build->module, std::move(build->spec), build->spv_hash);
             build->module = nullptr;
             program->pending.reset();
         }
@@ -720,6 +722,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     used_prepared = nullptr;
     if (prepared) {
         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
+            if (!startup_order.Full()) {
+                NoteStartupPipeline(
+                    fmt::format("g_{:#018x}", std::hash<GraphicsPipelineKey>{}(prepared->key)));
+            }
             used_prepared = prepared;
             return pipeline;
         }
@@ -730,6 +736,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             ++g_aln_pending_draws;
         }
         return nullptr;
+    }
+    const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(sel.graphics_key);
+    if (!startup_order.Full()) {
+        NoteStartupPipeline(fmt::format("g_{:#018x}", pipeline_hash));
     }
     if (AsyncCompilation() && !sel.regs->stage_enable.hs_en && !EmulatorSettings.IsShaderCollect()) {
         const auto found = graphics_pipelines.find(sel.graphics_key);
@@ -759,7 +769,8 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                 build->pipeline = std::make_unique<GraphicsPipeline>(
                     instance, scheduler, desc_heap, profile, s.graphics_key,
                     *worker_pipeline_caches[AsyncCompiler::WorkerIndex()],
-                    s.infos, s.runtime_infos, s.fetch_shader, s.modules, build->data, false);
+                    s.infos, s.runtime_infos, s.fetch_shader, s.modules, build->data, false,
+                    s.spv_hashes);
                 return build;
             });
             if (queued) {
@@ -771,7 +782,8 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     }
     const auto [it, is_new] = graphics_pipelines.try_emplace(sel.graphics_key);
     if (is_new) {
-        const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(sel.graphics_key);
+        MarkGameOwnedGraphics(sel.graphics_key);
+        ++on_demand_pipeline_builds;
         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
         CompileTimer timer;
 
@@ -780,7 +792,8 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             sdata = {};
             return std::make_unique<GraphicsPipeline>(
                 instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache,
-                sel.infos, sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false);
+                sel.infos, sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false,
+                sel.spv_hashes);
         });
 
         RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
@@ -806,8 +819,13 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
     if (!RefreshComputeKey()) {
         return nullptr;
     }
+    if (!startup_order.Full()) {
+        NoteStartupPipeline(fmt::format("c_{:#018x}", compute_key.value));
+    }
     const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
     if (is_new) {
+        MarkGameOwnedCompute(compute_key);
+        ++on_demand_pipeline_builds;
         const auto pipeline_hash = std::hash<ComputePipelineKey>{}(compute_key);
         LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
         CompileTimer timer;
@@ -816,7 +834,8 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         it.value() = CreateGamePipeline("compute", [&] {
             return std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
                                                      *pipeline_cache, compute_key, *sel.infos[0],
-                                                     sel.modules[0], sdata, false);
+                                                     sel.modules[0], sdata, false,
+                                                     sel.spv_hashes[0]);
         });
         RegisterPipelineData(compute_key, sdata);
         ++num_new_pipelines;
@@ -968,6 +987,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
+    sel.spv_hashes.fill({});
 
     if (!bind_stage(HwStage::Fragment, SwStage::Fragment)) {
         // A pipeline without a pixel shader must not inherit the previous draw's fragment state.
@@ -1079,7 +1099,8 @@ bool PipelineCache::RefreshComputeKey() {
 
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                               const std::span<const u32>& code, size_t perm_idx,
-                                              Shader::Backend::Bindings& binding) {
+                                              Shader::Backend::Bindings& binding,
+                                              PipelineCachePolicy::Digest128* spv_hash_out) {
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
@@ -1093,6 +1114,9 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
 
     auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
     const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
+    if (spv_hash_out) {
+        *spv_hash_out = HashSpirv(is_patched ? *patch : spv);
+    }
     if (is_patched) {
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
         module = CompileSPV(*patch, instance.GetDevice());
@@ -1173,6 +1197,15 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         program_cache.erase(it_pgm);
         it_pgm = program_cache.end();
     }
+    const size_t spv_slot = sw_stage == SwStage::Compute ? 0 : static_cast<size_t>(sw_stage);
+    const bool disk_restore_allowed = cache_reusable && !compile_async &&
+                                      Storage::DataBase::Instance().ConcurrentReads() &&
+                                      !EmulatorSettings.IsShaderCollect() &&
+                                      !EmulatorSettings.IsDumpShaders();
+    if (it_pgm == program_cache.end() && disk_restore_allowed &&
+        TryLoadProgramFromDisk(params.hash)) {
+        it_pgm = program_cache.find(params.hash);
+    }
     if (it_pgm == program_cache.end()) {
         auto new_program = std::make_unique<Program>(hw_stage, sw_stage, params);
         if (compile_async) {
@@ -1182,19 +1215,21 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             return {};
         }
         auto start = binding;
+        PipelineCachePolicy::Digest128 spv_hash{};
         const auto module =
-            CompileModule(new_program->info, runtime_info, params.code, 0, binding);
+            CompileModule(new_program->info, runtime_info, params.code, 0, binding, &spv_hash);
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
         const auto perm_hash = HashCombine(params.hash, 0);
 
         RegisterShaderMeta(new_program->info, spec.fetch_shader_data, spec, perm_hash, 0);
-        new_program->AddPermut(module, std::move(spec));
+        new_program->AddPermut(module, std::move(spec), spv_hash);
         new_program->info_template = std::make_unique<Shader::Info>(new_program->info);
         Program* program = new_program.get();
         {
             std::unique_lock lk{programs_mutex};
             program_cache.emplace(params.hash, std::move(new_program));
         }
+        sel.spv_hashes[spv_slot] = spv_hash;
         return std::make_tuple(&program->info, module, program->modules[0].spec.fetch_shader_data,
                                perm_hash);
     }
@@ -1228,6 +1263,10 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                       program->modules[program->last_used].spec == spec
                   ? program->modules.begin() + program->last_used
                   : std::ranges::find(program->modules, spec, &Program::Module::spec);
+    if (it == program->modules.end() && disk_restore_allowed && !program->pending &&
+        TryLoadPermutationFromDisk(*program, params.hash, perm_idx)) {
+        it = std::ranges::find(program->modules, spec, &Program::Module::spec);
+    }
     if (it != program->modules.end()) {
         program->last_used = std::distance(program->modules.begin(), it);
     }
@@ -1242,17 +1281,19 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             return {};
         }
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
-        module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+        PipelineCachePolicy::Digest128 spv_hash{};
+        module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding, &spv_hash);
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
         std::unique_lock lk{programs_mutex};
-        program->AddPermut(module, std::move(spec));
+        program->AddPermut(module, std::move(spec), spv_hash);
     } else {
         info.AddBindings(binding);
         module = it->module;
         perm_idx = std::distance(program->modules.begin(), it);
         perm_hash = HashCombine(params.hash, perm_idx);
     }
+    sel.spv_hashes[spv_slot] = program->modules[perm_idx].spv_hash;
     return std::make_tuple(&program->info, module,
                            program->modules[perm_idx].spec.fetch_shader_data, perm_hash);
 }
@@ -1268,6 +1309,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
                 const auto& d = instance.GetDevice();
                 d.destroyShaderModule(m.module);
                 m.module = CompileSPV(spv_code, d);
+                m.spv_hash = HashSpirv(spv_code);
                 new_module = m.module;
             }
         }

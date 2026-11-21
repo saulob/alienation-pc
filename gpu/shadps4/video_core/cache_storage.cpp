@@ -19,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <optional>
 
 namespace {
 
@@ -27,22 +28,27 @@ bool ar_is_read_only{true};
 
 constexpr auto CloseDrainLimit = std::chrono::milliseconds(1500);
 
-std::vector<u8> ReadFileBytes(const std::filesystem::path& path) {
+std::optional<std::vector<u8>> ReadFileBytesOptional(const std::filesystem::path& path) {
     std::ifstream stream(path, std::ios::binary | std::ios::ate);
     if (!stream) {
-        return {};
+        return std::nullopt;
     }
     const auto size = stream.tellg();
     if (size <= 0 ||
         size > std::streamoff(PipelineCachePolicy::MaxBlobBytes + PipelineCachePolicy::SealSize)) {
-        return {};
+        return std::vector<u8>{};
     }
     std::vector<u8> bytes(static_cast<size_t>(size));
     stream.seekg(0);
     if (!stream.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size()))) {
-        return {};
+        return std::vector<u8>{};
     }
     return bytes;
+}
+
+std::vector<u8> ReadFileBytes(const std::filesystem::path& path) {
+    auto bytes = ReadFileBytesOptional(path);
+    return bytes ? std::move(*bytes) : std::vector<u8>{};
 }
 
 } // namespace
@@ -100,23 +106,6 @@ void DataBase::Open() {
         cache_path = GetUserPath(PathType::CacheDir) / folder;
         std::error_code error;
         std::filesystem::create_directories(cache_path, error);
-
-        const auto unfinished = PipelineCacheFiles::RemoveLeftoverTemps(cache_path) +
-                                PipelineCacheFiles::RemoveLeftoverTemps(PipelineBinaryDirectory());
-        if (unfinished) {
-            LOG_INFO(Render, "Pipeline cache: removed {} unfinished writes", unfinished);
-        }
-
-        // Earlier versions kept the store in the serial's own folder, unsealed and unreadable now.
-        const auto older = GetUserPath(PathType::CacheDir) / game_info.GameSerial();
-        if (older != cache_path) {
-            const auto removed =
-                PipelineCacheFiles::RemoveFiles(older, PipelineCacheFiles::IsStoreFile);
-            if (removed) {
-                LOG_INFO(Render, "Pipeline cache: removed {} files of an older cache layout",
-                         removed);
-            }
-        }
     }
 
     queue = std::make_shared<RequestQueue>();
@@ -124,6 +113,26 @@ void DataBase::Open() {
         Common::SetCurrentThreadName("shadPS4:PipelineCacheIO");
         worker_queue->Run(stoken);
     }};
+    if (!EmulatorSettings.IsPipelineCacheArchived()) {
+        const auto binary_dir = PipelineBinaryDirectory();
+        const auto older = GetUserPath(PathType::CacheDir) / game_info.GameSerial();
+        const auto current = cache_path;
+        queue->Submit([current, binary_dir, older] {
+            const auto unfinished = PipelineCacheFiles::RemoveLeftoverTemps(current) +
+                                    PipelineCacheFiles::RemoveLeftoverTemps(binary_dir);
+            if (unfinished) {
+                LOG_INFO(Render, "Pipeline cache: removed {} unfinished writes", unfinished);
+            }
+            if (older != current) {
+                const auto removed =
+                    PipelineCacheFiles::RemoveFiles(older, PipelineCacheFiles::IsStoreFile);
+                if (removed) {
+                    LOG_INFO(Render, "Pipeline cache: removed {} files of an older cache layout",
+                             removed);
+                }
+            }
+        });
+    }
     opened = true;
 }
 
@@ -220,11 +229,15 @@ void DataBase::LoadBlob(BlobType type, const std::string& name, std::vector<T>& 
             bytes.clear();
         }
     } else {
-        std::error_code error;
-        if (!std::filesystem::exists(path, error)) {
-            return;
+        auto opened_bytes = ReadFileBytesOptional(path);
+        if (!opened_bytes) {
+            std::error_code error;
+            if (!std::filesystem::exists(path, error)) {
+                return;
+            }
+        } else {
+            bytes = std::move(*opened_bytes);
         }
-        bytes = ReadFileBytes(path);
     }
     if (!PipelineCachePolicy::Unseal(bytes) || bytes.size() % sizeof(T) != 0) {
         ReportCorrupt("blob");
@@ -301,7 +314,7 @@ size_t DataBase::CountBlobs(BlobType type) {
     size_t count = 0;
     if (EmulatorSettings.IsPipelineCacheArchived()) {
         const auto num_files = mz_zip_reader_get_num_files(&zip_ar);
-        for (int index = 0; index < num_files; ++index) {
+        for (mz_uint index = 0; index < num_files; ++index) {
             std::array<char, MZ_ZIP_MAX_ARCHIVE_FILENAME_SIZE> file_name{};
             mz_zip_reader_get_filename(&zip_ar, index, file_name.data(), file_name.size());
             count += std::string{file_name.data()}.ends_with(ext);
@@ -316,6 +329,32 @@ size_t DataBase::CountBlobs(BlobType type) {
     return count;
 }
 
+std::vector<std::string> DataBase::ListBlobs(BlobType type) {
+    std::vector<std::string> names;
+    const auto& ext = GetBlobFileExtension(type);
+    if (EmulatorSettings.IsPipelineCacheArchived()) {
+        const auto num_files = mz_zip_reader_get_num_files(&zip_ar);
+        for (mz_uint index = 0; index < num_files; ++index) {
+            std::array<char, MZ_ZIP_MAX_ARCHIVE_FILENAME_SIZE> file_name{};
+            mz_zip_reader_get_filename(&zip_ar, index, file_name.data(), file_name.size());
+            const std::filesystem::path entry{file_name.data()};
+            if (entry.extension().string().ends_with(ext)) {
+                names.push_back(entry.stem().string());
+            }
+        }
+        return names;
+    }
+    std::error_code error;
+    for (std::filesystem::directory_iterator it{cache_path, error}, end; !error && it != end;
+         it.increment(error)) {
+        const auto path = it->path();
+        if (path.extension().string().ends_with(ext)) {
+            names.push_back(path.stem().string());
+        }
+    }
+    return names;
+}
+
 bool DataBase::ConcurrentReads() const {
     return !EmulatorSettings.IsPipelineCacheArchived();
 }
@@ -325,7 +364,7 @@ void DataBase::ForEachBlob(BlobType type, const BlobVisitor& func,
     const auto& ext = GetBlobFileExtension(type);
     if (EmulatorSettings.IsPipelineCacheArchived()) {
         const auto num_files = mz_zip_reader_get_num_files(&zip_ar);
-        for (int index = 0; index < num_files; ++index) {
+        for (mz_uint index = 0; index < num_files; ++index) {
             std::array<char, MZ_ZIP_MAX_ARCHIVE_FILENAME_SIZE> file_name{};
             mz_zip_reader_get_filename(&zip_ar, index, file_name.data(), file_name.size());
             const std::filesystem::path entry{file_name.data()};
@@ -386,7 +425,7 @@ bool DataBase::IsEmpty() const {
     std::error_code error;
     for (std::filesystem::directory_iterator it{cache_path, error}, end; !error && it != end;
          it.increment(error)) {
-        if (it->is_regular_file(error)) {
+        if (it->is_regular_file(error) && !PipelineCacheFiles::IsTempFile(it->path())) {
             return false;
         }
     }

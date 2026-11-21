@@ -801,14 +801,26 @@ void TestStaleCacheBypassed() {
     const std::string serialization =
         ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp");
     CHECK(Occurrences(serialization, "\"{:#018x}_{}\"") == 0);
-    CHECK(Occurrences(serialization, "BlobType::ShaderBinary") == 3);
-    CHECK(Occurrences(serialization, "SpirvBlobName(") == 4);
+    const size_t binary_uses = Occurrences(serialization, "BlobType::ShaderBinary");
+    CHECK(binary_uses >= 3);
+    CHECK(Occurrences(serialization, "SpirvBlobName(") == binary_uses + 1);
+    for (size_t at = serialization.find("BlobType::ShaderBinary"); at != std::string::npos;
+         at = serialization.find("BlobType::ShaderBinary", at + 1)) {
+        const size_t end = serialization.find(';', at);
+        CHECK(end != std::string::npos);
+        if (end != std::string::npos) {
+            const auto call = serialization.substr(at, end - at);
+            CHECK(call.find("SpirvBlobName(") != std::string::npos);
+        }
+    }
     CHECK(serialization.find("std::string SpirvBlobName(const Shader::Info& info, size_t perm_idx) {\n"
                              "    return PipelineCachePolicy::ShaderBinaryName(info.pgm_hash, perm_idx,\n"
                              "                                                 "
                              "Shader::Optimization::SpawnLoopBoundRevision(info));") != std::string::npos);
     CHECK(serialization.find("SpirvBlobName(info, perm_idx)") != std::string::npos);
     CHECK(serialization.find("SpirvBlobName(program->info, perm_idx)") != std::string::npos);
+    CHECK(serialization.find("SpirvBlobName(candidate->info, loaded_idx)") != std::string::npos);
+    CHECK(serialization.find("SpirvBlobName(loaded_info, loaded_idx)") != std::string::npos);
     CHECK(serialization.find("SpirvBlobName(stage->program->info, stage->perm_idx)") != std::string::npos);
 
     const std::string cache = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp");
