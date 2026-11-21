@@ -503,8 +503,20 @@ const std::string& Package::sfo() const {
 uint64_t Package::total_bytes() const {
     return impl_->total;
 }
+uint64_t Package::extracted_bytes() const {
+    uint64_t total = impl_->total;
+    for (const Entry& entry : impl_->entries) {
+        if (entry.id >= kFirstMetadataEntry) {
+            total += entry.size;
+        }
+    }
+    return total;
+}
 size_t Package::file_count() const {
     return impl_->files;
+}
+size_t Package::entry_count() const {
+    return impl_->entries.size();
 }
 
 PackageResult Package::Open(const fs::path& path) {

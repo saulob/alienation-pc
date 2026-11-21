@@ -61,6 +61,9 @@ try {
     Check ($fromRoot.Code -eq 0 -and $absolute.Code -eq 0) '-List works from the repository root and from another folder'
     Check ($fromRoot.Text -eq $absolute.Text) 'the suites do not depend on the caller''s folder'
     Check ($fromRoot.Text.Contains($workerSuite) -and $fromRoot.Text.Contains('Worker protection wiring')) 'the Worker suite and its wiring check are listed'
+    Check ($fromRoot.Text.Contains('==> DLC') -and $fromRoot.Text.Contains('aln-addon-install-tests') -and
+           $fromRoot.Text.Contains('aln-content-tests (no DLC)') -and $fromRoot.Text.Contains('aln-content-tests (1 DLC)') -and
+           $fromRoot.Text.Contains('aln-content-tests (256 DLC)') -and $fromRoot.Text.Contains('aln-content-tests (queue full)')) 'the DLC group and all runtime variants are listed'
     Check ($fromRoot.Text.Contains('tests\gate_tests.ps1') -and $fromRoot.Text.Contains('repository hygiene')) 'the gate checks itself and the repository'
 
     $failing = Join-Path $work 'failing'

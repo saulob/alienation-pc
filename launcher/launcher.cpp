@@ -13,6 +13,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -26,6 +27,7 @@
 #include "trg/launcher.h"
 #include "trg/platform.h"
 
+#include "addon_install.h"
 #include "aln_accent.h"
 #include "aln_cheats.h"
 #include "aln_png.h"
@@ -33,6 +35,7 @@
 #include "aln_graphics.h"
 #include "aln_menu_buttons.h"
 #include "aln_resolution.h"
+#include "dlc_page.h"
 #include "game_files.h"
 #include "game_install.h"
 #include "game_process.h"
@@ -41,6 +44,7 @@
 #include "incident_page.h"
 #include "launcher_quit.h"
 #include "localization/ui_text.h"
+#include "log_scrubber.h"
 #include "options.h"
 #include "package_browser.h"
 #include "page_icons.h"
@@ -81,6 +85,8 @@ const ImVec4 kActionLink = Rgb(0x72, 0xE6, 0xD9);
 constexpr double kPlayFeedbackSeconds = 0.4;
 constexpr char kInstallTitle[] = "Select your Alienation base game package";
 constexpr char kInstallUpdateTitle[] = "Select your Alienation update package";
+constexpr char kInstallDlcTitle[] = "Select your Alienation DLC package";
+constexpr char kInstallDlcFolderTitle[] = "Select folder containing Alienation DLC packages";
 const std::string kPortUrl = std::string("https://") + kPortRepository;
 
 ImGuiKey ImGuiKeyOf(int scancode) {
@@ -297,7 +303,8 @@ enum class Outcome { kRunning, kPlay, kQuit };
 class LauncherApp {
 public:
     LauncherApp(const AlnLauncherConfig& config, LauncherSettings& settings, GamePaths paths, GameCheck check)
-        : config_(config), settings_(settings), paths_(std::move(paths)), files_(check.state), build_(check.build) {}
+        : config_(config), settings_(settings), paths_(std::move(paths)), files_(check.state), build_(check.build),
+          alias_(check.state == GameFileState::kValid ? check.alias : nullptr), eboot_sha256_(check.eboot_sha256) {}
 
     bool game_process_started() const { return game_process_started_; }
 
@@ -324,6 +331,8 @@ public:
         if (LoadLauncherImage("header-art.png", header_art_image_)) {
             header_art_aspect_ = float(header_art_image_.width) / float(header_art_image_.height);
         }
+        dlc_page_ = std::make_unique<DlcPage>();
+        RefreshDlc();
         trophy_page_ = std::make_unique<TrophyPage>(host_, UserDir());
         online_page_ = std::make_unique<OnlinePage>(UserDir());
         incident_page_ = std::make_unique<IncidentPage>(IncidentPlaces());
@@ -366,6 +375,7 @@ public:
             }
         }
         launcher_.reset();
+        dlc_page_.reset();
         trophy_page_.reset();
         online_page_.reset();
         host_.Close();
@@ -411,7 +421,13 @@ private:
             }
         }
         if (const std::optional<std::filesystem::path> picked = browser_.Draw(fonts_.regular, fonts_.size, LauncherTheme())) {
-            StartInstall(Utf8(*picked), browsing_for_);
+            if (browsing_folder_) {
+                StartDlcFolderInstall(Utf8(*picked));
+            } else if (browsing_for_ == PackageKind::kAddon) {
+                StartDlcInstall(Utf8(*picked));
+            } else {
+                StartInstall(Utf8(*picked), browsing_for_);
+            }
         }
         if (play_.starting()) {
             DrawStartingMessage();
@@ -531,6 +547,14 @@ private:
         files_ = check.state;
         build_ = check.build;
         alias_ = check.state == GameFileState::kValid ? check.alias : nullptr;
+        eboot_sha256_ = check.eboot_sha256;
+        RefreshDlc();
+    }
+
+    void RefreshDlc() {
+        if (dlc_page_) {
+            dlc_page_->Refresh(files_, build_, RootsOf(paths_));
+        }
     }
 
     // A build whose executable has no verified render resolution sites runs at its native 16:9 size; a saved custom
@@ -654,6 +678,8 @@ private:
         case PageId::kPlay:
             return {name, "Check the game files and start playing.", [this](trg::Ui& ui) { PagePlay(ui); },
                     [this] { return files_ != GameFileState::kValid; }, nullptr};
+        case PageId::kDlc:
+            return {name, "Install and check add-on packages.", [this](trg::Ui& ui) { PageDlc(ui); }, nullptr, nullptr};
         case PageId::kDisplay:
             return {name, "Window, monitor, scaling and presentation.", [this](trg::Ui& ui) { PageDisplay(ui); },
                     nullptr, nullptr};
@@ -777,17 +803,215 @@ private:
                              removed.ok() ? 6.0 : 8.0);
     }
 
+    void PageDlc(trg::Ui& ui) {
+        if (!dlc_page_) {
+            return;
+        }
+        std::string active_item;
+        {
+            std::lock_guard<std::mutex> guard(dlc_progress_mutex_);
+            active_item = dlc_active_item_;
+        }
+        dlc_page_->Draw(ui, install_, active_item, BuildPinned(),
+                        {[this] { BrowseAndInstallDlc(); }, [this] { BrowseAndInstallDlcFolder(); },
+                         [this](const std::string& label) { RemoveSingleDlc(label); },
+                         [this] { RemoveAllDlc(); }});
+    }
+
+    bool DlcRemovalAllowed() {
+        if (install_.running() || BuildPinned()) {
+            return false;
+        }
+        if (OtherProcessRunning(trg::update::CurrentExecutablePath())) {
+            Log("DLC: removal blocked while game is running");
+            if (dlc_page_) {
+                dlc_page_->SetFeedback({Tr("Close the game before removing DLC."), true});
+            }
+            return false;
+        }
+        return true;
+    }
+
+    AddonRemoveOptions CurrentDlcRemoveOptions() const {
+        AddonRemoveOptions options;
+        options.scrub_facts = GatherPrivateFacts({InstallDir(), UserDir().parent_path()}, UserDir());
+        options.game_running = OtherProcessRunning(trg::update::CurrentExecutablePath());
+        return options;
+    }
+
+    void RemoveSingleDlc(const std::string& label) {
+        if (!DlcRemovalAllowed()) {
+            return;
+        }
+        const AddonRemoveResult removed = RemoveAddon(RootsOf(paths_), kDlcTitleId, label, CurrentDlcRemoveOptions());
+        RefreshDlc();
+        const std::string name = removed.display_name.empty() ? label : removed.display_name;
+        if (removed.ok()) {
+            Log("DLC: removed %s", name.c_str());
+        } else {
+            Log("DLC: could not remove %s: %s", name.c_str(), removed.detail.c_str());
+        }
+        if (dlc_page_) {
+            dlc_page_->SetFeedback(FormatDlcRemoveFeedback(removed));
+        }
+    }
+
+    void RemoveAllDlc() {
+        if (!DlcRemovalAllowed()) {
+            return;
+        }
+        const AddonRemoveAllResult removed = RemoveAllAddons(RootsOf(paths_), kDlcTitleId, CurrentDlcRemoveOptions());
+        RefreshDlc();
+        for (const std::string& line : removed.log_lines) {
+            Log("%s", line.c_str());
+        }
+        Log("DLC: remove all finished (removed=%zu, failed=%zu)", removed.removed, removed.failed);
+        if (dlc_page_) {
+            dlc_page_->SetFeedback(FormatDlcRemoveAllFeedback(removed));
+        }
+    }
+
+    bool DlcInstallAllowed() {
+        if (files_ != GameFileState::kValid || !build_) {
+            if (dlc_page_) {
+                dlc_page_->SetFeedback({Tr("Install a supported game first."), true});
+            }
+            return false;
+        }
+        if (!BuildSupportsDlc(build_->title_id, build_->version)) {
+            if (dlc_page_) {
+                dlc_page_->SetFeedback({Tr(std::string_view(build_->title_id) == kDlcTitleId
+                                               ? "DLC requires game update 1.06."
+                                               : "DLC requires CUSA00062 1.06."),
+                                        true});
+            }
+            return false;
+        }
+        if (OtherProcessRunning(trg::update::CurrentExecutablePath())) {
+            if (dlc_page_) {
+                dlc_page_->SetFeedback({Tr("Close the game before installing DLC."), true});
+            }
+            return false;
+        }
+        return true;
+    }
+
+    ActiveGameContext CurrentDlcContext() const {
+        const PrivateFacts facts = GatherPrivateFacts({InstallDir(), UserDir().parent_path()}, UserDir());
+        return ActiveGameContext::FromBuild(build_, eboot_sha256_, facts);
+    }
+
+    void BrowseAndInstallDlc() {
+        if (install_.running() || browser_.active() || BuildPinned() || !DlcInstallAllowed()) {
+            return;
+        }
+        if (UseBuiltInChooser()) {
+            browsing_for_ = PackageKind::kAddon;
+            browsing_folder_ = false;
+            browser_.Open(paths_.app0.parent_path().parent_path().parent_path());
+            return;
+        }
+        StartDlcInstall(trg::BrowseForFile(Tr(kInstallDlcTitle), {{Tr("PS4 packages (*.pkg)"), "*.pkg;*.PKG"}}));
+    }
+
+    void BrowseAndInstallDlcFolder() {
+        if (install_.running() || browser_.active() || BuildPinned() || !DlcInstallAllowed()) {
+            return;
+        }
+        if (UseBuiltInChooser()) {
+            browsing_for_ = PackageKind::kAddon;
+            browsing_folder_ = true;
+            browser_.OpenFolder(paths_.app0.parent_path().parent_path().parent_path());
+            return;
+        }
+        StartDlcFolderInstall(trg::BrowseForFolder(Tr(kInstallDlcFolderTitle)));
+    }
+
+    void StartDlcInstall(const std::string& picked) {
+        if (picked.empty() || BuildPinned() || !DlcInstallAllowed()) {
+            return;
+        }
+        if (dlc_page_) {
+            dlc_page_->ClearFeedback();
+        }
+        {
+            std::lock_guard<std::mutex> guard(dlc_progress_mutex_);
+            dlc_active_item_.clear();
+        }
+        install_job_ = InstallJobKind::kDlcSingle;
+        outcome_ = std::make_shared<InstallResult>();
+        const std::filesystem::path source = PathFromUtf8(picked);
+        const bool started = install_.Start(
+            "Checking DLC package...",
+            [outcome = outcome_, source, roots = RootsOf(paths_), title = std::string(build_->title_id),
+             context = CurrentDlcContext()](trg::Task& task) {
+                InstallHooks hooks;
+                hooks.phase = [&task](const char* text) {
+                    task.SetLabel(text);
+                    task.Progress(0, 0);
+                };
+                hooks.progress = [&task](uint64_t done, uint64_t total) {
+                    task.Progress(static_cast<long long>(done), static_cast<long long>(total));
+                    return !task.cancelled();
+                };
+                *outcome = InstallAddon(source, roots, title, hooks, context, "single package");
+                return outcome->ok() ? std::string() : DescribeAddonInstall(*outcome).title;
+            });
+        if (started) {
+            Log("DLC: checking %s", Utf8(source.filename()).c_str());
+        }
+    }
+
+    void StartDlcFolderInstall(const std::string& picked) {
+        if (picked.empty() || BuildPinned() || !DlcInstallAllowed()) {
+            return;
+        }
+        if (dlc_page_) {
+            dlc_page_->ClearFeedback();
+        }
+        {
+            std::lock_guard<std::mutex> guard(dlc_progress_mutex_);
+            dlc_active_item_.clear();
+        }
+        install_job_ = InstallJobKind::kDlcFolder;
+        dlc_batch_outcome_ = std::make_shared<DlcBatchResult>();
+        const std::filesystem::path folder = PathFromUtf8(picked);
+        const bool started = install_.Start(
+            "Scanning DLC folder...",
+            [this, batch = dlc_batch_outcome_, folder, roots = RootsOf(paths_), title = std::string(build_->title_id),
+             context = CurrentDlcContext()](trg::Task& task) {
+                DlcBatchHooks hooks;
+                hooks.on_item = [this, &task](size_t index, size_t total, const std::string& item_name) {
+                    task.SetLabel("Installing DLC " + std::to_string(index) + " of " + std::to_string(total));
+                    task.Progress(0, 0);
+                    std::lock_guard<std::mutex> guard(dlc_progress_mutex_);
+                    dlc_active_item_ = item_name;
+                };
+                hooks.progress = [&task](uint64_t done, uint64_t total) {
+                    task.Progress(static_cast<long long>(done), static_cast<long long>(total));
+                    return !task.cancelled();
+                };
+                hooks.is_cancelled = [&task] { return task.cancelled(); };
+                *batch = InstallAddonsFromFolder(folder, roots, title, hooks, context);
+                return std::string();
+            });
+        if (started) {
+            Log("DLC: scanning folder for packages");
+        }
+    }
+
     void BrowseAndInstall(PackageKind kind) {
         if (install_.running() || browser_.active() || BuildPinned()) {
             return;
         }
         if (UseBuiltInChooser()) {
             browsing_for_ = kind;
+            browsing_folder_ = false;
             browser_.Open(paths_.app0.parent_path().parent_path().parent_path());
             return;
         }
         StartInstall(trg::BrowseForFile(Tr(kind == PackageKind::kUpdate ? kInstallUpdateTitle : kInstallTitle),
-                                        {{Tr("PS4 packages (*.pkg)"), "*.pkg"}}),
+                                        {{Tr("PS4 packages (*.pkg)"), "*.pkg;*.PKG"}}),
                      kind);
     }
 
@@ -808,6 +1032,7 @@ private:
         }
         install_failure_.clear();
         install_failure_text_.clear();
+        install_job_ = InstallJobKind::kGame;
         outcome_ = std::make_shared<InstallResult>();
         const bool started = install_.Start(
             "Checking the package...",
@@ -835,6 +1060,56 @@ private:
     // Runs every frame so a finished install is picked up whichever page is open.
     void PollInstall() {
         if (install_.Finish() == trg::Task::State::kIdle) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> guard(dlc_progress_mutex_);
+            dlc_active_item_.clear();
+        }
+        if (install_job_ == InstallJobKind::kDlcSingle) {
+            const std::shared_ptr<InstallResult> outcome = std::move(outcome_);
+            RefreshDlc();
+            if (!outcome) {
+                return;
+            }
+            if (!outcome->recognition.empty()) {
+                Log("%s", outcome->recognition.c_str());
+            }
+            if (outcome->status == InstallStatus::kCancelled) {
+                Log("DLC: installation cancelled");
+            } else if (!outcome->ok()) {
+                for (const std::string& line : outcome->diagnostics) {
+                    std::printf("%s\n", line.c_str());
+                }
+                Log("DLC: installation rejected (%s)", outcome->detail.c_str());
+            }
+            if (dlc_page_) {
+                dlc_page_->SetFeedback(FormatDlcSingleFeedback(*outcome));
+            }
+            return;
+        }
+        if (install_job_ == InstallJobKind::kDlcFolder) {
+            const std::shared_ptr<DlcBatchResult> batch = std::move(dlc_batch_outcome_);
+            RefreshDlc();
+            if (!batch) {
+                return;
+            }
+            for (const std::string& line : batch->log_lines) {
+                Log("%s", line.c_str());
+            }
+            for (const std::vector<std::string>& block : batch->diagnostics) {
+                for (const std::string& line : block) {
+                    std::printf("%s\n", line.c_str());
+                }
+            }
+            if (batch->total > 0) {
+                Log("DLC: folder batch finished (installed=%zu, already_installed=%zu, unknown=%zu, failed=%zu%s)",
+                    batch->installed, batch->already_installed, batch->unknown, batch->failed,
+                    batch->cancelled ? ", cancelled" : "");
+            }
+            if (dlc_page_) {
+                dlc_page_->SetFeedback(FormatDlcBatchFeedback(*batch));
+            }
             return;
         }
         const std::shared_ptr<InstallResult> outcome = std::move(outcome_);
@@ -1214,6 +1489,7 @@ private:
     GameFileState files_;
     const GameBuild* build_ = nullptr;
     const PackageAlias* alias_ = nullptr;
+    std::string eboot_sha256_;
     LauncherHost host_;
     ImTextureID sponsor_icon_{};
     AlnPng::Image header_art_image_;
@@ -1227,6 +1503,7 @@ private:
     trg::Fonts fonts_;
     std::unique_ptr<trg::Launcher> launcher_;
     std::unique_ptr<trg::update::UpdateController> updater_;
+    std::unique_ptr<DlcPage> dlc_page_;
     std::unique_ptr<TrophyPage> trophy_page_;
     std::unique_ptr<OnlinePage> online_page_;
     std::unique_ptr<IncidentPage> incident_page_;
@@ -1235,10 +1512,16 @@ private:
     ProblemDialog problem_;
     PlacementTracker placement_;
     double play_started_ = 0.0;
+    enum class InstallJobKind { kGame, kDlcSingle, kDlcFolder };
+    InstallJobKind install_job_ = InstallJobKind::kGame;
     std::shared_ptr<InstallResult> outcome_;
+    std::shared_ptr<DlcBatchResult> dlc_batch_outcome_;
+    std::mutex dlc_progress_mutex_;
+    std::string dlc_active_item_;
     trg::Task install_;
     PackageBrowser browser_;
     PackageKind browsing_for_ = PackageKind::kBase;
+    bool browsing_folder_ = false;
     std::string install_failure_;
     std::string install_failure_text_;
     bool skip_finish_save_ = false;

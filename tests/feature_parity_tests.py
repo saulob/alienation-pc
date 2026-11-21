@@ -364,6 +364,51 @@ def check_platforms():
     check(python_windows <= python_linux, f'Python suites missing from tools/build.sh: {sorted(python_windows - python_linux)}')
 
 
+def check_dlc_parity():
+    """DLC coverage and policy stay explicit across Windows, Linux and every supported build."""
+    win_runner = read('tools/test.ps1')
+    linux_set, linux_script = linux_suites()
+    for target in ('aln-addon-install-tests', 'aln-content-tests'):
+        check(registered(target), f'Windows/CMake DLC parity: {target} is not registered in CMake and tools/test.ps1')
+        check(target in linux_set, f'Linux DLC parity: {target} is missing from tools/build.sh tests=(...)')
+    for mode in ('--empty', '--one', '--limit', '--queue-full'):
+        check(f"Args = @('{mode}')" in win_runner, f'Windows DLC parity: tools/test.ps1 lost aln-content-tests {mode}')
+        check(f'aln-content-tests" {mode}' in linux_script,
+              f'Linux DLC parity: tools/build.sh lost aln-content-tests {mode}')
+    check('DlcPackages = $true' in win_runner, 'Windows DLC parity: tools/test.ps1 lost optional -DlcPackages wiring')
+
+    expected_dlc_policy = {
+        'CUSA00062-1.00': parity.UNAVAILABLE,
+        'CUSA00062-1.06': parity.SUPPORTED,
+        'CUSA04430-1.00': parity.UNAVAILABLE,
+    }
+    check(set(keys()) == set(expected_dlc_policy),
+          f'DLC build policy: supported builds {keys()} do not match explicit DLC policies {sorted(expected_dlc_policy)}')
+    for key in keys():
+        state, level, note = parity.PARITY[key]['DLC']
+        expected = expected_dlc_policy.get(key)
+        check(state == expected, f'DLC build policy ({key}): status {state}, expected {expected}')
+        check(level == parity.HEADLESS, f'DLC build policy ({key}): verification {level}, expected {parity.HEADLESS}')
+        if key == 'CUSA00062-1.00':
+            check('Inactive' in note and '1.06' in note, f'DLC build policy ({key}): note must explain Inactive/1.06')
+        elif key == 'CUSA04430-1.00':
+            check('incompatible' in note.lower() and '0 active' in note,
+                  f'DLC build policy ({key}): note must state European DLC is incompatible with 0 active')
+    check(parity.platform_builds('DLC (European CUSA00062 1.06 add-ons)') == ['CUSA00062-1.06', 'COMPLETE'],
+          'DLC platform parity: European DLC must apply only to CUSA00062-1.06 and its complete package form')
+
+    addon_test = read('tests/addon_install_tests.cpp')
+    content_test = read('tests/content_tests.c')
+    check('CreateJunction' in addon_test and 'create_directory_symlink' in addon_test,
+          'Windows/Linux DLC safety parity: tests/addon_install_tests.cpp must cover both junctions and POSIX symlinks')
+    check('create_junction' in content_test and 'symlink(' in content_test and 'EROFS' in content_test,
+          'Windows/Linux DLC safety parity: tests/content_tests.c must cover junctions, POSIX symlinks and EROFS')
+    for path in ('tools/test.ps1', 'tools/build.sh', 'tests/addon_install_tests.cpp'):
+        text = read(path)
+        check(re.search(r'[A-Za-z]:\\[A-Za-z]', text) is None,
+              f'DLC hygiene ({path}): local drive path must never be hardcoded')
+
+
 def check_docs():
     text = read('docs/GAME_BUILDS.md')
     check(parity.markdown_table() in text and parity.identity_table() in text,
@@ -382,6 +427,7 @@ def main():
     check_identity()
     check_online_keys()
     check_platforms()
+    check_dlc_parity()
     check_docs()
     for text in failures:
         print(f'FAILED: {text}')

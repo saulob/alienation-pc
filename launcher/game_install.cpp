@@ -1127,6 +1127,9 @@ InstallMessage DescribeInstall(InstallStatus status) {
         return {Tr("Alienation version not supported yet"),
                 Tr("This port supports ") + SupportedBuildsText() +
                     Tr(". The package's identity was written to the latest log; share it when reporting this version.")};
+    case InstallStatus::kUnsupportedDlc:
+        return {Tr("DLC not supported yet"),
+                Tr("This DLC package is not supported yet. Details were written to the session log.")};
     case InstallStatus::kExpectedBasePackage:
         return {Tr("This is an update package"),
                 Tr("Install game needs the base game. Use Install update for an update package.")};

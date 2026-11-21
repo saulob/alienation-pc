@@ -70,7 +70,7 @@ static ABI int32_t system_param(int32_t id,int32_t *value) {
 }
 /* Events the online layer queues (an accepted squad invitation, a Join): eventType @0, data @4. They wait until the
  * game's user manager runs, which drops a session invitation addressed to a user it does not know yet. */
-#define SYSTEM_EVENT_BYTES 0xc0
+#define SYSTEM_EVENT_BYTES RUNTIME_SYSTEM_EVENT_BYTES
 #define MAX_SYSTEM_EVENTS 4
 static unsigned char system_events[MAX_SYSTEM_EVENTS][SYSTEM_EVENT_BYTES];
 static int system_events_pending;

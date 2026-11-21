@@ -32,7 +32,7 @@ typedef struct stat HostStat;
 #endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define MAX_FILES 1024
-#define MAX_MOUNTS 16
+#define MAX_MOUNTS 288 /* base/user/save mounts plus up to 256 local add-ons */
 
 typedef struct { int64_t sec, nsec; } GuestTimespec;
 typedef struct {
@@ -168,9 +168,34 @@ int runtime_file_overlay(const char *guest,uint64_t length,const RuntimeFilePatc
     overlays[overlay_count++]=o;
     return 0;
 }
+static int has_reparse_or_symlink(const char *path,size_t root) {
+    char prefix[1024];
+    size_t len=strlen(path);
+    if (len>=sizeof(prefix) || root>len) return 1;
+    memcpy(prefix,path,len+1);
+    for (size_t i=root;i<=len;++i) {
+        if (i==root || prefix[i]=='/' || prefix[i]=='\0') {
+            char saved=prefix[i];
+            prefix[i]='\0';
+#ifdef _WIN32
+            wchar_t wide[1024];
+            int wlen=MultiByteToWideChar(CP_UTF8,0,prefix,-1,wide,(int)(sizeof(wide)/sizeof(wide[0])));
+            DWORD attr=wlen>0 ? GetFileAttributesW(wide) : GetFileAttributesA(prefix);
+            if (attr!=INVALID_FILE_ATTRIBUTES && (attr&FILE_ATTRIBUTE_REPARSE_POINT)) return 1;
+#else
+            struct stat st;
+            if (!lstat(prefix,&st) && S_ISLNK(st.st_mode)) return 1;
+#endif
+            prefix[i]=saved;
+        }
+    }
+    return 0;
+}
 /* Resolve a guest path to a host path; returns 0 or a host errno. */
 static int translate(const char *guest,char *out,size_t size) {
     if (!guest || !*guest) return ENOENT;
+    /* Guest paths use '/'; reject backslashes and colons to prevent Windows separator or ADS escapes. */
+    if (strchr(guest,'\\') || strchr(guest,':')) return EACCES;
     char buffer[1024];
     absolute_guest_path(guest,buffer,sizeof(buffer));
     for (const char *p=buffer;(p=strstr(p,".."));p+=2)
@@ -183,16 +208,16 @@ static int translate(const char *guest,char *out,size_t size) {
     }
     int result=0;
     size_t root=0;
+    int is_addon=0;
     if (!m) result=ENOENT;
     else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
-    else root=strlen(m->host);
+    else { root=strlen(m->host); is_addon=!strncmp(m->guest,"/addcont",8); }
     pthread_mutex_unlock(&lock);
     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
 #ifndef _WIN32
     if (!result) match_case(out,root);
-#else
-    (void)root;
 #endif
+    if (!result && is_addon && has_reparse_or_symlink(out,root)) return EACCES;
     return result;
 }
 static int host_flags(int flags) {
@@ -277,7 +302,8 @@ static int game_path(const char *p) {
     if (!p || !*p) return 0;
     if (*p!='/') return 1;
     return (!strncmp(p,"/app0",5) && (!p[5] || p[5]=='/')) ||
-           (!strncmp(p,"/hostapp",8) && (!p[8] || p[8]=='/'));
+           (!strncmp(p,"/hostapp",8) && (!p[8] || p[8]=='/')) ||
+           !strncmp(p,"/addcont",8);
 }
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
 static int64_t do_open(const char *guest,int flags,int mode) {

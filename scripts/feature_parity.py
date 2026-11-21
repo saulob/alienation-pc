@@ -52,13 +52,13 @@ FEATURES = (
     'Exit Game: Select Campaign', '60 FPS', 'Frame rate', 'Render Resolution', 'Aspect Ratio', 'True Ultrawide', 'GPU heap scaling',
     'SMAA', 'FSR', 'Texture filtering', 'Online', 'Friends', 'Online status', 'Matching2', 'P2P',
     'Sessions and invitations', 'Local co-op', 'Voice-Over Language text fix',
-    'Install Game', 'Install Update', 'Remove Update',
+    'Install Game', 'Install Update', 'Remove Update', 'DLC',
     'Build diagnostics', 'Bug reports',
 )
 
 # Features whose note is shown even when SUPPORTED: the notes that differ between builds.
 NOTED = ('Save', 'Xbox prompts', 'Xbox prompts in every language', 'Asian Menu Buttons', 'Local co-op',
-         'Voice-Over Language text fix', 'Install Game', 'Install Update', 'Remove Update')
+         'Voice-Over Language text fix', 'Install Game', 'Install Update', 'Remove Update', 'DLC')
 
 _RUNTIME = 'runtime and renderer, no guest patch'
 _EXIT_MENUS = 'tests/exit_game_menu_tests.c runs the real menu bytecode'
@@ -72,7 +72,7 @@ _NO_LOCAL_COOP = ('the menus have no local co-op join, and the executable lacks 
 _TEXT_FIX_NONE = (UNAVAILABLE, STATIC, 'nothing to fix: this build\'s Voice-Over Language names are right')
 
 
-def _common(save, prompts, languages, menu_buttons, install_update, remove_update, online, local_coop,
+def _common(save, prompts, languages, menu_buttons, install_update, remove_update, dlc, online, local_coop,
             text_fix=_TEXT_FIX_NONE):
     return {
         'Boot': (SUPPORTED, MANUAL, 'boot image of this build'),
@@ -109,6 +109,7 @@ def _common(save, prompts, languages, menu_buttons, install_update, remove_updat
         'Install Game': (SUPPORTED, HEADLESS, 'from its base package; ' + _INSTALL),
         'Install Update': install_update,
         'Remove Update': remove_update,
+        'DLC': dlc,
         'Build diagnostics': (SUPPORTED, STATIC, 'identity, patch and STOP lines in the log'),
         'Bug reports': (SUPPORTED, STATIC, 'build key in the report'),
     }
@@ -125,6 +126,7 @@ PARITY = {
         (UNAVAILABLE, STATIC, 'Cross always confirms: the menu scripts compare with Cross and ask no engine getter'),
         (SUPPORTED, HEADLESS, 'base of the 1.06 update; ' + _INSTALL),
         (UNAVAILABLE, HEADLESS, 'nothing to remove: the base; removing 1.06 returns here; ' + _INSTALL),
+        (UNAVAILABLE, HEADLESS, 'installed European CUSA00062 DLC stays on disk as Inactive until updated to 1.06; 0 active in runtime; tests/addon_install_tests.cpp'),
         'lobby key CUSA00062-1.00', (UNAVAILABLE, STATIC, _NO_LOCAL_COOP)),
     'CUSA00062-1.06': _common(
         'user\\savedata\\CUSA00062, shared with 1.00', '7 textures, 2 scenes, 8 glyph atlases',
@@ -132,6 +134,7 @@ PARITY = {
         (SUPPORTED, HEADLESS, _MENU_ON + '; native Off; tests/menu_buttons_tests.c'),
         (SUPPORTED, HEADLESS, 'laid over CUSA00062 1.00; ' + _INSTALL),
         (SUPPORTED, HEADLESS, 'official layers only; returns to 1.00; ' + _INSTALL),
+        (SUPPORTED, HEADLESS, '19 European CUSA00062 add-ons; read-only AppContent mounts; tests/addon_install_tests.cpp and tests/content_tests.c'),
         'lobby key CUSA00062-1.06; never meets 1.00',
         (SUPPORTED, MANUAL, '2 players confirmed in game, a save per user; 3-4 headless only; offline only; '
                     'tests/local_pad_tests.c')),
@@ -141,6 +144,7 @@ PARITY = {
         (SUPPORTED, HEADLESS, _MENU_ON + '; native On; tests/menu_buttons_tests.c'),
         (UNAVAILABLE, STATIC, 'no CUSA04430 update is known; the profile has no update build'),
         (UNAVAILABLE, STATIC, 'no CUSA04430 update is known'),
+        (UNAVAILABLE, HEADLESS, 'European CUSA00062 DLC is incompatible with ASIA/KR; 0 active in runtime; tests/addon_install_tests.cpp'),
         'lobby key CUSA04430-1.00', (UNAVAILABLE, STATIC, _NO_LOCAL_COOP),
         (SUPPORTED, HEADLESS, 'Portuguese (Brasil, Portugal) "Inglês" without the cut letter; tests/text_fix_tests.c')),
 }
@@ -194,6 +198,7 @@ PLATFORM_FEATURES = {
                      'own chooser (mouse, keyboard, controller)'),
     'Install update': (_S, _S, _S, 'Install Update', 'official CUSA00062 1.06 layers over 1.00'),
     'Remove update': (_S, _S, _S, 'Remove Update', 'official layers only'),
+    'DLC (European CUSA00062 1.06 add-ons)': (_S, _S, _S, 'DLC', '19 catalog add-ons, launcher DLC page, read-only AppContent mounts'),
     'Complete package form': (_S, _S, _S, ALL_BUILDS, 'runs as CUSA00062 1.06; an update over it is refused'),
     'Online Play': (_S, _S, _S, 'Online', 'one lobby protocol and online version on every platform'),
     'Friends and friend codes': (_S, _S, _S, 'Friends', 'the same lobby accounts'),

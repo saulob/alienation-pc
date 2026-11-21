@@ -20,6 +20,7 @@ under SteamOS; it has not been tested on Steam Deck hardware.
 | Install game | SUPPORTED | EQUIVALENT | EQUIVALENT | all | Windows file dialog; Linux: zenity or kdialog, else the launcher's own chooser (mouse, keyboard, controller) |
 | Install update | SUPPORTED | SUPPORTED | SUPPORTED | CUSA00062 1.00 · EUR, CUSA00062 1.06 · EUR | official CUSA00062 1.06 layers over 1.00 |
 | Remove update | SUPPORTED | SUPPORTED | SUPPORTED | CUSA00062 1.06 · EUR | official layers only |
+| DLC (European CUSA00062 1.06 add-ons) | SUPPORTED | SUPPORTED | SUPPORTED | CUSA00062 1.06 · EUR | 19 catalog add-ons, launcher DLC page, read-only AppContent mounts |
 | Complete package form | SUPPORTED | SUPPORTED | SUPPORTED | all | runs as CUSA00062 1.06; an update over it is refused |
 | Online Play | SUPPORTED | SUPPORTED | SUPPORTED | all | one lobby protocol and online version on every platform |
 | Friends and friend codes | SUPPORTED | SUPPORTED | SUPPORTED | all | the same lobby accounts |

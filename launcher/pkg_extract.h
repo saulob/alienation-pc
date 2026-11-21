@@ -53,7 +53,9 @@ public:
     const std::string& content_id() const;
     const std::string& sfo() const;
     uint64_t total_bytes() const;
+    uint64_t extracted_bytes() const;
     size_t file_count() const;
+    size_t entry_count() const;
 
 private:
     struct Impl;

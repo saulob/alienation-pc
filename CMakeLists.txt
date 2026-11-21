@@ -87,6 +87,7 @@ set(ALN_RUNTIME_SOURCES
     src/runtime_audio.c
     src/runtime_audio3d.c
     src/runtime_cheats.cpp
+    src/runtime_addons.cpp
     src/runtime_content.c
     src/runtime_eventflag.c
     src/runtime_fiber.c
@@ -182,6 +183,16 @@ if (WIN32)
     add_executable(aln-log-tests EXCLUDE_FROM_ALL tests/log_tests.c src/runtime_log.c src/runtime_session_log.c)
     target_include_directories(aln-log-tests PRIVATE src)
     target_compile_options(aln-log-tests PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_executable(aln-content-tests EXCLUDE_FROM_ALL tests/content_tests.c src/runtime_content.c src/runtime_file.c)
+target_include_directories(aln-content-tests PRIVATE src)
+target_compile_options(aln-content-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-content-tests PRIVATE Threads::Threads)
+if (WIN32)
+    target_sources(aln-content-tests PRIVATE src/compat_win.c)
+    target_compile_definitions(aln-content-tests PRIVATE _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000007)
+    target_link_libraries(aln-content-tests PRIVATE onecore)
 endif()
 
 # The pure parts of the crash report: module history, call site decoding, fault ownership and the startup phase

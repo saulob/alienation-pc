@@ -22,7 +22,8 @@ extern const EmbeddedFile kPageIconFiles[];
 namespace {
 
 constexpr PageIconAsset kAssets[] = {
-    {PageId::kPlay, "play.svg", 0.84f},         {PageId::kDisplay, "display.svg", 0.90f},
+    {PageId::kPlay, "play.svg", 0.84f},         {PageId::kDlc, "dlc.svg", 0.88f},
+    {PageId::kDisplay, "display.svg", 0.90f},
     {PageId::kGraphics, "graphics.svg", 0.84f}, {PageId::kGameplay, "gameplay.svg", 0.92f},
     {PageId::kCheats, "cheats.svg", 0.90f},     {PageId::kOnline, "online.svg", 0.90f},
     {PageId::kControls, "controls.svg", 0.94f},

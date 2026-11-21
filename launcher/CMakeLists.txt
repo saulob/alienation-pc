@@ -33,7 +33,8 @@ target_link_libraries(aln_imgui_sdl PUBLIC SDL3::SDL3)
 # needed (tests link only this).
 find_package(ZLIB REQUIRED)
 find_package(PNG REQUIRED)
-add_library(aln_launcher_core STATIC boot_image.cpp file_browser.cpp game_files.cpp game_install.cpp game_process.cpp
+add_library(aln_launcher_core STATIC addon_install.cpp boot_image.cpp dlc_catalog.cpp dlc_diagnostics.cpp dlc_view.cpp
+    file_browser.cpp game_files.cpp game_install.cpp game_process.cpp
     game_profile.cpp header_art.cpp incident_report.cpp log_scrubber.cpp report_history.cpp online_client.cpp online_settings.cpp
     online_view.cpp options.cpp page_icons.cpp paths.cpp frame_rate.c menu_buttons.c pkg_extract.cpp resolution.c settings.cpp
     controller_prompts.cpp controller_prompts_style.c controller_prompts_data.c
@@ -71,7 +72,7 @@ add_custom_command(OUTPUT ${ALN_PAGE_ICON_SOURCE}
     COMMENT "Embedding the page icons")
 target_sources(aln_launcher_core PRIVATE ${ALN_PAGE_ICON_SOURCE})
 
-add_library(aln_launcher STATIC host.cpp incident_page.cpp launcher.cpp my_reports.cpp online_page.cpp package_browser.cpp problem_dialog.cpp shift_key.cpp trophy_page.cpp update_config.cpp
+add_library(aln_launcher STATIC dlc_page.cpp host.cpp incident_page.cpp launcher.cpp my_reports.cpp online_page.cpp package_browser.cpp problem_dialog.cpp shift_key.cpp trophy_page.cpp update_config.cpp
     updater/github_release.cpp updater/json.cpp updater/sha256.cpp updater/third_party/miniz/miniz.c
     updater/update_controller.cpp updater/update_job.cpp updater/update_paths.cpp updater/update_platform.cpp
     updater/update_ui.cpp updater/update_zip.cpp updater/version.cpp)
@@ -174,6 +175,12 @@ target_compile_definitions(aln-game-install-tests PRIVATE ALN_SOURCE_DIR="${PROJ
 target_link_libraries(aln-game-install-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-game-install-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-game-install-tests PRIVATE -Wall -Wextra)
+
+add_executable(aln-addon-install-tests EXCLUDE_FROM_ALL ../tests/addon_install_tests.cpp ../src/runtime_addons.cpp)
+target_compile_definitions(aln-addon-install-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(aln-addon-install-tests PRIVATE aln_launcher_core)
+set_target_properties(aln-addon-install-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-addon-install-tests PRIVATE -Wall -Wextra)
 
 # Focused tests of the local trophies (tools/test.ps1); not part of the default build.
 add_executable(aln-trophy-tests EXCLUDE_FROM_ALL ../tests/trophy_tests.cpp ${ALN_LOG_SOURCES} ../gpu/shim/aln_png.cpp)

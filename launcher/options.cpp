@@ -31,6 +31,7 @@ std::vector<WindowSize> WindowSizesFor(const AlnAspectRatio& aspect) {
 const char* PageName(PageId page) {
     switch (page) {
     case PageId::kPlay: return "Play";
+    case PageId::kDlc: return "DLC";
     case PageId::kDisplay: return "Display";
     case PageId::kGraphics: return "Graphics";
     case PageId::kGameplay: return "Gameplay";

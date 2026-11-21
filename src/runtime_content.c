@@ -1,5 +1,5 @@
-/* Offline AppContent provider for the configured base-game profile.
- * No package/DLC mounting, downloads, entitlement or license emulation: add-on requests are refused. */
+/* Offline AppContent provider for the base game and locally installed add-ons.
+ * No network downloads or store purchases. Only explicitly installed add-ons are reported. */
 #include "runtime.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +19,29 @@
 static unsigned refs, initialized, configured;
 static uint32_t parameters[5];
 static unsigned queries, lists;
+#define MAX_ADDONS 256
+typedef struct { char label[17], padding[3]; uint32_t status; } AddonInfo;
+_Static_assert(sizeof(AddonInfo)==24,"PS4 AppContent add-on info ABI");
+typedef struct { AddonInfo info; char host[512]; } Addon;
+static Addon addons[MAX_ADDONS];
+static unsigned addon_count;
+static int entitlement_notified;
+
+int runtime_content_addon(const char *label,const char *host) {
+    if (initialized || !label || strlen(label)!=16 || !host || !*host ||
+        strlen(host)>=sizeof(addons[0].host) || addon_count==MAX_ADDONS)
+        return -1;
+    for (unsigned i=0;i<16;++i)
+        if (!((label[i]>='A' && label[i]<='Z') || (label[i]>='0' && label[i]<='9'))) return -1;
+    for (unsigned i=0;i<addon_count;++i)
+        if (!strcmp(addons[i].info.label,label)) return -1;
+    Addon *a=&addons[addon_count++];
+    memset(a,0,sizeof(*a));
+    memcpy(a->info.label,label,17);
+    a->info.status=4; /* installed */
+    strcpy(a->host,host);
+    return 0;
+}
 void runtime_content_configure(const uint32_t values[5]) {
     if (refs || initialized || (values[0]!=1 && values[0]!=3)) {
         fputs("ERROR: invalid or late content profile\n",stderr); runtime_exit(1);
@@ -70,7 +93,16 @@ static ABI int32_t content_init(const unsigned char *init,unsigned char *boot) {
     /* Only the reserved-zero init profile is implemented. */
     for (unsigned i=0;i<32;++i) if (init[i]) return PARAMETER;
     memset(boot,0,40); initialized=1;
-    puts("Runtime: AppContent initialized; offline base-game profile, no mounted add-ons");
+    printf("Runtime: AppContent initialized; %u active add-ons\n",addon_count);
+    if (addon_count && !entitlement_notified) {
+        entitlement_notified=1;
+        /* PS4 SystemService EntitlementUpdate (0x10000003), initial local user, service 0. */
+        const RuntimeEntitlementEvent event={.type=0x10000003,.user=runtime_user_initial_id(),.service=0};
+        _Static_assert(sizeof(event)==RUNTIME_SYSTEM_EVENT_BYTES,"SystemService event contract");
+        if (!runtime_system_event_push(&event,sizeof(event))) {
+            fputs("Runtime: DLC refresh event queue full; installed entitlements remain available\n",stderr);
+        }
+    }
     return 0;
 }
 static void require_initialized(void) {
@@ -86,10 +118,14 @@ static ABI int32_t param_int(uint32_t id,int32_t *out) {
 }
 static ABI int32_t addon_list(uint32_t service,void *list,uint32_t capacity,uint32_t *hits) {
     require_initialized();
-    if (service) { fputs("STOP: nonzero AppContent service label unsupported\n",stderr); runtime_stop(21); }
+    if (service>7) return PARAMETER;
     if ((!capacity || !list) && !hits) return PARAMETER;
-    /* No add-ons are mounted by this provider. Never touch unused list slots. */
-    if (hits) *hits=0;
+    unsigned count=service ? 0 : addon_count;
+    if (list && capacity) {
+        if (count>capacity) count=capacity;
+        for (unsigned i=0;i<count;++i) memcpy((unsigned char *)list+i*sizeof(AddonInfo),&addons[i].info,sizeof(AddonInfo));
+    }
+    if (hits) *hits=count;
     ++lists; return 0;
 }
 /* /download0 lives in the user directory: report the host's free space there. */
@@ -108,18 +144,29 @@ static ABI int32_t download_space_kb(const char *mount_point,uint64_t *kb) {
 }
 static ABI int32_t addon_mount(uint32_t service,const void *label,void *mount_point) {
     require_initialized();
-    (void)service;
-    return label && mount_point ? NOT_FOUND : PARAMETER;
+    if (service>7 || !label || !mount_point) return PARAMETER;
+    if (!service) for (unsigned i=0;i<addon_count;++i) if (!memcmp(label,addons[i].info.label,16)) {
+        char point[16]={0}; snprintf(point,sizeof(point),"/addcont%u",i);
+        if (runtime_file_mount(point,addons[i].host)) return BUSY;
+        memcpy(mount_point,point,sizeof(point));
+        return 0;
+    }
+    return NOT_FOUND;
 }
 static ABI int32_t addon_enqueue_download(uint32_t service,const void *label) {
     require_initialized();
-    (void)service;
-    return label ? NO_ENTITLEMENT : PARAMETER;
+    if (service>7 || !label) return PARAMETER;
+    if (!service) for (unsigned i=0;i<addon_count;++i) if (!memcmp(label,addons[i].info.label,16)) return 0;
+    return NO_ENTITLEMENT;
 }
 static ABI int32_t addon_info(uint32_t service,const void *label,void *info) {
     require_initialized();
-    (void)service;
-    return label && info ? NO_ENTITLEMENT : PARAMETER;
+    if (service>7 || !label || !info) return PARAMETER;
+    if (!service) for (unsigned i=0;i<addon_count;++i) if (!memcmp(label,addons[i].info.label,16)) {
+        memcpy(info,&addons[i].info,sizeof(AddonInfo));
+        return 0;
+    }
+    return NO_ENTITLEMENT;
 }
 uintptr_t runtime_content_resolve(const char *name) {
     if (!strcmp(name,"g8cM39EUZ6o#libSceSysmodule")) return (uintptr_t)module_load;
@@ -136,5 +183,6 @@ uintptr_t runtime_content_resolve(const char *name) {
     return 0;
 }
 void runtime_content_report(void) {
-    printf("Runtime: AppContent references=%u, initialized=%u, parameter queries=%u, list queries=%u\n",refs,initialized,queries,lists);
+    printf("Runtime: AppContent references=%u, initialized=%u, addons=%u, parameter queries=%u, list queries=%u\n",
+           refs,initialized,addon_count,queries,lists);
 }

@@ -103,6 +103,10 @@ Install the base game first (**Install game...**), then press **Install update..
 
 A complete 1.06 package already holds the update: install it with **Install game**. Install update then refuses the official 1.06 update before changing anything ("This game already contains version 1.06"), and Remove update is not offered: there is no separate update layer.
 
+### Installing DLC
+
+Open the **DLC** page (below **Play** in the launcher sidebar) to install compatible European (`CUSA00062`) add-on packages from your own copy of the game with **Install DLC...** or **Install all from folder...**. European DLC requires game update **1.06**; no DLC files are included, and source `.pkg` files are never modified. Add-ons are stored separately under `game\addcont\CUSA00062\` without touching base files or saves. See [docs/DLC.md](docs/DLC.md) for details and unknown-package diagnostics.
+
 ## Online Co-op
 
 Alienation's own online co-op works over the Internet for **2 to 4 players**, as on the PS4. **No PlayStation Network account is needed.**

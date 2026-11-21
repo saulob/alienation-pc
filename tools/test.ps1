@@ -32,6 +32,10 @@ suites fail.
 Folder with the player's real .pkg files (read only; also ALN_TEST_PACKAGES). Without it, Install game and Install
 update run on synthetic packages only and the summary says so. A .pkg in game\ is used when this is not given.
 
+.PARAMETER DlcPackages
+Read-only folder with the player's real European DLC packages (also ALN_TEST_DLC_PACKAGES). Without it, the DLC
+installer runs synthetic tests only and reports the real-package portion as skipped. This is separate from Packages.
+
 .PARAMETER SkipGameData
 Runs without the prepared game builds in game\prepared (the suites that read them skip those parts; the summary says so).
 
@@ -52,6 +56,7 @@ AppImage's header.
 [CmdletBinding()]
 param(
     [string]$Packages = $env:ALN_TEST_PACKAGES,
+    [string]$DlcPackages = $env:ALN_TEST_DLC_PACKAGES,
     [switch]$SkipGameData,
     [switch]$Detail,
     [switch]$List,
@@ -85,7 +90,7 @@ function Add-Exes([string]$Section, [object[]]$Rows) { foreach ($row in $Rows) {
 $s = 'Build and parity'
 Add-Suite $s 'check' 'prepared game builds' 'game\prepared holds the three supported builds the static suites read' @{ Run = 'Test-GameData' }
 Add-Suite $s 'python' 'tests\game_profile_tests.py' 'build fingerprints, regions, complete package alias, save and online identity: launcher and script tables agree'
-Add-Suite $s 'python' 'tests\feature_parity_tests.py' 'feature matrix of the four builds against patch tables, tests and docs; Local co-op only where it exists'
+Add-Suite $s 'python' 'tests\feature_parity_tests.py' 'feature matrix of the four builds against patch tables, DLC policy, tests and docs; Local co-op only where it exists'
 Add-Suite $s 'python' 'tests\patch_site_tests.py' 'patch sites, byte fingerprints and overlap against the real executables and stream.dat; Issue #5: the Issue5Diag stepper, hook, state object and its upd/skip debug text in every build'
 Add-Exes $s @(, @('aln-image-format-tests', 'boot image and content profile contract'))
 $scriptTests = 'build_script_tests.ps1', 'build_log_tests.ps1', 'angle_dependency_tests.ps1'
@@ -150,7 +155,7 @@ Add-Exes $s @(
     , @('aln-menu-buttons-tests', 'Asian Menu Buttons: Confirm and Cancel per build')
 )
 Add-Suite $s 'python' 'tests\controller_prompts_static_tests.py' 'Xbox and PlayStation prompt data, mapping and callout scenes'
-Add-Suite $s 'python' 'tests\prompt_language_tests.py' 'prompt glyph atlases and font cells per language and build'
+Add-Suite $s 'python' 'tests\prompt_language_tests.py' 'prompt glyph atlases, font cells per language and build, and DLC language independence'
 Add-Suite $s 'python' 'tools\prompts\verify_prompts.py' 'generated controller artwork, mip chain and callout anchors'
 
 $s = 'Game patches'
@@ -174,6 +179,14 @@ Add-Suite $s 'exe' 'aln-cheats-tests' 'Local slot model, action round and observ
 
 $s = 'Save data'
 Add-Exes $s @(, @('aln-savedata-tests', 'save create, overwrite, recovery, profile isolation, four local users mounted at once', 100))
+
+$s = 'DLC'
+Add-Exes $s @(, @('aln-content-tests', 'DLC runtime: 19 add-ons, enumeration bounds, per-label lookup, mounts, remount idempotence, read-only, traversal, quiet queries and saves unchanged', 100))
+Add-Suite $s 'exe' 'aln-content-tests' 'DLC runtime with zero add-ons' @{ Args = @('--empty'); Label = ' (no DLC)'; MinChecks = 10 }
+Add-Suite $s 'exe' 'aln-content-tests' 'DLC runtime with one add-on' @{ Args = @('--one'); Label = ' (1 DLC)'; MinChecks = 15 }
+Add-Suite $s 'exe' 'aln-content-tests' 'DLC runtime at the 256 add-on limit' @{ Args = @('--limit'); Label = ' (256 DLC)'; MinChecks = 250 }
+Add-Suite $s 'exe' 'aln-content-tests' 'DLC runtime survives a full system-event queue' @{ Args = @('--queue-full'); Label = ' (queue full)'; MinChecks = 100 }
+Add-Suite $s 'exe' 'aln-addon-install-tests' 'DLC catalog (19 entries), unknown-DLC diagnostics, staging/idempotence, folder batch, safe removal, SupportedBuilds/language parity, startup logging, launcher DLC page contract and optional real packages' @{ DlcPackages = $true; MinChecks = 200 }
 
 $s = 'Local multiplayer'
 Add-Exes $s @(, @('aln-local-pad-tests', 'one to four virtual gamepads: user and pad mapping, join order, disconnect, reconnect, slot reuse, fifth refused; Issue #2: left stick diagonals keep both axes (every direction, half and asymmetric deflection, dead zone edge, 10,000 held samples, X/Y event order, 45 degree circle, players 1 and 2) and keyboard stick keys; PadDiag log lines: controller metadata, bounded left-stick capture classifying stable, source-side and guest-side alternation, no log spam over 10,000 reads, per-pad isolation and reset; user gamecontrollerdb.txt in fresh processes on real SDL virtual joysticks: a missing file is silent, an unreadable or mapping-less file is one concise line and startup goes on, a valid file turns unmapped joysticks into gamepads before the first enumeration and loads once, players 1 to 4 take them in slot order, SDL_GAMECONTROLLERCONFIG keeps priority for its GUID; joysticks without a mapping are logged once per connection (second joystick, reconnect, connect cycles) and never for mapped pads', 80000))
@@ -591,6 +604,13 @@ function Invoke-SuiteRun($Suite) {
                 $env:ALN_TEST_PACKAGES = $folder
                 try { return Invoke-Process $exe @() $root }
                 finally { $env:ALN_TEST_PACKAGES = $previous }
+            }
+            if ($Suite.Options['DlcPackages']) {
+                if ($DlcPackages -and -not (Test-Path -LiteralPath $DlcPackages -PathType Container)) { return New-Result 1 @("the real DLC package folder does not exist: $DlcPackages") }
+                $previousDlc = $env:ALN_TEST_DLC_PACKAGES
+                $env:ALN_TEST_DLC_PACKAGES = $DlcPackages
+                try { return Invoke-Process $exe @() $root }
+                finally { $env:ALN_TEST_DLC_PACKAGES = $previousDlc }
             }
             $arguments = @()
             if ($Suite.Options['Args']) { $arguments = @($Suite.Options['Args']) }

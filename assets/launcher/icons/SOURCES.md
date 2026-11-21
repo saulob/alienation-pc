@@ -29,6 +29,7 @@ CC0 asks for no attribution; the sources are kept for provenance.
 | File | Title | Source | License |
 |---|---|---|---|
 | `play.svg` | Play | https://www.svgrepo.com/svg/522228/play | CC0 |
+| `dlc.svg` | Add-on package cube | Original project vector | CC0 |
 | `graphics.svg` | Controls Alt | https://www.svgrepo.com/svg/348105/controls-alt | CC0 |
 | `gameplay.svg` | Gamepad | https://www.svgrepo.com/svg/523439/gamepad | CC0 |
 | `online.svg` | Globe | https://www.svgrepo.com/svg/522410/globe | CC0 |

@@ -781,7 +781,7 @@ void TestOptionsPage() {
   CHECK(std::string(AlnOptions::PageName(Page::Cheats)) == "Cheats");
   CHECK(std::string(AlnOptions::PageNote(Page::Cheats)) == "Session only: nothing here is saved to the launcher.");
 
-  CHECK(std::size(aln::kPageOrder) == 10);
+  CHECK(std::size(aln::kPageOrder) == 11);
   bool cheats_page = false;
   for (const aln::PageId page : aln::kPageOrder) {
     cheats_page = cheats_page || page == aln::PageId::kCheats;
