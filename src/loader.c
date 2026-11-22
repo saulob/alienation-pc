@@ -467,9 +467,10 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
     const int ultrawide = ultrawide_key && aln_ultrawide_active(render_target.width, render_target.height);
     if (ultrawide) wanted |= ALN_SCRIPT_ULTRAWIDE;
     video_side_fill_enable(ultrawide);
-    if (!wanted) return;
+    wanted |= ALN_SCRIPT_STORE_SHORTCUT;
     AlnScriptPatches patches;
     aln_script_stream_install(app0, build_key, wanted, &patches);
+    printf("Store shortcut: %s\n", patches.store_shortcut);
     if (ultrawide) install_ultrawide_layout(app0, build_key, &patches);
     if (wanted & ALN_SCRIPT_CHEATS) {
         runtime_cheats_set_supported(patches.cheat_mask & script_owner_cheats());

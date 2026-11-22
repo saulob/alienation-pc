@@ -14,6 +14,7 @@
 #include "online_status_script.h"
 #include "runtime.h"
 #include "script_hook.h"
+#include "store_shortcut_script.h"
 #include "ultrawide_script.h"
 #include "utf8.h"
 
@@ -66,6 +67,7 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         if (wanted & ALN_SCRIPT_ONLINE_STATUS) SetDetail(out->online_status, sizeof(out->online_status), why);
         if (wanted & ALN_SCRIPT_CHEATS) SetDetail(out->cheats, sizeof(out->cheats), why);
         if (wanted & ALN_SCRIPT_ULTRAWIDE) SetDetail(out->ultrawide, sizeof(out->ultrawide), why);
+        if (wanted & ALN_SCRIPT_STORE_SHORTCUT) SetDetail(out->store_shortcut, sizeof(out->store_shortcut), "kept: " + why);
         script_traps_reset();
         out->cheat_mask = 0;
     };
@@ -111,6 +113,12 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         if (ultrawide_script_patch(bytecode.data(), site->dsize, build_key, &why)) applied |= ALN_SCRIPT_ULTRAWIDE;
         else SetDetail(out->ultrawide, sizeof(out->ultrawide), why);
     }
+    if (wanted & ALN_SCRIPT_STORE_SHORTCUT) {
+        const int removed = store_shortcut_script_patch(bytecode.data(), site->dsize, build_key, &why);
+        if (removed == STORE_SHORTCUT_REMOVED) applied |= ALN_SCRIPT_STORE_SHORTCUT;
+        if (removed == STORE_SHORTCUT_ABSENT) SetDetail(out->store_shortcut, sizeof(out->store_shortcut), "none in this build");
+        if (removed == STORE_SHORTCUT_FAILED) SetDetail(out->store_shortcut, sizeof(out->store_shortcut), std::string("kept: ") + why);
+    }
     if (wanted & ALN_SCRIPT_EXIT_GAME) {
         const size_t patched = exit_game_script_patch(bytecode.data(), bytecode.size(), site, &why);
         if (patched) size = patched, applied |= ALN_SCRIPT_EXIT_GAME;
@@ -155,5 +163,7 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         SetDetail(out->online_status, sizeof(out->online_status), "the network status box shows Alienation PC's online state");
     if (applied & ALN_SCRIPT_CHEATS)
         SetDetail(out->cheats, sizeof(out->cheats), "player script sites verified and trapped");
+    if (applied & ALN_SCRIPT_STORE_SHORTCUT)
+        SetDetail(out->store_shortcut, sizeof(out->store_shortcut), "removed");
     if (applied & ALN_SCRIPT_ULTRAWIDE) SetDetail(out->ultrawide, sizeof(out->ultrawide), "videos and world maps keep the retail Background box; pause covers span the frame");
 }

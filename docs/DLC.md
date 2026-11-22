@@ -7,6 +7,7 @@ Install compatible Alienation add-on packages from your own legally obtained cop
 - Supported European game build: **CUSA00062 1.06** (installed from the official base + 1.06 update, or from a verified complete 1.06 package).
 - **CUSA00062 1.00** does not activate DLC. If DLC was already installed under 1.06 and you switch back to 1.00, the files stay on disk and appear as **Inactive** in the launcher without being exposed to the game or deleted.
 - Close any running game before installing DLC, then start or restart the game afterwards.
+- The UPGRADES / STATUS screen of 1.06 no longer offers the Y PlayStation Store shortcut, which has nothing to open on PC. Purchased Content and its icons are unchanged.
 
 ## Using the DLC page
 

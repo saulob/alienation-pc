@@ -39,7 +39,7 @@ add_library(aln_launcher_core STATIC addon_install.cpp boot_image.cpp dlc_catalo
     online_view.cpp options.cpp page_icons.cpp paths.cpp frame_rate.c menu_buttons.c pkg_extract.cpp resolution.c settings.cpp
     controller_prompts.cpp controller_prompts_style.c controller_prompts_data.c
     controller_prompts_glyphs_data.c exit_game_script.c exit_game_stream.cpp online_status_script.c text_fix.c text_fix_stream.cpp
-    ultrawide_layout.cpp ultrawide_screen.cpp ultrawide_script.c
+    ultrawide_layout.cpp ultrawide_screen.cpp ultrawide_script.c store_shortcut_script.c
     trophy_content.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trophy_data.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_key.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_pack.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trophy_runtime.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_service.cpp

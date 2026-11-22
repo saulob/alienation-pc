@@ -223,6 +223,14 @@ target_compile_definitions(aln-exit-game-menu-tests PRIVATE ALN_SOURCE_DIR="${PR
 target_compile_options(aln-exit-game-menu-tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aln-exit-game-menu-tests PRIVATE ZLIB::ZLIB)
 
+# The PlayStation Store shortcut removal on each prepared build's real bytecode (tools/test.ps1); not part of the default build.
+add_executable(aln-store-shortcut-tests EXCLUDE_FROM_ALL tests/store_shortcut_tests.c launcher/store_shortcut_script.c
+    launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c)
+target_include_directories(aln-store-shortcut-tests PRIVATE launcher src)
+target_compile_definitions(aln-store-shortcut-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_options(aln-store-shortcut-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-store-shortcut-tests PRIVATE ZLIB::ZLIB)
+
 add_executable(aln-text-fix-tests EXCLUDE_FROM_ALL tests/text_fix_tests.c launcher/text_fix.c)
 target_include_directories(aln-text-fix-tests PRIVATE launcher)
 target_compile_definitions(aln-text-fix-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
