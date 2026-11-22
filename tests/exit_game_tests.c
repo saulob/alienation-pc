@@ -316,6 +316,18 @@ static void test_script(const char *build) {
     CHECK(exit_game_script_patch(sdat, capacity, site, &why) == 0 && !strcmp(why, "the Credits row does not reach the item"));
     CHECK(sdat[site->item] == 0x1f);
     free(sdat);
+    /* The whole id assignment (string, pick, set and its 4-byte field) identifies the row, down to its last byte. */
+    for (int tail = 6; tail < 10; ++tail) {
+        sdat = make_bytecode(site, capacity);
+        sdat[ROW_CALLS + tail] ^= 0x01;
+        CHECK(exit_game_script_patch(sdat, capacity, site, &why) == 0 && !strcmp(why, "the Credits row does not reach the item"));
+        CHECK(sdat[site->item] == 0x1f);
+        free(sdat);
+        sdat = make_bytecode(site, capacity);
+        sdat[ROW_CALLS + 0x40 + tail] ^= 0x01;
+        CHECK(exit_game_script_patch(sdat, capacity, site, &why) == 0 && !strcmp(why, "the Load row does not reach the list"));
+        free(sdat);
+    }
     sdat = make_bytecode(site, capacity);
     put32(sdat + ROW_CALLS + 0x40 + 21, site->campaign_list - 13 - site->code + 0x40);
     CHECK(exit_game_script_patch(sdat, capacity, site, &why) == 0 && !strcmp(why, "the Load row does not reach the list"));

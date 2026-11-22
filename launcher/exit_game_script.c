@@ -109,10 +109,10 @@ static int bytes_are(const uint8_t *sdat, size_t size, uint32_t at, const uint8_
 /* A row's text comes from a localize call whose pushed return address is the block that finishes the row: the patched
  * list operation must be in that block, not in an identical copy no path reaches. The row is the item whose id was set
  * to `id` shortly before the call. */
-enum { ROW_BLOCK_LEAD = 13, ROW_ID_WINDOW = 40 };
+enum { ROW_BLOCK_LEAD = 13, ROW_ID_WINDOW = 40, ROW_ID_SET_LENGTH = 3 + 2 + 5 };
 static int row_returns_to(const uint8_t *sdat, size_t size, const ExitGameScriptSite *site, uint32_t list_op, uint16_t id) {
     if (list_op < ROW_BLOCK_LEAD) return 0;
-    uint8_t pushret[5], id_set[8], *at = put32(pushret, OP_PUSH_RETURN, list_op - ROW_BLOCK_LEAD - site->code);
+    uint8_t pushret[5], id_set[ROW_ID_SET_LENGTH], *at = put32(pushret, OP_PUSH_RETURN, list_op - ROW_BLOCK_LEAD - site->code);
     at = put16(id_set, OP_STRING, id);
     put32(put_pick(at, 1), OP_SET, FIELD_ID);
     for (const uint8_t *found = sdat; (found = memchr(found, OP_PUSH_RETURN, size - (size_t)(found - sdat))) != NULL;
