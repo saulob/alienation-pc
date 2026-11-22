@@ -14,6 +14,7 @@
 #include "online_status_script.h"
 #include "runtime.h"
 #include "script_hook.h"
+#include "ultrawide_script.h"
 #include "utf8.h"
 
 namespace {
@@ -64,6 +65,7 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         if (wanted & ALN_SCRIPT_EXIT_GAME) SetDetail(out->exit_game, sizeof(out->exit_game), why);
         if (wanted & ALN_SCRIPT_ONLINE_STATUS) SetDetail(out->online_status, sizeof(out->online_status), why);
         if (wanted & ALN_SCRIPT_CHEATS) SetDetail(out->cheats, sizeof(out->cheats), why);
+        if (wanted & ALN_SCRIPT_ULTRAWIDE) SetDetail(out->ultrawide, sizeof(out->ultrawide), why);
         script_traps_reset();
         out->cheat_mask = 0;
     };
@@ -104,6 +106,10 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
     if (wanted & ALN_SCRIPT_CHEATS) {
         cheat_sites = script_sites_verify(bytecode.data(), site->dsize, script_build, script_build_cheats(script_build), &why);
         if (!cheat_sites) SetDetail(out->cheats, sizeof(out->cheats), why);
+    }
+    if (wanted & ALN_SCRIPT_ULTRAWIDE) {
+        if (ultrawide_script_patch(bytecode.data(), site->dsize, build_key, &why)) applied |= ALN_SCRIPT_ULTRAWIDE;
+        else SetDetail(out->ultrawide, sizeof(out->ultrawide), why);
     }
     if (wanted & ALN_SCRIPT_EXIT_GAME) {
         const size_t patched = exit_game_script_patch(bytecode.data(), bytecode.size(), site, &why);
@@ -149,4 +155,5 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         SetDetail(out->online_status, sizeof(out->online_status), "the network status box shows Alienation PC's online state");
     if (applied & ALN_SCRIPT_CHEATS)
         SetDetail(out->cheats, sizeof(out->cheats), "player script sites verified and trapped");
+    if (applied & ALN_SCRIPT_ULTRAWIDE) SetDetail(out->ultrawide, sizeof(out->ultrawide), "videos and world maps keep the retail Background box; pause covers span the frame");
 }

@@ -18,6 +18,8 @@
 #include "aln_menu_buttons.h"
 #include "aln_resolution.h"
 #include "skip_intro.h"
+#include "aln_ultrawide.h"
+#include "video_side_fill.h"
 #include "stepper_diag.h"
 #include "runtime_cheats.h"
 #include "script_hook.h"
@@ -26,6 +28,9 @@
 #include "exit_game_stream.h"
 #include "text_fix.h"
 #include "controller_prompts.h"
+#include "ultrawide_camera.h"
+#include "ultrawide_layout.h"
+#include "ultrawide_screen.h"
 #include "runtime_log.h"
 #include "aln_image_format.h"
 #include "isa_emulate.h"
@@ -58,6 +63,7 @@ static unsigned char *image;
 static const AlnResolution *render_resolution=&aln_resolutions[0];
 static const AlnAspectRatio *aspect_ratio=&aln_aspect_ratios[0];
 static AlnResolution render_target;
+static int xbox_menu_layout;
 static size_t page_size;
 typedef struct { uint64_t base, size, init, tls_address, tls_memsz, tls_filesz, tls_module; } LinkedModule;
 static LinkedModule modules[16];
@@ -432,6 +438,18 @@ static int sfo_value(const char *path, const char *key, char *text, size_t text_
     }
     return 0;
 }
+/* The bended menu screen is scaled always; the menu backdrops only once the videos no longer read their box. */
+static void install_ultrawide_layout(const char *app0, const char *build_key, const AlnScriptPatches *patches) {
+    const int width = render_target.width, height = render_target.height;
+    char screen[96] = "", detail[160] = "";
+    aln_ultrawide_menu_screen_install(app0, build_key, width, height, screen, sizeof(screen));
+    if (!(patches->applied & ALN_SCRIPT_ULTRAWIDE))
+        snprintf(detail, sizeof(detail), "menu backgrounds unchanged: %s", patches->ultrawide);
+    else if (aln_ultrawide_layout_install(app0, build_key, width, height, xbox_menu_layout, detail, sizeof(detail)) < 0)
+        snprintf(detail + strlen(detail), sizeof(detail) - strlen(detail), " (menu backgrounds unchanged)");
+    printf("True Ultrawide: %dx%d, aspect %.3f: %s; %s\n", width,
+           height, aln_ultrawide_aspect(width, height), screen, detail);
+}
 /* Each script patch goes in with its hooks: the bytecode is patched only when the hooked code is the known one. */
 static void install_scripts(const char *app0, const char *build_key, uint8_t *code, uint64_t size, uint8_t *exit_stubs,
                             size_t exit_stubs_size, uint8_t *status_stubs, size_t status_stubs_size,
@@ -445,9 +463,14 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
         wanted |= ALN_SCRIPT_ONLINE_STATUS;
     if (cheat_stubs_size && script_hook_install(code, size, build_key, cheat_stubs, cheat_stubs_size))
         wanted |= ALN_SCRIPT_CHEATS;
+    const int ultrawide_key = !strcmp(aspect_ratio->key, "21:9") || !strcmp(aspect_ratio->key, "32:9");
+    const int ultrawide = ultrawide_key && aln_ultrawide_active(render_target.width, render_target.height);
+    if (ultrawide) wanted |= ALN_SCRIPT_ULTRAWIDE;
+    video_side_fill_enable(ultrawide);
     if (!wanted) return;
     AlnScriptPatches patches;
     aln_script_stream_install(app0, build_key, wanted, &patches);
+    if (ultrawide) install_ultrawide_layout(app0, build_key, &patches);
     if (wanted & ALN_SCRIPT_CHEATS) {
         runtime_cheats_set_supported(patches.cheat_mask & script_owner_cheats());
         printf("Cheats: script sites %s%s\n", patches.cheat_mask ? "" : "unavailable: ", patches.cheats);
@@ -667,9 +690,10 @@ int main(int argc, char **argv) {
         runtime_content_load_addons(app0);
         if (known_build) {
             char prompts_detail[160]="";
-            if (aln_controller_prompts_install(settings_file,app0,build_key,prompts_detail,sizeof(prompts_detail))==0)
+            if (aln_controller_prompts_install(settings_file,app0,build_key,prompts_detail,sizeof(prompts_detail))==0) {
+                xbox_menu_layout=aln_controller_prompts_style(settings_file)==ALN_PROMPTS_XBOX;
                 printf("Controller prompts: %s\n",prompts_detail[0] ? prompts_detail : "PlayStation (original)");
-            else
+            } else
                 printf("Controller prompts: Xbox unavailable (%s)\n",prompts_detail);
             char text_detail[160]="";
             const int fixed=aln_text_fix_install(app0,build_key,text_detail,sizeof(text_detail));
@@ -804,7 +828,11 @@ int main(int argc, char **argv) {
     const size_t status_bytes = known_build ? online_status_stub_bytes() : 0;
     const size_t stepper_bytes = known_build ? stepper_diag_stub_bytes() : 0;
     const size_t cheat_bytes = known_build && runtime_cheats_hooks_wanted(build_key) ? script_hook_stub_bytes() : 0;
-    const size_t all_hook_bytes = skip_intro_bytes + exit_game_bytes + status_bytes + stepper_bytes + cheat_bytes;
+    const int ultrawide_menu_fov = known_build && (!strcmp(aspect_ratio->key, "21:9") || !strcmp(aspect_ratio->key, "32:9")) &&
+                                   aln_ultrawide_active(render_target.width, render_target.height);
+    const size_t ultrawide_camera_bytes = ultrawide_menu_fov ? ultrawide_camera_stub_bytes() : 0;
+    const size_t all_hook_bytes = skip_intro_bytes + exit_game_bytes + status_bytes + stepper_bytes + cheat_bytes +
+        ultrawide_camera_bytes;
     const size_t hook_bytes = all_hook_bytes ? round_page(all_hook_bytes) : 0;
     /* The hook stubs follow the image, within a jump of it. */
     image = allocate(round_page(size) + hook_bytes);
@@ -954,6 +982,10 @@ int main(int argc, char **argv) {
         install_scripts(app0,build_key,image,size,image+round_page(size)+skip_intro_bytes,exit_game_bytes,
                         image+round_page(size)+skip_intro_bytes+exit_game_bytes,status_bytes,
                         image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes,cheat_bytes);
+    if (ultrawide_camera_bytes)
+        ultrawide_camera_install(image,size,build_key,aln_ultrawide_fov_multiplier(render_target.width,render_target.height),
+                                 image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes,
+                                 ultrawide_camera_bytes);
     runtime_cheats_log_state();
     if (known_build)
         stepper_diag_install(image,size,build_key,game_build.label,

@@ -114,7 +114,9 @@ set(ALN_RUNTIME_SOURCES
     src/script_hook.cpp
     src/online_status.c
     src/skip_intro.c
-    src/stepper_diag.c)
+    src/ultrawide_camera.c
+    src/stepper_diag.c
+    src/video_side_fill.c)
 # The built-in system fonts are assembled into runtime_font.c (.incbin): rebuild it when a font changes.
 set(ALN_NOTO_SANS ${CMAKE_SOURCE_DIR}/third_party/fonts/NotoSans-Regular.ttf)
 set(ALN_NOTO_SANS_TC ${CMAKE_SOURCE_DIR}/third_party/fonts/NotoSansTC-Regular.otf)
@@ -521,6 +523,23 @@ add_executable(aln-controller-prompts-tests EXCLUDE_FROM_ALL tests/controller_pr
     launcher/controller_prompts_style.c launcher/controller_prompts_data.c)
 target_include_directories(aln-controller-prompts-tests PRIVATE launcher)
 target_compile_options(aln-controller-prompts-tests PRIVATE -Wall -Wextra -Werror)
+
+# Focused tests of True Ultrawide: aspect math, the video side fill, the menu layout, video placement and pause cover patches
+# on the prepared builds and the overlay the guest reads (tools/test.ps1, tools/build.sh --test); not part of the default build.
+add_executable(aln-true-ultrawide-tests EXCLUDE_FROM_ALL tests/true_ultrawide_tests.cpp launcher/ultrawide_layout.cpp
+    launcher/ultrawide_screen.cpp src/ultrawide_camera.c src/guest_hook.c
+    launcher/ultrawide_script.c launcher/controller_prompts_data.c launcher/exit_game_script.c
+    launcher/online_status_script.c launcher/resolution.c src/video_side_fill.c src/runtime_file.c
+    $<$<BOOL:${WIN32}>:src/compat_win.c>)
+target_include_directories(aln-true-ultrawide-tests PRIVATE launcher src gpu/shim)
+target_compile_definitions(aln-true-ultrawide-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_options(aln-true-ultrawide-tests PRIVATE -Wall -Wextra)
+set_target_properties(aln-true-ultrawide-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+if (WIN32)
+    target_link_libraries(aln-true-ultrawide-tests PRIVATE ZLIB::ZLIB bcrypt -pthread)
+else()
+    target_link_libraries(aln-true-ultrawide-tests PRIVATE ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS})
+endif()
 
 # Focused test of the borrowed overlay data in the guest file layer (tools/test.ps1); not part of the default build.
 add_executable(aln-runtime-overlay-tests EXCLUDE_FROM_ALL tests/runtime_file_overlay_tests.c src/runtime_file.c
