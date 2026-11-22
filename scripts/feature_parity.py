@@ -92,7 +92,9 @@ def _common(save, prompts, languages, menu_buttons, install_update, remove_updat
                        'checked per build by tests/patch_site_tests.py and modelled by tests/frame_pacing_tests.cpp'),
         'Render Resolution': (SUPPORTED, STATIC, 'display size sites'),
         'Aspect Ratio': (SUPPORTED, STATIC, 'render size + VideoOut status'),
-        'True Ultrawide': (SUPPORTED, STATIC, '21:9 and 32:9 render targets'),
+        'True Ultrawide': (SUPPORTED, STATIC, '21:9 and 32:9 render targets; full-width menu backgrounds, retail video '
+                           'placements, the bended menu screen, full-width pause covers, a soft side fill beside the 16:9 title and intro videos; '
+                           'tests/true_ultrawide_tests.cpp'),
         'GPU heap scaling': (SUPPORTED, STATIC, 'both startup heap literals'),
         'SMAA': (SUPPORTED, MANUAL, _RUNTIME),
         'FSR': (SUPPORTED, MANUAL, _RUNTIME),

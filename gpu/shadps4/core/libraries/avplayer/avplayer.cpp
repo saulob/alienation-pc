@@ -9,6 +9,7 @@
 #include "boot_diagnostic.h"
 #include "skip_intro.h"
 #include "startup_phase.h"
+#include "video_side_fill.h"
 
 #include <string_view>
 
@@ -25,6 +26,9 @@ s32 PS4_SYSV_ABI sceAvPlayerAddSource(AvPlayerHandle handle, const char* filenam
                         filename ? filename : "(null)", unsigned(result));
     if (result == ORBIS_OK && skip_intro_video_added(handle, filename)) {
         handle->BlankVideo();
+    }
+    if (result == ORBIS_OK) {
+        video_side_fill_added(handle, filename);
     }
     return result;
 }
@@ -52,6 +56,7 @@ s32 PS4_SYSV_ABI sceAvPlayerClose(AvPlayerHandle handle) {
     aln_boot_diag_count(ALN_DIAG_AVPLAYER_CLOSE_BEGIN);
     aln_boot_diag_event("AvPlayer %p: close", static_cast<void*>(handle));
     skip_intro_video_closed(handle);
+    video_side_fill_stopped(handle);
     delete handle;
     aln_boot_diag_count(ALN_DIAG_AVPLAYER_CLOSE_END);
     aln_boot_diag_event("AvPlayer %p: closed", static_cast<void*>(handle));
@@ -108,6 +113,9 @@ bool PS4_SYSV_ABI sceAvPlayerGetVideoData(AvPlayerHandle handle, AvPlayerFrameIn
     if (received && skip_intro_video_frame(handle)) {
         handle->FinishEarly();
     }
+    if (received) {
+        video_side_fill_frame(handle);
+    }
     return received;
 }
 
@@ -120,6 +128,9 @@ bool PS4_SYSV_ABI sceAvPlayerGetVideoDataEx(AvPlayerHandle handle,
     const bool received = handle->GetVideoData(*video_info);
     if (received && skip_intro_video_frame(handle)) {
         handle->FinishEarly();
+    }
+    if (received) {
+        video_side_fill_frame(handle);
     }
     return received;
 }
@@ -262,6 +273,7 @@ s32 PS4_SYSV_ABI sceAvPlayerStop(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+    video_side_fill_stopped(handle);
     // Guest code cannot unwind a C++ exception.
     try {
         return handle->Stop();

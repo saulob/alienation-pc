@@ -17,6 +17,7 @@
 #include "aln_overlay.h"
 #include "aln_settings.h"
 #include "aln_graphics.h"
+#include "video_side_fill.h"
 #include "video_core/pipeline_cache_policy.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -425,6 +426,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
                                  fsr_settings, frame->is_hdr);
 
+    pp_settings.video_half =
+        video_side_fill_half_extent(int(image_size.width), int(image_size.height));
     pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp_settings);
 
     // Flush frame creation commands.
