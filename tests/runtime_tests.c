@@ -24,6 +24,10 @@ static int checks, failures;
 #define CHECK(condition) do { __atomic_add_fetch(&checks, 1, __ATOMIC_RELAXED); if (!(condition)) { __atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED); printf("FAIL line %d: %s\n", __LINE__, #condition); } } while (0)
 
 void runtime_thread_keys_cleanup(void) {}
+void runtime_log_fatal(const char *what, int status) {
+    printf("fatal stop: %s (status %d)\n", what, status);
+    _exit(status);
+}
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
     for (size_t i = 0; i < count; ++i) if (!strcmp(table[i].name, name)) return (uintptr_t)table[i].function;
     return 0;
@@ -395,6 +399,40 @@ static void test_thread_stacks(void) {
     CHECK(mapping_count() < maps_before + 100);
 }
 
+static atomic_int release_target, target_running;
+static void *ABI held_worker(void *argument) {
+    atomic_store(&target_running, 1);
+    while (!atomic_load(&release_target)) usleep(1000);
+    return argument;
+}
+static atomic_int join_result = -1;
+static void *join_from_host(void *thread) {
+    void *result = NULL;
+    atomic_store(&join_result, thread_join(thread, &result));
+    return result;
+}
+
+/* A join in progress owns the host thread: a detach is refused, so the reaper never joins it a second time. */
+static void test_detach_while_joining(void) {
+    void *target = NULL;
+    CHECK(thread_create(&target, NULL, held_worker, (void *)0x77, "held") == 0);
+    for (int i = 0; i < 2000 && !atomic_load(&target_running); ++i) usleep(1000);
+    pthread_t host;
+    pthread_create(&host, NULL, join_from_host, target);
+    usleep(50000);
+    CHECK(thread_detach(target) == (int32_t)0x80020016);
+    atomic_store(&release_target, 1);
+    void *joined = NULL;
+    pthread_join(host, &joined);
+    CHECK(atomic_load(&join_result) == 0 && joined == (void *)0x77);
+    CHECK(thread_detach(target) == (int32_t)0x80020016);
+    void *attr = NULL, *flush = NULL;
+    CHECK(attr_init(&attr) == 0 && attr_set_detach(&attr, 1) == 0);
+    atomic_store(&workers_done, 0);
+    CHECK(thread_create(&flush, &attr, exiting_worker, NULL, "flush") == 0); /* runs the reaper */
+    wait_for_workers(1);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_reservation_failure();
@@ -404,6 +442,7 @@ int main(void) {
     test_flexible_split();
     test_fibers();
     test_thread_stacks();
+    test_detach_while_joining();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

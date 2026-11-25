@@ -498,19 +498,20 @@ static ABI int32_t thread_join(GuestThread *t,void **result) {
 }
 static ABI int32_t thread_detach(GuestThread *t) {
     if (!find_thread(t)) return ERR(3);
-    if (t->detached) return ERR(22);
-#ifdef _WIN32
-    t->detached=1;
-    if (!t->host_owned) pthread_detach(t->host);
-#else
-    /* A joined host thread must not reach the reaper, which joins it again. */
-    if (t->joined) return ERR(22);
     pthread_mutex_lock(&lock);
-    t->detached=1;
-    queue_for_reap_locked(t);
-    pthread_mutex_unlock(&lock);
+    /* A joined or joining host thread is released by its join: detaching it too (or, on Linux, reaping it) would
+     * release it twice. */
+    const int refused=t->detached || t->joined;
+    if (!refused) {
+        t->detached=1;
+#ifdef _WIN32
+        if (!t->host_owned) pthread_detach(t->host);
+#else
+        queue_for_reap_locked(t);
 #endif
-    return 0;
+    }
+    pthread_mutex_unlock(&lock);
+    return refused ? ERR(22) : 0;
 }
 /* Deferred cancellation: the target exits at its next cancellation point (join, condition, semaphore or event flag
  * wait, sleep). */

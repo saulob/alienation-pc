@@ -1,7 +1,9 @@
 /* The loader's SIGPIPE handling (POSIX only): a write to a socket whose peer has closed its end must fail with
  * EPIPE, not kill the process. Local AF_UNIX socketpair, no network. */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -61,6 +63,75 @@ static void test_ignored_sigpipe_survives_the_write(void) {
     CHECK(exited_normally && exit_code == 0);
 }
 
+static void ignore_like_the_loader(void) {
+    struct sigaction ignore_pipe = {0};
+    ignore_pipe.sa_handler = SIG_IGN;
+    sigemptyset(&ignore_pipe.sa_mask);
+    sigaction(SIGPIPE, &ignore_pipe, NULL);
+}
+
+/* A loopback TCP connection the peer has closed (the lobby or a router going away): send() fails with EPIPE or
+ * ECONNRESET, a later send fails the same way instead of looping, and the process lives on. */
+static void tcp_send_to_closed_peer(void) {
+    ignore_like_the_loader();
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(address);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 1) ||
+        getsockname(listener, (struct sockaddr *)&address, &length)) _exit(90);
+    const int client = socket(AF_INET, SOCK_STREAM, 0);
+    if (client < 0 || connect(client, (struct sockaddr *)&address, sizeof(address))) _exit(91);
+    const int peer = accept(listener, NULL, NULL);
+    if (peer < 0) _exit(92);
+    close(peer);
+    char chunk[4096];
+    memset(chunk, 'x', sizeof(chunk));
+    int saved_errno = 0;
+    for (int attempt = 0; attempt < 400 && !saved_errno; ++attempt) {
+        if (send(client, chunk, sizeof(chunk), 0) < 0) saved_errno = errno;
+        else usleep(1000);
+    }
+    const int again = send(client, chunk, sizeof(chunk), 0) < 0;
+    close(client);
+    close(listener);
+    _exit((saved_errno == EPIPE || saved_errno == ECONNRESET) && again ? 0 : 93);
+}
+
+/* Only SIGPIPE changes: other dispositions and the signal mask stay as they were. */
+static void other_signals_unchanged(void) {
+    static const int others[] = {SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2, SIGCHLD, SIGALRM};
+    sigset_t mask_before, mask_after;
+    sigprocmask(SIG_BLOCK, NULL, &mask_before);
+    struct sigaction before[sizeof(others) / sizeof(*others)];
+    for (size_t i = 0; i < sizeof(others) / sizeof(*others); ++i) sigaction(others[i], NULL, &before[i]);
+    ignore_like_the_loader();
+    sigprocmask(SIG_BLOCK, NULL, &mask_after);
+    for (size_t i = 0; i < sizeof(others) / sizeof(*others); ++i) {
+        struct sigaction after;
+        sigaction(others[i], NULL, &after);
+        if (after.sa_handler != before[i].sa_handler) _exit(94);
+    }
+    for (int signal_number = 1; signal_number < 32; ++signal_number)
+        if (sigismember(&mask_before, signal_number) != sigismember(&mask_after, signal_number)) _exit(95);
+    struct sigaction pipe_action;
+    sigaction(SIGPIPE, NULL, &pipe_action);
+    _exit(pipe_action.sa_handler == SIG_IGN ? 0 : 96);
+}
+
+static int child_status(void (*body)(void)) {
+    pid_t child = fork();
+    if (child == 0) body();
+    int status = 0;
+    waitpid(child, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+}
+
+static void test_tcp_peer_close_fails_the_send(void) { CHECK(child_status(tcp_send_to_closed_peer) == 0); }
+static void test_other_signals_unchanged(void) { CHECK(child_status(other_signals_unchanged) == 0); }
+
 /* The loader installs the disposition in its POSIX branch, before the launcher (and its lobby connection) runs. */
 static void test_loader_ignores_sigpipe_before_the_launcher(void) {
     FILE *file = fopen(ALN_SOURCE_DIR "/src/loader.c", "rb");
@@ -84,6 +155,8 @@ static void test_loader_ignores_sigpipe_before_the_launcher(void) {
 int main(void) {
     test_default_disposition_is_killed_by_sigpipe();
     test_ignored_sigpipe_survives_the_write();
+    test_tcp_peer_close_fails_the_send();
+    test_other_signals_unchanged();
     test_loader_ignores_sigpipe_before_the_launcher();
     printf("sigpipe tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

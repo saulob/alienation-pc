@@ -283,10 +283,17 @@ static ABI int32_t save_terminate(void) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     initialized=0; return 0;
 }
-static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64_t blocks, uint32_t mode, MountResult *result) {
-    if (!initialized) return ERR_NOT_INITIALIZED;
-    if (user<0) return ERR_INVALID_USER;
-    if (!dir || !result || !valid_name(dir->data,sizeof(dir->data)) || internal_name(dir->data)) return ERR_PARAMETER;
+typedef struct { const char *reason; int host_error; } MountFailure;
+static int32_t mount_failed(MountFailure *why, int32_t error, const char *reason, int host_error) {
+    why->reason=reason; why->host_error=host_error;
+    return error;
+}
+static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64_t blocks, uint32_t mode, MountResult *result,
+                     MountFailure *why) {
+    if (!initialized) return mount_failed(why,ERR_NOT_INITIALIZED,"save data is not initialized",0);
+    if (user<0) return mount_failed(why,ERR_INVALID_USER,"invalid user",0);
+    if (!dir || !result || !valid_name(dir->data,sizeof(dir->data)) || internal_name(dir->data))
+        return mount_failed(why,ERR_PARAMETER,"invalid request or directory name",0);
     char base[600], host[640], meta[680], work[720];
     root(user,title,base,sizeof(base));
     snprintf(host,sizeof(host),"%s/%s",base,dir->data);
@@ -296,25 +303,35 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64
     pthread_mutex_lock(&lock);
     int slot=-1;
     for (int i=0;i<SLOTS;++i) {
-        if (slots[i].used && !strcmp(slots[i].host,host)) { pthread_mutex_unlock(&lock); return ERR_BAD_MOUNTED; }
+        if (slots[i].used && !strcmp(slots[i].host,host)) {
+            pthread_mutex_unlock(&lock);
+            return mount_failed(why,ERR_BAD_MOUNTED,"already mounted",0);
+        }
         if (!slots[i].used && slot<0) slot=i;
     }
-    if (slot<0) { pthread_mutex_unlock(&lock); return ERR_MOUNT_FULL; }
+    if (slot<0) { pthread_mutex_unlock(&lock); return mount_failed(why,ERR_MOUNT_FULL,"every mount point is in use",0); }
     if (recover(host)) {
+        const int e=errno;
         pthread_mutex_unlock(&lock);
-        printf("Save: '%s' is still being swapped in (folder in use)\n",dir->data);
-        return ERR_INTERNAL;
+        return mount_failed(why,ERR_INTERNAL,"an interrupted save is still being swapped in (folder in use)",e);
     }
     const int exists=is_dir(host);
-    if ((mode & MODE_CREATE) && exists) { pthread_mutex_unlock(&lock); return ERR_EXISTS; }
-    if (!(mode & (MODE_CREATE|MODE_CREATE2)) && !exists) { pthread_mutex_unlock(&lock); return ERR_NOT_FOUND; }
-    if (!exists && (make_dirs(host) || make_dirs(meta))) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
+    if ((mode & MODE_CREATE) && exists) { pthread_mutex_unlock(&lock); return mount_failed(why,ERR_EXISTS,"it already exists",0); }
+    if (!(mode & (MODE_CREATE|MODE_CREATE2)) && !exists) {
+        pthread_mutex_unlock(&lock);
+        return mount_failed(why,ERR_NOT_FOUND,"it does not exist",0);
+    }
+    if (!exists && (make_dirs(host) || make_dirs(meta))) {
+        const int e=errno;
+        pthread_mutex_unlock(&lock);
+        return mount_failed(why,ERR_INTERNAL,"cannot create its folder",e);
+    }
     if (!exists) { Param empty={0}; write_param(meta,&empty); }
     if (writable && copy_tree(host,work)) {
+        const int e=errno;
         remove_tree(work);
         pthread_mutex_unlock(&lock);
-        printf("Save: cannot prepare '%s' for writing\n",dir->data);
-        return ERR_INTERNAL;
+        return mount_failed(why,ERR_INTERNAL,"cannot prepare it for writing",e);
     }
     slots[slot].used=1;
     slots[slot].writable=writable;
@@ -332,8 +349,7 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64
         slots[slot].used=0;
         if (writable) remove_tree(work);
         pthread_mutex_unlock(&lock);
-        printf("Save: cannot map '%s' (path too long or too many mounts)\n",dir->data);
-        return ERR_INTERNAL;
+        return mount_failed(why,ERR_INTERNAL,"cannot map it (path too long or too many mounts)",0);
     }
     ++mounts_done;
     pthread_mutex_unlock(&lock);
@@ -341,22 +357,31 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64
            exists ? "existing" : "created",writable ? "" : ", read-only");
     return 0;
 }
-static int32_t mount_logged(int32_t user, const char *title, const DirName *dir, uint64_t blocks, uint32_t mode, MountResult *result) {
-    const int32_t r=mount(user,title,dir,blocks,mode,result);
-    if (r) {
-        char name[33];
-        snprintf(name,sizeof(name),"%s",dir && valid_name(dir->data,sizeof(dir->data)) ? dir->data : "(unnamed)");
-        printf("Runtime: save data mount '%s' failed (error=%#x, mode=%#x)\n",name,(unsigned)r,mode);
-    }
+/* The guest's name goes into the log only when it is a terminated save name, and only as printable ASCII. */
+static void loggable_name(const DirName *dir, char out[33]) {
+    if (!dir || !valid_name(dir->data,sizeof(dir->data))) { snprintf(out,33,"(invalid name)"); return; }
+    size_t i=0;
+    for (;i<32 && dir->data[i];++i) out[i]=dir->data[i]>=0x20 && dir->data[i]<0x7f ? dir->data[i] : '?';
+    out[i]=0;
+}
+static int32_t mount_logged(const char *api, int32_t user, const char *title, const DirName *dir, uint64_t blocks,
+                            uint32_t mode, MountResult *result) {
+    MountFailure why={0};
+    const int32_t r=mount(user,title,dir,blocks,mode,result,&why);
+    if (!r) return 0;
+    char name[33], host[128]="";
+    loggable_name(dir,name);
+    if (why.host_error) snprintf(host,sizeof(host)," (host error %d: %s)",why.host_error,strerror(why.host_error));
+    printf("Runtime: save data mount '%s' failed (%s, error=%#x, mode=%#x): %s%s\n",name,api,(unsigned)r,mode,why.reason,host);
     return r;
 }
 static ABI int32_t save_mount(const Mount1 *m, MountResult *result) {
     if (!m) return ERR_PARAMETER;
-    return mount_logged(m->user,m->title ? m->title->data : NULL,m->dir,m->blocks,m->mode,result);
+    return mount_logged("sceSaveDataMount",m->user,m->title ? m->title->data : NULL,m->dir,m->blocks,m->mode,result);
 }
 static ABI int32_t save_mount2(const Mount2 *m, MountResult *result) {
     if (!m) return ERR_PARAMETER;
-    return mount_logged(m->user,NULL,m->dir,m->blocks,m->mode,result);
+    return mount_logged("sceSaveDataMount2",m->user,NULL,m->dir,m->blocks,m->mode,result);
 }
 static int slot_of(const MountPoint *point) {
     if (!point || strncmp(point->data,"/savedata",9)) return -1;

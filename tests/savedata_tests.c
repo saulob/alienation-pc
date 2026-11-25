@@ -1,16 +1,17 @@
 /* Save data on host folders: a writable mount is committed only at unmount, interrupted commits recover, and two
  * profiles (user folders) never see each other's saves. */
 #include "runtime.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #ifdef _WIN32
 #include <direct.h>
 #define make_dir(path) _mkdir(path)
 #else
 #include <ftw.h>
-#include <unistd.h>
 #define make_dir(path) mkdir(path, 0777)
 #endif
 
@@ -29,6 +30,7 @@ uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *n
 #define ERR_PARAMETER ((int32_t)0x809F0000)
 #define ERR_EXISTS ((int32_t)0x809F0007)
 #define ERR_NOT_FOUND ((int32_t)0x809F0008)
+#define ERR_INTERNAL ((int32_t)0x809F000B)
 #define ERR_BAD_MOUNTED ((int32_t)0x809F000D)
 #define MODE_RDONLY 1
 #define MODE_RDWR 2
@@ -42,6 +44,8 @@ typedef struct { char data[32]; } DirName;
 typedef struct { char data[16]; } MountPoint;
 typedef struct { int32_t user; int32_t pad; const TitleId *title; const DirName *dir; const void *fingerprint;
                  uint64_t blocks; uint32_t mode; uint8_t reserved[32]; } Mount1;
+typedef struct { int32_t user; int32_t pad; const DirName *dir; uint64_t blocks; uint32_t mode;
+                 uint8_t reserved[32]; int32_t pad2; } Mount2;
 typedef struct { MountPoint point; uint64_t required_blocks; uint32_t unused, status; uint8_t reserved[28]; int32_t pad; } MountResult;
 typedef struct { int32_t user; int32_t pad; const TitleId *title; const DirName *dir; uint32_t unused;
                  uint8_t reserved[32]; int32_t pad2; } Delete;
@@ -49,16 +53,18 @@ typedef struct { int32_t user; int32_t pad; const TitleId *title; const DirName 
                  uint8_t reserved[32]; } SearchCond;
 typedef struct { uint32_t hits; int32_t pad; DirName *names; uint32_t names_capacity, set_count;
                  void *params; void *infos; uint8_t reserved[12]; int32_t pad2; } SearchResult;
-_Static_assert(sizeof(Mount1) == 80 && sizeof(MountResult) == 64, "save data mount layouts");
+_Static_assert(sizeof(Mount1) == 80 && sizeof(Mount2) == 64 && sizeof(MountResult) == 64, "save data mount layouts");
 _Static_assert(sizeof(SearchCond) == 64 && sizeof(SearchResult) == 56, "dir name search layouts");
 
 typedef int32_t (ABI *InitFn)(const void *);
 typedef int32_t (ABI *MountFn)(const Mount1 *, MountResult *);
+typedef int32_t (ABI *Mount2Fn)(const Mount2 *, MountResult *);
 typedef int32_t (ABI *UmountFn)(const MountPoint *);
 typedef int32_t (ABI *SetParamFn)(const MountPoint *, uint32_t, const void *, uint64_t);
 typedef int32_t (ABI *DeleteFn)(const Delete *);
 typedef int32_t (ABI *SearchFn)(const SearchCond *, SearchResult *);
 static MountFn save_mount;
+static Mount2Fn save_mount2;
 static UmountFn save_umount;
 static SetParamFn save_set_param;
 static DeleteFn save_delete;
@@ -320,6 +326,136 @@ static void test_local_players(void) {
     }
 }
 
+/* The runtime's own stdout (the session log a Bug Report collects) is redirected around one call. */
+static char log_path[600];
+static int saved_stdout = -1;
+static void capture_begin(void) {
+    fflush(stdout);
+    saved_stdout = dup(fileno(stdout));
+    CHECK(freopen(log_path, "w", stdout) != NULL);
+}
+static void capture_end(char *out, size_t size) {
+    fflush(stdout);
+    dup2(saved_stdout, fileno(stdout));
+    close(saved_stdout);
+    read_text(log_path, out, size);
+}
+static int count_lines_with(const char *text, const char *needle) {
+    int count = 0;
+    for (const char *line = text; *line;) {
+        const char *end = strchr(line, '\n');
+        const size_t length = end ? (size_t)(end - line) : strlen(line);
+        char copy[1024];
+        snprintf(copy, sizeof(copy), "%.*s", (int)length, line);
+        count += strstr(copy, needle) != NULL;
+        line += length + (end ? 1 : 0);
+    }
+    return count;
+}
+static int32_t logged_mount(int32_t user, const DirName *dir, uint32_t mode, MountResult *result, char *log, size_t size) {
+    Mount1 m; memset(&m, 0, sizeof(m));
+    m.user = user; m.dir = dir; m.blocks = 1024; m.mode = mode;
+    memset(result, 0, sizeof(*result));
+    capture_begin();
+    const int32_t r = save_mount(&m, result);
+    capture_end(log, size);
+    return r;
+}
+static DirName dir_name(const char *name) {
+    DirName dir; memset(&dir, 0, sizeof(dir)); snprintf(dir.data, sizeof(dir.data), "%s", name);
+    return dir;
+}
+static int has_failure(const char *log, const char *name, const char *api, int32_t error, uint32_t mode, const char *reason) {
+    char line[256];
+    snprintf(line, sizeof(line), "Runtime: save data mount '%s' failed (%s, error=%#x, mode=%#x): %s", name, api,
+             (unsigned)error, mode, reason);
+    return strstr(log, line) != NULL && count_lines_with(log, "failed") == 1;
+}
+
+/* A failed mount leaves one log line naming the save, the call, the error the game got, the mode and the reason; the
+ * error itself is the one the game always got, and a successful mount logs no failure. */
+static void test_mount_failures_are_logged(void) {
+    use_profile(user_a);
+    snprintf(log_path, sizeof(log_path), "%s/mount-log.txt", root);
+    char log[4096];
+    MountResult r;
+
+    DirName dir = dir_name("SAVEDATA00");
+    CHECK(logged_mount(1, &dir, MODE_RDONLY, &r, log, sizeof(log)) == ERR_NOT_FOUND);
+    CHECK(has_failure(log, "SAVEDATA00", "sceSaveDataMount", ERR_NOT_FOUND, MODE_RDONLY, "it does not exist"));
+    CHECK(strstr(log, root) == NULL);
+
+    CHECK(logged_mount(1, &dir, MODE_RDWR | MODE_CREATE, &r, log, sizeof(log)) == 0 && r.status == 1);
+    CHECK(strstr(log, "failed") == NULL && strstr(log, "'SAVEDATA00' mounted at /savedata") != NULL);
+    CHECK(strstr(log, "(created)") != NULL);
+
+    MountResult second;
+    CHECK(logged_mount(1, &dir, MODE_RDONLY, &second, log, sizeof(log)) == ERR_BAD_MOUNTED);
+    CHECK(has_failure(log, "SAVEDATA00", "sceSaveDataMount", ERR_BAD_MOUNTED, MODE_RDONLY, "already mounted"));
+    CHECK(save_umount(&r.point) == 0);
+
+    CHECK(logged_mount(1, &dir, MODE_RDWR | MODE_CREATE, &r, log, sizeof(log)) == ERR_EXISTS);
+    CHECK(has_failure(log, "SAVEDATA00", "sceSaveDataMount", ERR_EXISTS, MODE_RDWR | MODE_CREATE, "it already exists"));
+
+    CHECK(logged_mount(1, &dir, MODE_RDONLY, &r, log, sizeof(log)) == 0);
+    CHECK(strstr(log, "failed") == NULL && strstr(log, "read-only") != NULL);
+    CHECK(save_umount(&r.point) == 0);
+
+    /* 32 bytes without a terminator, a path and a control character never reach the log as given. */
+    DirName unterminated; memset(&unterminated, 'A', sizeof(unterminated));
+    CHECK(logged_mount(1, &unterminated, MODE_RDONLY, &r, log, sizeof(log)) == ERR_PARAMETER);
+    CHECK(has_failure(log, "(invalid name)", "sceSaveDataMount", ERR_PARAMETER, MODE_RDONLY,
+                      "invalid request or directory name"));
+    CHECK(strstr(log, "AAAA") == NULL);
+    DirName escape = dir_name("../SAVEDATA00");
+    CHECK(logged_mount(1, &escape, MODE_RDONLY, &r, log, sizeof(log)) == ERR_PARAMETER);
+    CHECK(strstr(log, "'(invalid name)'") != NULL && strstr(log, "../") == NULL);
+    DirName control = dir_name("BAD\nCRASH: fake");
+    CHECK(logged_mount(1, &control, MODE_RDONLY, &r, log, sizeof(log)) == ERR_NOT_FOUND);
+    CHECK(strstr(log, "'BAD?CRASH: fake'") != NULL && strstr(log, "\nCRASH") == NULL);
+    CHECK(logged_mount(-1, &dir, MODE_RDONLY, &r, log, sizeof(log)) != 0);
+    CHECK(strstr(log, "invalid user") != NULL);
+
+    /* sceSaveDataMount2 shares the log line and names itself. */
+    Mount2 m2; memset(&m2, 0, sizeof(m2));
+    m2.user = 1; m2.dir = &dir; m2.blocks = 1024; m2.mode = MODE_RDWR | MODE_CREATE;
+    capture_begin();
+    int32_t created = save_mount2(&m2, &r);
+    capture_end(log, sizeof(log));
+    CHECK(created == ERR_EXISTS);
+    CHECK(has_failure(log, "SAVEDATA00", "sceSaveDataMount2", ERR_EXISTS, MODE_RDWR | MODE_CREATE, "it already exists"));
+
+    /* A folder that cannot be created: a file stands where the title folder of user 7 belongs. The game still gets
+     * ERR_INTERNAL and the host error reaches the log. */
+    char blocker[700];
+    snprintf(blocker, sizeof(blocker), "%s/savedata/7", user_a);
+    make_dir(blocker);
+    snprintf(blocker, sizeof(blocker), "%s/savedata/7/CUSA00062", user_a);
+    write_text(blocker, "not a folder");
+    CHECK(logged_mount(7, &dir, MODE_RDWR | MODE_CREATE, &r, log, sizeof(log)) == ERR_INTERNAL);
+    CHECK(has_failure(log, "SAVEDATA00", "sceSaveDataMount", ERR_INTERNAL, MODE_RDWR | MODE_CREATE,
+                      "cannot create its folder (host error "));
+    remove(blocker);
+
+#ifndef _WIN32
+    /* A title folder without write permission (POSIX; root ignores the mode). */
+    if (geteuid() != 0) {
+        char locked[700];
+        snprintf(locked, sizeof(locked), "%s/savedata/8", user_a);
+        make_dir(locked);
+        snprintf(locked, sizeof(locked), "%s/savedata/8/CUSA00062", user_a);
+        make_dir(locked);
+        chmod(locked, 0500);
+        CHECK(logged_mount(8, &dir, MODE_RDWR | MODE_CREATE, &r, log, sizeof(log)) == ERR_INTERNAL);
+        char expected[64];
+        snprintf(expected, sizeof(expected), "cannot create its folder (host error %d: ", EACCES);
+        CHECK(strstr(log, expected) != NULL);
+        chmod(locked, 0755);
+    }
+#endif
+    remove(log_path);
+}
+
 int main(void) {
     snprintf(root, sizeof(root), "%s", ALN_SAVEDATA_TEST_ROOT);
 #ifdef _WIN32
@@ -334,11 +470,12 @@ int main(void) {
     use_profile(user_a);
     InitFn init = (InitFn)runtime_savedata_resolve("sceSaveDataInitialize3");
     save_mount = (MountFn)runtime_savedata_resolve("sceSaveDataMount");
+    save_mount2 = (Mount2Fn)runtime_savedata_resolve("sceSaveDataMount2");
     save_umount = (UmountFn)runtime_savedata_resolve("sceSaveDataUmount");
     save_set_param = (SetParamFn)runtime_savedata_resolve("sceSaveDataSetParam");
     save_delete = (DeleteFn)runtime_savedata_resolve("sceSaveDataDelete");
     save_search = (SearchFn)runtime_savedata_resolve("sceSaveDataDirNameSearch");
-    if (!init || !save_mount || !save_umount || !save_set_param || !save_delete || !save_search) {
+    if (!init || !save_mount || !save_mount2 || !save_umount || !save_set_param || !save_delete || !save_search) {
         printf("FAIL: save data exports missing\n");
         return 1;
     }
@@ -347,6 +484,7 @@ int main(void) {
     test_recovery();
     test_profiles_and_names();
     test_local_players();
+    test_mount_failures_are_logged();
     printf("savedata tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

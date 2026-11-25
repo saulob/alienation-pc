@@ -323,13 +323,77 @@ void AssertionReachesFatalStop(const char* self, const std::string& path) {
     CHECK(stop != std::string::npos && stop > stop_line);
 }
 
+int fault_reports = 0;
+
+void CountFaultReport() {
+    ++fault_reports;
+    std::fprintf(stderr, "fault report %d\n", fault_reports);
+}
+
+// Each timeline keeps its own ticks; a failure on the present timeline is printed as one, the fault reporter runs
+// once however many failures follow, and the first failure's trace is the one kept.
+int TimelineChild(const std::string& path) {
+    using namespace Common::GpuTrace;
+    if (!std::freopen(path.c_str(), "w", stderr)) {
+        return 2;
+    }
+    SetFaultReporter(CountFaultReport);
+    Record(Event::Submit, 700, 0, 0, u64(Timeline::Draw) << 32);
+    SetSubmittedTick(Timeline::Draw, 700);
+    SetCompletedTick(Timeline::Draw, 700);
+    Record(Event::Submit, 41, 1, 700, u64(Timeline::Flip) << 32);
+    SetSubmittedTick(Timeline::Flip, 41);
+    SetCompletedTick(Timeline::Flip, 40);
+    Record(Event::SparseBind, 88, 3, 0);
+    SetSubmittedTick(Timeline::SparseBind, 88);
+    SetCompletedTick(Timeline::SparseBind, 87);
+    Record(Event::BlockingWait, 88, 87, u64(Timeline::SparseBind));
+    Record(Event::Submit, 12, 1, 41, u64(u32(-4)) | u64(Timeline::Present) << 32);
+    SetSubmittedTick(Timeline::Present, 12);
+    SetCompletedTick(Timeline::Present, 11);
+    VulkanFailure("present", -4, 12, Timeline::Present);
+    VulkanFailure("semwait", -3, 701, Timeline::Draw);
+    Dump("later dump");
+    std::fflush(stderr);
+    return fault_reports == 1 ? 0 : 1;
+}
+
+void TimelinesStaySeparate(const char* self, const std::string& path) {
+    const std::string command = std::string{"\""} + self + "\" --timeline-child";
+    int status = std::system(command.c_str());
+#ifndef _WIN32
+    status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+    CHECK(status == 0);
+    const std::string text = ReadFile(path.c_str());
+    CHECK(Count(text, "GPU trace: Vulkan device lost") == 1);
+    CHECK(text.find("later dump") == std::string::npos);
+    CHECK(text.find("draw timeline: last submitted tick 700, last completed tick 700") != std::string::npos);
+    CHECK(text.find("present timeline: last submitted tick 12, last completed tick 11") != std::string::npos);
+    CHECK(text.find("flip timeline: last submitted tick 41, last completed tick 40") != std::string::npos);
+    CHECK(text.find("sparse bind timeline: last submitted tick 88, last completed tick 87") != std::string::npos);
+    CHECK(text.find("flip submit tick 41, 1 waits (first 700), result 0") != std::string::npos);
+    CHECK(text.find("present submit tick 12, 1 waits (first 41), result -4") != std::string::npos);
+    CHECK(text.find("sparse bind memory tick 88, 3 buffers, result 0") != std::string::npos);
+    CHECK(text.find("blocking wait for sparse bind tick 88 (completed 87)") != std::string::npos);
+    CHECK(text.find("DEVICE LOST at present, result -4, present tick 12") != std::string::npos);
+    CHECK(text.find("at semwait") == std::string::npos);
+    CHECK(text.find("was not completed") == std::string::npos);
+    CHECK(Count(text, "fault report ") == 1);
+    CHECK(text.find("fault report 1") > text.find("DEVICE LOST at present"));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     const std::string self = argc > 0 ? argv[0] : "gpu_crash_trace_tests";
     const std::string assert_path = self + ".assert.txt";
+    const std::string timeline_path = self + ".timelines.txt";
     if (argc == 2 && std::string{argv[1]} == "--assert-child") {
         return AssertChild(assert_path);
+    }
+    if (argc == 2 && std::string{argv[1]} == "--timeline-child") {
+        return TimelineChild(timeline_path);
     }
     RingBoundsMaxVertOut();
     MaxVertOutWhenRingIsLarger();
@@ -341,6 +405,8 @@ int main(int argc, char** argv) {
     MemoryHeapKinds();
     AssertionReachesFatalStop(self.c_str(), assert_path);
     std::remove(assert_path.c_str());
+    TimelinesStaySeparate(self.c_str(), timeline_path);
+    std::remove(timeline_path.c_str());
     const std::string trace_path = self + ".trace.txt";
     TraceIsBoundedAndPrintedOnce(trace_path.c_str());
     std::remove(trace_path.c_str());
