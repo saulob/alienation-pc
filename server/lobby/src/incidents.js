@@ -67,6 +67,40 @@ export function dumpDownloadName(incident) {
 
 export const isMinidump = (bytes) => bytes.length >= MINIDUMP_MAGIC.length && MINIDUMP_MAGIC.every((b, i) => bytes[i] === b);
 
+// The lines the port writes when a session ends badly: gpu/shim/common/device_lost.cpp, gpu/shim/common/gpu_trace.cpp,
+// src/crash_guard.c, src/runtime_session_log.c and the Linux fault handler in src/loader.c.
+export const SESSION_END_MARKS = {
+  deviceLost: 'GPU device lost: first detected in ',
+  vulkanFailure: 'GPU trace: Vulkan operation failed',
+  fatalStop: 'CRASH: fatal stop (',
+  fatalStatus: /^Runtime: .*; the process ends with status \d+$/,
+  crash: 'CRASH: ',
+  crashEpilogue: ['CRASH: the process ends with exit code', 'CRASH: a second fault', 'CRASH: the detailed report did not finish'],
+  signal: /^(?:Guest |Host )?[Ff]ault \(signal \d+\)/,
+};
+const SESSION_END_LINE_CHARS = 300;
+
+// How the session of a log ended, from its text alone, so a report without a minidump (Linux, or a dump the player kept)
+// still names its cause. A device loss outranks the stop and crash lines it causes.
+export function sessionEndOf(logText) {
+  const lines = typeof logText === 'string' ? logText.split('\n') : [];
+  const first = (match) => {
+    for (const line of lines) {
+      const at = match(line);
+      if (at >= 0) return line.slice(at, at + SESSION_END_LINE_CHARS);
+    }
+    return null;
+  };
+  const M = SESSION_END_MARKS;
+  const found = [
+    ['device_lost', first((line) => line.indexOf(M.deviceLost))],
+    ['vulkan_failure', first((line) => (line.startsWith(M.vulkanFailure) ? 0 : -1))],
+    ['fatal_stop', first((line) => (line.startsWith(M.fatalStop) || M.fatalStatus.test(line) ? 0 : -1))],
+    ['crash', first((line) => ((line.startsWith(M.crash) && !M.crashEpilogue.some((e) => line.startsWith(e))) || M.signal.test(line) ? 0 : -1))],
+  ].find(([, line]) => line !== null);
+  return found ? { session_end: found[0], session_end_line: found[1] } : { session_end: 'none', session_end_line: '' };
+}
+
 const utf8Bytes = (text) => new TextEncoder().encode(text).length;
 
 // What the launcher's filter leaves in text: line feeds and tabs, no other control characters, no carriage returns.
@@ -268,9 +302,12 @@ export class IncidentDesk {
     return this.sql.get('SELECT COALESCE(MAX(pos + LENGTH(data)), 0) AS n FROM incident_dump_chunks WHERE ticket = ?', ticket).n;
   }
 
-  // A chunk goes at the end of what is stored; a second writer to the same place fails on the key.
+  // A chunk goes at the end of what is stored; a second writer to the same place fails on the key. False, storing nothing,
+  // once the upload is no longer open: its report was deleted, or its dump trimmed or finished meanwhile.
   appendDump(ticket, pos, bytes) {
+    if (!this.sql.get('SELECT 1 AS x FROM incident_dumps WHERE ticket = ? AND complete = 0', ticket)) return false;
     this.sql.run('INSERT INTO incident_dump_chunks (ticket, pos, data) VALUES (?, ?, ?)', ticket, pos, bytes);
+    return true;
   }
 
   // False unless the announced number of bytes arrived and they begin like a minidump.

@@ -779,6 +779,38 @@ void WindowCloseLeavesTheReportToTheOwner() {
     CHECK(observe < clean);
 }
 
+// The startup checkpoints of the frame pipeline print once per process, never per frame or per submission. The first
+// Vulkan submission counts only once it reached the queue: a device lost on it leaves the root cause instead.
+void StartupCheckpointsAreOneShot() {
+    const std::string root = ALN_SOURCE_DIR "/gpu/shadps4/";
+    const struct {
+        const char* file;
+        const char* checkpoint;
+    } stages[] = {
+        {"video_core/amdgpu/liverpool.cpp", "aln_checkpoint(\"GPU: first guest command buffer submitted\")"},
+        {"video_core/renderer_vulkan/vk_scheduler.cpp", "aln_checkpoint(\"GPU: first Vulkan queue submission\")"},
+        {"core/libraries/videoout/driver.cpp", "aln_checkpoint(\"VideoOut: first guest flip\")"},
+        {"core/libraries/videoout/driver.cpp", "aln_checkpoint(\"VideoOut: first frame presented\")"},
+        {"video_core/renderer_vulkan/vk_rasterizer.cpp", "aln_checkpoint(\"GPU: first render pass %ux%u\""},
+    };
+    for (const auto& stage : stages) {
+        const std::string text = ReadFile(root + stage.file);
+        const size_t at = text.find(stage.checkpoint);
+        CHECK(at != std::string::npos && Count(text, stage.checkpoint) == 1);
+        const size_t line = text.rfind('\n', at);
+        CHECK(line != std::string::npos && text.substr(line, at - line).find("static const bool ") != std::string::npos);
+    }
+    const std::string scheduler = ReadFile(root + "video_core/renderer_vulkan/vk_scheduler.cpp");
+    const size_t submit = scheduler.find(".submit(submit_info");
+    const size_t success = scheduler.find("ASSERT_MSG(submit_result == Common::DeviceLost::Success", submit);
+    const size_t first = scheduler.find("GPU: first Vulkan queue submission");
+    CHECK(submit < success && success < first);
+    const std::string liverpool = ReadFile(root + "video_core/amdgpu/liverpool.cpp");
+    const size_t gfx = liverpool.find("void Liverpool::SubmitGfx(");
+    CHECK(gfx < liverpool.find("GPU: first guest command buffer submitted") &&
+          liverpool.find("GPU: first guest command buffer submitted") < liverpool.find("void Liverpool::SubmitAsc("));
+}
+
 void NoTemporaryDiagnostics() {
     for (const char* file : {"gpu/shim/common/device_lost.h", "gpu/shim/common/device_lost.cpp",
                              "gpu/shim/common/assert.cpp", "gpu/shim/common/gpu_trace.cpp",
@@ -888,6 +920,7 @@ int main(int argc, char** argv) {
     DriverTextIsBounded();
     CallSitesGoThroughTheMonitor();
     WindowCloseLeavesTheReportToTheOwner();
+    StartupCheckpointsAreOneShot();
     NoTemporaryDiagnostics();
     ProductionMonitorEndsThroughTheFatalStop(self.c_str(), child_path);
     std::remove(child_path.c_str());

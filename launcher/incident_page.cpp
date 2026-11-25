@@ -26,7 +26,8 @@ constexpr float kAlertFlashSeconds = 0.9f;
 constexpr char kDot[] = " \xC2\xB7 ";
 
 const char* kCrashDumpHelp =
-    "Includes the crash dump to help diagnose the problem. A crash dump may contain process memory used for diagnostics.";
+    "Includes the crash dump to help diagnose the problem. A crash dump holds parts of the game's memory, which may include "
+    "personal information; the privacy filter applies to the log, not to the crash dump.";
 const char* kCrashDumpUnavailable = "The crash dump of this session cannot be sent, so only the log is.";
 
 const char* kPrivacyHeadline = "No personal user data is intentionally included.";
@@ -51,16 +52,19 @@ void AccentText(trg::Ui& ui, const char* text) {
     ImGui::PopStyleColor();
 }
 
-// The session's role, and beside it the crash label when its own dump exists. Both are small status text under the metadata.
+// The session's role, and beside it how the session ended: a device loss named by its log, else the crash label when its own
+// dump exists. Both are small status text under the metadata.
 void LogStatusLine(trg::Ui& ui, const GameLog& log) {
     const char* role = LogRoleText(log.role);
-    if (!role && !log.Crashed()) return;
+    const char* ending = LogEndingText(log.ending);
+    if (!ending && log.Crashed()) ending = "Crash detected";
+    if (!role && !ending) return;
     ImGui::PushFont(nullptr, trg::layout::kTextHelp);
     if (role) AccentText(ui, role);
-    if (log.Crashed()) {
+    if (ending) {
         if (role) ImGui::SameLine(0.0f, ImGui::GetStyle().ItemSpacing.x * 2.0f);
         ImGui::PushStyleColor(ImGuiCol_Text, ui.theme().warn_dot);
-        ImGui::TextUnformatted(Tr("Crash detected"));
+        ImGui::TextUnformatted(Tr(ending));
         ImGui::PopStyleColor();
     }
     ImGui::PopFont();

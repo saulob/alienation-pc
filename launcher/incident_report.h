@@ -36,6 +36,8 @@ inline constexpr size_t kDumpChunkBytes = 64 * 1024;
 // session that reused the log's number is older than that.
 inline constexpr int kDumpPairingSeconds = 120;
 inline constexpr int kDumpUploadAttempts = 3;
+// src/crash_guard.c writes alienation_NNN_K.dmp, K = 2..19, when alienation_NNN.dmp is taken.
+inline constexpr int kMostDumpAttempts = 19;
 
 // How far a session got: kGameStarted left the launcher for the game, kGameplay reached the game's own code.
 enum class LogActivity { kLauncher, kGameStarted, kGameplay };
@@ -44,12 +46,19 @@ enum class LogActivity { kLauncher, kGameStarted, kGameplay };
 enum class LogRole { kNone, kCurrentLauncher, kCurrentGameplay, kLastGameplay, kOtherGameplay, kOtherLauncher };
 
 // kNone: the dump can be sent. The others say why not: kMissing and kNotThisLog mean no dump belongs to the log at all.
-enum class DumpProblem { kNone, kMissing, kNotThisLog, kNotAFile, kEmpty, kTooLarge, kNotADump };
+// kIncomplete: a minidump whose streams end past the file, as when it is cut short or still being written. kChanged: the
+// file is no longer the one that was checked.
+enum class DumpProblem { kNone, kMissing, kNotThisLog, kNotAFile, kEmpty, kTooLarge, kNotADump, kIncomplete, kChanged };
+
+// How a session's log ends, read from its text alone: a session can end in a device loss without leaving a dump.
+enum class LogEnding { kNone, kDeviceLost, kSimulatedDeviceLost };
 
 struct CrashDump {
     std::filesystem::path path;
+    // The log's own dump name, the one the report announces, whichever alienation_NNN[_K].dmp holds the bytes.
     std::string name;
     uintmax_t bytes = 0;
+    std::filesystem::file_time_type written{};
 };
 
 struct GameLog {
@@ -62,6 +71,7 @@ struct GameLog {
     // The session ended in a crash: its own dump exists beside it. `crash_problem` is whether that dump can be sent.
     std::optional<CrashDump> crash;
     DumpProblem crash_problem = DumpProblem::kMissing;
+    LogEnding ending = LogEnding::kNone;
 
     bool Crashed() const { return crash.has_value(); }
     bool CanAttachCrash() const { return crash.has_value() && crash_problem == DumpProblem::kNone; }
@@ -74,10 +84,19 @@ std::vector<GameLog> FindGameLogs(const std::filesystem::path& folder, const std
 
 // "alienation_003.dmp" for "alienation_003.log"; empty for any other name.
 std::string DumpNameOf(std::string_view log_name);
+// Every name the crash guard can give the log's dumps: alienation_003.dmp, then alienation_003_2.dmp to _19.
+std::vector<std::string> DumpNamesOf(std::string_view log_name);
 
-// Whether `dump` may go with `log`: the log's own name with .dmp, beside it, a regular file written in the log's session, of a
-// size and kind a minidump has. A dump of another run, a path with folders in it and a link are never sent.
+// Whether `dump` may go with `log`: one of the log's own dump names, beside it, a regular file written in the log's session,
+// of a size and layout a whole minidump has. A dump of another run, a path with folders in it and a link are never sent.
 DumpProblem CheckCrashDump(const GameLog& log, const std::filesystem::path& dump);
+
+// kNone while the checked dump is still the same whole file; run again just before its bytes are announced or read.
+DumpProblem RecheckCrashDump(const CrashDump& dump);
+
+LogEnding ReadLogEnding(std::string_view log_text);
+// English, for Tr; nullptr for kNone.
+const char* LogEndingText(LogEnding ending);
 
 // The default of the "Attach crash report" box for a selected log.
 bool DefaultAttachCrashReport(const GameLog& log);

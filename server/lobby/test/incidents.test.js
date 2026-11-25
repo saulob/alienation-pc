@@ -6,7 +6,7 @@ import { startLobbyServer } from '../local/server.js';
 import { ADMIN_CSS, ADMIN_HTML, ADMIN_JS } from '../src/admin_page.js';
 import { handleAdmin, internalIncidentRoute } from '../src/admin.js';
 import { PROTECTION } from '../src/abuse.js';
-import { DUMP_FRAME, INCIDENT, INCIDENT_STATUSES, dumpDownloadName, isTicket, logDownloadName, readIncident } from '../src/incidents.js';
+import { DUMP_FRAME, INCIDENT, INCIDENT_STATUSES, SESSION_END_MARKS, dumpDownloadName, isTicket, logDownloadName, readIncident, sessionEndOf } from '../src/incidents.js';
 import { LIMITS, Lobby } from '../src/lobby.js';
 import { Client, makeLobby } from './harness.js';
 
@@ -2196,4 +2196,134 @@ test('ALN-YB9NZA: the wire constants the launcher sends are the ones the Worker 
   assert.ok(header.includes('kIncidentDumpEndOperation[] = "incident.dump_end";'));
   assert.ok(launcher.includes('kDumpFrameHeader[] = {0x44, 0x49, 1, 1}'));
   assert.deepEqual([...DUMP_FRAME.magic, DUMP_FRAME.version, DUMP_FRAME.chunk], [0x44, 0x49, 1, 1]);
+});
+
+// ---- Lote 4: how a session ended, uploads that are no longer open, and writers that race ----
+
+const ROOT = 'GPU device lost: first detected in vkQueueSubmit (submit), result -4, thread 4242 (aln:VkRecorder), draw tick 34967';
+
+test('Lote 4: the session end names a device loss first, then a Vulkan failure, a fatal stop, a crash, or nothing', () => {
+  const end = (text) => sessionEndOf(text);
+  assert.deepEqual(end(`Runtime: guest thread created\n${ROOT}\nGPU trace: Vulkan device lost, detected on thread 4242\n`),
+    { session_end: 'device_lost', session_end_line: ROOT });
+  // The crash report's line (Windows) and the fatal stop's line (Linux) carry the root cause; it is cut from its wrapper.
+  const windows = end(`CRASH: fatal stop (0xe0000023) [${ROOT}; device Test GPU; device fault: page fault]\n` +
+    'CRASH: the process ends with exit code 0x19\n');
+  assert.equal(windows.session_end, 'device_lost');
+  assert.ok(windows.session_end_line.startsWith(ROOT));
+  assert.equal(end(`Runtime: ${ROOT}; device Test GPU; the process ends with status 25`).session_end, 'device_lost');
+  // Later lines of the same loss never replace its first cause.
+  const later = end(`${ROOT}\nGPU device lost: vkQueuePresentKHR on thread 7 (present) stopped, a consequence of the first report\n` +
+    'CRASH: a second fault on the crashing thread while it was reported\nCRASH: access violation (0xc0000005)\n');
+  assert.deepEqual(later, { session_end: 'device_lost', session_end_line: ROOT });
+  assert.ok(end(`${ROOT} [simulated by ALN_SIMULATE_DEVICE_LOST, diagnostic only]`).session_end_line.includes('[simulated'));
+  assert.deepEqual(end('GPU trace: Vulkan operation failed, detected on thread 9 (aln:VkRecorder)\nSTOP: GPU library assertion failed\n' +
+    'CRASH: fatal stop (0xe0000023) [GPU library assertion failed]\n'),
+  { session_end: 'vulkan_failure', session_end_line: 'GPU trace: Vulkan operation failed, detected on thread 9 (aln:VkRecorder)' });
+  assert.equal(end('CRASH: fatal stop (0xe0000023) [GPU library assertion failed]\n').session_end, 'fatal_stop');
+  assert.equal(end('Runtime: GPU library assertion failed; the process ends with status 23\n').session_end, 'fatal_stop');
+  assert.deepEqual(end('CRASH: access violation (0xc0000005) read at 0x10\n  rip 0x1 = guest offset 0x10\n'),
+    { session_end: 'crash', session_end_line: 'CRASH: access violation (0xc0000005) read at 0x10' });
+  const linux = end('Crash: startup phase: launcher running\nCrash: context phase=launcher running, render 0x0 () , video=none\n' +
+    'Host fault (signal 11) in /usr/lib/libSDL3.so+0x10 (?), address (nil)\n');
+  assert.equal(linux.session_end, 'crash');
+  assert.ok(linux.session_end_line.startsWith('Host fault (signal 11)'));
+  assert.equal(end('Guest fault (signal 11) at guest offset 0x10, address 0x0').session_end, 'crash');
+  // Not an ending: a clean exit, a first-chance note, an armed simulation, the epilogue alone, or no text at all.
+  for (const text of ['Runtime: guest requested exit(0)\nWindow: closed, ending the process with exit code 0\n',
+    'Diagnostics: first-chance access violation (0xc0000005) in module+0x10, UNCONFIRMED candidate\n',
+    'Diagnostics: ALN_SIMULATE_DEVICE_LOST armed: call 1 of vkQueueSubmit reports a device loss without reaching the driver\n',
+    'CRASH: the process ends with exit code 0x0\n', '', null, 7]) {
+    assert.deepEqual(end(text), { session_end: 'none', session_end_line: '' }, String(text));
+  }
+  assert.equal(end(`${ROOT}${'x'.repeat(1000)}`).session_end_line.length, 300);
+});
+
+test('Lote 4: the session end marks are the lines the port writes', () => {
+  const source = (path) => readFileSync(new URL(`../../../${path}`, import.meta.url), 'utf8');
+  assert.ok(source('gpu/shim/common/device_lost.cpp').includes(`"${SESSION_END_MARKS.deviceLost}%s (%s), result %d`));
+  const trace = source('gpu/shim/common/gpu_trace.cpp');
+  assert.ok(trace.includes('"GPU trace: %s, detected on thread %u (%s)\\n"') && trace.includes('"Vulkan operation failed"'));
+  const guard = source('src/crash_guard.c');
+  assert.ok(guard.includes('text_str(&text, "CRASH: ");') && guard.includes('case ALN_CRASH_FATAL_STOP: return "fatal stop";'));
+  for (const epilogue of SESSION_END_MARKS.crashEpilogue) assert.ok(guard.includes(`"${epilogue}`), epilogue);
+  for (const path of ['src/runtime_session_log.c', 'gpu/shim/common/assert.cpp']) {
+    assert.ok(source(path).includes('"Runtime: %s; the process ends with status %d\\n"'), path);
+  }
+  const loader = source('src/loader.c');
+  for (const line of ['"Guest fault (signal %d)', '"Host fault (signal %d)', '"Fault (signal %d)']) assert.ok(loader.includes(line), line);
+  // The launcher's own device-loss label reads the same mark.
+  assert.ok(source('launcher/incident_report.cpp').includes(`kDeviceLostMark = "${SESSION_END_MARKS.deviceLost}";`));
+});
+
+test('Lote 4: the dashboard shows how the session ended, with or without a minidump', async () => {
+  const env = makeLobby();
+  const lost = file(greeted(env), { log_text: `Runtime: guest thread created\n${ROOT}\nRuntime: ${ROOT}; the process ends with status 25\n` });
+  assert.equal(lost.code, 'ok');
+  const detail = await adminGet(env, `/admin/api/incidents/${lost.ticket}`).then((r) => r.json());
+  assert.deepEqual([detail.session_end, detail.session_end_line, detail.dump_status], ['device_lost', ROOT, 'none']);
+  env.advance(SPACED_MS);
+  const plain = file(greeted(env));
+  assert.equal(env.lobby.incidentForAdmin(plain.ticket).session_end, 'none');
+  // Classified when read, so reports filed before this existed show it too; the stored row has no new column.
+  assert.deepEqual(Object.keys(env.lobby.incidents.get(lost.ticket)).sort(), [...Object.keys(report()), 'ms', 'ticket'].sort());
+  assert.ok(ADMIN_JS.includes("bugFact(facts, 'Session end', bugEndLabel(r));"));
+  assert.ok(ADMIN_JS.includes("device_lost: 'GPU device lost'"));
+  assert.ok(!ADMIN_JS.includes('innerHTML = r.session_end'));
+});
+
+test('Lote 4: an upload whose report was deleted, or whose dump was trimmed, takes no more bytes', () => {
+  const env = makeLobby();
+  const bytes = fakeDump(3 * INCIDENT.dumpChunkBytes);
+  const chunks = (ticket) => env.host.sql.get('SELECT COUNT(*) AS n FROM incident_dump_chunks WHERE ticket = ?', ticket).n;
+  const deleted = fileWithDump(env, bytes);
+  deleted.client.call('incident.dump', claim(deleted.answer));
+  sendDump(deleted.client, bytes, 0, INCIDENT.dumpChunkBytes);
+  assert.ok(env.lobby.deleteIncident(deleted.answer.ticket));
+  sendDump(deleted.client, bytes, INCIDENT.dumpChunkBytes);
+  assert.equal(chunks(deleted.answer.ticket), 0);
+  assert.equal(deleted.client.closedWith, null);
+  assert.equal(deleted.client.call('incident.dump_end', claim(deleted.answer)).code, 'not_found');
+
+  const trimmed = fileWithDump(env, bytes);
+  trimmed.client.call('incident.dump', claim(trimmed.answer));
+  sendDump(trimmed.client, bytes, 0, INCIDENT.dumpChunkBytes);
+  env.host.sql.run('DELETE FROM incident_dumps WHERE ticket = ?', trimmed.answer.ticket);
+  sendDump(trimmed.client, bytes, INCIDENT.dumpChunkBytes);
+  assert.equal(chunks(trimmed.answer.ticket), 1);
+  assert.equal(trimmed.client.call('incident.dump_end', claim(trimmed.answer)).code, 'bad_request');
+  // The orphaned chunk goes with the next trim.
+  env.advance(SPACED_MS);
+  assert.equal(file(greeted(env)).code, 'ok');
+  assert.equal(chunks(trimmed.answer.ticket), 0);
+});
+
+test('Lote 4: two connections resuming one upload never interleave its bytes', async () => {
+  const env = makeLobby();
+  const bytes = fakeDump(2 * INCIDENT.dumpChunkBytes + 10);
+  const { client, answer } = fileWithDump(env, bytes);
+  const other = env.connect('203.0.113.231');
+  assert.equal(client.call('incident.dump', claim(answer)).stored, 0);
+  assert.equal(other.call('incident.dump', claim(answer)).stored, 0);
+  sendDump(client, bytes, 0, INCIDENT.dumpChunkBytes);
+  // The second writer's chunk lands where the first one already wrote: refused, and that connection ends.
+  sendDump(other, bytes, 0, INCIDENT.dumpChunkBytes);
+  assert.equal(other.closedWith?.code, 1008);
+  assert.equal(env.lobby.incidents.dumpStored(answer.ticket), INCIDENT.dumpChunkBytes);
+  sendDump(client, bytes, INCIDENT.dumpChunkBytes);
+  assert.equal(client.call('incident.dump_end', claim(answer)).code, 'ok');
+  const got = await adminGet(env, `/admin/api/incidents/${answer.ticket}/dump`);
+  assert.deepEqual(new Uint8Array(await got.arrayBuffer()), bytes);
+});
+
+test('Lote 4: a finished dump outlives the pending-upload limit; only unfinished ones expire', () => {
+  const env = makeLobby();
+  const done = uploaded(env, fakeDump(5000)).answer;
+  const pending = fileWithDump(env, fakeDump(5000)).answer;
+  env.advance(INCIDENT.dumpPendingMs + 1000);
+  assert.equal(file(greeted(env)).code, 'ok');
+  assert.equal(env.lobby.incidentForAdmin(done.ticket).dump_status, 'stored');
+  assert.equal(env.lobby.incidents.dump(pending.ticket), null);
+  assert.deepEqual([INCIDENT.dumpBytes, INCIDENT.dumpChunkBytes, INCIDENT.dumpsKept, INCIDENT.dumpPendingMs, INCIDENT.kept],
+    [8 * 1024 * 1024, 64 * 1024, 100, 24 * 3600 * 1000, 500]);
 });

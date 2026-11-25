@@ -31,6 +31,12 @@ constexpr std::string_view kLogPrefix = "alienation_";
 constexpr std::string_view kLogSuffix = ".log";
 constexpr std::string_view kDumpSuffix = ".dmp";
 constexpr char kMinidumpSignature[] = {'M', 'D', 'M', 'P'};
+// MINIDUMP_HEADER (32 bytes) and MINIDUMP_DIRECTORY entries (12 bytes) of dbghelp's format.
+constexpr size_t kMinidumpHeaderBytes = 32, kMinidumpEntryBytes = 12;
+constexpr uint32_t kMinidumpVersion = 0xA793;
+constexpr uint32_t kMostMinidumpStreams = 1024;
+constexpr std::string_view kDeviceLostMark = "GPU device lost: first detected in ";
+constexpr std::string_view kSimulatedDeviceLostMark = "[simulated by ALN_SIMULATE_DEVICE_LOST";
 // "DI", version 1, crash dump bytes: server/lobby/src/incidents.js DUMP_FRAME.
 constexpr uint8_t kDumpFrameHeader[] = {0x44, 0x49, 1, 1};
 constexpr int kDumpRetryPauseMs = 250;
@@ -88,11 +94,45 @@ bool IsGameLogName(std::string_view name) {
            std::all_of(name.begin(), name.end(), [](char c) { return c >= '0' && c <= '9'; });
 }
 
-bool StartsLikeMinidump(const fs::path& file) {
-    char head[sizeof(kMinidumpSignature)] = {};
+uint32_t LittleEndian32(const char* bytes) {
+    const auto* b = reinterpret_cast<const unsigned char*>(bytes);
+    return uint32_t(b[0]) | uint32_t(b[1]) << 8 | uint32_t(b[2]) << 16 | uint32_t(b[3]) << 24;
+}
+
+// The header and stream directory: a minidump cut short, or still being written, has streams past its end.
+DumpProblem CheckMinidumpLayout(const fs::path& file, uintmax_t size) {
     std::ifstream in(file, std::ios::binary);
-    in.read(head, sizeof(head));
-    return size_t(in.gcount()) == sizeof(head) && std::equal(std::begin(head), std::end(head), std::begin(kMinidumpSignature));
+    char header[kMinidumpHeaderBytes];
+    if (!in.read(header, sizeof(header)) || !std::equal(std::begin(kMinidumpSignature), std::end(kMinidumpSignature), header) ||
+        (LittleEndian32(header + 4) & 0xFFFF) != kMinidumpVersion) {
+        return DumpProblem::kNotADump;
+    }
+    const uint32_t streams = LittleEndian32(header + 8), directory = LittleEndian32(header + 12);
+    if (streams == 0 || streams > kMostMinidumpStreams) return DumpProblem::kNotADump;
+    if (uintmax_t(directory) + uintmax_t(streams) * kMinidumpEntryBytes > size) return DumpProblem::kIncomplete;
+    std::string entries(size_t(streams) * kMinidumpEntryBytes, '\0');
+    in.seekg(std::streamoff(directory));
+    if (!in.read(entries.data(), std::streamsize(entries.size()))) return DumpProblem::kIncomplete;
+    for (size_t at = 0; at < entries.size(); at += kMinidumpEntryBytes) {
+        const uint32_t data_size = LittleEndian32(entries.data() + at + 4), rva = LittleEndian32(entries.data() + at + 8);
+        if (data_size && uintmax_t(rva) + data_size > size) return DumpProblem::kIncomplete;
+    }
+    return DumpProblem::kNone;
+}
+
+DumpProblem CheckDumpContent(const fs::path& file, uintmax_t& size) {
+    std::error_code ec;
+    size = fs::file_size(file, ec);
+    if (ec || size == 0) return DumpProblem::kEmpty;
+    if (size > kMostDumpBytes) return DumpProblem::kTooLarge;
+    if (size < kFewestDumpBytes) return DumpProblem::kNotADump;
+    return CheckMinidumpLayout(file, size);
+}
+
+// The session crashed when its dump exists, whether or not it can be sent.
+bool MarksACrash(DumpProblem problem) {
+    return problem == DumpProblem::kNone || problem == DumpProblem::kTooLarge || problem == DumpProblem::kNotADump ||
+           problem == DumpProblem::kIncomplete;
 }
 
 std::string ReadPart(const fs::path& file, uintmax_t offset, size_t size) {
@@ -195,16 +235,30 @@ void MarkLastGameplay(std::vector<GameLog>& logs) {
     }
 }
 
-// A dump that exists and belongs to the log is a crash; whether it can be sent is a separate question.
+// A dump that exists and belongs to the log is a crash; whether it can be sent is a separate question. Of several dumps of
+// the session, the newest one that can be sent wins.
 void NoteCrash(GameLog& log) {
-    const std::string name = DumpNameOf(log.name);
-    if (name.empty()) return;
-    const fs::path path = log.path.parent_path() / name;
-    const DumpProblem problem = CheckCrashDump(log, path);
-    if (problem != DumpProblem::kNone && problem != DumpProblem::kTooLarge && problem != DumpProblem::kNotADump) return;
+    for (const std::string& name : DumpNamesOf(log.name)) {
+        const fs::path path = log.path.parent_path() / name;
+        const DumpProblem problem = CheckCrashDump(log, path);
+        if (!MarksACrash(problem)) continue;
+        std::error_code ec;
+        const uintmax_t bytes = fs::file_size(path, ec);
+        const fs::file_time_type written = fs::last_write_time(path, ec);
+        const bool sendable = problem == DumpProblem::kNone, kept_sendable = log.crash_problem == DumpProblem::kNone;
+        if (log.crash && (kept_sendable > sendable || (kept_sendable == sendable && log.crash->written >= written))) continue;
+        log.crash = CrashDump{path, DumpNameOf(log.name), bytes, written};
+        log.crash_problem = problem;
+    }
+}
+
+void NoteEnding(GameLog& log) {
+    if (log.activity == LogActivity::kLauncher) return;
     std::error_code ec;
-    log.crash = CrashDump{path, name, fs::file_size(path, ec)};
-    log.crash_problem = problem;
+    const uintmax_t size = fs::file_size(log.path, ec);
+    if (ec) return;
+    const uintmax_t offset = size > kLogTailBytes ? size - kLogTailBytes : 0;
+    log.ending = ReadLogEnding(ReadPart(log.path, offset, size_t(size - offset)));
 }
 
 std::string TrimmedDescription(std::string_view text) {
@@ -260,6 +314,7 @@ std::vector<GameLog> FindGameLogs(const fs::path& folder, const fs::path& runnin
         GameLog log{candidate.path, candidate.name, SystemTimeOf(candidate.written), candidate.bytes, session.activity, role, std::nullopt,
                     DumpProblem::kMissing};
         NoteCrash(log);
+        NoteEnding(log);
         logs.push_back(std::move(log));
     }
     MarkLastGameplay(logs);
@@ -271,9 +326,18 @@ std::string DumpNameOf(std::string_view log_name) {
     return std::string(log_name.substr(0, log_name.size() - kLogSuffix.size())) + std::string(kDumpSuffix);
 }
 
+std::vector<std::string> DumpNamesOf(std::string_view log_name) {
+    const std::string first = DumpNameOf(log_name);
+    if (first.empty()) return {};
+    std::vector<std::string> names{first};
+    const std::string stem = first.substr(0, first.size() - kDumpSuffix.size());
+    for (int attempt = 2; attempt <= kMostDumpAttempts; ++attempt) names.push_back(stem + "_" + std::to_string(attempt) + std::string(kDumpSuffix));
+    return names;
+}
+
 DumpProblem CheckCrashDump(const GameLog& log, const fs::path& dump) {
-    const std::string expected = DumpNameOf(log.name);
-    if (expected.empty() || Utf8(dump.filename()) != expected) return DumpProblem::kNotThisLog;
+    const std::vector<std::string> names = DumpNamesOf(log.name);
+    if (std::find(names.begin(), names.end(), Utf8(dump.filename())) == names.end()) return DumpProblem::kNotThisLog;
     if (dump.lexically_normal().parent_path() != log.path.lexically_normal().parent_path()) return DumpProblem::kNotThisLog;
     std::error_code ec;
     const fs::file_status status = fs::symlink_status(dump, ec);
@@ -282,11 +346,37 @@ DumpProblem CheckCrashDump(const GameLog& log, const fs::path& dump) {
     const fs::file_time_type written = fs::last_write_time(dump, ec);
     if (ec) return DumpProblem::kMissing;
     if (std::abs(std::difftime(SystemTimeOf(written), log.written)) > kDumpPairingSeconds) return DumpProblem::kNotThisLog;
-    const uintmax_t size = fs::file_size(dump, ec);
-    if (ec || size == 0) return DumpProblem::kEmpty;
-    if (size > kMostDumpBytes) return DumpProblem::kTooLarge;
-    if (size < kFewestDumpBytes || !StartsLikeMinidump(dump)) return DumpProblem::kNotADump;
-    return DumpProblem::kNone;
+    uintmax_t size = 0;
+    return CheckDumpContent(dump, size);
+}
+
+DumpProblem RecheckCrashDump(const CrashDump& dump) {
+    std::error_code ec;
+    const fs::file_status status = fs::symlink_status(dump.path, ec);
+    if (ec || !fs::exists(status)) return DumpProblem::kMissing;
+    if (!fs::is_regular_file(status)) return DumpProblem::kNotAFile;
+    const fs::file_time_type written = fs::last_write_time(dump.path, ec);
+    if (ec) return DumpProblem::kMissing;
+    uintmax_t size = 0;
+    const DumpProblem problem = CheckDumpContent(dump.path, size);
+    if (problem != DumpProblem::kNone) return problem;
+    return size == dump.bytes && written == dump.written ? DumpProblem::kNone : DumpProblem::kChanged;
+}
+
+LogEnding ReadLogEnding(std::string_view log_text) {
+    const size_t at = log_text.find(kDeviceLostMark);
+    if (at == std::string_view::npos) return LogEnding::kNone;
+    const std::string_view line = log_text.substr(at, log_text.find('\n', at) - at);
+    return line.find(kSimulatedDeviceLostMark) == std::string_view::npos ? LogEnding::kDeviceLost : LogEnding::kSimulatedDeviceLost;
+}
+
+const char* LogEndingText(LogEnding ending) {
+    switch (ending) {
+    case LogEnding::kDeviceLost: return "GPU device lost";
+    case LogEnding::kSimulatedDeviceLost: return "GPU device lost (simulated)";
+    case LogEnding::kNone: break;
+    }
+    return nullptr;
 }
 
 bool DefaultAttachCrashReport(const GameLog& log) { return log.CanAttachCrash(); }
@@ -443,9 +533,9 @@ std::optional<IncidentPackage> BuildIncidentPackage(std::string_view description
     IncidentPackage package;
     for (size_t i = 0; i < std::size(kFieldNames); ++i) package.fields.push_back({kFieldNames[i].key, kFieldNames[i].label, std::move(values[i])});
     package.crash_dump_requested = attach_crash_dump;
-    if (attach_crash_dump && log.crash && CheckCrashDump(log, log.crash->path) == DumpProblem::kNone) {
-        std::error_code size_error;
-        package.crash_dump = CrashDump{log.crash->path, log.crash->name, fs::file_size(log.crash->path, size_error)};
+    if (attach_crash_dump && log.crash && CheckCrashDump(log, log.crash->path) == DumpProblem::kNone &&
+        RecheckCrashDump(*log.crash) == DumpProblem::kNone) {
+        package.crash_dump = CrashDump{log.crash->path, DumpNameOf(log.name), log.crash->bytes, log.crash->written};
     }
     return package;
 }
@@ -474,15 +564,21 @@ std::string IncidentPreviewText(const IncidentPackage& package) {
     return out;
 }
 
-net::Json IncidentRequestBody(const IncidentPackage& package) {
+namespace {
+
+net::Json RequestBodyOf(const IncidentPackage& package, bool announce_dump) {
     net::Json body = net::Json::Object();
     for (const IncidentField& field : package.fields) body.set(field.key, field.value);
-    if (package.crash_dump) {
+    if (package.crash_dump && announce_dump) {
         body.set("dump_file", package.crash_dump->name);
         body.set("dump_bytes", int64_t(package.crash_dump->bytes));
     }
     return body;
 }
+
+} // namespace
+
+net::Json IncidentRequestBody(const IncidentPackage& package) { return RequestBodyOf(package, true); }
 
 IncidentOutcome IncidentOutcomeOf(const std::string& code) {
     if (code == "ok") return IncidentOutcome::kSent;
@@ -551,8 +647,7 @@ net::Json ReceiptClaim(const std::string& ticket, const std::string& receipt) {
 // One pass on an open connection: ask where the service's copy ends, send the rest in chunks read from the file, close the
 // upload. kRetry for a connection that failed, kStop for anything another try cannot mend.
 DumpStep SendDumpOnce(net::LobbySession& session, const net::Json& claim, const CrashDump& dump) {
-    std::error_code ec;
-    if (fs::file_size(dump.path, ec) != dump.bytes || ec) return DumpStep::kStop;
+    if (RecheckCrashDump(dump) != DumpProblem::kNone) return DumpStep::kStop;
     std::string code;
     const std::optional<net::Json> begun = session.call(kIncidentDumpOperation, claim, &code);
     if (!begun) return code == "not_found" || code == "bad_request" || code == "too_large" ? DumpStep::kStop : DumpStep::kRetry;
@@ -583,7 +678,7 @@ CrashUpload UploadCrashDumpOn(const net::OnlineConfig& config, net::LobbySession
     const net::Json claim = ReceiptClaim(ticket, receipt);
     net::LobbySession own;
     net::LobbySession* session = open;
-    for (int attempt = 0; attempt < kDumpUploadAttempts; ++attempt) {
+    for (int attempt = 0; attempt < kDumpUploadAttempts && RecheckCrashDump(dump) == DumpProblem::kNone; ++attempt) {
         if (!session || !session->connected()) {
             if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(kDumpRetryPauseMs * attempt));
             std::string error;
@@ -627,8 +722,10 @@ IncidentReceipt FileIncident(const net::OnlineConfig& config, const fs::path& us
         std::printf("Bug report: no session: %s\n", error.c_str());
         return NotSent(refusal.empty() ? IncidentOutcome::kUnreachable : IncidentOutcomeOf(refusal));
     }
+    // A dump that changed after the player chose it is not announced; the report goes without it.
+    const bool dump_ready = package.crash_dump && RecheckCrashDump(*package.crash_dump) == DumpProblem::kNone;
     std::string code;
-    const std::optional<net::Json> answer = session.call(kIncidentOperation, IncidentRequestBody(package), &code);
+    const std::optional<net::Json> answer = session.call(kIncidentOperation, RequestBodyOf(package, dump_ready), &code);
     if (!answer) {
         session.close();
         std::printf("Bug report: not accepted (%s)\n", code.c_str());
@@ -643,7 +740,7 @@ IncidentReceipt FileIncident(const net::OnlineConfig& config, const fs::path& us
     const std::string& credential = (*answer)["receipt"].as_string();
     IncidentReceipt receipt{IncidentOutcome::kSent, ticket, IsReceipt(credential) ? credential : std::string(), (*answer)["submitted_at"].as_int()};
     if (package.crash_dump) {
-        receipt.crash = receipt.credential.empty() || (*answer)["dump"].as_string() != "expected"
+        receipt.crash = !dump_ready || receipt.credential.empty() || (*answer)["dump"].as_string() != "expected"
                             ? CrashUpload::kFailed
                             : UploadCrashDumpOn(config, &session, ticket, receipt.credential, *package.crash_dump);
     } else if (package.crash_dump_requested) {

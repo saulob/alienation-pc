@@ -1074,6 +1074,12 @@ export const ADMIN_JS = String.raw`(function () {
     return 'None';
   }
 
+  var BUG_ENDS = { device_lost: 'GPU device lost', vulkan_failure: 'Vulkan failure', fatal_stop: 'Fatal stop', crash: 'Crash' };
+  function bugEndLabel(r) {
+    var name = BUG_ENDS[r.session_end];
+    return name ? name + ': ' + r.session_end_line : 'No crash or stop line in the sent log';
+  }
+
   function bugDetail(r) {
     bugTicket = r.ticket;
     bugLoadingTicket = '';
@@ -1091,6 +1097,7 @@ export const ADMIN_JS = String.raw`(function () {
     bugFact(facts, 'Operating system', r.operating_system);
     bugFact(facts, 'Original log file', r.log_file);
     bugFact(facts, 'Log clipped', r.log_clipped === 'yes' ? 'Yes, only its end was sent' : 'No');
+    bugFact(facts, 'Session end', bugEndLabel(r));
     bugFact(facts, 'Crash report', bugDumpLabel(r));
     $('bug-download-dump').hidden = r.dump_status !== 'stored';
     $('bug-log-name').textContent = 'Sanitized log';

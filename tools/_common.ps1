@@ -53,12 +53,13 @@ function Complete-SessionLog([string]$Path, [string]$BuildSection, [int]$ExitCod
     Add-Content -LiteralPath $Path -Value "[run] alienation.exe exit code $ExitCode"
 }
 
-# Reserves <name>_NNN.log (one more than the highest in the folder) with an exclusive create, so concurrent builds
-# never share a number and an existing log is never opened for writing. -Session starts the log with a [build] line.
+# Reserves <name>_NNN.log (one more than the highest log or crash dump in the folder) with an exclusive create, so
+# concurrent builds never share a number, an existing log is never opened for writing and a new session never lands
+# beside another session's dump. -Session starts the log with a [build] line.
 function Start-BuildLog([string]$Mode, [string]$Configuration, [string]$Directory = (Join-Path $script:RepoRoot 'build\logs\build'),
                         [string]$Name = 'build', [switch]$Session) {
     New-Item -ItemType Directory -Force -Path $Directory | Out-Null
-    $pattern = '^' + [regex]::Escape($Name) + '_(\d+)\.log$'
+    $pattern = '^' + [regex]::Escape($Name) + '_(\d+)(?:_\d+)?\.(?:log|dmp)$'
     $stream = $null
     for ($attempt = 0; $attempt -lt 1000 -and -not $stream; $attempt++) {
         $last = 0

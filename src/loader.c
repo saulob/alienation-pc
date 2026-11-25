@@ -53,6 +53,7 @@
 #include <execinfo.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include "fault_signal.h"
 #endif
 
 typedef struct { uint64_t address, size, flags; } Segment;
@@ -325,7 +326,7 @@ static void fault(int sig, siginfo_t *info, void *context) {
         uint64_t gpr[16];
         for (int i = 0; i < 16; ++i) gpr[i] = (uint64_t)state->uc_mcontext.gregs[order[i]];
         uint64_t at = (uint64_t)state->uc_mcontext.gregs[REG_RIP], flags = (uint64_t)state->uc_mcontext.gregs[REG_EFL];
-        size_t length = at - (uintptr_t)image < 0x20000000 ? isa_emulate((const uint8_t *)(uintptr_t)at, at, gpr, &flags) : 0;
+        size_t length = image && at - (uintptr_t)image < 0x20000000 ? isa_emulate((const uint8_t *)(uintptr_t)at, at, gpr, &flags) : 0;
         if (length) {
             for (int i = 0; i < 16; ++i) state->uc_mcontext.gregs[order[i]] = (greg_t)gpr[i];
             state->uc_mcontext.gregs[REG_EFL] = (greg_t)flags;
@@ -333,15 +334,15 @@ static void fault(int sig, siginfo_t *info, void *context) {
             return;
         }
     }
+    if (!aln_fault_begin()) aln_fault_end(sig);
     runtime_log_mark_crash();
     /* The process is terminating: dladdr/snprintf are acceptable here. */
     ucontext_t *uc = context;
     uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
     char line[512];
     Dl_info where;
-    snprintf(line, sizeof(line), "Crash: startup phase: %s\n", aln_startup_phase_current());
-    { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
-    if (rip - (uintptr_t)image < 0x10000000)
+    aln_fault_write_context(2);
+    if (image && rip - (uintptr_t)image < 0x10000000)
         snprintf(line, sizeof(line), "Guest fault (signal %d) at guest offset 0x%lx, address %p\n",
                  sig, (unsigned long)(rip - (uintptr_t)image), info->si_addr);
     else if (dladdr((void *)rip, &where) && where.dli_fname)
@@ -362,8 +363,8 @@ static void fault(int sig, siginfo_t *info, void *context) {
             snprintf(line, sizeof(line), "  #%d %p\n", i, frames[i]);
         ssize_t written_=write(2, line, strlen(line)); (void)written_;
     }
-    runtime_log_flush();
-    _exit(128 + sig);
+    runtime_log_drain();
+    aln_fault_end(sig);
 }
 #endif
 #ifndef _WIN32
@@ -609,6 +610,8 @@ int main(int argc, char **argv) {
        write, not end the process. */
     struct sigaction ignore_pipe = {0}; ignore_pipe.sa_handler = SIG_IGN;
     sigemptyset(&ignore_pipe.sa_mask); sigaction(SIGPIPE, &ignore_pipe, NULL);
+    /* The launcher runs in this process: a crash in it, SDL or the window must reach the log like a game crash. */
+    aln_fault_install(fault);
 #endif
     alngpu_set_fatal_stop(runtime_log_fatal);
     if (game_child) {
@@ -727,9 +730,8 @@ int main(int argc, char **argv) {
     (void)timeout_seconds; /* no watchdog on Windows */
 #else
     page_size = (size_t)sysconf(_SC_PAGESIZE);
-    struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGSEGV, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
+    /* Again after the launcher, in case a library it loaded replaced the handler. */
+    aln_fault_install(fault);
     Dl_info self_info;
     if (dladdr((void *)main,&self_info)) exe_base=(uintptr_t)self_info.dli_fbase;
     struct sigaction dump = {0}; dump.sa_sigaction = thread_dump; dump.sa_flags = SA_SIGINFO|SA_RESTART;

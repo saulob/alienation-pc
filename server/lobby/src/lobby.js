@@ -4,7 +4,7 @@
 // (local/server.js).
 import { PROTECTION, RateLimiter } from './abuse.js';
 import { ipGroup } from './edge.js';
-import { DUMP_FRAME, INCIDENT, INCIDENT_LIMITED, IncidentDesk, isMinidump, readClaim, readClaims, readIncident } from './incidents.js';
+import { DUMP_FRAME, INCIDENT, INCIDENT_LIMITED, IncidentDesk, isMinidump, sessionEndOf, readClaim, readClaims, readIncident } from './incidents.js';
 import { CAPABILITIES, Relay } from './relay.js';
 import { Metrics, countryCode, platformBit, platformCategory, sampleBucket, versionCategory, SAMPLE_MS } from './metrics.js';
 import { sha256Hex, toHex } from './sha256.js';
@@ -444,8 +444,8 @@ export class Lobby {
       up.refused = 'not_minidump';
     } else {
       try {
-        this.incidents.appendDump(up.ticket, up.at, data);
-        up.at += payload;
+        if (this.incidents.appendDump(up.ticket, up.at, data)) up.at += payload;
+        else up.refused = 'closed';
       } catch {
         att.up = null;
         this.closeAbusive(conn, att);
@@ -1098,7 +1098,7 @@ export class Lobby {
 
   incidentForAdmin(ticket) {
     const found = this.incident(ticket);
-    return found ? { ...found, ...this.incidents.status(ticket), ...this.incidents.dumpSummary(ticket) } : null;
+    return found ? { ...found, ...this.incidents.status(ticket), ...this.incidents.dumpSummary(ticket), ...sessionEndOf(found.log_text) } : null;
   }
 
   incidentDump(ticket) {

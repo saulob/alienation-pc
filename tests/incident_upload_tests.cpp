@@ -54,11 +54,22 @@ ReportFacts Facts() { return {"0.2.0", "CUSA00062 1.06", "1.06", "CUSA00062", "W
 // Three chunks and a part, with a pattern that shows a lost or reordered byte.
 constexpr size_t kDumpSize = 3 * kDumpChunkBytes + 123;
 
+void PutU32(std::string& bytes, size_t at, uint32_t value) {
+    for (int i = 0; i < 4; ++i) bytes[at + i] = char((value >> (8 * i)) & 0xFF);
+}
+
+// dbghelp's layout (header, one directory entry, one stream to the end) with a patterned body.
 void WriteDump(const fs::path& file, size_t size) {
     std::string bytes(size, '\0');
     for (size_t i = 0; i < size; ++i) bytes[i] = char((i * 31 + 7) & 0xff);
     bytes.replace(0, 4, "MDMP");
-    std::ofstream(file, std::ios::binary) << bytes;
+    PutU32(bytes, 4, 0xA793);
+    PutU32(bytes, 8, 1);
+    PutU32(bytes, 12, 32);
+    PutU32(bytes, 32, 7);
+    PutU32(bytes, 36, uint32_t(size - 44));
+    PutU32(bytes, 40, 44);
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << bytes;
 }
 
 // A gameplay log and the dump of its crash, found the way the page finds them.
@@ -213,6 +224,49 @@ void TestReceiptGuardsTheUpload(const std::string& url) {
     CHECK(UploadCrashDump(ConfigFor(url), real.ticket, real.credential, grown) == CrashUpload::kFailed);
 }
 
+// A dump that changed after the player chose it is never announced or read; the report itself still goes.
+void TestChangedDumpIsNotSent(const std::string& url) {
+    TempFolder temp;
+    const GameLog log = CrashedLog(temp.path);
+    const auto package = BuildIncidentPackage("It crashed after joining a friend", log, Facts(), {}, true);
+    if (!package || !package->crash_dump) {
+        CHECK(false);
+        return;
+    }
+    WriteDump(package->crash_dump->path, kDumpSize + 7);
+    const IncidentReceipt filed = FileIncident(ConfigFor(url), temp.path / "user", net::kOnlineGame, *package);
+    CHECK(filed.outcome == IncidentOutcome::kSent && filed.crash == CrashUpload::kFailed && !filed.ticket.empty());
+    CHECK(Ask(url, filed.ticket, filed.credential).code == "bad_request");
+
+    // Changed between the report and its retry: the retry stops before it asks the service anything. The service allows one
+    // address 12 upload starts in a burst (server/lobby/src/abuse.js), so this suite spends them with care.
+    TempFolder second;
+    const GameLog log2 = CrashedLog(second.path);
+    const auto announced = BuildIncidentPackage("It crashed after joining a friend", log2, Facts(), {}, true);
+    if (!announced || !announced->crash_dump) {
+        CHECK(false);
+        return;
+    }
+    const net::Identity identity = net::load_identity(second.path / "user");
+    net::LobbySession session;
+    std::string error, code;
+    CHECK(session.open(url, net::hello_body(identity, net::online_id("Player", identity.account), net::kOnlineGame, false), nullptr, &error));
+    const std::optional<net::Json> answer = session.call(kIncidentOperation, IncidentRequestBody(*announced), &code);
+    session.close();
+    CHECK(answer && (*answer)["dump"].as_string() == "expected");
+    if (!answer) return;
+    const std::string ticket = (*answer)["ticket"].as_string(), receipt = (*answer)["receipt"].as_string();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    fs::last_write_time(announced->crash_dump->path, announced->crash_dump->written + std::chrono::seconds(3));
+    const auto started = std::chrono::steady_clock::now();
+    CHECK(UploadCrashDump(ConfigFor(url), ticket, receipt, *announced->crash_dump) == CrashUpload::kFailed);
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(200));
+    // Put back as it was checked, the same retry completes the same report.
+    fs::last_write_time(announced->crash_dump->path, announced->crash_dump->written);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    CHECK(UploadCrashDump(ConfigFor(url), ticket, receipt, *announced->crash_dump) == CrashUpload::kUploaded);
+}
+
 void TestUnreachableServiceIsAFailure() {
     TempFolder temp;
     const GameLog log = CrashedLog(temp.path);
@@ -239,6 +293,7 @@ int main() {
     TestDumpThatCannotBeSentIsReportedNotHidden(url);
     TestRetryResumesTheSameReport(url);
     TestReceiptGuardsTheUpload(url);
+    TestChangedDumpIsNotSent(url);
     TestUnreachableServiceIsAFailure();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

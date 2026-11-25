@@ -22,6 +22,11 @@ int runtime_log_write_direct(const char *text);
 
 /* Waits until what was written so far has reached the console. */
 void runtime_log_flush(void);
+#ifndef _WIN32
+/* The same wait without fflush, for a fault handler: the faulting thread may hold a stdio lock (loader.c keeps stdout
+ * unbuffered, so nothing waits in stdio). */
+void runtime_log_drain(void);
+#endif
 
 /* Points stdout and stderr away from the log runtime_log_start opened. On Windows the C runtime opens them without
  * delete sharing, so the log cannot be removed while they hold it. */

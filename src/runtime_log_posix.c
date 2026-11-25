@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static int echo_source = -1, echo_target = -1, log_fd = -1;
@@ -134,12 +135,17 @@ int runtime_log_start(const char *dir, const char *file, char *path, size_t size
 
 void runtime_log_release(void) {}
 
-void runtime_log_flush(void) {
-    fflush(NULL);
+void runtime_log_drain(void) {
     if (echo_source < 0) return;
+    const struct timespec pause = {0, 5000000};
     for (int wait = 0; wait < 400; ++wait) {
         int pending = 0;
         if (!ioctl(echo_source, FIONREAD, &pending) && !pending && !atomic_load(&echo_busy)) return;
-        usleep(5000);
+        nanosleep(&pause, NULL);
     }
+}
+
+void runtime_log_flush(void) {
+    fflush(NULL);
+    runtime_log_drain();
 }

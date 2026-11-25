@@ -111,6 +111,12 @@ static void on_abort(int signal_number) {
     aln_crash_guard_report_here("abort() was called", 0x40000015u, 3);
 }
 
+static DWORD WINAPI checkpoint_worker(LPVOID unused) {
+    (void)unused;
+    for (int i = 0; i < 50; ++i) aln_checkpoint("Test: worker checkpoint %d", i);
+    return 0;
+}
+
 static void run_thread(LPTHREAD_START_ROUTINE routine) {
     HANDLE thread = CreateThread(NULL, 0, routine, NULL, 0, NULL);
     WaitForSingleObject(thread, INFINITE);
@@ -126,6 +132,7 @@ static int run_child(const char *mode, const char *directory) {
     if (!strcmp(mode, "detail_fault")) hooks.detail = faulting_detail;
     aln_crash_guard_install(&hooks);
     AddVectoredExceptionHandler(1, production_vectored);
+    if (!strcmp(mode, "startup_read")) return *(volatile int *)0x18;
     aln_startup_phase("avplayer: intro closed");
     aln_crash_context_set_video("/app0/video/intro.mp4");
     aln_crash_context_set_display(3360, 1440, "1440p", "21:9");
@@ -170,6 +177,15 @@ static int run_child(const char *mode, const char *directory) {
         foreign_read(0x70);
         return 0;
     }
+    if (!strcmp(mode, "checkpoints")) {
+        HANDLE threads[4];
+        for (int i = 0; i < 4; ++i) threads[i] = CreateThread(NULL, 0, checkpoint_worker, NULL, 0, NULL);
+        WaitForMultipleObjects(4, threads, TRUE, INFINITE);
+        for (int i = 0; i < 4; ++i) CloseHandle(threads[i]);
+        aln_startup_phase("graphics initialization");
+        aln_checkpoint("GPU: first Vulkan queue submission");
+        return *(volatile int *)0x28;
+    }
     if (!strcmp(mode, "stack")) return recurse(0);
     if (!strcmp(mode, "abort")) { abort(); }
     if (!strcmp(mode, "fatal_stop")) runtime_log_fatal("GPU library assertion failed", 23);
@@ -185,6 +201,8 @@ typedef struct {
     const char *const *reject;
     DWORD exception;
     const char *comment;
+    /* The case sets its own stage and context, so the common ones are not expected. */
+    int own_context;
 } Case;
 
 static char directory[MAX_PATH];
@@ -300,6 +318,9 @@ static void run_case(const char *self, const Case *test) {
     CHECK(code == test->exit_code);
     if (!test->terminal) {
         CHECK(count_of(log, "CRASH: ") == 0);
+    } else if (test->own_context) {
+        CHECK(count_of(log, "CRASH: the process ends with exit code") == 1);
+        CHECK(strstr(log, "registers: rax=0x") != NULL);
     } else {
         CHECK(count_of(log, "CRASH: the process ends with exit code") == 1);
         CHECK(strstr(log, "phase=avplayer: intro closed") != NULL);
@@ -311,6 +332,8 @@ static void run_case(const char *self, const Case *test) {
         CHECK(strstr(log, "registers: rax=0x") != NULL);
         CHECK(strstr(log, "code addresses on the stack:") != NULL);
     }
+    /* Startup checkpoints are bounded lines, never one per frame; the crash report still names the last one. */
+    if (!strcmp(test->mode, "checkpoints")) CHECK(count_of(log, "Checkpoint: +") == 96);
     for (const char *const *text = test->expect; text && *text; ++text)
         if (!strstr(log, *text)) { printf("FAILED: %s: log lacks \"%s\"\n", test->mode, *text); ++failures; }
     for (const char *const *text = test->reject; text && *text; ++text)
@@ -384,26 +407,33 @@ int main(int argc, char **argv) {
     static const char *const device_lost_text[] = {"CRASH: fatal stop (0xe0000023)", "[" DEVICE_LOST_REASON "]",
                                                    "minidump: crash_guard_test.dmp", "CRASH: the process ends with exit code 0x19", NULL};
     static const char *const unguarded_text[] = {"Runtime: GPU library assertion failed; the process ends with status 23", NULL};
+    /* A crash before any stage or checkpoint of the startup is still a crash report with a minidump. */
+    static const char *const startup_text[] = {"CRASH: access violation (0xc0000005) read at 0x18", "phase=process start",
+                                               "last checkpoint=none", "minidump: crash_guard_test.dmp", NULL};
+    static const char *const checkpoints_text[] = {"read at 0x28", "phase=graphics initialization",
+                                                   "] GPU: first Vulkan queue submission", "Test: worker checkpoint 0", NULL};
 
     static const Case cases[] = {
-        {"read", 0xC0000005u, 1, read_text, NULL, 0, NULL},
-        {"write", 0xC0000005u, 1, write_text, NULL, 0, NULL},
-        {"worker", 0xC0000005u, 1, worker_text, NULL, 0, NULL},
-        {"foreign_read", 0xC0000005u, 1, foreign_text, no_unreachable, 0, NULL},
-        {"foreign_write", 0xC0000005u, 1, foreign_write_text, no_unreachable, 0, NULL},
-        {"recovered", 0, 0, recovered_text, NULL, 0, NULL},
-        {"unwind_less", 0xC0000005u, 1, unwind_text, NULL, 0, NULL},
-        {"unwind_less_write", 0xC0000005u, 1, unwind_write_text, NULL, 0, NULL},
-        {"guest_frame", 0xC0000005u, 1, guest_text, NULL, 0, NULL},
-        {"replaced", 0xC0000005u, 1, replaced_text, NULL, 0, NULL},
-        {"replaced_silently", 0xC0000005u, 1, silent_text, NULL, 0, NULL},
-        {"stack", 0xC00000FDu, 1, NULL, NULL, 0, NULL},
-        {"abort", 3, 1, NULL, NULL, 0, NULL},
-        {"detail_fault", 0xC0000005u, 1, second_text, NULL, 0, NULL},
-        {"production_name", 0xC0000005u, 1, production_text, NULL, 0, NULL},
-        {"fatal_stop", 23, 1, fatal_stop_text, NULL, ALN_CRASH_FATAL_STOP, "GPU library assertion failed"},
-        {"device_lost_stop", 25, 1, device_lost_text, NULL, ALN_CRASH_FATAL_STOP, DEVICE_LOST_REASON},
-        {"fatal_stop_unguarded", 23, 0, unguarded_text, NULL, 0, NULL},
+        {"read", 0xC0000005u, 1, read_text, NULL, 0, NULL, 0},
+        {"write", 0xC0000005u, 1, write_text, NULL, 0, NULL, 0},
+        {"worker", 0xC0000005u, 1, worker_text, NULL, 0, NULL, 0},
+        {"foreign_read", 0xC0000005u, 1, foreign_text, no_unreachable, 0, NULL, 0},
+        {"foreign_write", 0xC0000005u, 1, foreign_write_text, no_unreachable, 0, NULL, 0},
+        {"recovered", 0, 0, recovered_text, NULL, 0, NULL, 0},
+        {"unwind_less", 0xC0000005u, 1, unwind_text, NULL, 0, NULL, 0},
+        {"unwind_less_write", 0xC0000005u, 1, unwind_write_text, NULL, 0, NULL, 0},
+        {"guest_frame", 0xC0000005u, 1, guest_text, NULL, 0, NULL, 0},
+        {"replaced", 0xC0000005u, 1, replaced_text, NULL, 0, NULL, 0},
+        {"replaced_silently", 0xC0000005u, 1, silent_text, NULL, 0, NULL, 0},
+        {"stack", 0xC00000FDu, 1, NULL, NULL, 0, NULL, 0},
+        {"abort", 3, 1, NULL, NULL, 0, NULL, 0},
+        {"detail_fault", 0xC0000005u, 1, second_text, NULL, 0, NULL, 0},
+        {"production_name", 0xC0000005u, 1, production_text, NULL, 0, NULL, 0},
+        {"fatal_stop", 23, 1, fatal_stop_text, NULL, ALN_CRASH_FATAL_STOP, "GPU library assertion failed", 0},
+        {"device_lost_stop", 25, 1, device_lost_text, NULL, ALN_CRASH_FATAL_STOP, DEVICE_LOST_REASON, 0},
+        {"fatal_stop_unguarded", 23, 0, unguarded_text, NULL, 0, NULL, 0},
+        {"startup_read", 0xC0000005u, 1, startup_text, NULL, 0, NULL, 1},
+        {"checkpoints", 0xC0000005u, 1, checkpoints_text, NULL, 0, NULL, 1},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) run_case(argv[0], &cases[i]);
 

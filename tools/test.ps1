@@ -120,7 +120,7 @@ $s = 'Core runtime'
 Add-Exes $s @(
     , @('aln-log-tests', 'log with closed standard streams; ALN-YB9NZA: a crash dump keeps its log number taken')
     , @('aln-module-history-tests', 'crash report: module history, call sites, startup phase')
-    , @('aln-crash-guard-tests', 'crash reporting in isolated crashing child processes; ALN-XXJJ7R: a STOP ends through the crash report with a minidump, or with its status when no guard is installed; ALN-VUK9PE: the thread-naming exception (MS_VC_EXCEPTION) is never treated as a crash')
+    , @('aln-crash-guard-tests', 'crash reporting in isolated crashing child processes; ALN-XXJJ7R: a STOP ends through the crash report with a minidump, or with its status when no guard is installed; ALN-VUK9PE: the thread-naming exception (MS_VC_EXCEPTION) is never treated as a crash; a crash before any startup stage still leaves its report and minidump; startup checkpoints are bounded lines, concurrent callers included, and the crash report names the last one')
     , @('aln-rtc-tests', 'libSceRtc through the import resolver; ALN-P8JPZ8: the clocks the game seeds its random generators from (time, TSC, process time, RTC tick) are the host clocks and advance')
     , @('aln-ime-keyboard-tests', 'libSceIme keyboard through the import resolver')
     , @('aln-json2-tests', 'libSceJson2 through the import resolver')
@@ -130,7 +130,7 @@ Add-Exes $s @(
     , @('aln-runtime-overlay-tests', 'guest file overlay')
     , @('aln-sdl-compat-tests', 'SDL compatibility: Proton/Wine HIDAPI default and its place before SDL gamepad init; user gamecontrollerdb.txt path beside the settings file (Windows and Linux separators, no directory, null, empty, small buffers); unmapped joystick log line (name, GUID, VID:PID, no serial or path) and its bounded once-per-connection set; the runtime never guesses or overwrites a mapping and loads the file once before the first gamepad enumeration')
     , @('aln-trophy-tests', 'trophies; ALN-VUK9PE: contexts create, register and unlock without trophy data or a trophy key (the upstream #4498 regression that lost XP and gear)')
-    , @('aln-incident-tests', 'bug reports and incident report; ALN-U3T5UQ: the report names the build the selected log''s session ran; ALN-YB9NZA: crash detection by exact dump, Attach crash report, name, path and size checks')
+    , @('aln-incident-tests', 'bug reports and incident report; ALN-U3T5UQ: the report names the build the selected log''s session ran; ALN-YB9NZA: crash detection by exact dump, Attach crash report, name, path and size checks; second dumps (_K) of a session, whole minidumps only (a real dbghelp dump, truncated or unfinished ones refused), a dump changed after its check is never announced or read, a device loss named by the log without any dump, launcher and shutdown crashes')
     , @('aln-paths-tests', 'data folder beside the program (Linux: beside the AppImage, XDG fallback)')
 )
 
@@ -150,7 +150,7 @@ Add-Exes $s @(
     , @('aln-spawn-loop-bound-tests', 'issue #10: every particle spawn loop (one GDS append per index, all writes under the append budget, counters that only grow) stops appending once its budget is spent: normal emitters keep every particle, slot and counter value; saturated, infinite, NaN, negative and extreme emitters finish within budget + 2 appends per lane with the original counter value; near-miss loops are untouched; a bounded loop is printed to the normal log; SPIR-V cached before the bound is never preloaded or warmed up')
     , @('aln-gpu-crash-trace-tests', 'GPU crash trace and geometry output; ALN-2RDFRU: pipelines of unfinished ticks, heap kinds and budget crossings, buffer fallbacks; ALN-XXJJ7R: a GPU assertion ends through the fatal stop after the GPU trace; ALN-GLZYXD: draw, present, flip and sparse-bind ticks kept per timeline, unfinished-tick pipelines only from draw submissions, a failure on the present timeline printed as one, one fault report and the first failure''s trace kept; issue #10: an unfinished submission names every compute shader, at most 16 graphics pipelines and its newest 32 dispatches in order')
     , @('aln-gpu-recording-tests', 'GPU deferred command recording')
-    , @('aln-device-lost-tests', 'graceful device lost: the first VK_ERROR_DEVICE_LOST (queue submit, sparse bind, semaphore wait or read, fence wait, acquire, present, swapchain creation) owns the root cause, thread and tick, later reports and other errors never replace it and print at most four consequence lines; threads meeting the loss at once elect one owner; no submission, sparse bind, acquire, present or wait reaches a lost device, waits leave at once, also a wait already in progress on another thread, nothing counts as completed and retirement waits for real ticks; VK_EXT_device_fault asked once, a failed or missing query still ends the run; one shutdown through the fatal stop with the root cause, device and fault as the crash reason, from the detecting thread; a later GPU assertion is a consequence; ALN_SIMULATE_DEVICE_LOST drives the same handler; every Vulkan call site goes through it; closing the window after the loss leaves the exit to the crash report')
+    , @('aln-device-lost-tests', 'graceful device lost: the first VK_ERROR_DEVICE_LOST (queue submit, sparse bind, semaphore wait or read, fence wait, acquire, present, swapchain creation) owns the root cause, thread and tick, later reports and other errors never replace it and print at most four consequence lines; threads meeting the loss at once elect one owner; no submission, sparse bind, acquire, present or wait reaches a lost device, waits leave at once, also a wait already in progress on another thread, nothing counts as completed and retirement waits for real ticks; VK_EXT_device_fault asked once, a failed or missing query still ends the run; one shutdown through the fatal stop with the root cause, device and fault as the crash reason, from the detecting thread; a later GPU assertion is a consequence; ALN_SIMULATE_DEVICE_LOST drives the same handler; every Vulkan call site goes through it; closing the window after the loss leaves the exit to the crash report; the startup checkpoints of the frame pipeline print once, the first Vulkan submission only after it reached the queue')
     , @('aln-renderer-selection-tests', 'renderer selection')
     , @('aln-opengl-backend-tests', 'OpenGL backend (no context)')
     , @('aln-opengl-perf-tests', 'OpenGL write watch and stream (no context)')
@@ -219,7 +219,7 @@ if ($pwsh -and $pwsh.Source -ne $hostExe) {
 } elseif (-not $pwsh) {
     Add-NotRun $s 'online instance script under PowerShell 7' 'PowerShell 7 (pwsh) is not installed: winget install Microsoft.PowerShell'
 }
-Add-Suite $s 'hle' 'aln-incident-upload-tests' 'ALN-YB9NZA: the launcher uploads a report and its crash dump under one Report ID on a loopback lobby; log-only, unsendable dump, resumed retry and receipt guard'
+Add-Suite $s 'hle' 'aln-incident-upload-tests' 'ALN-YB9NZA: the launcher uploads a report and its crash dump under one Report ID on a loopback lobby; log-only, unsendable dump, resumed retry and receipt guard; a dump changed before filing or before a retry is not sent'
 Add-Suite $s 'hle' 'aln-online-hle-tests' 'Matching2 rooms of 2, 3 and 4 players with a full mesh of peers, four-player invitations, launcher Accept and play, sessions, relay and DGRAM_P2P on a loopback lobby; ALN-YB9NZA: the game joining a squad already in a mission'
 
 $s = 'Online Worker'
@@ -253,6 +253,7 @@ Add-Suite $s 'check' 'working tree unchanged' 'the run changed no tracked or unt
 # Test targets the CMake generator may define that this Windows script deliberately does not run.
 $excludedTargets = @{
     'aln-runtime-tests' = 'Linux only (memory and fiber layers); the Windows counterpart is aln-memory-windows-tests'
+    'aln-fault-signal-tests' = 'Linux only (native fault handler ending by its signal); the Windows counterpart is aln-crash-guard-tests'
 }
 
 $allSuites = $suites.ToArray()

@@ -54,6 +54,17 @@ try {
     Check ((Split-Path $third -Leaf) -eq 'alienation_008.log') 'numbers only advance past the highest existing log'
     Check ((Get-Content -LiteralPath (Join-Path $dir 'alienation_007.log') -Raw).Trim() -eq 'existing') 'an existing log is not overwritten'
 
+    # A session whose log is gone still holds its number through its crash dumps, like src/runtime_log.c.
+    Set-Content -LiteralPath (Join-Path $dir 'alienation_011.dmp') -Value 'MDMP'
+    $afterDump = Start-BuildLog 'incremental' 'RelWithDebInfo' $dir 'alienation' -Session 6>$null
+    Close-BuildLog 0
+    Check ((Split-Path $afterDump -Leaf) -eq 'alienation_012.log') 'a crash dump keeps its number taken'
+    Set-Content -LiteralPath (Join-Path $dir 'alienation_020_2.dmp') -Value 'MDMP'
+    Set-Content -LiteralPath (Join-Path $dir 'alienation_030.dmp.txt') -Value 'other'
+    $afterSecond = Start-BuildLog 'incremental' 'RelWithDebInfo' $dir 'alienation' -Session 6>$null
+    Close-BuildLog 0
+    Check ((Split-Path $afterSecond -Leaf) -eq 'alienation_021.log') 'a second dump of a session keeps its number taken; other files do not'
+
     $jobs = 1..4 | ForEach-Object {
         Start-Job -ArgumentList $root, (Join-Path $work 'parallel') -ScriptBlock {
             param($repo, $logs)

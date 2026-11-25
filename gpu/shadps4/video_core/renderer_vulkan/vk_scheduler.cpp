@@ -14,6 +14,7 @@
 #include "aln_copy_pool.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "aln_toggles.h"
+#include "startup_phase.h"
 #include "video_core/renderer_vulkan/vk_wait_diagnostics.h"
 #include "common/assert.h"
 #include "common/device_lost.h"
@@ -565,6 +566,8 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
     ASSERT_MSG(submit_result == Common::DeviceLost::Success, "Queue submit failed: {}",
                vk::to_string(vk::Result(submit_result)));
+    static const bool first_submission = (aln_checkpoint("GPU: first Vulkan queue submission"), true);
+    (void)first_submission;
 
     work_semaphore.Refresh();
     AllocateWorkerCommandBuffers();

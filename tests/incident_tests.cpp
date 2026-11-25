@@ -18,6 +18,17 @@
 #include "net/lobby_link.h"
 #include "report_history.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <dbghelp.h>
+#endif
+
 namespace fs = std::filesystem;
 using namespace aln;
 
@@ -1029,12 +1040,37 @@ void TestSelectedLogButtonSitsInItsFacts() {
 
 // ---- ALN-YB9NZA: the crash dump of a gameplay session travels with its report ----
 
+void PutU32(std::string& bytes, size_t at, uint32_t value) {
+    for (int i = 0; i < 4; ++i) bytes[at + i] = char((value >> (8 * i)) & 0xFF);
+}
+
+// A minidump as dbghelp lays one out: header, a one-entry stream directory, and one stream filling the rest. `stream_bytes`
+// overrides the stream's recorded size, to describe a file cut short.
+std::string MinidumpBytes(size_t size, bool signature = true, uint32_t stream_bytes = UINT32_MAX) {
+    std::string bytes(size, 'x');
+    if (!signature || size < 4) return bytes;
+    bytes.replace(0, 4, "MDMP");
+    if (size < 44) return bytes;
+    PutU32(bytes, 4, 0xA793);
+    PutU32(bytes, 8, 1);
+    PutU32(bytes, 12, 32);
+    for (size_t i = 16; i < 32; ++i) bytes[i] = 0;
+    PutU32(bytes, 32, 7);
+    PutU32(bytes, 36, stream_bytes == UINT32_MAX ? uint32_t(size - 44) : stream_bytes);
+    PutU32(bytes, 40, 44);
+    return bytes;
+}
+
 fs::path WriteDump(const fs::path& folder, const std::string& name, size_t size, int minutes_ago, bool signature = true) {
     const fs::path file = folder / name;
-    std::string bytes(size, 'x');
-    if (signature && size >= 4) bytes.replace(0, 4, "MDMP");
-    std::ofstream(file, std::ios::binary) << bytes;
+    std::ofstream(file, std::ios::binary) << MinidumpBytes(size, signature);
     fs::last_write_time(file, fs::file_time_type::clock::now() - std::chrono::minutes(minutes_ago));
+    return file;
+}
+
+fs::path WriteBytes(const fs::path& file, const std::string& bytes, fs::file_time_type written) {
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << bytes;
+    fs::last_write_time(file, written);
     return file;
 }
 
@@ -1166,8 +1202,10 @@ void TestUnexpectedDumpNamesAreRefused() {
     WriteDump(temp.path, "alienation_003.dmp", 5000, 10);
     const GameLog log = FindGameLogs(temp.path, {})[0];
     CHECK(CheckCrashDump(log, temp.path / "alienation_003.dmp") == DumpProblem::kNone);
-    for (const char* name : {"alienation_003.dmp.exe", "alienation_003.dmp.txt", "alienation_003_2.dmp", "alienation_0030.dmp", "alienation_03.dmp",
-                             "crash.dmp", "alienation_003.log", "alienation_003", ".dmp", "alienation_003.dmpx", "xalienation_003.dmp", "alienation_002.dmp"}) {
+    for (const char* name : {"alienation_003.dmp.exe", "alienation_003.dmp.txt", "alienation_003_1.dmp", "alienation_003_20.dmp", "alienation_003_02.dmp",
+                             "alienation_003__2.dmp", "alienation_003_2.log", "alienation_0030.dmp", "alienation_03.dmp", "crash.dmp",
+                             "alienation_003.log", "alienation_003", ".dmp", "alienation_003.dmpx", "xalienation_003.dmp", "alienation_002.dmp",
+                             "alienation_002_2.dmp"}) {
         WriteDump(temp.path, name, 5000, 10);
         CHECK(CheckCrashDump(log, temp.path / name) == DumpProblem::kNotThisLog);
     }
@@ -1234,10 +1272,15 @@ void TestCrashPageKeepsItsLabels() {
     // The crash label is added to the session's own label; the checkbox exists only for a crashed log and is off when the dump
     // cannot be sent.
     CHECK(Has(page, "const char* role = LogRoleText(log.role);") && Has(page, "if (role) AccentText(ui, role);"));
-    CHECK(Has(page, "ImGui::TextUnformatted(Tr(\"Crash detected\"));"));
+    // A device loss named by the log outranks the generic label; without one, the label still needs the session's own dump.
+    CHECK(Has(page, "const char* ending = LogEndingText(log.ending);") && Has(page, "if (!ending && log.Crashed()) ending = \"Crash detected\";"));
+    CHECK(Has(page, "ImGui::TextUnformatted(Tr(ending));"));
     CHECK(Has(page, "if (!log.Crashed()) return;") && Has(page, "ImGui::BeginDisabled(sending || !attachable);"));
     CHECK(Has(page, "ImGui::Checkbox(Tr(\"Attach crash report\"), &attach_crash_report_)"));
-    CHECK(Has(page, "Includes the crash dump to help diagnose the problem. A crash dump may contain process memory used for diagnostics."));
+    // The player is told what a dump is; nothing claims the privacy filter cleaned it.
+    CHECK(Has(page, "A crash dump holds parts of the game's memory, which may include \"") &&
+          Has(page, "\"personal information; the privacy filter applies to the log, not to the crash dump.\""));
+    CHECK(!Has(page, "anonymi") && !Has(page, "dump is filtered") && !Has(page, "dump is sanitized"));
     CHECK(Has(page, "attach_crash_report_ && logs_[selected_].CanAttachCrash()"));
     CHECK(std::string_view(LogRoleText(LogRole::kCurrentLauncher)) == "Current launcher session" &&
           std::string_view(LogRoleText(LogRole::kLastGameplay)) == "Last gameplay");
@@ -1302,6 +1345,214 @@ void TestProductionLobbyOnly() {
     CHECK(Has(settings, "kDefaultLobbyUrl[] = \"wss://alienation-lobby.saulobenigno.workers.dev\";"));
     CHECK(!Has(settings, "dcp") && !Has(settings, "dragon") && !Has(settings, "DCP_"));
     CHECK(Has(settings, "std::string lobby = kDefaultLobbyUrl;"));
+}
+
+// ---- Lote 4: second dumps, whole minidumps, files that change, and device losses named by the log ----
+
+void TestSecondDumpOfASessionIsPaired() {
+    TempFolder temp;
+    WriteLog(temp.path, LogName(3), kGameplaySession, 5);
+    const auto log_time = fs::last_write_time(temp.path / LogName(3));
+    // alienation_003.dmp of an older run sits there; this session's crash went to _2, as src/crash_guard.c names it.
+    WriteDump(temp.path, "alienation_003.dmp", 5000, 90);
+    const fs::path second = WriteDump(temp.path, "alienation_003_2.dmp", 6000, 5);
+    fs::last_write_time(second, log_time - std::chrono::seconds(5));
+    GameLog log = FindGameLogs(temp.path, {})[0];
+    CHECK(log.Crashed() && log.CanAttachCrash() && log.crash->path == second && log.crash->bytes == 6000);
+    CHECK(CheckCrashDump(log, temp.path / "alienation_003.dmp") == DumpProblem::kNotThisLog);
+    // Whichever file holds the bytes, the report announces the log's own dump name, the one the Worker accepts.
+    const auto package = BuildIncidentPackage("It crashed twice", log, SampleFacts(), {}, true);
+    CHECK(package && package->crash_dump && package->crash_dump->path == second);
+    if (package && package->crash_dump) {
+        CHECK(package->crash_dump->name == "alienation_003.dmp");
+        CHECK(IncidentRequestBody(*package)["dump_file"].as_string() == "alienation_003.dmp");
+        CHECK(Has(IncidentPreviewText(*package), "alienation_003.dmp") && !Has(IncidentPreviewText(*package), "_2.dmp"));
+    }
+    CHECK(DumpNamesOf(LogName(3)).size() == size_t(kMostDumpAttempts) && DumpNamesOf(LogName(3)).back() == "alienation_003_19.dmp");
+    CHECK(DumpNamesOf("notes.log").empty());
+    const std::string guard = ReadAll(kSource / "src" / "crash_guard.c");
+    CHECK(Has(guard, "attempt < " + std::to_string(kMostDumpAttempts + 1) + " &&") && Has(guard, "\"%.*s_%d.dmp\""));
+
+    // Two dumps of the session: the newest that can be sent wins, never an unsendable one over a sendable one.
+    const fs::path first = WriteDump(temp.path, "alienation_003.dmp", 5000, 5);
+    fs::last_write_time(first, log_time - std::chrono::seconds(20));
+    log = FindGameLogs(temp.path, {})[0];
+    CHECK(log.crash && log.crash->path == second);
+    WriteBytes(second, MinidumpBytes(6000, false), log_time - std::chrono::seconds(5));
+    log = FindGameLogs(temp.path, {})[0];
+    CHECK(log.CanAttachCrash() && log.crash->path == first);
+}
+
+void TestWholeMinidumpsOnly() {
+    TempFolder temp;
+    WriteLog(temp.path, LogName(3), kGameplaySession, 5);
+    const auto when = fs::last_write_time(temp.path / LogName(3));
+    const fs::path dump = temp.path / "alienation_003.dmp";
+    const auto problem = [&](const std::string& bytes) {
+        WriteBytes(dump, bytes, when);
+        return FindGameLogs(temp.path, {})[0].crash_problem;
+    };
+    CHECK(problem(MinidumpBytes(5000)) == DumpProblem::kNone);
+    // Cut short, or still being written: the stream directory names bytes the file does not have yet.
+    CHECK(problem(MinidumpBytes(5000).substr(0, 3000)) == DumpProblem::kIncomplete);
+    CHECK(problem(MinidumpBytes(5000, true, 6000)) == DumpProblem::kIncomplete);
+    CHECK(problem(MinidumpBytes(5000).substr(0, 40)) == DumpProblem::kIncomplete);
+    std::string far_directory = MinidumpBytes(5000);
+    PutU32(far_directory, 12, 4995);
+    CHECK(problem(far_directory) == DumpProblem::kIncomplete);
+    // A header that is not dbghelp's: another version, no streams, or more than any dump has.
+    std::string version = MinidumpBytes(5000);
+    PutU32(version, 4, 0x1234);
+    CHECK(problem(version) == DumpProblem::kNotADump);
+    std::string no_streams = MinidumpBytes(5000);
+    PutU32(no_streams, 8, 0);
+    CHECK(problem(no_streams) == DumpProblem::kNotADump);
+    std::string many = MinidumpBytes(5000);
+    PutU32(many, 8, 100000);
+    CHECK(problem(many) == DumpProblem::kNotADump);
+    // A dump that is not whole still marks the crash; it is not offered.
+    WriteBytes(dump, MinidumpBytes(5000).substr(0, 3000), when);
+    const GameLog log = FindGameLogs(temp.path, {})[0];
+    CHECK(log.Crashed() && !log.CanAttachCrash() && !DefaultAttachCrashReport(log));
+    const auto package = BuildIncidentPackage("It crashed", log, SampleFacts(), {}, true);
+    CHECK(package && !package->crash_dump && package->crash_dump_requested);
+}
+
+#ifdef _WIN32
+// The layout check against a real minidump of this process, written by dbghelp the way the crash guard writes one.
+void TestRealMinidumpLayout() {
+    using MiniDumpWrite = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, PMINIDUMP_EXCEPTION_INFORMATION,
+                                        PMINIDUMP_USER_STREAM_INFORMATION, PMINIDUMP_CALLBACK_INFORMATION);
+    const HMODULE dbghelp = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto write = dbghelp ? reinterpret_cast<MiniDumpWrite>(reinterpret_cast<void*>(GetProcAddress(dbghelp, "MiniDumpWriteDump"))) : nullptr;
+    CHECK(write != nullptr);
+    if (!write) return;
+    TempFolder temp;
+    WriteLog(temp.path, LogName(3), kGameplaySession, 0);
+    const fs::path dump = temp.path / "alienation_003.dmp";
+    const HANDLE file = CreateFileW(dump.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(file != INVALID_HANDLE_VALUE);
+    if (file == INVALID_HANDLE_VALUE) return;
+    const auto type = MINIDUMP_TYPE(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules | MiniDumpWithProcessThreadData |
+                                    MiniDumpWithFullMemoryInfo);
+    const BOOL written = write(GetCurrentProcess(), GetCurrentProcessId(), file, type, nullptr, nullptr, nullptr);
+    CloseHandle(file);
+    CHECK(written);
+    const GameLog log = FindGameLogs(temp.path, {})[0];
+    CHECK(log.Crashed() && log.crash_problem == DumpProblem::kNone && log.CanAttachCrash());
+    if (!log.crash) return;
+    CHECK(RecheckCrashDump(*log.crash) == DumpProblem::kNone);
+    const std::string bytes = ReadAll(dump);
+    WriteBytes(dump, bytes.substr(0, bytes.size() / 2), fs::last_write_time(dump));
+    CHECK(CheckCrashDump(log, dump) == DumpProblem::kIncomplete);
+    CHECK(RecheckCrashDump(*log.crash) == DumpProblem::kIncomplete);
+}
+#endif
+
+void TestDumpChangedAfterItWasChecked() {
+    TempFolder temp;
+    WriteLog(temp.path, LogName(3), kGameplaySession, 5);
+    const fs::path dump = WriteDump(temp.path, "alienation_003.dmp", 5000, 5);
+    const GameLog log = FindGameLogs(temp.path, {})[0];
+    CHECK(log.crash && RecheckCrashDump(*log.crash) == DumpProblem::kNone);
+    if (!log.crash) return;
+    const auto checked = log.crash->written;
+
+    // The same size with other bytes, written later: no longer the file the player chose.
+    std::string other = MinidumpBytes(5000);
+    other[100] = 'y';
+    WriteBytes(dump, other, checked + std::chrono::seconds(2));
+    CHECK(RecheckCrashDump(*log.crash) == DumpProblem::kChanged);
+    auto package = BuildIncidentPackage("It crashed", log, SampleFacts(), {}, true);
+    CHECK(package && !package->crash_dump && package->crash_dump_requested);
+    // Grown, or replaced by something else, or gone.
+    WriteBytes(dump, MinidumpBytes(6000), checked);
+    CHECK(RecheckCrashDump(*log.crash) == DumpProblem::kChanged);
+    WriteBytes(dump, MinidumpBytes(5000, false), checked);
+    CHECK(RecheckCrashDump(*log.crash) == DumpProblem::kNotADump);
+    fs::remove(dump);
+    CHECK(RecheckCrashDump(*log.crash) == DumpProblem::kMissing);
+    fs::create_directories(dump);
+    CHECK(RecheckCrashDump(*log.crash) == DumpProblem::kNotAFile);
+    fs::remove(dump);
+    // A link in the dump's place is never followed, whether it is found or checked again.
+    const fs::path target = WriteDump(temp.path, "elsewhere.bin", 5000, 5);
+    std::error_code link_error;
+    fs::create_symlink(target, dump, link_error);
+    if (!link_error) {
+        CHECK(RecheckCrashDump(*log.crash) == DumpProblem::kNotAFile);
+        CHECK(CheckCrashDump(log, dump) == DumpProblem::kNotAFile);
+        CHECK(!FindGameLogs(temp.path, {})[0].Crashed());
+    } else {
+        std::printf("note: no symbolic link could be made here (%s); link cases not run\n", link_error.message().c_str());
+    }
+    // Restored exactly as checked, it is the same file again.
+    fs::remove(dump);
+    WriteBytes(dump, MinidumpBytes(5000), checked);
+    CHECK(RecheckCrashDump(*log.crash) == DumpProblem::kNone);
+    package = BuildIncidentPackage("It crashed", log, SampleFacts(), {}, true);
+    CHECK(package && package->crash_dump && package->crash_dump->written == checked);
+    // Filing checks the dump once more before announcing it, and every upload pass does.
+    const std::string report = ReadAll(kSource / "launcher" / "incident_report.cpp");
+    CHECK(Has(report, "const bool dump_ready = package.crash_dump && RecheckCrashDump(*package.crash_dump) == DumpProblem::kNone;"));
+    CHECK(Has(report, "RequestBodyOf(package, dump_ready)") && Has(report, "receipt.crash = !dump_ready ||"));
+    CHECK(Has(report, "attempt < kDumpUploadAttempts && RecheckCrashDump(dump) == DumpProblem::kNone;"));
+    CHECK(Has(report, "if (RecheckCrashDump(dump) != DumpProblem::kNone) return DumpStep::kStop;"));
+}
+
+const std::string kDeviceLostRoot =
+    "GPU device lost: first detected in vkQueueSubmit (submit), result -4, thread 4242 (aln:VkRecorder), draw tick 34967";
+
+void TestDeviceLostIsNamedByTheLog() {
+    CHECK(ReadLogEnding("") == LogEnding::kNone);
+    CHECK(ReadLogEnding(kGameplaySession + "CRASH: access violation (0xc0000005)\n") == LogEnding::kNone);
+    CHECK(ReadLogEnding(kDeviceLostRoot + "\n") == LogEnding::kDeviceLost);
+    // The crash report's line (Windows) and the fatal stop's line (Linux) carry the root cause as their reason.
+    CHECK(ReadLogEnding("CRASH: fatal stop (0xe0000023) [" + kDeviceLostRoot + "; device Test GPU]\n") == LogEnding::kDeviceLost);
+    CHECK(ReadLogEnding("Runtime: " + kDeviceLostRoot + "; the process ends with status 25") == LogEnding::kDeviceLost);
+    CHECK(ReadLogEnding(kDeviceLostRoot + " [simulated by ALN_SIMULATE_DEVICE_LOST, diagnostic only]\n") == LogEnding::kSimulatedDeviceLost);
+    // The marks are the ones the device-lost monitor prints.
+    const std::string monitor = ReadAll(kSource / "gpu" / "shim" / "common" / "device_lost.cpp");
+    CHECK(Has(monitor, "\"GPU device lost: first detected in %s (%s), result %d") &&
+          Has(monitor, "\" [simulated by ALN_SIMULATE_DEVICE_LOST, diagnostic only]\""));
+    CHECK(std::string_view(LogEndingText(LogEnding::kDeviceLost)) == "GPU device lost" && !LogEndingText(LogEnding::kNone));
+
+    // Found without any dump (Linux writes none), and kept apart from the dump that may also exist.
+    TempFolder temp;
+    WriteLog(temp.path, LogName(1), kGameplaySession + kDeviceLostRoot + "\nRuntime: " + kDeviceLostRoot +
+                                        "; device Test GPU; the process ends with status 25\n", 30);
+    WriteLog(temp.path, LogName(2), kGameplaySession + kDeviceLostRoot + "\n", 20);
+    WriteDump(temp.path, "alienation_002.dmp", 5000, 20);
+    // A report about an earlier failure from a clean session names nothing.
+    WriteLog(temp.path, LogName(3), kGameplaySession + "Window: closed, ending the process with exit code 0\n", 10);
+    const std::vector<GameLog> logs = FindGameLogs(temp.path, {});
+    const GameLog* without_dump = LogNamed(logs, LogName(1));
+    const GameLog* with_dump = LogNamed(logs, LogName(2));
+    const GameLog* clean = LogNamed(logs, LogName(3));
+    CHECK(without_dump && with_dump && clean);
+    if (!without_dump || !with_dump || !clean) return;
+    CHECK(without_dump->ending == LogEnding::kDeviceLost && !without_dump->Crashed() && !DefaultAttachCrashReport(*without_dump));
+    CHECK(with_dump->ending == LogEnding::kDeviceLost && with_dump->Crashed() && with_dump->CanAttachCrash());
+    CHECK(clean->ending == LogEnding::kNone && !clean->Crashed());
+    // The log that names the loss is what the report sends; nothing is uploaded without the box.
+    const auto package = BuildIncidentPackage("Black screen then closed", *without_dump, SampleFacts(), {}, false);
+    CHECK(package && Has(package->Value("log_text"), kDeviceLostRoot) && !package->crash_dump);
+    CHECK(package && !IncidentRequestBody(*package).has("dump_file"));
+}
+
+void TestStartupAndShutdownCrashesPair() {
+    TempFolder temp;
+    // A launcher that crashed before the game started, and a game that crashed while closing its window.
+    WriteLog(temp.path, LogName(1), kLauncherCrash + "CRASH: access violation (0xc0000005) read at 0x10\n", 20);
+    WriteDump(temp.path, "alienation_001.dmp", 4000, 20);
+    WriteLog(temp.path, LogName(2), kGameplaySession + "Window: closed, ending the process with exit code 0 in phase 'runtime window closed'\n"
+                                    "CRASH: access violation (0xc0000005)\n", 10);
+    WriteDump(temp.path, "alienation_002.dmp", 4500, 10);
+    const std::vector<GameLog> logs = FindGameLogs(temp.path, {});
+    const GameLog* launcher = LogNamed(logs, LogName(1));
+    const GameLog* closing = LogNamed(logs, LogName(2));
+    CHECK(launcher && launcher->activity == LogActivity::kLauncher && launcher->CanAttachCrash() && launcher->crash->bytes == 4000);
+    CHECK(closing && closing->activity == LogActivity::kGameplay && closing->CanAttachCrash() && closing->crash->bytes == 4500);
 }
 
 // ALN-U3T5UQ: the launcher had 1.06 active, the player removed the update and the session ran 1.00. The report
@@ -1401,6 +1652,14 @@ int main() {
     TestDumpWireMatchesTheWorker();
     TestLobbyAgrees();
     TestProductionLobbyOnly();
+    TestSecondDumpOfASessionIsPaired();
+    TestWholeMinidumpsOnly();
+#ifdef _WIN32
+    TestRealMinidumpLayout();
+#endif
+    TestDumpChangedAfterItWasChecked();
+    TestDeviceLostIsNamedByTheLog();
+    TestStartupAndShutdownCrashesPair();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

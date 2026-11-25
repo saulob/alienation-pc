@@ -9,6 +9,7 @@
 #include <time.h>
 #include "aln_copy_pool.h"
 #include "aln_toggles.h"
+#include "startup_phase.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
 
@@ -1720,6 +1721,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 }
 
 void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
+    static const bool first_submission = (aln_checkpoint("GPU: first guest command buffer submitted"), true);
+    (void)first_submission;
     auto& queue = mapped_queues[GfxQueueId];
 
     // The copy for the draw preparation workers is made before taking the queue lock, which
