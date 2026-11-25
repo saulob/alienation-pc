@@ -5,6 +5,7 @@
 #include <ranges>
 #include "common/assert.h"
 #include "common/gpu_trace.h"
+#include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -144,13 +145,20 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     const VkImageCreateInfo image_ci_unsafe = static_cast<VkImageCreateInfo>(image_ci);
     VkImage unsafe_image{};
     VmaAllocationInfo alloc_info{};
+    u32 attempts = 0;
     const VkResult result =
         AllocateImageWithFallback(image_ci, [&](const VmaAllocationCreateInfo& alloc_ci) {
+            ++attempts;
             return vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image,
                                   &allocation, &alloc_info);
         });
     ASSERT_MSG(result == VK_SUCCESS, "Failed allocating image with error {}",
                vk::to_string(vk::Result{result}));
+    if (attempts > 1) {
+        LOG_WARNING(Render_Vulkan, "Image {}x{}x{} placed in {}", image_ci.extent.width,
+                    image_ci.extent.height, image_ci.extent.depth,
+                    AllocationMemoryType(allocator, allocation));
+    }
     image = vk::Image{unsafe_image};
     size_bytes = alloc_info.size;
     device_image_bytes.fetch_add(size_bytes, std::memory_order_relaxed);

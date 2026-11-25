@@ -1,13 +1,19 @@
 // Renderer resource lifetime under graphics load: the texture cache's eviction pass and LRU list, sampler lifetime,
 // the image allocation fallback and the swapchain acquire rule. Production code with stand-in images: no Vulkan device.
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <fstream>
 #include <random>
 #include <set>
+#include <sstream>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "common/lru_cache.h"
+#include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/image_gc.h"
@@ -350,18 +356,27 @@ void SuboptimalImagesArePresented() {
 
 // Samplers as the texture cache keeps them: each draw that binds one stamps it with the draw tick being recorded;
 // the collector may only destroy one whose last draw the GPU has finished.
+// `landed` is the tick the draw was really recorded into: a submit between the stamp and the descriptor write moves
+// it past `last_use`. With `retire`, an evicted sampler is destroyed once the GPU reaches the tick open at eviction
+// (TextureCache's DeferOperation); without it, at eviction.
 struct SamplerCache {
     Lru lru;
     std::vector<u64> last_use;
+    std::vector<u64> landed;
     std::vector<size_t> lru_ids;
     std::vector<bool> alive;
+    std::vector<std::pair<u32, u64>> retired;
+    bool retire = false;
+    u64 open_tick = 0;
     u64 live = 0;
     u64 gpu_done = 0;
+    size_t destroyed = 0;
     size_t destroyed_in_flight = 0;
 
     u32 Create(u64 draw_tick, u64 gc_tick) {
         const u32 id = static_cast<u32>(last_use.size());
         last_use.push_back(draw_tick);
+        landed.push_back(draw_tick);
         lru_ids.push_back(lru.Insert(id, gc_tick));
         alive.push_back(true);
         ++live;
@@ -370,7 +385,13 @@ struct SamplerCache {
 
     void Use(u32 id, u64 draw_tick, u64 gc_tick) {
         last_use[id] = draw_tick;
+        landed[id] = draw_tick;
         lru.Touch(lru_ids[id], gc_tick);
+    }
+
+    void Destroy(u32 id) {
+        ++destroyed;
+        destroyed_in_flight += landed[id] > gpu_done;
     }
 
     void Collect(u64 gc_tick, const GcLimits& limits) {
@@ -378,11 +399,25 @@ struct SamplerCache {
             lru, gc_tick, limits, [this] { return live; },
             [this](u32 id) { return gpu_done >= last_use[id] ? GcCandidate::Free : GcCandidate::Pinned; },
             [this](u32 id, bool) {
-                destroyed_in_flight += last_use[id] > gpu_done;
                 alive[id] = false;
                 lru.Free(lru_ids[id]);
                 --live;
+                if (retire) {
+                    retired.emplace_back(id, open_tick);
+                } else {
+                    Destroy(id);
+                }
             });
+    }
+
+    void PopRetired() {
+        std::erase_if(retired, [this](const std::pair<u32, u64>& entry) {
+            if (gpu_done < entry.second) {
+                return false;
+            }
+            Destroy(entry.first);
+            return true;
+        });
     }
 };
 
@@ -436,6 +471,167 @@ void SamplerStressStaysBoundedAndSafe() {
     }
 }
 
+// GetSampler stamps tick 10; resolving the vertex buffers submits tick 10 before the descriptors are written, so the
+// draw runs in tick 11. Destroying at eviction once tick 10 is done frees a sampler tick 11 still reads.
+void SamplerRetirementCoversDrawsAfterASubmit() {
+    for (const bool retire : {false, true}) {
+        SamplerCache cache;
+        cache.retire = retire;
+        const GcLimits limits{.pressure = 5, .critical = 8};
+        const u32 late = cache.Create(10, 0);
+        cache.landed[late] = 11;
+        for (int i = 0; i < 9; ++i) {
+            cache.Create(5, 0);
+        }
+        cache.open_tick = 12;
+        cache.gpu_done = 10;
+        cache.Collect(1000, limits);
+        cache.PopRetired();
+        CHECK(!cache.alive[late]);
+        CHECK(cache.destroyed_in_flight == (retire ? 0u : 1u));
+        cache.gpu_done = 11;
+        cache.PopRetired();
+        CHECK(cache.destroyed_in_flight == (retire ? 0u : 1u));
+        CHECK(retire == !cache.retired.empty());
+        cache.gpu_done = 12;
+        cache.PopRetired();
+        CHECK(cache.retired.empty());
+        CHECK(cache.destroyed == cache.last_use.size() - cache.live);
+    }
+}
+
+// Every evicted sampler is destroyed once and only after its retirement tick, also under a lagging GPU; nothing
+// retired is destroyed early or twice, and a GPU that stops progressing (a lost device) destroys nothing more.
+void SamplerRetirementStressAndStall() {
+    SamplerCache cache;
+    cache.retire = true;
+    const GcLimits limits{.pressure = 3500, .critical = 3750};
+    std::mt19937 random{11};
+    std::set<u32> destroyed_ids;
+    u64 tick = 3;
+    for (u64 gc_tick = 1; gc_tick <= 4000; ++gc_tick) {
+        for (int i = 0; i < 8; ++i) {
+            const u32 id = cache.Create(tick, gc_tick);
+            cache.landed[id] = tick + random() % 2;
+        }
+        tick += 2;
+        cache.open_tick = tick;
+        cache.gpu_done = tick - 6;
+        if (cache.live >= 3000) {
+            cache.Collect(gc_tick, limits);
+        }
+        cache.PopRetired();
+    }
+    CHECK(cache.destroyed_in_flight == 0);
+    CHECK(cache.destroyed > 0);
+    const size_t before_stall = cache.destroyed;
+    const size_t pending = cache.retired.size();
+    CHECK(pending > 0);
+    for (int i = 0; i < 50; ++i) {
+        cache.PopRetired();
+    }
+    CHECK(cache.destroyed == before_stall && cache.retired.size() == pending);
+    cache.gpu_done = tick;
+    cache.PopRetired();
+    CHECK(cache.retired.empty());
+    CHECK(cache.destroyed == cache.last_use.size() - cache.live);
+    CHECK(cache.destroyed_in_flight == 0);
+}
+
+std::string ReadSource(const char* relative) {
+    std::ifstream file{std::string{ALN_SOURCE_DIR "/"} + relative, std::ios::binary};
+    std::stringstream text;
+    text << file.rdbuf();
+    std::string result = text.str();
+    std::erase(result, '\r');
+    return result;
+}
+
+// The production collector hands the evicted sampler to the scheduler's deferred operations, never destroys it in
+// place, and still pins a sampler whose stamped tick is unfinished.
+void SamplerEvictionRetiresThroughTheScheduler() {
+    const std::string cache = ReadSource("gpu/shadps4/video_core/texture_cache/texture_cache.cpp");
+    const size_t begin = cache.find("void TextureCache::GarbageCollectSamplers() {");
+    const size_t end = cache.find("\n}\n", begin);
+    CHECK(begin != std::string::npos && end != std::string::npos);
+    const std::string body = cache.substr(begin, end - begin);
+    const size_t deferred = body.find("scheduler.DeferOperation([retired = std::move(it.value())] {});");
+    const size_t erased = body.find("samplers.erase(it);");
+    CHECK(deferred != std::string::npos && erased != std::string::npos && deferred < erased);
+    CHECK(body.find("samplers.erase(hash)") == std::string::npos);
+    CHECK(body.find("scheduler.IsFree(samplers.at(hash).last_use_tick)") != std::string::npos);
+    CHECK(cache.find("it.value().last_use_tick = scheduler.CurrentTick();") != std::string::npos);
+}
+
+// Image allocation: only a full device memory moves to the next attempt; no attempt adds a memory requirement.
+void ImageFallbackKeepsItsRequirements() {
+    const vk::ImageCreateInfo info{.extent = {1920, 1080, 1}};
+    for (const VkResult final_result : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_FORMAT_NOT_SUPPORTED, VK_SUCCESS}) {
+        int calls = 0;
+        const VkResult result = AllocateImageWithFallback(info, [&](const VmaAllocationCreateInfo&) {
+            ++calls;
+            return final_result;
+        });
+        CHECK(result == final_result && calls == 1);
+    }
+    std::vector<VmaAllocationCreateInfo> attempts;
+    const VkResult exhausted = AllocateImageWithFallback(info, [&](const VmaAllocationCreateInfo& alloc) {
+        attempts.push_back(alloc);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    });
+    CHECK(exhausted == VK_ERROR_OUT_OF_DEVICE_MEMORY && attempts.size() == 3);
+    for (const auto& alloc : attempts) {
+        CHECK(alloc.requiredFlags == 0 && alloc.memoryTypeBits == 0 && alloc.pool == VK_NULL_HANDLE);
+    }
+}
+
+// Buffer allocation (two instances, Linux low VRAM): a budget refusal is retried once over the budget with every
+// other flag, usage and preference kept; a second refusal, a host memory failure or any other error is final.
+void BufferFallbackRetriesOnlyBudgetRefusals() {
+    constexpr VmaAllocationCreateFlags budget = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+    constexpr VmaAllocationCreateFlags kept =
+        VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+        VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    struct Run {
+        VkResult result;
+        std::vector<VmaAllocationCreateInfo> attempts;
+        VmaAllocationCreateInfo last;
+    };
+    const auto run = [](VmaAllocationCreateFlags flags, std::vector<VkResult> results) {
+        Run out{};
+        out.last = VmaAllocationCreateInfo{.flags = flags,
+                                           .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                                           .preferredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT};
+        out.result = AllocateBufferWithFallback(out.last, [&](const VmaAllocationCreateInfo& alloc) {
+            out.attempts.push_back(alloc);
+            return results[std::min(out.attempts.size(), results.size()) - 1];
+        });
+        return out;
+    };
+
+    const Run normal = run(budget | kept, {VK_SUCCESS});
+    CHECK(normal.result == VK_SUCCESS && normal.attempts.size() == 1 && (normal.last.flags & budget));
+
+    const Run over = run(budget | kept, {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_SUCCESS});
+    CHECK(over.result == VK_SUCCESS && over.attempts.size() == 2);
+    CHECK(!(over.attempts[1].flags & budget) && (over.attempts[1].flags & kept) == kept);
+    CHECK(over.attempts[1].usage == VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    CHECK(over.attempts[1].preferredFlags == VK_MEMORY_PROPERTY_HOST_COHERENT_BIT &&
+          over.attempts[1].requiredFlags == 0);
+    CHECK(!(over.last.flags & budget));
+
+    const Run full = run(budget, {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_SUCCESS});
+    CHECK(full.result == VK_ERROR_OUT_OF_DEVICE_MEMORY && full.attempts.size() == 2);
+
+    for (const VkResult other : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_FEATURE_NOT_PRESENT}) {
+        const Run failed = run(budget, {other, VK_SUCCESS});
+        CHECK(failed.result == other && failed.attempts.size() == 1 && (failed.last.flags & budget));
+    }
+
+    const Run unbudgeted = run(0, {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_SUCCESS});
+    CHECK(unbudgeted.result == VK_ERROR_OUT_OF_DEVICE_MEMORY && unbudgeted.attempts.size() == 1);
+}
+
 } // namespace
 
 int main() {
@@ -451,6 +647,11 @@ int main() {
     SuboptimalImagesArePresented();
     SamplersOutliveTheirDraws();
     SamplerStressStaysBoundedAndSafe();
+    SamplerRetirementCoversDrawsAfterASubmit();
+    SamplerRetirementStressAndStall();
+    SamplerEvictionRetiresThroughTheScheduler();
+    ImageFallbackKeepsItsRequirements();
+    BufferFallbackRetriesOnlyBudgetRefusals();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

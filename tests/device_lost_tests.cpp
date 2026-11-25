@@ -275,6 +275,80 @@ void WaitReportsItsOwnDeviceLoss() {
     }
 }
 
+// Threads that meet the loss at the same moment elect one owner: one capture, one shutdown, one root line.
+void SimultaneousFirstReportsElectOneOwner() {
+    ResetRecorder();
+    Monitor monitor{TestHooks};
+    constexpr Operation operations[] = {Operation::QueueSubmit, Operation::QueueBindSparse, Operation::WaitSemaphores,
+                                        Operation::WaitForFences, Operation::AcquireNextImage, Operation::QueuePresent};
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::vector<Outcome> outcomes(std::size(operations), Outcome::Returned);
+    std::vector<u32> thread_ids(std::size(operations));
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < std::size(operations); ++i) {
+        threads.emplace_back([&, i] {
+            thread_ids[i] = Common::GpuTrace::CurrentThreadId();
+            ++ready;
+            while (!go.load()) {
+            }
+            outcomes[i] = CallSite(monitor, operations[i], DeviceLostResult);
+        });
+    }
+    while (ready.load() != int(std::size(operations))) {
+        std::this_thread::yield();
+    }
+    go = true;
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    size_t owner = std::size(operations);
+    for (size_t i = 0; i < outcomes.size(); ++i) {
+        if (outcomes[i] == Outcome::Stopped) {
+            CHECK(owner == std::size(operations));
+            owner = i;
+        } else {
+            CHECK(outcomes[i] == Outcome::Parked);
+        }
+    }
+    CHECK(owner < std::size(operations));
+    if (owner < std::size(operations)) {
+        CHECK(monitor.Root().operation == operations[owner]);
+        CHECK(monitor.Root().thread_id == thread_ids[owner]);
+    }
+    CHECK(rec.captures == 1 && rec.shutdowns == 1);
+    CHECK(Count(rec.output, "GPU device lost: first detected") == 1);
+    CHECK(monitor.SecondaryReports() == std::size(operations) - 1);
+}
+
+// A thread already inside a bounded wait leaves it once another thread reports the loss.
+void WaitInProgressLeavesOnAnotherThreadsLoss() {
+    ResetRecorder();
+    Monitor monitor{TestHooks};
+    std::atomic<int> polls{0};
+    Outcome waiter_outcome = Outcome::Returned;
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    std::thread waiter([&] {
+        waiter_outcome = Run([&] {
+            WaitWhileHealthy(monitor, Operation::WaitForFences, "frmfence", 0, Timeline::Present, [&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                ++polls;
+                return std::chrono::steady_clock::now() < give_up ? Timeout : Success;
+            });
+        });
+    });
+    while (polls.load() < 3) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    LoseDevice(monitor, Operation::QueueSubmit);
+    const int polls_at_loss = polls.load();
+    waiter.join();
+    CHECK(waiter_outcome == Outcome::Parked);
+    CHECK(polls.load() <= polls_at_loss + 1);
+    CHECK(monitor.Root().operation == Operation::QueueSubmit);
+    CHECK(rec.shutdowns == 1);
+}
+
 // Every independent first-failure site reaches the same state and shutdown, naming itself.
 void EveryFirstFailureSite() {
     for (const Operation operation : {Operation::QueueSubmit, Operation::QueueBindSparse,
@@ -685,6 +759,20 @@ void CallSitesGoThroughTheMonitor() {
     }
 }
 
+// Closing the window while the crash report is being written must not end the run as a clean exit.
+void WindowCloseLeavesTheReportToTheOwner() {
+    const std::string gpu = ReadFile(ALN_SOURCE_DIR "/gpu/shim/alngpu.cpp");
+    const size_t closed = gpu.find("while (window->PollEvents()) {");
+    const size_t lost = gpu.find("if (Common::DeviceLost::IsLost()) {", closed);
+    const size_t observe = gpu.find("Common::DeviceLost::Global().Observe(", lost);
+    const size_t clean = gpu.find("runtime_log_mark_clean_exit();", closed);
+    const size_t leave = gpu.find("runtime_online_leave();", closed);
+    const size_t exit = gpu.find("std::_Exit(0);", closed);
+    CHECK(closed != std::string::npos && lost != std::string::npos && observe != std::string::npos);
+    CHECK(lost < leave && lost < clean && lost < exit);
+    CHECK(observe < clean);
+}
+
 void NoTemporaryDiagnostics() {
     for (const char* file : {"gpu/shim/common/device_lost.h", "gpu/shim/common/device_lost.cpp",
                              "gpu/shim/common/assert.cpp", "gpu/shim/common/gpu_trace.cpp",
@@ -777,6 +865,8 @@ int main(int argc, char** argv) {
     SubmissionsRejectedAfterLoss();
     WaitLeavesWhenLossIsKnown();
     WaitReportsItsOwnDeviceLoss();
+    SimultaneousFirstReportsElectOneOwner();
+    WaitInProgressLeavesOnAnotherThreadsLoss();
     EveryFirstFailureSite();
     SimulationUsesTheProductionHandler();
     FaultQueriedOnce();
@@ -791,6 +881,7 @@ int main(int argc, char** argv) {
     RetirementWaitsForRealCompletion();
     DriverTextIsBounded();
     CallSitesGoThroughTheMonitor();
+    WindowCloseLeavesTheReportToTheOwner();
     NoTemporaryDiagnostics();
     ProductionMonitorEndsThroughTheFatalStop(self.c_str(), child_path);
     std::remove(child_path.c_str());

@@ -963,6 +963,8 @@ void TestBufferCacheSources() {
     CHECK(Has(ensure, "AllocateBacking(backing_memory_types,"));
     CHECK(Has(ensure, "arena_map.ForEachCovering("));
     CHECK(Has(ensure, "Fallback::SparseBackingInSystemMemory"));
+    CHECK(Ordered(ensure, "Vulkan::Check(allocation.result);", "instead of {}: device memory is full"));
+    CHECK(Has(ensure, "arena_memory_type_index);"));
     const std::string submit = Body(cache, "void BufferCache::SubmitPendingArenaBinds(");
     CHECK(Ordered(submit, "if (pending_binds.empty()) {\n        return;", "bindSparse("));
 

@@ -4,8 +4,10 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -23,8 +25,17 @@ VK_DEFINE_HANDLE(VmaAllocation)
 VK_DEFINE_HANDLE(VmaAllocator)
 
 struct VmaAllocationInfo;
+struct VmaAllocationCreateInfo;
 
 namespace VideoCore {
+
+/// Allocates through `attempt`; only a budget refusal is retried, once and over the budget. `alloc_ci` ends as
+/// the last attempt used it.
+VkResult AllocateBufferWithFallback(VmaAllocationCreateInfo& alloc_ci,
+                                    const std::function<VkResult(const VmaAllocationCreateInfo&)>& attempt);
+
+/// "memory type N (flags)" of a live allocation, for fallback diagnostics.
+std::string AllocationMemoryType(VmaAllocator allocator, VmaAllocation allocation);
 
 /// Hints and requirements for the backing memory type of a commit
 enum class MemoryType : u8 {

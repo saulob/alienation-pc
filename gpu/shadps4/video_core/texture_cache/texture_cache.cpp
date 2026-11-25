@@ -1567,9 +1567,12 @@ void TextureCache::GarbageCollectSamplers() {
         return scheduler.IsFree(samplers.at(hash).last_use_tick) ? GcCandidate::Free
                                                                  : GcCandidate::Pinned;
     };
+    // A draw stamped before a submit is recorded into a later tick, so the handle is retired like an image.
     const auto evict = [this](u64 hash, bool) {
-        sampler_lru_cache.Free(samplers.at(hash).lru_id);
-        samplers.erase(hash);
+        const auto it = samplers.find(hash);
+        sampler_lru_cache.Free(it->second.lru_id);
+        scheduler.DeferOperation([retired = std::move(it.value())] {});
+        samplers.erase(it);
         --total_used_samplers;
     };
     CollectUnused(sampler_lru_cache, gc_tick, {pressure_gc_samplers, critical_gc_samplers},

@@ -9,10 +9,15 @@ stderr. Every suite runs even after one fails; the exit code is non-zero when an
 (the project .venv Python, Node.js with npm, the prepared game builds) is missing. Parts a suite skips are listed in the
 summary.
 
-Nothing is compiled or fetched by default. The C++ suites run the test binaries already in the build folder; a binary
-that is missing, older than its sources or cannot be trusted fails its suite, with the exact command to make it current
-(-Build). A C++ suite is never NOT RUN: NOT RUN is only for optional parts (PowerShell 7, the release artifacts without
--Release), does not fail the gate, and the last line says when anything did not run.
+The C++ suites run test binaries that ninja has just confirmed current. Before the first suite, ninja plans the selected
+test targets (and the libraries they link, never the game executable), builds the missing or out-of-date ones
+incrementally, and plans again: a target that still is not current fails its suite and its old binary is not run. A
+failed build is a FAIL with ninja's output. A C++ suite is never NOT RUN: NOT RUN is only for optional parts (PowerShell 7,
+the release artifacts without -Release), does not fail the gate, and the last line says when anything did not run.
+
+A progress line shows the suites done, the running suite, its time, the total time, the ETA from the local timing
+history (build\test-history\timings.json, never versioned) and the finishing time; ninja's own step count is shown while
+the test targets build. Redirected output gets a plain line every 30 seconds instead of a redrawn one.
 
 Local co-op (one to four controllers) runs on virtual SDL gamepads, online rooms of two to four players on a loopback
 development lobby with modelled peers, the launcher's Accept and play on the launcher's own online client. Real
@@ -21,8 +26,11 @@ gameplay, real controllers, real network play and the visuals are still tested b
 The git state is never changed: the checks only read it, and the run fails if a suite leaves the tree different.
 
 .PARAMETER Build
-Builds the test targets first (incremental; the first build takes several minutes) and fetches the video core
-dependencies in gpu\deps.txt when they are missing. This is the only mode that compiles or uses the network.
+Builds every selected test target with ninja, current or not (still incremental), and fetches the video core
+dependencies in gpu\deps.txt when they are missing. This is the only mode that uses the network.
+
+.PARAMETER NoBuild
+Compiles nothing: a test binary that is missing, older than its sources or cannot be trusted fails its suite.
 
 .PARAMETER BuildDir
 Build folder of the C++ test binaries; default build\cmake\clang64 (tools\build.ps1 configures it). Without it the C++
@@ -63,10 +71,14 @@ param(
     [string]$Filter = '',
     [switch]$Release,
     [switch]$Build,
+    [switch]$NoBuild,
     [string]$BuildDir = ''
 )
 
 . (Join-Path $PSScriptRoot '_common.ps1')
+. (Join-Path $PSScriptRoot '_progress.ps1')
+. (Join-Path $PSScriptRoot '_test_history.ps1')
+if ($Build -and $NoBuild) { Stop-Tool '-Build and -NoBuild cannot be used together.' }
 $root = $script:RepoRoot
 $buildDir = if (-not $BuildDir) { Join-Path $root 'build\cmake\clang64' } elseif ([IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $root $BuildDir }
 $binDir = Join-Path $buildDir 'bin'
@@ -100,6 +112,9 @@ if ($pwsh -and $pwsh.Source -ne $hostExe) {
 } elseif (-not $pwsh) {
     Add-NotRun $s 'build script tests under PowerShell 7' 'PowerShell 7 (pwsh) is not installed: winget install Microsoft.PowerShell'
 }
+$progressDescription = 'test progress and timing history on simulated time: progress line at every width, ETA with and without history, low confidence, finish time, build line from ninja steps, missing, invalid and newer history files, failed suites never timed, comparable runs only, slowest suites and regressions'
+Add-Suite $s 'script' 'tests\progress_tests.ps1' $progressDescription @{ Host = $hostExe }
+if ($pwsh -and $pwsh.Source -ne $hostExe) { Add-Suite $s 'script' 'tests\progress_tests.ps1' 'the same under PowerShell 7' @{ Host = $pwsh.Source; Label = ' (PowerShell 7)' } }
 
 $s = 'Core runtime'
 Add-Exes $s @(
@@ -128,14 +143,14 @@ Add-Exes $s @(
     , @('aln-tiling-tests', 'GPU tiling')
     , @('aln-gds-lane-offset-tests', 'GPU GDS lane offset')
     , @('aln-shader-interface-tests', 'ALN-VUK9PE: the fragment shader reads NVIDIA-emulated clip distances only when its input stage writes them; geometry and tessellation pipelines keep their input locations; pipelines without a pixel shader decide from their own registers, not the previous draw')
-    , @('aln-buffer-arena-tests','ALN-4KPCU7: sparse buffer arenas never outgrow the driver buffer limit under the report''s 1 GiB pages, residency reaches every aliasing arena, barriers seen across aliasing arenas, a timeline payload past every submission is a device loss; Issue #9: a full device memory moves a new resident range to another memory type the arena accepts, and still fails once nothing fits; without sparse buffers (or with ALN_FORCE_NON_SPARSE_ARENAS, any non-empty value but exactly 0, read through the production helper): arena mode per device, queue and variable, one fully resident implementation for the forced and the unsupported reason, their startup lines with the arena size; sparse layout unchanged, fully resident pages within the driver buffer and allocation limits, impossible limits refused, one arena reused, arenas spanned by a request migrated with every resident range copied (holes not), BDA entries at the new arena, old arenas retired after publication and only later destroyed, stale and nested bindings followed, readback across unowned pages and several arenas, top of the address space, no sparse binds or backing; a tiled texture upload whose source arena migrated during the detile wait reads the current arena at the same guest offset; indirect draws emit their vertex and index binds once, after the argument lookup that can submit or migrate, and before the draw; TileImage write footprints from the real image layouts (pitched rows, mips, layers, block compression, tiled padding, past the texel buffer and, for small block-compressed array mips, past the image), and after a migration before or during it, or A to B to C, the current arena matches the run without a migration byte for byte')
+    , @('aln-buffer-arena-tests','ALN-4KPCU7: sparse buffer arenas never outgrow the driver buffer limit under the report''s 1 GiB pages, residency reaches every aliasing arena, barriers seen across aliasing arenas, a timeline payload past every submission is a device loss; Issue #9: a full device memory moves a new resident range to another memory type the arena accepts, and still fails once nothing fits, logging the type used and the one requested; without sparse buffers (or with ALN_FORCE_NON_SPARSE_ARENAS, any non-empty value but exactly 0, read through the production helper): arena mode per device, queue and variable, one fully resident implementation for the forced and the unsupported reason, their startup lines with the arena size; sparse layout unchanged, fully resident pages within the driver buffer and allocation limits, impossible limits refused, one arena reused, arenas spanned by a request migrated with every resident range copied (holes not), BDA entries at the new arena, old arenas retired after publication and only later destroyed, stale and nested bindings followed, readback across unowned pages and several arenas, top of the address space, no sparse binds or backing; a tiled texture upload whose source arena migrated during the detile wait reads the current arena at the same guest offset; indirect draws emit their vertex and index binds once, after the argument lookup that can submit or migrate, and before the draw; TileImage write footprints from the real image layouts (pitched rows, mips, layers, block compression, tiled padding, past the texel buffer and, for small block-compressed array mips, past the image), and after a migration before or during it, or A to B to C, the current arena matches the run without a migration byte for byte')
     , @('aln-pipeline-cache-tests', 'persistent Vulkan pipeline cache hardening: sealed blobs reject truncated, empty, zero-filled, bit-flipped, trailing-garbage and old unsealed files and rebuild; corrupt vector counts, string lengths and reads past the end are skipped as corrupt data before any allocation; atomic writes keep the previous file on a failed write, replace it exactly otherwise, leave no temporary file, never share one between writers, and orphans are removed at open; the IO queue count stays exact under concurrent producers, the worker keeps the queue alive, Close drains for a bounded time; cache identity per game build and serialization layout, corrupt identity rebuilds, a driver change keeps the store; a refused warm-up pipeline is dropped and never fatal, a game pipeline gets one clean retry and a second refusal stays fatal, parallel warm-up failures select serial builds only for that GPU and driver, game builds go ahead of warm-up builds; driver pipeline binaries (graphics and compute) and their fallbacks are untouched; startup with pipeline binaries: background warm-up first, on demand when it cannot start or ALN_PIPELINE_ON_DEMAND is set to anything but empty or 0, the path without binaries and the concurrent-read guard unchanged; fast-start validated binary key index (hit without key query/compile, cold/stale/partial/zero-entry/corrupt/GPU/driver/build/schema/version invalidation, single-entry failure isolation, next-launch persistence), startup-priority ordering, on-demand disk shader restoration, claim-based duplicate avoidance and deterministic Drain shutdown during active warm-up', 100)
-    , @('aln-render-lifetime-tests','ALN-GKAQG9: a sampler lives until the GPU finishes its last draw, bounded under a lagging GPU; ALN-XXJJ7R: texture cache eviction stays bounded past pinned render targets and under critical pressure, LRU list whole under concurrent touch and free, frame image budget fallback, suboptimal images presented; ALN-MKL8FP: with the report''s thresholds every pressured pass reaches idle images past a pinned prefix larger than its budget, and the cache shrinks; Issue #9: on a 6 GB card at 3360x1440 the cache stays under the device budget with critical passes evicting past forty pinned render targets')
+    , @('aln-render-lifetime-tests','ALN-GKAQG9: a sampler lives until the GPU finishes its last draw, bounded under a lagging GPU; an evicted sampler is retired through the scheduler and destroyed once, after the tick open at eviction, even when its draw landed in a later tick than its stamp, and nothing more while the GPU stalls; buffers retry only a budget refusal, once, over budget with their other flags kept, and images move on only for a full device memory without adding requirements; ALN-XXJJ7R: texture cache eviction stays bounded past pinned render targets and under critical pressure, LRU list whole under concurrent touch and free, frame image budget fallback, suboptimal images presented; ALN-MKL8FP: with the report''s thresholds every pressured pass reaches idle images past a pinned prefix larger than its budget, and the cache shrinks; Issue #9: on a 6 GB card at 3360x1440 the cache stays under the device budget with critical passes evicting past forty pinned render targets')
     , @('aln-wave64-lowering-tests', 'ALN-NKBTJV: the GDS append idiom of the report''s compute shaders keeps its Ballot subgroup-wide, with no barrier and an append index free of it, in nested branches and a loop; ALN-XXJJ7R: wave64 Ballot lowering adds no workgroup barrier under conditions from atomics, GDS append, shared memory, wave-uniform values or written buffers, nested or not')
     , @('aln-spawn-loop-bound-tests', 'issue #10: every particle spawn loop (one GDS append per index, all writes under the append budget, counters that only grow) stops appending once its budget is spent: normal emitters keep every particle, slot and counter value; saturated, infinite, NaN, negative and extreme emitters finish within budget + 2 appends per lane with the original counter value; near-miss loops are untouched; a bounded loop is printed to the normal log; SPIR-V cached before the bound is never preloaded or warmed up')
     , @('aln-gpu-crash-trace-tests', 'GPU crash trace and geometry output; ALN-2RDFRU: pipelines of unfinished ticks, heap kinds and budget crossings, buffer fallbacks; ALN-XXJJ7R: a GPU assertion ends through the fatal stop after the GPU trace; ALN-GLZYXD: draw, present, flip and sparse-bind ticks kept per timeline, unfinished-tick pipelines only from draw submissions; issue #10: an unfinished submission names every compute shader, at most 16 graphics pipelines and its newest 32 dispatches in order')
     , @('aln-gpu-recording-tests', 'GPU deferred command recording')
-    , @('aln-device-lost-tests', 'graceful device lost: the first VK_ERROR_DEVICE_LOST (queue submit, sparse bind, semaphore wait or read, fence wait, acquire, present) owns the root cause, thread and tick, later reports and other errors never replace it and print at most four consequence lines; no submission, sparse bind, acquire, present or wait reaches a lost device, waits leave at once, nothing counts as completed and retirement waits for real ticks; VK_EXT_device_fault asked once, a failed or missing query still ends the run; one shutdown through the fatal stop with the root cause, device and fault as the crash reason, from the detecting thread; a later GPU assertion is a consequence; ALN_SIMULATE_DEVICE_LOST drives the same handler; every Vulkan call site goes through it')
+    , @('aln-device-lost-tests', 'graceful device lost: the first VK_ERROR_DEVICE_LOST (queue submit, sparse bind, semaphore wait or read, fence wait, acquire, present) owns the root cause, thread and tick, later reports and other errors never replace it and print at most four consequence lines; threads meeting the loss at once elect one owner; no submission, sparse bind, acquire, present or wait reaches a lost device, waits leave at once, also a wait already in progress on another thread, nothing counts as completed and retirement waits for real ticks; VK_EXT_device_fault asked once, a failed or missing query still ends the run; one shutdown through the fatal stop with the root cause, device and fault as the crash reason, from the detecting thread; a later GPU assertion is a consequence; ALN_SIMULATE_DEVICE_LOST drives the same handler; every Vulkan call site goes through it; closing the window after the loss leaves the exit to the crash report')
     , @('aln-renderer-selection-tests', 'renderer selection')
     , @('aln-opengl-backend-tests', 'OpenGL backend (no context)')
     , @('aln-opengl-perf-tests', 'OpenGL write watch and stream (no context)')
@@ -264,7 +279,18 @@ function ConvertTo-CmdArg([string]$Text) {
     return $Text
 }
 
+$script:WaitHook = $null
+$script:LiveProcess = $null
+
+function Stop-LiveProcess {
+    $process = $script:LiveProcess
+    $script:LiveProcess = $null
+    if (-not $process) { return }
+    try { if (-not $process.HasExited) { & taskkill.exe /PID $process.Id /T /F 2>&1 | Out-Null; $process.WaitForExit(5000) | Out-Null } } catch { $null = $_ }
+}
+
 # Runs a program with stdout and stderr merged in order into a file, a timeout and no window; returns the exit code and lines.
+# While it runs, $script:WaitHook gets the output file every 250 ms.
 function Invoke-Process([string]$File, [string[]]$Arguments = @(), [string]$WorkDir = $root, [int]$TimeoutSec = 900) {
     New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
     $out = Join-Path $tempDir ('out-{0}.txt' -f [guid]::NewGuid().ToString('N'))
@@ -276,11 +302,19 @@ function Invoke-Process([string]$File, [string[]]$Arguments = @(), [string]$Work
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $process = [System.Diagnostics.Process]::Start($info)
-    $timedOut = -not $process.WaitForExit($TimeoutSec * 1000)
-    if ($timedOut) {
-        & taskkill.exe /PID $process.Id /T /F 2>&1 | Out-Null
-        $process.WaitForExit()
+    $script:LiveProcess = $process
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $timedOut = $false
+    while (-not $process.WaitForExit(250)) {
+        if ($watch.Elapsed.TotalSeconds -ge $TimeoutSec) {
+            $timedOut = $true
+            & taskkill.exe /PID $process.Id /T /F 2>&1 | Out-Null
+            $process.WaitForExit()
+            break
+        }
+        if ($script:WaitHook) { & $script:WaitHook $out }
     }
+    $script:LiveProcess = $null
     $code = $process.ExitCode
     $process.Dispose()
     $lines = @()
@@ -581,12 +615,17 @@ function Get-StaleTargets([string[]]$Targets) {
     return @($plan.Lines | Where-Object { $_ -match '^\[\d+/\d+\]' } | ForEach-Object { [regex]::Matches($_, 'aln-[A-Za-z0-9-]+-tests') } | ForEach-Object { $_.Value } | Sort-Object -Unique)
 }
 
+# Trusted: ninja confirmed the selected targets current after building them. Otherwise (-NoBuild, or no toolchain) the plan
+# made before the run decides.
 function Get-BinaryProblem([string]$Name) {
     $exe = Join-Path $binDir "$Name.exe"
-    $how = if ($Build) { 'the target did not build; see the build failure above' } else { 'build it with: .\tools\test.ps1 -Build' }
+    if (-not $configured) { return "the build folder $buildDir is not configured (no build.ninja): run tools\build.ps1 once, then .\tools\test.ps1 -Build" }
+    if ($script:BuildFailed -contains $Name) { return 'the test target did not build, so its old binary was not run (see the build failure above)' }
+    $how = if ($NoBuild) { 'build it with: .\tools\test.ps1 -Build, or run without -NoBuild' } else { 'the toolchain or ninja is missing, so it could not be built: .\tools\test.ps1 -Build' }
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return "no test binary $exe ($how)" }
-    if (-not $Build -and -not $script:StaleKnown) { return "the build folder is out of date (CMake has to run again) or ninja could not plan it, so the binary cannot be trusted ($how)" }
-    if (-not $Build -and $script:StaleTargets -contains $Name) { return "the binary is older than its sources ($how)" }
+    if ($script:Trusted) { return $null }
+    if (-not $script:StaleKnown) { return "the build folder is out of date (CMake has to run again) or ninja could not plan it, so the binary cannot be trusted ($how)" }
+    if ($script:StaleTargets -contains $Name) { return "the binary is older than its sources ($how)" }
     return $null
 }
 
@@ -658,18 +697,59 @@ function Invoke-SuiteRun($Suite) {
 }
 
 # Incremental build of the test targets only; one failed target does not stop the others, and its suite then fails by name.
+# Returns ninja's exit code.
 function Build-TestTargets([string[]]$Targets) {
-    if (-not $Targets.Count) { return }
-    Write-Host '==> Building the focused test targets (incremental; the first build takes several minutes)' -ForegroundColor Cyan
-    $build = Invoke-Process 'ninja' (@('-C', $buildDir, '-k', '0') + $Targets) $root 3600
-    if ($build.Code -ne 0) {
-        Write-Host '  FAIL  build of the test targets' -ForegroundColor Red
-        $build.Lines | ForEach-Object { Write-Host $_ }
-        $results.Add([pscustomobject]@{ Section = 'Build'; Name = 'ninja test targets'; Status = 'FAIL'; Seconds = 0; Checks = 0; Summary = "ninja exit code $($build.Code)" })
-        return
+    if (-not $Targets.Count) { return 0 }
+    Write-Host ("==> Building {0} test target(s) incrementally: {1}" -f $Targets.Count, ($Targets -join ', ')) -ForegroundColor Cyan
+    $line = [pscustomobject]@{ Interactive = (Test-InteractiveConsole); LineDirty = $false; Width = 0; Write = (New-ProgressWriter); Last = 0.0; Targets = $Targets.Count }
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $script:BuildLine = $line
+    $script:BuildWatch = $watch
+    $script:WaitHook = {
+        param($OutFile)
+        $state = $script:BuildLine
+        $now = $script:BuildWatch.Elapsed.TotalSeconds
+        if ($now - $state.Last -lt $(if ($state.Interactive) { 0.5 } else { 30 })) { return }
+        $state.Last = $now
+        $text = Format-BuildLine $state.Targets (Get-NinjaStatus (Read-TextTail $OutFile)) $now $(if ($state.Interactive) { Get-ConsoleWidth } else { 0 })
+        Write-ProgressText $state $(if ($state.Interactive) { $text } else { 'BUILDING ' + $text })
     }
+    try { $build = Invoke-Process 'ninja' (@('-C', $buildDir, '-k', '0') + $Targets) $root 3600 }
+    finally { $script:WaitHook = $null; Clear-ProgressLine $line }
+    $watch.Stop()
+    $script:BuildSeconds += $watch.Elapsed.TotalSeconds
     $steps = @($build.Lines | Where-Object { $_ -match '^\[\d+/\d+\]' }).Count
-    Write-Host ('  built {0} target(s), {1} step(s)' -f $Targets.Count, $steps)
+    if ($build.Code -ne 0) {
+        Write-Host ('  FAIL  build of the test targets after {0}, ninja exit code {1}' -f (Format-Elapsed $watch.Elapsed.TotalSeconds), $build.Code) -ForegroundColor Red
+        $build.Lines | ForEach-Object { Write-Host $_ }
+        $results.Add([pscustomobject]@{ Section = 'Build'; Name = 'ninja test targets'; Status = 'FAIL'; Seconds = $watch.Elapsed.TotalSeconds; Checks = 0
+                                        Summary = "ninja exit code $($build.Code)"; Problem = "the build failed (ninja exit code $($build.Code))" })
+        return $build.Code
+    }
+    Write-Host ('  built {0} target(s), {1} ninja step(s) in {2}' -f $Targets.Count, $steps, (Format-Elapsed $watch.Elapsed.TotalSeconds)) -ForegroundColor Green
+    return 0
+}
+
+# Brings the selected C++ test targets up to date before any suite runs (see .DESCRIPTION).
+function Update-TestBinaries([string[]]$Targets) {
+    if (-not $Targets.Count -or -not $configured) { return }
+    if (-not $script:NinjaReady) { return }
+    if ($NoBuild) { $script:StaleTargets = @(Get-StaleTargets $Targets); return }
+    if ($Build) {
+        Sync-GpuDependencies
+        $wanted = $Targets
+    } else {
+        Write-Host '==> Checking which test binaries are current (ninja plan)' -ForegroundColor Cyan
+        $stale = @(Get-StaleTargets $Targets)
+        $wanted = @(if ($script:StaleKnown) { $stale } else { $Targets })
+        if ($script:StaleKnown -and -not $stale.Count) { Write-Host ('  all {0} selected test binaries are current' -f $Targets.Count) }
+    }
+    $code = Build-TestTargets $wanted
+    if ($wanted.Count) {
+        $after = @(Get-StaleTargets $wanted)
+        $script:BuildFailed = @(if ($script:StaleKnown) { $after } elseif ($code -ne 0) { $wanted })
+    }
+    $script:Trusted = $true
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -684,6 +764,13 @@ if ($configured) {
 }
 $script:StaleTargets = @()
 $script:StaleKnown = $false
+$script:BuildFailed = @()
+$script:Trusted = $false
+$script:BuildSeconds = 0.0
+$script:Progress = $null
+$script:History = $null
+$script:SuiteClock = New-Object System.Diagnostics.Stopwatch
+$script:Finished = $false
 
 # Nothing may open a window or an audio device, and nothing may reach a real lobby by environment.
 $environment = [ordered]@{ SDL_VIDEODRIVER = 'dummy'; SDL_AUDIODRIVER = 'dummy'; ALN_LOBBY = $null; ALN_ONLINE = $null; ALN_ONLINE_NAME = $null;
@@ -701,17 +788,26 @@ try {
     $script:TreeBefore = Get-TreeFingerprint
 
     $cppSuites = @($suites | Where-Object { $_.Kind -in 'exe', 'hle' } | ForEach-Object { $_.Name } | Sort-Object -Unique)
-    if ($Build) {
-        Sync-GpuDependencies
-        Build-TestTargets $cppSuites
-    } elseif ($configured -and $script:NinjaReady) {
-        $script:StaleTargets = @(Get-StaleTargets $cppSuites)
-    }
+    Update-TestBinaries $cppSuites
+
+    $historyPath = if ($env:ALN_TEST_HISTORY) { $env:ALN_TEST_HISTORY } else { Join-Path $root 'build\test-history\timings.json' }
+    $script:History = New-TestHistory $historyPath
+    $progressSuites = @($suites | ForEach-Object {
+            $name = $_.Name + $_.Options['Label']
+            $estimate = Get-DurationEstimate $script:History $name
+            New-ProgressSuite $name $estimate.Seconds $estimate.Known $estimate.Previous
+        })
+    $script:SuiteClock.Start()
+    $script:Progress = New-ProgressReporter $progressSuites 0 (Test-InteractiveConsole) (New-ProgressWriter) -StartClock (Get-Date)
+    $script:WaitHook = { param($OutFile) $null = Update-Progress $script:Progress $script:SuiteClock.Elapsed.TotalSeconds }
 
     $section = ''
+    $index = 0
     foreach ($suite in $suites) {
-        if ($suite.Section -ne $section) { $section = $suite.Section; Write-Host "==> $section" -ForegroundColor Cyan }
+        if ($suite.Section -ne $section) { $section = $suite.Section; Clear-ProgressLine $script:Progress; Write-Host "==> $section" -ForegroundColor Cyan }
         $label = $suite.Name + $suite.Options['Label']
+        Start-ProgressSuite $script:Progress $index $script:SuiteClock.Elapsed.TotalSeconds
+        $index++
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
         try { $run = Invoke-SuiteRun $suite }
         catch { $run = New-Result 1 @("the suite could not run: $($_.Exception.Message)") }
@@ -750,7 +846,12 @@ try {
             if ($line -match '^\s*skipped\b' -and -not ($ranUnderPwsh -and $line -match 'PowerShell 7 required')) { $notes.Add("${label}: $($line.Trim())") }
         }
 
-        $results.Add([pscustomobject]@{ Section = $section; Name = $label; Status = $status; Seconds = $watch.Elapsed.TotalSeconds; Checks = $checks; Summary = $summary })
+        $results.Add([pscustomobject]@{ Section = $section; Name = $label; Status = $status; Seconds = $watch.Elapsed.TotalSeconds; Checks = $checks; Summary = $summary
+                                        Problem = $(if ($problem) { $problem } elseif ($status -eq 'FAIL') { "exit code $($run.Code)" } else { '' }) })
+        $checkCount = if ($checks -gt 0) { $checks } else { $null }
+        Complete-ProgressSuite $script:Progress $status $script:SuiteClock.Elapsed.TotalSeconds $checkCount
+        $null = Add-SuiteSample $script:History $label $status $watch.Elapsed.TotalSeconds $checkCount
+        Clear-ProgressLine $script:Progress
         if ($status -eq 'PASS') {
             Write-Host ('  PASS  {0,-46} {1,6:N1} s  {2}' -f $label, $watch.Elapsed.TotalSeconds, $summary) -ForegroundColor Green
             if ($Detail) { $lines | ForEach-Object { Write-Host "        $_" } }
@@ -762,7 +863,18 @@ try {
             Write-Host '  ----- end of output -----' -ForegroundColor Red
         }
     }
+    $script:Finished = $true
 } finally {
+    $script:WaitHook = $null
+    Stop-LiveProcess
+    Clear-ProgressLine $script:Progress
+    $script:SuiteClock.Stop()
+    if ($script:History) {
+        $complete = $script:Finished -and -not @($results | Where-Object { $_.Status -eq 'FAIL' }).Count
+        $null = Add-RunSample $script:History (Get-RunKey $Filter $suites.Count) $complete $script:SuiteClock.Elapsed.TotalSeconds $suites.Count
+        $null = Save-TestHistory $script:History
+    }
+    if (-not $script:Finished) { Write-Host 'Run stopped before the last suite finished; its process was ended and no summary is written.' -ForegroundColor Yellow }
     foreach ($name in $environment.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name]) }
     if (Test-Path -LiteralPath $tempDir) { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -776,6 +888,16 @@ $failed = @($results | Where-Object { $_.Status -eq 'FAIL' })
 $passed = @($results | Where-Object { $_.Status -eq 'PASS' })
 $notRun = @($results | Where-Object { $_.Status -eq 'NOT RUN' })
 $checkTotal = ($results | Measure-Object -Property Checks -Sum).Sum
+
+Write-Host '==> Timing' -ForegroundColor Cyan
+$previousRun = Get-PreviousRun $script:History (Get-RunKey $Filter $suites.Count)
+foreach ($line in (Format-TimingReport $script:Progress $script:SuiteClock.Elapsed.TotalSeconds $previousRun)) {
+    Write-Host $line -ForegroundColor $(if ($line -like 'WARNING:*') { 'Yellow' } else { 'Gray' })
+}
+$buildText = if ($script:BuildSeconds -gt 0) { Format-Elapsed $script:BuildSeconds } elseif ($NoBuild) { 'nothing built (-NoBuild)' } elseif ($script:Trusted) { 'nothing to build, every selected binary was current' } else { 'nothing built' }
+Write-Host ('Building test targets: {0}; whole run: {1}' -f $buildText, (Format-Elapsed $clock.Elapsed.TotalSeconds))
+if ($script:History.Problem) { Write-Host "Timing history: the file was $($script:History.Problem), so this run started without it ($($script:History.Path))" -ForegroundColor Yellow }
+if ($script:History.SaveProblem) { Write-Host "Timing history: not saved ($($script:History.SaveProblem))" -ForegroundColor Yellow }
 
 Write-Host '==> Summary' -ForegroundColor Cyan
 foreach ($group in ($results | Group-Object Section)) {
@@ -795,6 +917,8 @@ if ($notes.Count) {
 }
 if ($Filter) { Write-Host "  PARTIAL RUN: only suites matching '$Filter' ran." -ForegroundColor Yellow }
 if ($failed.Count) {
+    Write-Host '  failures (their output is above):' -ForegroundColor Red
+    foreach ($entry in $failed) { Write-Host "    $($entry.Name): $($entry.Problem)" -ForegroundColor Red }
     Write-Host ("FAILED: {0}" -f (($failed | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Red
     exit 1
 }

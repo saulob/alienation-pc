@@ -356,6 +356,7 @@ add_executable(aln-render-lifetime-tests EXCLUDE_FROM_ALL tests/render_lifetime_
 set_target_properties(aln-render-lifetime-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(aln-render-lifetime-tests PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
     gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+target_compile_definitions(aln-render-lifetime-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(aln-render-lifetime-tests PRIVATE alngpu)
 
 # Focused tests of decoded video frame layout (tools/test.ps1); not part of the default build.

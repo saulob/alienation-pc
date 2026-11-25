@@ -14,6 +14,7 @@
 #include <vector>
 #include <SDL3/SDL.h>
 #include <boost/asio/io_context.hpp>
+#include "common/device_lost.h"
 #include "common/polyfill_thread.h"
 #include "aln_copy_pool.h"
 #include "aln_latency_trace.h"
@@ -232,6 +233,10 @@ extern "C" int alngpu_init(const AlnGpuConfig* config) {
         g_window_cv.notify_all();
         while (window->PollEvents()) {
             SDL_Delay(2);
+        }
+        // A clean exit here would drop the log and cut short the device-lost crash report being written.
+        if (Common::DeviceLost::IsLost()) {
+            Common::DeviceLost::Global().Observe("closing the window");
         }
         aln_startup_phase("runtime window closed");
         std::printf("Window: closed, ending the process with exit code 0 in phase '%s'\n",

@@ -64,6 +64,26 @@ std::string_view BufferTypeName(MemoryType type) {
     }
 }
 
+VkResult AllocateBufferWithFallback(VmaAllocationCreateInfo& alloc_ci,
+                                    const std::function<VkResult(const VmaAllocationCreateInfo&)>& attempt) {
+    const VkResult result = attempt(alloc_ci);
+    if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+        !(alloc_ci.flags & VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT)) {
+        return result;
+    }
+    alloc_ci.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+    return attempt(alloc_ci);
+}
+
+std::string AllocationMemoryType(VmaAllocator allocator, VmaAllocation allocation) {
+    VmaAllocationInfo info{};
+    vmaGetAllocationInfo(allocator, allocation, &info);
+    VkMemoryPropertyFlags flags{};
+    vmaGetMemoryTypeProperties(allocator, info.memoryType, &flags);
+    return fmt::format("memory type {} ({})", info.memoryType,
+                       vk::to_string(vk::MemoryPropertyFlags{flags}));
+}
+
 UniqueBuffer::UniqueBuffer(vk::Device device_, VmaAllocator allocator_)
     : device{device_}, allocator{allocator_} {}
 
@@ -100,19 +120,21 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
 
         const VkBufferCreateInfo buffer_ci_unsafe = static_cast<VkBufferCreateInfo>(buffer_ci);
         VkBuffer unsafe_buffer{};
-        VkResult result = vmaCreateBuffer(allocator, &buffer_ci_unsafe, &alloc_ci, &unsafe_buffer,
-                                          &allocation, out_alloc_info);
         // As for images: a full budget keeps the buffer over it instead of ending the game.
-        if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
-            alloc_ci.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+        const VkResult result =
+            AllocateBufferWithFallback(alloc_ci, [&](const VmaAllocationCreateInfo& attempt_ci) {
+                return vmaCreateBuffer(allocator, &buffer_ci_unsafe, &attempt_ci, &unsafe_buffer,
+                                       &allocation, out_alloc_info);
+            });
+        if (!(alloc_ci.flags & VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT)) {
             Common::GpuTrace::Record(Common::GpuTrace::Event::AllocationFallback, buffer_ci.size,
                                      Common::GpuTrace::Tag(BufferTypeName(mem_type).data()),
                                      u64(Common::GpuTrace::Fallback::BufferOverBudget));
-            result = vmaCreateBuffer(allocator, &buffer_ci_unsafe, &alloc_ci, &unsafe_buffer,
-                                     &allocation, out_alloc_info);
-            LOG_WARNING(Render_Vulkan, "Allocating a {} MiB {} buffer over budget: {}",
+            LOG_WARNING(Render_Vulkan, "Allocating a {} MiB {} buffer over budget: {}{}",
                         buffer_ci.size >> 20, BufferTypeName(mem_type),
-                        vk::to_string(vk::Result{result}));
+                        vk::to_string(vk::Result{result}),
+                        result == VK_SUCCESS ? ", in " + AllocationMemoryType(allocator, allocation)
+                                             : std::string{});
         }
         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
             LOG_CRITICAL(Render_Vulkan, "A {} MiB {} buffer failed even over budget; the game cannot continue",
