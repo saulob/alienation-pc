@@ -57,7 +57,8 @@ constinit Monitor global_monitor{Hooks{
 }};
 
 constexpr const char* SimulationNames[] = {"submit", "sparse",  "semwait", "semread",
-                                           "fence",  "acquire", "present", "idle"};
+                                           "fence",  "acquire", "present", "idle",
+                                           "swapchain"};
 static_assert(std::size(SimulationNames) == size_t(Operation::Count));
 
 } // namespace
@@ -80,6 +81,8 @@ const char* OperationName(Operation operation) noexcept {
         return "vkQueuePresentKHR";
     case Operation::DeviceWaitIdle:
         return "vkDeviceWaitIdle";
+    case Operation::CreateSwapchain:
+        return "vkCreateSwapchainKHR";
     case Operation::Count:
         break;
     }

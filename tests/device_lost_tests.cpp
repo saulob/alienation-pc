@@ -232,7 +232,8 @@ void SubmissionsRejectedAfterLoss() {
     LoseDevice(monitor);
     for (const Operation operation : {Operation::QueueSubmit, Operation::QueueBindSparse,
                                       Operation::AcquireNextImage, Operation::QueuePresent,
-                                      Operation::GetSemaphoreCounterValue, Operation::DeviceWaitIdle}) {
+                                      Operation::GetSemaphoreCounterValue, Operation::DeviceWaitIdle,
+                                      Operation::CreateSwapchain}) {
         int calls = 0;
         CHECK(CallSite(monitor, operation, Success, &calls) == Outcome::Parked);
         CHECK(calls == 0);
@@ -353,7 +354,8 @@ void WaitInProgressLeavesOnAnotherThreadsLoss() {
 void EveryFirstFailureSite() {
     for (const Operation operation : {Operation::QueueSubmit, Operation::QueueBindSparse,
                                       Operation::WaitSemaphores, Operation::WaitForFences,
-                                      Operation::AcquireNextImage, Operation::QueuePresent}) {
+                                      Operation::AcquireNextImage, Operation::QueuePresent,
+                                      Operation::CreateSwapchain}) {
         ResetRecorder();
         Monitor monitor{TestHooks};
         CHECK(CallSite(monitor, operation, DeviceLostResult) == Outcome::Stopped);
@@ -370,7 +372,8 @@ void EveryFirstFailureSite() {
 void SimulationUsesTheProductionHandler() {
     for (const Operation operation : {Operation::QueueSubmit, Operation::QueueBindSparse,
                                       Operation::WaitSemaphores, Operation::WaitForFences,
-                                      Operation::AcquireNextImage, Operation::QueuePresent}) {
+                                      Operation::AcquireNextImage, Operation::QueuePresent,
+                                      Operation::CreateSwapchain}) {
         ResetRecorder();
         rec.fault.status = FaultStatus::Captured;
         Monitor monitor{TestHooks};
@@ -394,6 +397,8 @@ void SimulationUsesTheProductionHandler() {
     CHECK(ParseSimulation("semwait", operation, calls) && operation == Operation::WaitSemaphores);
     CHECK(ParseSimulation("fence", operation, calls) && operation == Operation::WaitForFences);
     CHECK(ParseSimulation("acquire", operation, calls) && operation == Operation::AcquireNextImage);
+    CHECK(ParseSimulation("swapchain", operation, calls) && operation == Operation::CreateSwapchain);
+    CHECK(std::string{OperationName(Operation::CreateSwapchain)} == "vkCreateSwapchainKHR");
     CHECK(!ParseSimulation("", operation, calls));
     CHECK(!ParseSimulation("present:", operation, calls));
     CHECK(!ParseSimulation("present:0", operation, calls));
@@ -737,6 +742,7 @@ void CallSitesGoThroughTheMonitor() {
     CHECK(Wrapped(swapchain, ".acquireNextImageKHR(", "CallWhileHealthy"));
     CHECK(Wrapped(swapchain, ".presentKHR(", "CallWhileHealthy"));
     CHECK(Wrapped(swapchain, ".waitIdle(", "CallWhileHealthy"));
+    CHECK(Wrapped(swapchain, ".createSwapchainKHR(", "CallWhileHealthy"));
     const std::string presenter = ReadFile(root + "renderer_vulkan/vk_presenter.cpp");
     CHECK(Wrapped(presenter, ".waitForFences(", "WaitWhileHealthy"));
     const std::string scheduler = ReadFile(root + "renderer_vulkan/vk_scheduler.cpp");

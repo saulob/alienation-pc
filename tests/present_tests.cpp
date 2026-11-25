@@ -229,6 +229,9 @@ void TestSwapchainRecreation() {
     CHECK(InOrder(swapchain, "void Swapchain::UpdateVsync() {", "    FindPresentMode();\n    Recreate(width, height);"));
     CHECK(InOrder(swapchain, "void Swapchain::SetHDR(bool hdr) {", "    Recreate(width, height);"));
     CHECK(InOrder(swapchain, "void Swapchain::Recreate(u32 width_, u32 height_) {", "    Create(width_, height_);"));
+    // A device lost while creating goes to the device-lost owner; any other refusal names what was asked for.
+    CHECK(InOrder(swapchain, "Common::DeviceLost::Operation::CreateSwapchain", ".createSwapchainKHR(swapchain_info)"));
+    CHECK(InOrder(swapchain, "\"Failed to create swapchain: {} ({}x{}, {} images", "vk::to_string(composite_alpha)"));
 }
 
 using AlnPresent::SwapchainHealth;
@@ -368,12 +371,13 @@ void TestSuboptimalRecoversWhenTheReplacementIsClean() {
     }
     CHECK(model.recreations == 1 && model.presented == 60 && model.skipped == 0 && !model.health.NeedsRecreation());
 
-    // A later suboptimal result is allowed one new recreation.
+    // A later suboptimal result is allowed one new recreation, once the last one is kOptionalSpacing presents old.
     const auto later = [](int) { return SwapResult::Suboptimal; };
-    for (int frame = 0; frame < 40; ++frame) {
+    const int spacing = int(SwapchainHealth::kOptionalSpacing);
+    for (int frame = 0; frame < spacing; ++frame) {
         model.Frame(later, later);
     }
-    CHECK(model.recreations == 2 && model.presented == 100 && model.skipped == 0);
+    CHECK(model.recreations == 2 && model.presented == 60 + spacing && model.skipped == 0);
 }
 
 void TestSuppressionEndsOnlyAfterCleanOperation() {
@@ -393,13 +397,14 @@ void TestSuppressionEndsOnlyAfterCleanOperation() {
         model.Frame(subopt, subopt);
     }
     CHECK(model.recreations == 1 && model.skipped == 0);
-    // A clean acquire and present ends it: the next suboptimal result recreates once more, and then is kept again.
+    // A clean acquire and present ends it: a later suboptimal result recreates once more, and then is kept again.
     model.Frame(clean, clean);
     CHECK(model.recreations == 1);
-    for (int frame = 0; frame < 50; ++frame) {
+    const int spacing = int(SwapchainHealth::kOptionalSpacing);
+    for (int frame = 0; frame < spacing; ++frame) {
         model.Frame(subopt, subopt);
     }
-    CHECK(model.recreations == 2 && model.presented == 50 + 40 + 20 + 1 + 50 && model.skipped == 0);
+    CHECK(model.recreations == 2 && model.presented == 50 + 40 + 20 + 1 + spacing && model.skipped == 0);
     // A suboptimal present after a clean acquire is the same event as a suboptimal acquire.
     FrameModel present_only;
     for (int frame = 0; frame < 30; ++frame) {
@@ -446,6 +451,39 @@ void TestOutOfDateOverridesTheSuppression() {
     health.Recreated();
     CHECK(Same(health.Acquire(SwapResult::Suboptimal), true, false));
     CHECK(Same(health.Acquire(SwapResult::OutOfDate), false, true));
+}
+
+// A surface alternating clean and suboptimal frames. Before the spacing every second frame recreated the swapchain (a
+// device wait each time); now at most one recreation per kOptionalSpacing presents, every image still presented.
+void TestAlternatingSuboptimalIsBounded() {
+    const FrameModel::Source subopt = [](int) { return SwapResult::Suboptimal; };
+    const FrameModel::Source clean = [](int) { return SwapResult::Success; };
+    const int spacing = int(SwapchainHealth::kOptionalSpacing);
+    const int frames = 10 * spacing;
+    FrameModel model;
+    for (int frame = 0; frame < frames; ++frame) {
+        const FrameModel::Source& source = frame % 2 ? clean : subopt;
+        model.Frame(source, source);
+    }
+    std::printf("%d frames alternating clean and suboptimal: %d recreations\n", frames, model.recreations);
+    CHECK(model.recreations >= 2 && model.recreations <= frames / spacing + 1);
+    CHECK(model.presented == frames && model.skipped == 0 && model.not_queued == 0);
+
+    // Inside the spacing an out of date result or a resize is still honored at once.
+    model.Frame(subopt, subopt);
+    const int before = model.recreations;
+    int calls = 0;
+    model.Frame([&](int) { return calls++ == 0 ? SwapResult::OutOfDate : SwapResult::Success; }, clean);
+    CHECK(model.recreations == before + 1 && model.skipped == 0);
+    SwapchainHealth health;
+    health.Acquire(SwapResult::Suboptimal);
+    health.Present(SwapResult::Suboptimal);
+    health.Recreated();
+    health.Acquire(SwapResult::Success);
+    health.Present(SwapResult::Success);
+    CHECK(Same(health.Acquire(SwapResult::Suboptimal), true, false));
+    health.Recreated(); // resize
+    CHECK(Same(health.Acquire(SwapResult::Suboptimal), true, true));
 }
 
 void TestRequiredRecreationsAreNotHeldBack() {
@@ -564,6 +602,7 @@ int main() {
     TestSuboptimalRecoversWhenTheReplacementIsClean();
     TestSuppressionEndsOnlyAfterCleanOperation();
     TestOutOfDateOverridesTheSuppression();
+    TestAlternatingSuboptimalIsBounded();
     TestRequiredRecreationsAreNotHeldBack();
     TestAcquiredImageIsAlwaysConsumed();
     TestLoadingFrameHonorsPendingRecreation();

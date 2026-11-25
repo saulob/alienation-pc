@@ -29,14 +29,23 @@ void SetThreadName(void* thread, const char* name);
 bool AccurateSleep(std::chrono::nanoseconds duration, std::chrono::nanoseconds* remaining,
                    bool interruptible);
 
+// The sleep a periodic timer still owes; lateness beyond max_lag (0: no bound) is forgiven, so a long stall is not
+// repaid by running ticks back to back.
+constexpr std::chrono::nanoseconds BoundTimerLag(std::chrono::nanoseconds total_wait,
+                                                 std::chrono::nanoseconds max_lag) {
+    return max_lag.count() > 0 && total_wait < -max_lag ? -max_lag : total_wait;
+}
+
 class AccurateTimer {
     std::chrono::nanoseconds target_interval{};
+    std::chrono::nanoseconds max_lag{};
     std::chrono::nanoseconds total_wait{};
 
     std::chrono::steady_clock::time_point start_time;
 
 public:
-    explicit AccurateTimer(std::chrono::nanoseconds target_interval);
+    explicit AccurateTimer(std::chrono::nanoseconds target_interval,
+                           std::chrono::nanoseconds max_lag = {});
 
     void Start();
 

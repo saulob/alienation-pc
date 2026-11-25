@@ -1,6 +1,6 @@
 // Focused tests of the Frame rate setting: the mode table, which flips reach the window, the repeat cadence and its
-// limiter (aln_frame_pacing.h), the frame counter, title and log line (aln_frame_report.h, aln_title.h), and a model of
-// the game's own timing driven through them at every setting.
+// per-vblank plan (aln_frame_pacing.h), the vblank clock's stall bound (common/thread.h), the frame counter, title and
+// log line (aln_frame_report.h, aln_title.h), and a model of the game's own timing driven through them at every setting.
 // No window, no GPU and no game files.
 #include <algorithm>
 #include <chrono>
@@ -18,6 +18,7 @@
 #include "aln_frame_pacing.h"
 #include "aln_frame_report.h"
 #include "aln_title.h"
+#include "common/thread.h"
 #include "stepper_diag.h"
 
 namespace {
@@ -117,25 +118,292 @@ void TestRepeatCadence() {
     CHECK(Pacing::RepeatCadenceHz(0, 1000.0) == static_cast<unsigned>(Pacing::kUnlimitedCadenceHz));
 }
 
-void TestLimiter() {
-    const auto start = At(1.0);
-    Pacing::FrameLimiter off{0, start};
-    CHECK(!off.Enabled() && !off.SlotBefore(start + std::chrono::seconds(1)));
+using std::chrono::nanoseconds;
 
-    Pacing::FrameLimiter limiter{120, start};
-    const auto period = limiter.Period();
-    CHECK(period == std::chrono::nanoseconds(8333333));
-    limiter.Release(start + std::chrono::microseconds(100));
-    CHECK(limiter.NextSlot() == start + period);
-    // A late wake keeps the grid; more than a period late re-anchors without a burst.
-    limiter.Release(start + period + std::chrono::milliseconds(3));
-    CHECK(limiter.NextSlot() == start + 2 * period);
-    const auto late = start + 10 * period;
-    limiter.Release(late);
-    CHECK(limiter.NextSlot() == late + period);
-    // A repeat is only offered before the next vblank.
-    CHECK(limiter.SlotBefore(late + period + std::chrono::nanoseconds(1)) == late + period);
-    CHECK(!limiter.SlotBefore(late + period));
+constexpr int kSettings[] = {30, 60, 90, 120, 144, 165, 240, 0};
+
+// The vblank period as driver.cpp computes it from GetVblankFrequency().
+constexpr nanoseconds kVblank{1'000'000'000 / Pacing::kGameHz};
+
+// One vblank interval as the present thread runs it: the new frame at the start, then every repeat the plan gives.
+std::vector<Clock::time_point> RunInterval(Pacing::RepeatPlan& plan, Clock::time_point start, bool new_frame) {
+    std::vector<Clock::time_point> presents;
+    if (new_frame) {
+        presents.push_back(start);
+    }
+    plan.BeginInterval(start, kVblank, new_frame);
+    while (const auto slot = plan.NextRepeat()) {
+        presents.push_back(*slot);
+        plan.Repeated(*slot);
+    }
+    return presents;
+}
+
+void TestRepeatPlan() {
+    const auto start = At(1.0);
+    Pacing::RepeatPlan off;
+    CHECK(!off.Enabled());
+    off.BeginInterval(start, kVblank, true);
+    CHECK(!off.NextRepeat() && off.Presents() == 0);
+    CHECK(!Pacing::RepeatPlan(60, 60).Enabled() && !Pacing::RepeatPlan(90, 0).Enabled());
+
+    Pacing::RepeatPlan plan{120, 60};
+    plan.BeginInterval(start, kVblank, true);
+    CHECK(plan.Presents() == 2 && plan.NextRepeat() == start + kVblank / 2);
+    plan.Repeated(start + kVblank / 2 + std::chrono::microseconds(50));
+    CHECK(!plan.NextRepeat());
+
+    Pacing::RepeatPlan ninety{90, 60};
+    std::vector<unsigned> counts;
+    for (int k = 0; k < 6; ++k) {
+        RunInterval(ninety, start + k * kVblank, true);
+        counts.push_back(ninety.Presents());
+    }
+    CHECK((counts == std::vector<unsigned>{1, 2, 1, 2, 1, 2}));
+
+    // No new frame in the interval: the repeats start with it.
+    Pacing::RepeatPlan idle{240, 60};
+    idle.BeginInterval(start, kVblank, false);
+    CHECK(idle.Presents() == 4 && idle.NextRepeat() == start);
+
+    // A late wake shows one repeat and drops the slots it missed.
+    Pacing::RepeatPlan late{240, 60};
+    late.BeginInterval(start, kVblank, true);
+    CHECK(late.NextRepeat() == start + kVblank / 4);
+    late.Repeated(start + kVblank * 3 / 4 + std::chrono::microseconds(10));
+    CHECK(!late.NextRepeat());
+    late.BeginInterval(start + kVblank, kVblank, true);
+    late.Repeated(start + kVblank + kVblank / 2);
+    CHECK(late.NextRepeat() == start + kVblank + kVblank * 3 / 4);
+}
+
+struct PlanRun {
+    long long presents = 0;
+    unsigned min_per_interval = ~0u, max_per_interval = 0;
+    nanoseconds min_gap = nanoseconds::max(), max_gap{};
+    bool inside_interval = true;
+};
+
+PlanRun RunPlan(unsigned cadence, long long vblanks, const std::function<bool(long long)>& new_frame) {
+    Pacing::RepeatPlan plan{cadence, Pacing::kGameHz};
+    PlanRun run;
+    bool any = false;
+    Clock::time_point last{};
+    for (long long k = 0; k < vblanks; ++k) {
+        const auto start = At(0.0) + k * kVblank;
+        const auto presents = RunInterval(plan, start, new_frame(k));
+        run.presents += static_cast<long long>(presents.size());
+        run.min_per_interval = std::min(run.min_per_interval, unsigned(presents.size()));
+        run.max_per_interval = std::max(run.max_per_interval, unsigned(presents.size()));
+        for (const auto at : presents) {
+            run.inside_interval = run.inside_interval && at >= start && at < start + kVblank;
+            if (any) {
+                run.min_gap = std::min(run.min_gap, at - last);
+                run.max_gap = std::max(run.max_gap, at - last);
+            }
+            last = at;
+            any = true;
+        }
+    }
+    return run;
+}
+
+PlanRun RunPlan(unsigned cadence, long long vblanks) {
+    return RunPlan(cadence, vblanks, [](long long) { return true; });
+}
+
+// The scheduler this plan replaced, as a reference: one slot per 1/cadence on an absolute grid, the new frame taking
+// the next slot, repeats in whatever slots were left before the next vblank.
+nanoseconds PreviousSchedulerMinGap(unsigned cadence, long long vblanks) {
+    const nanoseconds period{1'000'000'000LL / cadence};
+    Clock::time_point next = At(0.0), last{};
+    bool any = false;
+    nanoseconds min_gap = nanoseconds::max();
+    const auto release = [&](Clock::time_point now) { next = now - next > period ? now + period : next + period; };
+    const auto present = [&](Clock::time_point at) {
+        if (any) {
+            min_gap = std::min(min_gap, at - last);
+        }
+        last = at;
+        any = true;
+    };
+    for (long long k = 0; k < vblanks; ++k) {
+        const auto start = At(0.0) + k * kVblank;
+        release(start);
+        present(start);
+        while (next < start + kVblank) {
+            const auto slot = next;
+            present(slot);
+            release(slot);
+        }
+    }
+    return min_gap;
+}
+
+double Ms(nanoseconds value) {
+    return value.count() / 1e6;
+}
+
+// Every setting on every display: an exact whole number of presents a second, each interval within one present of the
+// ratio, never a present past the next vblank, and the gaps as even as an interval of that count allows.
+void TestCadenceAtEverySettingAndDisplay() {
+    for (const int setting : kSettings) {
+        for (const double display : {0.0, 60.0, 90.0, 120.0, 144.0, 165.0, 240.0}) {
+            const unsigned cadence = Pacing::RepeatCadenceHz(setting, display);
+            const PlanRun run = RunPlan(cadence, Pacing::kGameHz);
+            const long long expected = cadence ? cadence : Pacing::kGameHz;
+            CHECK(run.presents == expected);
+            CHECK(display == 0.0 || cadence <= unsigned(Pacing::NominalHz(display)));
+            const unsigned low = unsigned(expected / Pacing::kGameHz);
+            const unsigned high = low + (expected % Pacing::kGameHz ? 1 : 0);
+            CHECK(run.min_per_interval == low && run.max_per_interval == high);
+            CHECK(run.inside_interval);
+            CHECK(run.min_gap >= kVblank / high - nanoseconds(1));
+            CHECK(run.max_gap <= kVblank / low + nanoseconds(1));
+        }
+    }
+}
+
+// 90 FPS on the 60 Hz vblank: 3 presents every 2 vblanks, the repeat half way through every second interval. The
+// previous scheduler put it 1/90 s after the new frame, 5.6 ms before the next one; 144 and 165 had gaps under 3 ms.
+void TestNinetyAndUnevenRatios() {
+    const PlanRun ninety = RunPlan(90, 2 * Pacing::kGameHz);
+    CHECK(ninety.presents == 180 && ninety.min_per_interval == 1 && ninety.max_per_interval == 2);
+    CHECK(ninety.min_gap == kVblank / 2 && ninety.max_gap == kVblank);
+    std::printf("  90 on the 60 Hz vblank: 1 and 2 presents per interval, gaps %.2f and %.2f ms (90 a second, 60 new)\n",
+                Ms(ninety.min_gap), Ms(ninety.max_gap));
+    for (const unsigned cadence : {90u, 120u, 144u, 165u, 240u, 480u}) {
+        const PlanRun run = RunPlan(cadence, 10 * Pacing::kGameHz);
+        const nanoseconds before = PreviousSchedulerMinGap(cadence, 10 * Pacing::kGameHz);
+        CHECK(run.min_gap >= before);
+        if (cadence % Pacing::kGameHz != 0) {
+            CHECK(run.min_gap > before + std::chrono::milliseconds(1));
+        }
+        std::printf("  %u a second: shortest gap %.2f ms, previous scheduler %.2f ms\n", cadence, Ms(run.min_gap),
+                    Ms(before));
+    }
+    // A 90 Hz display with the setting at 90 or above gets 90; a 60 Hz display none; 120+ Hz displays the setting.
+    CHECK(Pacing::RepeatCadenceHz(90, 90.0) == 90 && Pacing::RepeatCadenceHz(144, 90.0) == 90);
+    CHECK(Pacing::RepeatCadenceHz(90, 60.0) == 0 && Pacing::RepeatCadenceHz(90, 59.94) == 0);
+    for (const double display : {120.0, 144.0, 165.0, 240.0}) {
+        CHECK(Pacing::RepeatCadenceHz(90, display) == 90);
+    }
+}
+
+// An hour of vblanks gives exactly the cadence times 3600 presents: integer credit, no drift, no growing state.
+void TestNoDriftOverAnHour() {
+    for (const unsigned cadence : {75u, 90u, 120u, 144u, 165u, 240u, 480u}) {
+        CHECK(RunPlan(cadence, 3600LL * Pacing::kGameHz).presents == cadence * 3600LL);
+    }
+    // A game flipping at 30 (or stalling): the intervals without a new frame are filled with repeats at the same rate.
+    const PlanRun thirty = RunPlan(144, 60LL * Pacing::kGameHz, [](long long k) { return k % 2 == 0; });
+    CHECK(thirty.presents == 144LL * 60 && thirty.inside_interval);
+}
+
+// Live changes: each new plan starts from zero credit and the next second follows the new setting.
+void TestPlanFollowsRateChanges() {
+    std::vector<long long> per_second;
+    for (const int setting : {60, 90, 60, 144, 0, 90}) {
+        per_second.push_back(RunPlan(Pacing::RepeatCadenceHz(setting, 240.0), Pacing::kGameHz).presents);
+    }
+    CHECK((per_second == std::vector<long long>{60, 90, 60, 144, 240, 90}));
+}
+
+// A present thread that missed vblanks (a stall) resumes with an ordinary interval: no repeats are made up.
+void TestPlanAfterStall() {
+    Pacing::RepeatPlan plan{165, Pacing::kGameHz};
+    for (int k = 0; k < 10; ++k) {
+        RunInterval(plan, At(0.0) + k * kVblank, true);
+    }
+    const auto resumed = At(0.0) + 40 * kVblank;
+    CHECK(RunInterval(plan, resumed, true).size() <= 3);
+    // Woken late inside an interval: one repeat at the wake, the missed slots dropped, none at the same instant.
+    plan.BeginInterval(resumed + kVblank, kVblank, true);
+    const unsigned planned = plan.Presents();
+    const auto wake = resumed + kVblank + kVblank * 9 / 10;
+    plan.Repeated(wake);
+    CHECK(!plan.NextRepeat() && planned <= 3);
+}
+
+// The vblank thread's clock (Common::AccurateTimer) on a simulated clock: Start sleeps what the last tick left over,
+// End books the tick's lateness through the production bound.
+struct VblankClock {
+    nanoseconds interval = kVblank, max_lag{};
+    nanoseconds total_wait{};
+    long long now = 0;
+    std::vector<long long> starts;
+
+    void Tick(long long work_ns, const std::function<long long(long long)>& sleep_for = [](long long ns) { return ns; }) {
+        const long long begin = now;
+        if (total_wait.count() > 0) {
+            now += sleep_for(total_wait.count());
+        }
+        const long long start = now;
+        total_wait -= nanoseconds(start - begin);
+        starts.push_back(start);
+        now += work_ns;
+        total_wait = Common::BoundTimerLag(total_wait + interval - nanoseconds(now - start), max_lag);
+    }
+
+    int BackToBack(std::size_t from) const {
+        int count = 0;
+        for (std::size_t i = std::max<std::size_t>(from, 1); i < starts.size(); ++i) {
+            count += starts[i] - starts[i - 1] < interval.count() / 2;
+        }
+        return count;
+    }
+};
+
+void TestVblankClockAfterStall() {
+    const auto run = [](nanoseconds max_lag, long long stall_ns) {
+        VblankClock clock;
+        clock.max_lag = max_lag;
+        for (int k = 0; k < 600; ++k) {
+            clock.Tick(k == 300 ? stall_ns : 200'000);
+        }
+        return clock;
+    };
+    const VblankClock bounded = run(2 * kVblank, 500'000'000), unbounded = run(nanoseconds(0), 500'000'000);
+    std::printf("  vblanks back to back after a 500 ms stall: %d bounded, %d before\n", bounded.BackToBack(300),
+                unbounded.BackToBack(300));
+    CHECK(bounded.BackToBack(300) <= 2 && unbounded.BackToBack(300) >= 25);
+    // An hour away (a debugger, a suspended process): still at most two.
+    CHECK(run(2 * kVblank, 3'600'000'000'000LL).BackToBack(300) <= 2);
+    CHECK(Common::BoundTimerLag(nanoseconds(-5), nanoseconds(0)) == nanoseconds(-5));
+    CHECK(Common::BoundTimerLag(-10 * kVblank, 2 * kVblank) == -2 * kVblank);
+    CHECK(Common::BoundTimerLag(kVblank, 2 * kVblank) == kVblank);
+
+    // Ordinary oversleep is still repaid in full: a 15.625 ms system timer keeps 60.00 vblanks a second on average.
+    VblankClock coarse;
+    coarse.max_lag = 2 * kVblank;
+    const auto system_tick = [](long long ns) {
+        constexpr long long tick = 15'625'000;
+        return (ns + tick - 1) / tick * tick;
+    };
+    for (int k = 0; k < 6000; ++k) {
+        coarse.Tick(200'000, system_tick);
+    }
+    const double seconds = (coarse.starts.back() - coarse.starts.front()) / 1e9;
+    CHECK(std::abs((coarse.starts.size() - 1) / seconds - 60.0) < 0.01);
+
+    const std::string thread = ReadSource("gpu/shadps4/common/thread.cpp");
+    CHECK(InOrder(thread, "void AccurateTimer::End() {", "total_wait = BoundTimerLag("));
+    CHECK(Contains(thread, "thread_local ThreadTimer thread_timer;"));
+    CHECK(InOrder(thread, "struct ThreadTimer {", "CREATE_WAITABLE_TIMER_HIGH_RESOLUTION"));
+    CHECK(Contains(thread, "    if (owned) {\n        ::CloseHandle(timer);\n    }"));
+    const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
+    CHECK(Contains(driver, "Common::AccurateTimer timer{vblank_period, 2 * vblank_period};"));
+}
+
+// The refresh that caps the repeats follows the window to another display and a mode change of its own display.
+void TestDisplayRefreshFollowsTheDisplay() {
+    const std::string window = ReadSource("gpu/shim/window.cpp");
+    for (const char* event : {"case SDL_EVENT_WINDOW_DISPLAY_CHANGED:", "case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:",
+                              "case SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED:"}) {
+        CHECK(InOrder(window, event, "UpdateDisplayRefresh();"));
+    }
+    CHECK(InOrder(window, "void WindowSDL::UpdateDisplayRefresh() {",
+                  "AlnSettings::Get().display_refresh_hz = mode->refresh_rate;"));
 }
 
 void TestTitle() {
@@ -226,7 +494,8 @@ Outcome Simulate(const Scenario& s) {
     };
     double submit = run_frame(0.0);
     int setting = s.setting;
-    Pacing::FrameLimiter limiter{Pacing::RepeatCadenceHz(setting, s.display_hz), At(0.0)};
+    Pacing::RepeatPlan plan{Pacing::RepeatCadenceHz(setting, s.display_hz), Pacing::kGameHz};
+    const auto vblank_period = std::chrono::nanoseconds(std::llround(period * 1e9));
     std::uint64_t consumed = 0;
     for (long long k = 1;; ++k) {
         const double vblank = k * period + s.jitter(k);
@@ -235,20 +504,22 @@ Outcome Simulate(const Scenario& s) {
         }
         if (s.setting_at && s.setting_at(vblank) != setting) {
             setting = s.setting_at(vblank);
-            limiter = Pacing::FrameLimiter{Pacing::RepeatCadenceHz(setting, s.display_hz), At(vblank)};
+            plan = Pacing::RepeatPlan{Pacing::RepeatCadenceHz(setting, s.display_hz), Pacing::kGameHz};
         }
         long long presents = 0;
+        bool new_frame = false;
         if (submit <= vblank) {
-            limiter.Release(At(vblank));
             ++out.flips;
             if (Pacing::PresentsFlip(setting, consumed++)) {
                 ++out.shown;
                 ++presents;
+                new_frame = true;
             }
             submit = run_frame(vblank);
         }
-        while (const auto slot = limiter.SlotBefore(At(k * period + period))) {
-            limiter.Release(*slot);
+        plan.BeginInterval(At(vblank), vblank_period, new_frame);
+        while (const auto slot = plan.NextRepeat()) {
+            plan.Repeated(*slot);
             ++out.repeats;
             ++presents;
         }
@@ -259,8 +530,6 @@ Outcome Simulate(const Scenario& s) {
     out.lead = game.sim_time - last_frame;
     return out;
 }
-
-constexpr int kSettings[] = {30, 60, 90, 120, 144, 165, 240, 0};
 
 void TestGameSpeedIsTheSameAtEveryRate() {
     const Outcome base = Simulate({.setting = 60});
@@ -381,11 +650,17 @@ void TestWiring() {
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
     CHECK(InOrder(driver, "PresentsFlip(AlnSettings::Get().frame_rate.load(), flips_consumed++,",
                   "presenter->RetireFrame(frame);"));
-    CHECK(InOrder(driver, "limiter.Release(tick_start);", "Flip(request);"));
+    CHECK(InOrder(driver, "new_frame = true;", "Flip(request);"));
     CHECK(Contains(driver, "if (vblank_status.count % (main_port.flip_rate + 1) == 0 && !FlipWaitsForPresenter()) {"));
-    CHECK(InOrder(driver, "main_port.vblank_cv.notify_all();", "limiter.SlotBefore(tick_deadline)"));
-    CHECK(InOrder(driver, "limiter.SlotBefore(tick_deadline)", "RepeatLastFrame();"));
-    CHECK(Contains(driver, "RepeatLastFrame();\n        }\n\n        timer.End();"));
+    CHECK(Contains(driver, "repeats = AlnFramePacing::RepeatPlan{cadence, EmulatorSettings.GetVblankFrequency()};"));
+    CHECK(InOrder(driver, "main_port.vblank_cv.notify_all();",
+                  "repeats.BeginInterval(tick_start, vblank_period, new_frame);"));
+    CHECK(InOrder(driver, "repeats.BeginInterval(tick_start, vblank_period, new_frame);",
+                  "const auto slot = repeats.NextRepeat();"));
+    CHECK(InOrder(driver, "const auto slot = repeats.NextRepeat();",
+                  "RepeatLastFrame();\n            repeats.Repeated(std::chrono::steady_clock::now());"));
+    CHECK(Contains(driver, "repeats.Repeated(std::chrono::steady_clock::now());\n        }\n\n        timer.End();"));
+    CHECK(!Contains(driver, "FrameLimiter") && !Contains(ReadSource("gpu/shim/aln_frame_pacing.h"), "FrameLimiter"));
     CHECK(InOrder(driver, "if (!presenter->CanRepeatFrames()) {", "return 0u;"));
     CHECK(Contains(driver, "unsigned RepeatCadence(int frame_rate, double display_hz) {"));
     CHECK(InOrder(driver, "if (!presenter->CanRepeatFrames()) {",
@@ -433,7 +708,7 @@ GamescopeRun SimulateGamescope(unsigned cadence, double seconds) {
     const double vblank = 1.0 / Pacing::kGameHz;
     const double present_time = 0.001;
     const double dt = 1e-5;
-    Pacing::FrameLimiter limiter{cadence, At(0.0)};
+    Pacing::RepeatPlan plan{cadence, Pacing::kGameHz};
     double busy_until = 0.0;
     double frame_ready = 0.008;
     long long pending = 0;
@@ -446,20 +721,22 @@ GamescopeRun SimulateGamescope(unsigned cadence, double seconds) {
         }
         if (t >= next_vblank * vblank) {
             ++run.vblanks;
+            bool flipped = false;
             if (t >= frame_ready) {
                 if (pending > 0) {
                     ++run.delayed_flips;
                 } else {
-                    limiter.Release(At(t));
                     ++run.flips;
                     ++pending;
                     frame_ready = t + 0.008;
+                    flipped = true;
                 }
             }
+            plan.BeginInterval(At(t), kVblank, flipped);
             ++next_vblank;
         }
-        if (const auto slot = limiter.SlotBefore(At(next_vblank * vblank)); slot && At(t) >= *slot) {
-            limiter.Release(At(t));
+        if (const auto slot = plan.NextRepeat(); slot && At(t) >= *slot) {
+            plan.Repeated(At(t));
             if (t >= busy_until && pending == 0) {
                 busy_until = t + present_time;
                 ++run.presents;
@@ -649,7 +926,7 @@ void TestIssue5DisplayCap() {
     const std::size_t at = driver.find("unsigned RepeatCadence(int frame_rate, double display_hz) {");
     const std::string body = at == std::string::npos ? "" : driver.substr(at, driver.find("\n}\n", at) - at);
     CHECK(!body.empty() && !Contains(body, "vsync") && !Contains(body, "Gamescope") && !Contains(body, "_WIN32"));
-    CHECK(InOrder(driver, "settings.display_refresh_hz.load() != display_hz", "start_pacing(tick_start);"));
+    CHECK(InOrder(driver, "settings.display_refresh_hz.load() != display_hz", "start_pacing();"));
 }
 
 // Unlimited on the report's 119.95 Hz display: at most ~120 presentation slots a second, not 480; a 240 Hz display
@@ -725,7 +1002,7 @@ void TestIssue5SummaryLine() {
     CHECK(InOrder(driver, "if (!AlnStats::enabled) {", "PrintFrameRate(seconds);"));
     CHECK(InOrder(driver, "if (rates.game_fps > 0.0) {", "AlnFrameReport::SummaryLine(rates, load)"));
     CHECK(InOrder(driver, "main_port.vblank_cv.notify_all();", "summary.Tick(tick_start);"));
-    CHECK(InOrder(driver, "summary.Tick(tick_start);", "limiter.SlotBefore(tick_deadline)"));
+    CHECK(InOrder(driver, "summary.Tick(tick_start);", "repeats.BeginInterval(tick_start, vblank_period, new_frame);"));
 }
 
 // The counters are taken where the game's flips and the window's presents happen.
@@ -744,6 +1021,18 @@ void TestIssue5CounterWiring() {
                    "AlnOverlay::LogPresent(is_reusing_frame);"));
 }
 
+
+// 90 on a 144 Hz display: the counter names 60 game frames and 90 presents, of which 30 repeats.
+void TestCountersAtNinety() {
+    const Outcome run = Simulate({.setting = 90, .display_hz = 144.0, .seconds = 10.0});
+    const AlnFrameReport::Rates rates = AlnFrameReport::RatesBetween(
+        {}, {std::uint64_t(run.flips), std::uint64_t(Presents(run)), std::uint64_t(run.repeats)}, 10.0);
+    CHECK(std::abs(rates.game_fps - 60.0) < 0.2 && std::abs(rates.new_fps - 60.0) < 0.2);
+    CHECK(std::abs(rates.presented_fps - 90.0) < 0.3 && std::abs(rates.repeat_fps - 30.0) < 0.3);
+    CHECK(AlnFrameReport::CounterText(AlnFrameReport::RatesBetween({}, {60, 90, 30}, 1.0)) ==
+          "60 FPS  16.7 ms  (90 presented)");
+    CHECK(run.max_presents_per_vblank == 2);
+}
 
 bool SameStepper(const StepperWindow& a, const StepperWindow& b) {
     return a.frames == b.frames && a.steps == b.steps && a.skipped == b.skipped &&
@@ -842,7 +1131,14 @@ int main() {
     TestOriginalRateAddsNothing();
     TestThirtyShowsEverySecondFlip();
     TestRepeatCadence();
-    TestLimiter();
+    TestRepeatPlan();
+    TestCadenceAtEverySettingAndDisplay();
+    TestNinetyAndUnevenRatios();
+    TestNoDriftOverAnHour();
+    TestPlanFollowsRateChanges();
+    TestPlanAfterStall();
+    TestVblankClockAfterStall();
+    TestDisplayRefreshFollowsTheDisplay();
     TestTitle();
     TestGameSpeedIsTheSameAtEveryRate();
     TestPresentationRates();
@@ -864,6 +1160,7 @@ int main() {
     TestIssue5SlowMotionNeedsASlowStep();
     TestIssue5SummaryLine();
     TestIssue5CounterWiring();
+    TestCountersAtNinety();
     TestIssue5StepperGameSpeed();
     TestIssue5StepperReportRate();
     if (g_failures) {

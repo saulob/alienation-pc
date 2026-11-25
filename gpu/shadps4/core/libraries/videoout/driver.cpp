@@ -835,21 +835,22 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     Common::SetCurrentThreadName("shadPS4:PresentThread");
     Common::SetCurrentThreadRealtime(vblank_period);
 
-    Common::AccurateTimer timer{vblank_period};
+    // A stall is not repaid with vblanks back to back: the game would run those frames faster than real time.
+    Common::AccurateTimer timer{vblank_period, 2 * vblank_period};
     auto& settings = AlnSettings::Get();
     int frame_rate = settings.frame_rate.load();
     bool vsync = settings.vsync.load();
     double display_hz = settings.display_refresh_hz.load();
-    AlnFramePacing::FrameLimiter limiter{0, std::chrono::steady_clock::now()};
-    const auto start_pacing = [&](std::chrono::steady_clock::time_point now) {
+    AlnFramePacing::RepeatPlan repeats;
+    const auto start_pacing = [&] {
         const unsigned cadence = RepeatCadence(frame_rate, display_hz);
-        limiter = AlnFramePacing::FrameLimiter{cadence, now};
+        repeats = AlnFramePacing::RepeatPlan{cadence, EmulatorSettings.GetVblankFrequency()};
         std::printf("VideoOut: vblank %u Hz, frame rate %s, repeat cadence %s, VSync %s%s, display %.2f Hz\n",
                     EmulatorSettings.GetVblankFrequency(), AlnFramePacing::ModeName(frame_rate).c_str(),
                     cadence ? (std::to_string(cadence) + " FPS").c_str() : "none", vsync ? "on" : "off",
                     AlnPresent::GamescopeSession() ? " (Gamescope paces presents)" : "", display_hz);
     };
-    start_pacing(std::chrono::steady_clock::now());
+    start_pacing();
     FrameRateSummary summary{std::chrono::steady_clock::now()};
     if (AlnLatencyTrace::enabled) {
         std::printf("Latency trace: on (ALN_INPUT_LATENCY_TRACE=1), pad and present lines every 5 s\n");
@@ -873,9 +874,8 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             frame_rate = settings.frame_rate.load();
             vsync = settings.vsync.load();
             display_hz = settings.display_refresh_hz.load();
-            start_pacing(tick_start);
+            start_pacing();
         }
-        const auto tick_deadline = tick_start + vblank_period;
 
         if (DebugState.IsGuestThreadsPaused()) {
             DrawLastFrame();
@@ -884,6 +884,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
 
         // Check if it's time to take a request.
+        bool new_frame = false;
         auto& vblank_status = main_port.vblank_status;
         if (vblank_status.count % (main_port.flip_rate + 1) == 0 && !FlipWaitsForPresenter()) {
             const auto request = receive_request();
@@ -903,7 +904,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                     }
                 }
             } else {
-                limiter.Release(tick_start);
+                new_frame = true;
                 Flip(request);
                 FRAME_END;
             }
@@ -936,16 +937,17 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
         // Frame rate above 60: the guest gets its vblank and flip on time; the slots left before the next vblank show
         // the last frame again.
+        repeats.BeginInterval(tick_start, vblank_period, new_frame);
         while (main_port.is_open && !token.stop_requested()) {
-            const auto slot = limiter.SlotBefore(tick_deadline);
+            const auto slot = repeats.NextRepeat();
             if (!slot) {
                 break;
             }
             if (std::chrono::steady_clock::now() < *slot) {
                 WaitUntilSlot(*slot);
             }
-            limiter.Release(std::chrono::steady_clock::now());
             RepeatLastFrame();
+            repeats.Repeated(std::chrono::steady_clock::now());
         }
 
         timer.End();

@@ -101,16 +101,20 @@ inline bool AcquireHandsOutImage(SwapResult result) {
 }
 
 /// Suboptimal is a success code that asks for one recreation. A replacement that is suboptimal again is kept until a
-/// clean frame, or a compositor that always reports it (Gamescope) would get a new swapchain every frame. A required
-/// recreation (out of date, resize, VSync, HDR) is never held back by that.
+/// clean frame, or a compositor that always reports it (Gamescope) would get a new swapchain every frame. Suboptimal
+/// recreations are also kept kOptionalSpacing presents apart, so a surface alternating clean and suboptimal frames
+/// cannot recreate every other frame. A required recreation (out of date, resize, VSync, HDR) is never held back.
 class SwapchainHealth {
 public:
+    static constexpr std::uint32_t kOptionalSpacing = 240;
+
     SwapStep Acquire(SwapResult result) {
         clean_acquire = result == SwapResult::Success;
         return Step(result);
     }
 
     SwapStep Present(SwapResult result) {
+        presents_since_optional = std::min(presents_since_optional + 1, kOptionalSpacing);
         if (result == SwapResult::Success && clean_acquire) {
             replaced_suboptimal = false;
         }
@@ -118,7 +122,9 @@ public:
     }
 
     void Recreated() {
-        replaced_suboptimal = recreate && suboptimal_only;
+        const bool optional = recreate && suboptimal_only;
+        replaced_suboptimal = optional;
+        presents_since_optional = optional ? 0 : kOptionalSpacing;
         recreate = false;
         suboptimal_only = false;
         clean_acquire = false;
@@ -134,7 +140,7 @@ private:
         case SwapResult::Success:
             return {true, recreate};
         case SwapResult::Suboptimal:
-            if (!replaced_suboptimal && !recreate) {
+            if (!replaced_suboptimal && !recreate && presents_since_optional >= kOptionalSpacing) {
                 recreate = true;
                 suboptimal_only = true;
             }
@@ -153,6 +159,7 @@ private:
     bool suboptimal_only = false;     ///< only a suboptimal result asked for the pending recreation
     bool replaced_suboptimal = false; ///< this swapchain replaced a suboptimal one and stays even if suboptimal
     bool clean_acquire = false;
+    std::uint32_t presents_since_optional = kOptionalSpacing;
 };
 
 /// Linux session facts that change presentation; values that look like paths are not shown.

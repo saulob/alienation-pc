@@ -406,6 +406,8 @@ bool WindowSDL::PollEvents() {
             break;
         }
         case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+        case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+        case SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED:
             UpdateDisplayRefresh();
             break;
         case SDL_EVENT_QUIT:

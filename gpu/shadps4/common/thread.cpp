@@ -108,6 +108,26 @@ void SetCurrentThreadPriority(ThreadPriority new_priority) {
     SetThreadPriority(handle, windows_priority);
 }
 
+namespace {
+// One timer per thread, reused. High resolution (Windows 10 1803+) ends a sleep on time instead of at the next system
+// timer tick, whatever timer resolution the process has.
+struct ThreadTimer {
+    HANDLE handle;
+    ThreadTimer() {
+        handle = ::CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                          TIMER_ALL_ACCESS);
+        if (!handle) {
+            handle = ::CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+        }
+    }
+    ~ThreadTimer() {
+        if (handle) {
+            ::CloseHandle(handle);
+        }
+    }
+};
+} // namespace
+
 bool AccurateSleep(const std::chrono::nanoseconds duration, std::chrono::nanoseconds* remaining,
                    const bool interruptible) {
     const auto begin_sleep = std::chrono::high_resolution_clock::now();
@@ -115,10 +135,15 @@ bool AccurateSleep(const std::chrono::nanoseconds duration, std::chrono::nanosec
     LARGE_INTEGER interval{
         .QuadPart = -1 * (duration.count() / 100u),
     };
-    HANDLE timer = ::CreateWaitableTimer(NULL, TRUE, NULL);
+    thread_local ThreadTimer thread_timer;
+    const bool owned = !thread_timer.handle;
+    HANDLE timer = owned ? ::CreateWaitableTimer(NULL, TRUE, NULL) : thread_timer.handle;
+    // Setting the timer again also clears a reused timer's signaled state.
     SetWaitableTimer(timer, &interval, 0, NULL, NULL, 0);
     const auto ret = WaitForSingleObjectEx(timer, INFINITE, interruptible);
-    ::CloseHandle(timer);
+    if (owned) {
+        ::CloseHandle(timer);
+    }
 
     if (remaining) {
         const auto end_sleep = std::chrono::high_resolution_clock::now();
@@ -226,8 +251,9 @@ void SetThreadName(void* thread, const char* name) {
 
 #endif
 
-AccurateTimer::AccurateTimer(std::chrono::nanoseconds target_interval)
-    : target_interval(target_interval) {}
+AccurateTimer::AccurateTimer(std::chrono::nanoseconds target_interval,
+                             std::chrono::nanoseconds max_lag)
+    : target_interval(target_interval), max_lag(max_lag) {}
 
 void AccurateTimer::Start() {
     const auto begin_sleep = std::chrono::steady_clock::now();
@@ -240,8 +266,10 @@ void AccurateTimer::Start() {
 
 void AccurateTimer::End() {
     auto now = std::chrono::steady_clock::now();
-    total_wait +=
-        target_interval - std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_time);
+    total_wait = BoundTimerLag(
+        total_wait + target_interval -
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_time),
+        max_lag);
 }
 
 std::string GetCurrentThreadName() {

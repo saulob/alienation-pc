@@ -103,9 +103,19 @@ void Swapchain::Create(u32 width_, u32 height_) {
         .oldSwapchain = nullptr,
     };
 
-    auto [swapchain_result, chain] = instance.GetDevice().createSwapchainKHR(swapchain_info);
-    ASSERT_MSG(swapchain_result == vk::Result::eSuccess, "Failed to create swapchain: {}",
-               vk::to_string(swapchain_result));
+    vk::SwapchainKHR chain{};
+    const s32 swapchain_result = Common::DeviceLost::CallWhileHealthy(
+        Common::DeviceLost::Global(), Common::DeviceLost::Operation::CreateSwapchain, "swapchain", 0,
+        Common::GpuTrace::Timeline::Present, [&] {
+            auto [result, created] = instance.GetDevice().createSwapchainKHR(swapchain_info);
+            chain = created;
+            return result;
+        });
+    ASSERT_MSG(swapchain_result == Common::DeviceLost::Success,
+               "Failed to create swapchain: {} ({}x{}, {} images, {} {}, {}, transform {}, alpha {})",
+               vk::to_string(vk::Result(swapchain_result)), extent.width, extent.height, image_count,
+               vk::to_string(format.format), vk::to_string(format.colorSpace), vk::to_string(present_mode),
+               vk::to_string(transform), vk::to_string(composite_alpha));
     swapchain = chain;
 
     SetupImages();

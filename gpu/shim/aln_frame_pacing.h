@@ -86,35 +86,59 @@ constexpr bool PresentsFlip(int setting, std::uint64_t flip_index, int flip_rate
     return RenderFps(setting) != 30 || flip_rate > 0 || flip_index % 2 == 0;
 }
 
-// Releases one presentation per period on absolute slots of a monotonic clock, so a late wake does not shift later
-// slots. Only a presentation more than one period late re-anchors to now + period: lateness is never repaid in a burst.
-class FrameLimiter {
+// The presents of each vblank interval, the new frame included: a whole number from the exact cadence to vblank ratio
+// (90 on 60 alternates 1 and 2), spread evenly over the interval. A repeat is never closer to the next new frame than
+// the interval allows, the average never drifts, and repeats missed by a late wake are dropped, never shown in a burst.
+class RepeatPlan {
 public:
     using Clock = std::chrono::steady_clock;
 
-    FrameLimiter(unsigned fps, Clock::time_point start)
-        : period_(fps ? std::chrono::nanoseconds(1'000'000'000LL / fps) : std::chrono::nanoseconds(0)),
-          next_(start) {}
+    RepeatPlan() = default;
+    RepeatPlan(unsigned cadence_hz, unsigned vblank_hz) : cadence_(cadence_hz), vblank_hz_(vblank_hz) {}
 
-    bool Enabled() const { return period_.count() != 0; }
-    Clock::time_point NextSlot() const { return next_; }
-    std::chrono::nanoseconds Period() const { return period_; }
+    bool Enabled() const { return vblank_hz_ != 0 && cadence_ > vblank_hz_; }
 
-    // The next repeat if it falls before `deadline` (the next vblank); a repeat never delays a new frame.
-    std::optional<Clock::time_point> SlotBefore(Clock::time_point deadline) const {
-        if (!Enabled() || next_ >= deadline) {
-            return std::nullopt;
+    // At each vblank, after its flip; `new_frame` is a flip presented at `start`.
+    void BeginInterval(Clock::time_point start, Clock::duration period, bool new_frame) {
+        start_ = start;
+        period_ = period;
+        presents_ = 0;
+        next_ = 0;
+        if (!Enabled()) {
+            return;
         }
-        return next_;
+        credit_ += cadence_;
+        presents_ = credit_ / vblank_hz_;
+        credit_ %= vblank_hz_;
+        next_ = new_frame ? 1 : 0;
     }
 
-    void Release(Clock::time_point now) {
-        next_ = now - next_ > period_ ? now + period_ : next_ + period_;
+    unsigned Presents() const { return presents_; }
+
+    std::optional<Clock::time_point> NextRepeat() const {
+        if (next_ >= presents_) {
+            return std::nullopt;
+        }
+        return Slot(next_);
+    }
+
+    void Repeated(Clock::time_point now) {
+        ++next_;
+        while (next_ < presents_ && Slot(next_) <= now) {
+            ++next_;
+        }
     }
 
 private:
-    std::chrono::nanoseconds period_;
-    Clock::time_point next_;
+    Clock::time_point Slot(unsigned index) const { return start_ + period_ * index / presents_; }
+
+    unsigned cadence_ = 0;
+    unsigned vblank_hz_ = 0;
+    unsigned credit_ = 0;
+    unsigned presents_ = 0;
+    unsigned next_ = 0;
+    Clock::time_point start_{};
+    Clock::duration period_{};
 };
 
 inline std::string ModeName(int setting) {

@@ -498,7 +498,7 @@ target_compile_options(aln-present-tests PRIVATE -Wall -Wextra -Werror)
 # default build.
 add_executable(aln-frame-pacing-tests EXCLUDE_FROM_ALL tests/frame_pacing_tests.cpp src/stepper_diag.c src/guest_hook.c)
 set_target_properties(aln-frame-pacing-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_include_directories(aln-frame-pacing-tests PRIVATE gpu/shim src)
+target_include_directories(aln-frame-pacing-tests PRIVATE gpu/shim src gpu/shadps4)
 target_compile_definitions(aln-frame-pacing-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_options(aln-frame-pacing-tests PRIVATE -Wall -Wextra -Werror)
 

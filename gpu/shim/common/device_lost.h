@@ -32,6 +32,7 @@ enum class Operation : u32 {
     AcquireNextImage,
     QueuePresent,
     DeviceWaitIdle,
+    CreateSwapchain,
     Count,
 };
 
