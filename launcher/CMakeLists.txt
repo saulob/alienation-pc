@@ -73,7 +73,7 @@ add_custom_command(OUTPUT ${ALN_PAGE_ICON_SOURCE}
     COMMENT "Embedding the page icons")
 target_sources(aln_launcher_core PRIVATE ${ALN_PAGE_ICON_SOURCE})
 
-add_library(aln_launcher STATIC dlc_page.cpp host.cpp incident_page.cpp launcher.cpp my_reports.cpp online_page.cpp package_browser.cpp problem_dialog.cpp shift_key.cpp trophy_page.cpp update_config.cpp
+add_library(aln_launcher STATIC dlc_page.cpp host.cpp incident_page.cpp launcher.cpp my_reports.cpp online_page.cpp package_browser.cpp problem_dialog.cpp shift_key.cpp text_field.cpp trophy_page.cpp update_config.cpp
     updater/github_release.cpp updater/json.cpp updater/sha256.cpp updater/third_party/miniz/miniz.c
     updater/update_controller.cpp updater/update_job.cpp updater/update_paths.cpp updater/update_platform.cpp
     updater/update_ui.cpp updater/update_zip.cpp updater/version.cpp)
@@ -163,6 +163,18 @@ target_compile_definitions(aln-incident-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_
 target_link_libraries(aln-incident-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-incident-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-incident-tests PRIVATE -Wall -Wextra)
+
+# The launcher window's placement, sizes per display scale, startup order, Escape handling and the Bug Report text field,
+# with Dear ImGui and no window or renderer.
+set(ALN_TEST_IMGUI_SOURCES ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp
+    ${IMGUI_DIR}/imgui_widgets.cpp)
+set_source_files_properties(${ALN_TEST_IMGUI_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
+add_executable(aln-launcher-ui-tests EXCLUDE_FROM_ALL ../tests/launcher_ui_tests.cpp text_field.cpp ${ALN_TEST_IMGUI_SOURCES})
+target_include_directories(aln-launcher-ui-tests PRIVATE ${IMGUI_DIR})
+target_compile_definitions(aln-launcher-ui-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(aln-launcher-ui-tests PRIVATE aln_launcher_core)
+set_target_properties(aln-launcher-ui-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-launcher-ui-tests PRIVATE -Wall -Wextra)
 
 # The launcher's crash dump upload against a loopback development lobby (tools/test.ps1 starts one): no window.
 add_executable(aln-incident-upload-tests EXCLUDE_FROM_ALL ../tests/incident_upload_tests.cpp)

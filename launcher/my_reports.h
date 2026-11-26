@@ -27,7 +27,10 @@ public:
     // False when the report could not be added to the saved history; the report itself was sent.
     bool Remember(const IncidentPackage& package, const IncidentReceipt& receipt);
     bool HasUpdates();
-    void BringIntoView() { bring_into_view_ = true; }
+    // An unseen developer message, which the page names before a status change.
+    bool HasNewReply();
+    // Opens the report the page's notice is about: a reply first, then the most recently updated.
+    void ShowUpdate();
 
 private:
     // Shared with threads that may outlive the launcher window.
@@ -60,7 +63,6 @@ private:
     std::optional<std::chrono::steady_clock::time_point> last_check_;
     bool asked_by_player_ = false;
     bool check_failed_ = false;
-    bool bring_into_view_ = false;
     bool bring_detail_into_view_ = false;
     std::string open_ticket_;
     std::shared_ptr<SentReportRead> reading_;

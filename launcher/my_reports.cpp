@@ -49,7 +49,8 @@ void HelpLine(const ImVec4& color, const std::string& text, bool wrap = false) {
 }
 
 std::string StatusText(const TrackedReport& report) {
-    return ReportStatusLine(report) + (report.unseen ? kDot + std::string(Tr("Updated")) : std::string());
+    const char* note = report.message_unseen ? "New reply" : report.unseen ? "Updated" : nullptr;
+    return ReportStatusLine(report) + (note ? kDot + std::string(Tr(note)) : std::string());
 }
 
 ImU32 Tint(const ImVec4& color, float alpha) { return ImGui::GetColorU32(ImVec4(color.x, color.y, color.z, color.w * alpha)); }
@@ -183,7 +184,20 @@ bool MyReports::Remember(const IncidentPackage& package, const IncidentReceipt& 
 
 bool MyReports::HasUpdates() {
     Collect();
-    return history_.HasUnseen();
+    return history_.HasUnseen() || history_.HasUnseenMessage();
+}
+
+bool MyReports::HasNewReply() {
+    Collect();
+    return history_.HasUnseenMessage();
+}
+
+void MyReports::ShowUpdate() {
+    Collect();
+    const std::string ticket = history_.NextUnseen();
+    if (ticket.empty()) return;
+    if (open_ticket_ == ticket) bring_detail_into_view_ = true;
+    else Open(ticket);
 }
 
 void MyReports::ForgetSentReport() {
@@ -240,7 +254,6 @@ void MyReports::DrawHeader(trg::Ui& ui) {
     const float title_width = ImGui::CalcTextSize(title).x;
     ImGui::TextUnformatted(title);
     ImGui::PopFont();
-    if (std::exchange(bring_into_view_, false)) ImGui::SetScrollHereY(0.0f);
     if (any) {
         const ImGuiStyle& style = ImGui::GetStyle();
         const float width = std::max(ImGui::CalcTextSize(Tr("Refresh")).x, ImGui::CalcTextSize(Tr("Checking...")).x) +

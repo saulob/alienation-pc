@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <imgui.h>
@@ -24,7 +25,7 @@ struct HostOptions {
     int height = 720;
     int min_width = 900;
     int min_height = 560;
-    std::optional<WindowPlacement> restore;  // used when it lies on a display
+    std::optional<WindowPlacement> restore;  // its rectangle is used when it lies on a display
     bool hidden = false;                     // page screenshots without showing the window
 };
 
@@ -57,8 +58,10 @@ public:
     ImTextureID CreateTexture(const uint8_t* rgba, int width, int height);
     void DestroyTexture(ImTextureID texture);
 
-    // The saved placement the window was opened with, when it lay on a display.
+    // The saved placement the window was opened with; its rectangle is empty when it no longer lay on a display.
     const std::optional<WindowPlacement>& Restored() const { return restored_; }
+    // One "Launcher placement:" line for the placement, with the display that holds its rectangle.
+    void LogPlacement(std::string_view stage, const WindowPlacement& placement) const;
 
 private:
     bool PumpEvents();

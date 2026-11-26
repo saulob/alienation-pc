@@ -109,6 +109,7 @@ SDL_Renderer* CreateLauncherRenderer(SDL_Window* window, const RendererRequest& 
 } // namespace
 
 bool LauncherHost::Open(const HostOptions& options) {
+    aln_startup_phase("launcher SDL video");
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
         std::printf("Launcher: SDL video failed: %s\n", SDL_GetError());
         return false;
@@ -116,24 +117,33 @@ bool LauncherHost::Open(const HostOptions& options) {
     video_ = true;
     gamepad_ = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
 
+    aln_startup_phase("launcher listing displays");
     const std::vector<Display> displays = ListDisplays();
     if (displays.empty()) {
         std::printf("Launcher: no display found\n");
         Close();
         return false;
     }
+    const int count = static_cast<int>(displays.size());
     std::vector<Rect> usable;
-    for (const Display& display : displays) {
+    for (int i = 0; i < count; ++i) {
+        const Display& display = displays[i];
         usable.push_back(ToRect(display.usable));
+        std::printf("%s\n", DisplayLine(i + 1, count, display.primary, ToRect(display.bounds), usable.back(), display.scale).c_str());
     }
 
-    const bool restore = options.restore && PlacementIsVisible(*options.restore, usable);
-    restored_ = restore ? options.restore : std::nullopt;
+    const OpenPlacement placement = ChooseOpenPlacement(options.restore, usable);
+    restored_ = placement.restore;
+    const bool restore = placement.source == PlacementSource::kSaved;
+    if (placement.source == PlacementSource::kOffscreen) {
+        std::printf("%s\n", PlacementLine("rejected", 0, count, 0.0, options.restore->normal, options.restore->maximized,
+                                          options.restore->fullscreen).c_str());
+    }
     const Display* target = &displays.front();
     int x = SDL_WINDOWPOS_CENTERED, y = SDL_WINDOWPOS_CENTERED;
     int width = 0, height = 0;
     if (restore) {
-        const Rect& normal = options.restore->normal;
+        const Rect& normal = restored_->normal;
         const SDL_Point center{(normal.left + normal.right) / 2, (normal.top + normal.bottom) / 2};
         const SDL_DisplayID id = SDL_GetDisplayForPoint(&center);
         for (const Display& display : displays) {
@@ -148,11 +158,10 @@ bool LauncherHost::Open(const HostOptions& options) {
     } else {
         x = SDL_WINDOWPOS_CENTERED_DISPLAY(target->id);
         y = SDL_WINDOWPOS_CENTERED_DISPLAY(target->id);
-        width = static_cast<int>(options.width * target->scale);
-        height = static_cast<int>(options.height * target->scale);
-        FitWindowSize(width, height, *target);
+        ScaledWindowSize(options.width, options.height, *target, width, height);
     }
 
+    aln_startup_phase("launcher creating window");
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, options.title.c_str());
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, x);
@@ -168,9 +177,10 @@ bool LauncherHost::Open(const HostOptions& options) {
         Close();
         return false;
     }
-    SDL_SetWindowMinimumSize(window_, std::min(static_cast<int>(options.min_width * target->scale), width),
-                             std::min(static_cast<int>(options.min_height * target->scale), height));
+    SDL_SetWindowMinimumSize(window_, ScaledMinimum(options.min_width, target->scale, width),
+                             ScaledMinimum(options.min_height, target->scale, height));
 
+    aln_startup_phase("launcher creating renderer");
     const RendererRequest request = ParseLauncherRendererRequest(std::getenv(kLauncherRendererVariable), kWindows);
     if (!request.valid) {
         std::printf("Launcher: %s has an unknown value, using the default renderer\n", kLauncherRendererVariable);
@@ -191,6 +201,7 @@ bool LauncherHost::Open(const HostOptions& options) {
                 RendererSelectedLine(renderer_name_, fallback, pinned, request.label(), request.experimental()).c_str());
     ConfigureVsync();
 
+    aln_startup_phase("launcher starting ImGui");
     IMGUI_CHECKVERSION();
     imgui_ = ImGui::CreateContext();
     ImGui::SetCurrentContext(imgui_);
@@ -203,15 +214,40 @@ bool LauncherHost::Open(const HostOptions& options) {
 
     hidden_ = options.hidden;
     pacer_ = FramePacer(hidden_ ? 0 : kLauncherFrameNs);
-    if (restore && options.restore->maximized) {
+    const bool maximized = restored_ && restored_->maximized;
+    const bool fullscreen = restored_ && restored_->fullscreen;
+    if (maximized) {
         SDL_MaximizeWindow(window_);
     }
-    if (restore && options.restore->fullscreen) {
+    if (fullscreen) {
         SDL_SetWindowFullscreen(window_, true);
     }
     std::printf("Launcher: window %dx%d at %.2fx display scale, %s renderer\n", width, height, target->scale,
                 SDL_GetRendererName(renderer_));
+    SDL_GetWindowPosition(window_, &x, &y);
+    std::printf("%s\n", PlacementLine(OpenPlacementStage(placement.source), static_cast<int>(target - displays.data()) + 1,
+                                      count, target->scale, {x, y, x + width, y + height}, maximized, fullscreen).c_str());
     return true;
+}
+
+void LauncherHost::LogPlacement(std::string_view stage, const WindowPlacement& placement) const {
+    if (!video_) {
+        return;
+    }
+    const std::vector<Display> displays = ListDisplays();
+    const Rect& normal = placement.normal;
+    const SDL_Point center{(normal.left + normal.right) / 2, (normal.top + normal.bottom) / 2};
+    const SDL_DisplayID id = SDL_GetDisplayForPoint(&center);
+    int index = 0;
+    float scale = 0.0f;
+    for (size_t i = 0; i < displays.size(); ++i) {
+        if (displays[i].id == id) {
+            index = static_cast<int>(i) + 1;
+            scale = displays[i].scale;
+        }
+    }
+    std::printf("%s\n", PlacementLine(stage, index, static_cast<int>(displays.size()), scale, normal, placement.maximized,
+                                      placement.fullscreen).c_str());
 }
 
 // On a Windows GDI window the software renderer's VSync is only simulated by SDL, so it is turned off there and the
@@ -402,6 +438,8 @@ bool LauncherHost::Fullscreen() const {
 
 void LauncherHost::SetFullscreen(bool fullscreen) {
     SDL_SetWindowFullscreen(window_, fullscreen);
+    // X11 and Wayland apply it later; a frame in between could record the fullscreen size as the window's own.
+    SDL_SyncWindow(window_);
 }
 
 std::optional<WindowState> LauncherHost::State() const {

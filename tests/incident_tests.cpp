@@ -762,6 +762,114 @@ void TestStatusChangesMarkAReportUpdated() {
     CHECK(history.reports()[0].status == "fixed" && history.reports()[0].status_updated_at == 3000);
 }
 
+void TestDeveloperReplyIsKeptApartFromAStatusChange() {
+    TempFolder temp;
+    ReportHistory history(temp.path / kReportHistoryFile);
+    history.Add(Tracked("ALN-AAAAAA", 1000));
+    history.Add(Tracked("ALN-BBBBBB", 2000));
+    CHECK(!history.HasUnseen() && !history.HasUnseenMessage() && history.NextUnseen().empty());
+
+    // A status without a message is an update, never a reply.
+    CHECK(history.Apply({StatusOf("ALN-AAAAAA", "investigating", 3000)}));
+    CHECK(history.HasUnseen() && !history.HasUnseenMessage());
+
+    // reports() is newest first: [0] is ALN-BBBBBB.
+    CHECK(history.Apply({StatusOf("ALN-BBBBBB", "investigating", 3500, "", "Please send a newer log")}));
+    CHECK(history.HasUnseenMessage() && history.reports()[0].message_unseen && !history.reports()[1].message_unseen);
+
+    // The reply leads even though the other report changed later.
+    CHECK(history.Apply({StatusOf("ALN-AAAAAA", "fixed", 9000, "0.2.0")}));
+    CHECK(history.NextUnseen() == "ALN-BBBBBB");
+    CHECK(history.MarkSeen("ALN-BBBBBB"));
+    CHECK(!history.HasUnseenMessage() && history.HasUnseen() && history.NextUnseen() == "ALN-AAAAAA");
+    CHECK(!history.MarkSeen("ALN-BBBBBB"));
+
+    // The same message under a new status is not new again; a changed message is, and a removed one ends the reply.
+    CHECK(history.Apply({StatusOf("ALN-BBBBBB", "fixed", 9500, "0.2.0", "Please send a newer log")}));
+    CHECK(history.reports()[0].unseen && !history.reports()[0].message_unseen);
+    CHECK(history.MarkSeen("ALN-BBBBBB"));
+    CHECK(history.Apply({StatusOf("ALN-BBBBBB", "fixed", 9600, "0.2.0", "Thanks, it is fixed")}));
+    CHECK(history.reports()[0].message_unseen);
+    CHECK(history.Apply({StatusOf("ALN-BBBBBB", "fixed", 9700, "0.2.0", "")}));
+    CHECK(!history.reports()[0].message_unseen && history.reports()[0].unseen);
+
+    // Two plain updates: the most recently updated leads.
+    ReportHistory two(temp.path / "two.json");
+    two.Add(Tracked("ALN-AAAAAA", 1000));
+    two.Add(Tracked("ALN-BBBBBB", 2000));
+    two.Apply({StatusOf("ALN-AAAAAA", "investigating", 5000), StatusOf("ALN-BBBBBB", "investigating", 4000)});
+    CHECK(two.NextUnseen() == "ALN-AAAAAA");
+    two.MarkSeen("ALN-AAAAAA");
+    CHECK(two.NextUnseen() == "ALN-BBBBBB");
+    two.MarkSeen("ALN-BBBBBB");
+    CHECK(!two.HasUnseen() && two.NextUnseen().empty());
+}
+
+void TestReplyStateSurvivesARestart() {
+    TempFolder temp;
+    const fs::path file = temp.path / kReportHistoryFile;
+    {
+        ReportHistory history(file);
+        history.Add(Tracked("ALN-AAAAAA", 1000));
+        history.Add(Tracked("ALN-BBBBBB", 2000));
+        history.Apply({StatusOf("ALN-AAAAAA", "investigating", 3000, "", "We are looking"), StatusOf("ALN-BBBBBB", "closed", 3100)});
+        CHECK(history.Save());
+    }
+    ReportHistory restarted(file);
+    restarted.Load();
+    CHECK(restarted.reports().size() == 2);
+    if (restarted.reports().size() != 2) return;
+    CHECK(restarted.reports()[1].message_unseen && restarted.reports()[1].player_message == "We are looking");
+    CHECK(restarted.reports()[0].unseen && !restarted.reports()[0].message_unseen);
+    CHECK(restarted.NextUnseen() == "ALN-AAAAAA");
+    CHECK(restarted.MarkSeen("ALN-AAAAAA") && restarted.Save());
+
+    // Seen stays seen: no repeated notice after another restart, and the message itself is kept.
+    ReportHistory again(file);
+    again.Load();
+    CHECK(!again.HasUnseenMessage() && again.HasUnseen() && again.NextUnseen() == "ALN-BBBBBB");
+    CHECK(again.reports()[1].player_message == "We are looking" && again.reports()[1].status == "investigating");
+}
+
+void TestOlderHistoryFilesLoadSafely() {
+    TempFolder temp;
+    const fs::path file = temp.path / kReportHistoryFile;
+    const auto entry = [](const std::string& ticket, int64_t submitted, const std::string& extra) {
+        return "{\"ticket\":\"" + ticket + "\",\"receipt\":\"" + kReceipt + "\",\"submitted_at\":" + std::to_string(submitted) +
+               ",\"description\":\"It froze\",\"log_file\":\"alienation_012.log\",\"status\":\"investigating\"," +
+               "\"status_updated_at\":2000,\"fixed_version\":\"\"," + extra + "}";
+    };
+    std::ofstream(file, std::ios::binary) << "{\"version\":1,\"reports\":[" +
+        entry("ALN-AAAAAA", 4000, "\"player_message\":\"Old reply\",\"unseen\":true") + "," +
+        entry("ALN-BBBBBB", 3000, "\"player_message\":\"\",\"unseen\":true") + "," +
+        entry("ALN-CCCCCC", 2000, "\"player_message\":\"Read reply\",\"unseen\":false") + "," +
+        entry("ALN-DDDDDD", 1000, "\"player_message\":\"\",\"unseen\":false,\"message_unseen\":true") + "]}";
+    ReportHistory history(file);
+    history.Load();
+    CHECK(history.reports().size() == 4);
+    if (history.reports().size() != 4) return;
+    // An unseen report with a message from before replies were tracked counts as a reply; no message, no reply.
+    CHECK(history.reports()[0].ticket == "ALN-AAAAAA" && history.reports()[0].message_unseen);
+    CHECK(history.reports()[1].unseen && !history.reports()[1].message_unseen);
+    CHECK(!history.reports()[2].unseen && !history.reports()[2].message_unseen);
+    CHECK(!history.reports()[3].message_unseen);
+    CHECK(fs::exists(file) && !fs::exists(fs::path(file).concat(".damaged")));
+}
+
+// A send or crash report retry that ends while another page is shown, or as the launcher closes, still reaches My reports.
+void TestFinishedSendIsCollectedOffThePage() {
+    const std::string header = ReadAll(kSource / "launcher" / "incident_page.h");
+    const size_t poll = header.find("void Poll() {");
+    CHECK(poll != std::string::npos && header.find("CollectDelivery();", poll) < header.find("CollectDumpRetry();", poll));
+    const std::string app = ReadAll(kSource / "launcher" / "launcher.cpp");
+    const size_t frame = app.find("Outcome Frame() {");
+    CHECK(frame != std::string::npos && app.find("incident_page_->Poll();", frame) < app.find("launcher_->Frame()", frame));
+    const size_t ended = app.find("aln_startup_phase(\"launcher loop ended\");");
+    CHECK(ended != std::string::npos && app.find("incident_page_->Poll();", ended) < app.find("host_.Close();", ended));
+    const std::string page = ReadAll(kSource / "launcher" / "incident_page.cpp");
+    CHECK(Has(page, "if (!delivery_ || !delivery_->done) return;") && Has(page, "if (!dump_retry_ || !dump_retry_->done) return;"));
+}
+
 std::string Body(const std::string& text, std::string_view signature) {
     const size_t start = text.find(signature);
     if (start == std::string::npos) return {};
@@ -964,7 +1072,8 @@ void TestDetailsExpandInPlace() {
     const std::string row = Body(page, "void MyReports::DrawRow(");
     CHECK(Has(row, "ImGui::Button(Tr(\"View details\")") && Has(row, "toggled = report.ticket;"));
     CHECK(Has(row, "ReportPreview(report.description)") && Has(row, "StatusText(report)") && Has(row, "DateText(report.submitted_at)"));
-    CHECK(Has(Body(page, "std::string StatusText("), "Tr(\"Updated\")"));
+    const std::string status = Body(page, "std::string StatusText(");
+    CHECK(Has(status, "report.message_unseen ? \"New reply\" : report.unseen ? \"Updated\"") && Has(status, "Tr(note)"));
 }
 
 void TestExpandedReportIsOneFramedItem() {
@@ -1614,6 +1723,16 @@ void TestReportNamesTheSessionBuild() {
 
 } // namespace
 
+void TestReplyNotice() {
+    const std::string page = ReadAll(kSource / "launcher" / "incident_page.cpp");
+    CHECK(Has(page, "reply ? \"A report has a new reply\" : \"A report has an update\""));
+    CHECK(Has(page, "my_reports_.ShowUpdate();"));
+    const std::string reports = ReadAll(kSource / "launcher" / "my_reports.cpp");
+    const std::string show = Body(reports, "void MyReports::ShowUpdate(");
+    CHECK(Has(show, "history_.NextUnseen()") && Has(show, "Open(ticket)") && Has(show, "bring_detail_into_view_ = true;"));
+    CHECK(Has(Body(reports, "bool MyReports::HasUpdates("), "history_.HasUnseen() || history_.HasUnseenMessage()"));
+}
+
 int main() {
     TestReportNamesTheSessionBuild();
     TestNewestFiveFirst();
@@ -1648,6 +1767,11 @@ int main() {
     TestHistorySaveFailureKeepsThePrevious();
     TestDamagedHistoryIsSetAside();
     TestStatusChangesMarkAReportUpdated();
+    TestDeveloperReplyIsKeptApartFromAStatusChange();
+    TestReplyStateSurvivesARestart();
+    TestOlderHistoryFilesLoadSafely();
+    TestFinishedSendIsCollectedOffThePage();
+    TestReplyNotice();
     TestRemoveIsLocal();
     TestStatusProtocol();
     TestStatusTexts();

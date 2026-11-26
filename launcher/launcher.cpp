@@ -312,14 +312,13 @@ public:
     bool Run(Outcome& outcome) {
         HostOptions options;
         options.title = kGameTitle;
-        const WindowPlacement saved = ReadPlacement(settings_);
-        if (PlacementIsSet(saved)) {
-            options.restore = saved;
-        }
+        options.restore = ReadPlacement(settings_);
         aln_startup_phase("launcher opening");
         if (!host_.Open(options)) {
             return false;
         }
+        const uint64_t opened_ms = SDL_GetTicks();
+        aln_startup_phase("launcher loading pages");
         displays_ = ListDisplays();
         gpu_names_ = AlnGraphics::GpuChoices(ListGpuNames());
         if (!FinishInterruptedRemovals(RootsOf(paths_))) {
@@ -346,12 +345,16 @@ public:
         updater_ = std::make_unique<trg::update::UpdateController>(MakeUpdateConfig(InstallDir()));
         updater_->StartCheck();
 
+        const uint64_t loaded_ms = SDL_GetTicks();
+        Log("pages ready in %llu ms", static_cast<unsigned long long>(loaded_ms - opened_ms));
+        aln_startup_phase("launcher first frame");
         outcome = Outcome::kRunning;
         host_.BeginFrame();
         outcome = Frame();
         host_.EndFrame(LauncherTheme().bg);
+        aln_startup_phase("launcher showing");
         host_.Show();
-        Log("shown");
+        Log("shown, first frame in %llu ms", static_cast<unsigned long long>(SDL_GetTicks() - loaded_ms));
         aln_startup_phase("launcher running");
 
         while (outcome == Outcome::kRunning) {
@@ -367,6 +370,10 @@ public:
         if (!skip_finish_save_) {
             SavePlacement(placement_.Flush());
         }
+        if (placement_.Current()) {
+            host_.LogPlacement("close", *placement_.Current());
+        }
+        incident_page_->Poll();
         if (updater_) {
             updater_->Cancel();
             if (updater_->Busy()) {
@@ -386,6 +393,7 @@ public:
 private:
     Outcome Frame() {
         TrackPlacement();
+        incident_page_->Poll();
         PollInstall();
         PollUpdate();
         PollOnline();

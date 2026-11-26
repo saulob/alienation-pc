@@ -43,6 +43,7 @@ net::Json EntryJson(const TrackedReport& report) {
     entry.set("fixed_version", report.fixed_version);
     entry.set("player_message", report.player_message);
     entry.set("unseen", report.unseen);
+    entry.set("message_unseen", report.message_unseen);
     return entry;
 }
 
@@ -62,6 +63,9 @@ TrackedReport EntryOf(const net::Json& entry) {
     report.fixed_version = entry["fixed_version"].as_string();
     report.player_message = entry["player_message"].as_string();
     report.unseen = entry["unseen"].as_bool();
+    // Older files have no message_unseen: an unseen report with a message counts as an unseen reply.
+    report.message_unseen = !report.player_message.empty() &&
+                            (entry.has("message_unseen") ? entry["message_unseen"].as_bool() : report.unseen);
     return report;
 }
 
@@ -153,6 +157,21 @@ bool ReportHistory::HasUnseen() const {
     return std::any_of(reports_.begin(), reports_.end(), [](const TrackedReport& report) { return report.unseen; });
 }
 
+bool ReportHistory::HasUnseenMessage() const {
+    return std::any_of(reports_.begin(), reports_.end(), [](const TrackedReport& report) { return report.message_unseen; });
+}
+
+std::string ReportHistory::NextUnseen() const {
+    const TrackedReport* best = nullptr;
+    for (const TrackedReport& report : reports_) {
+        if (!report.unseen && !report.message_unseen) continue;
+        const bool better = !best || (report.message_unseen && !best->message_unseen) ||
+                            (report.message_unseen == best->message_unseen && report.status_updated_at > best->status_updated_at);
+        if (better) best = &report;
+    }
+    return best ? best->ticket : std::string();
+}
+
 bool ReportHistory::Add(TrackedReport report) {
     Remove(report.ticket);
     reports_.push_back(std::move(report));
@@ -170,6 +189,7 @@ bool ReportHistory::Apply(const std::vector<ReportStatus>& statuses) {
             found->fixed_version == status.fixed_version && found->player_message == status.player_message) {
             continue;
         }
+        if (found->player_message != status.player_message) found->message_unseen = !status.player_message.empty();
         found->status = status.status;
         found->status_updated_at = status.updated_at;
         found->fixed_version = status.fixed_version;
@@ -182,8 +202,9 @@ bool ReportHistory::Apply(const std::vector<ReportStatus>& statuses) {
 
 bool ReportHistory::MarkSeen(std::string_view ticket) {
     const auto found = std::find_if(reports_.begin(), reports_.end(), [&](const TrackedReport& r) { return r.ticket == ticket; });
-    if (found == reports_.end() || !found->unseen) return false;
+    if (found == reports_.end() || (!found->unseen && !found->message_unseen)) return false;
     found->unseen = false;
+    found->message_unseen = false;
     return true;
 }
 

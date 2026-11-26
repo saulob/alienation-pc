@@ -29,6 +29,11 @@ public:
     // Starts a status check of My reports and returns at once.
     void CheckReports(const net::OnlineConfig& config) { my_reports_.Refresh(config); }
     bool HasReportUpdates() { return my_reports_.HasUpdates(); }
+    // Takes in a finished send or crash report retry while another page is shown, so the report still reaches My reports.
+    void Poll() {
+        CollectDelivery();
+        CollectDumpRetry();
+    }
 
 private:
     // Shared with the sending thread, which may outlive the launcher window.
