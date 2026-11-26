@@ -205,10 +205,14 @@ void TestUnmappedSeenIsBoundedAndForgetsAbsentJoysticks() {
     const uint32_t only8[] = {8};
     aln_unmapped_forget_absent(&seen, only8, 1);
     CHECK(seen.count == 1 && aln_unmapped_first_sight(&seen, 7) == 1 && aln_unmapped_first_sight(&seen, 8) == 0);
+    // A failed SDL_GetJoysticks (no list) forgets nothing; an empty list forgets everything.
     aln_unmapped_forget_absent(&seen, nullptr, 0);
+    CHECK(seen.count == 2 && aln_unmapped_first_sight(&seen, 7) == 0 && aln_unmapped_first_sight(&seen, 8) == 0);
+    const uint32_t nobody[1] = {0};
+    aln_unmapped_forget_absent(&seen, nobody, 0);
     CHECK(seen.count == 0);
 
-    // Many connect and disconnect cycles, and more simultaneous joysticks than it holds: the storage never grows.
+    // Many connect and disconnect cycles: one line per connection, and the storage never grows.
     unsigned lines = 0;
     for (uint32_t id = 1; id <= 100000; ++id) {
         const uint32_t present[] = {id};
@@ -217,12 +221,25 @@ void TestUnmappedSeenIsBoundedAndForgetsAbsentJoysticks() {
         CHECK(seen.count <= ALN_UNMAPPED_SEEN);
     }
     CHECK(lines == 100000 && seen.count == 1);
-    uint32_t crowd[ALN_UNMAPPED_SEEN * 3];
-    for (size_t i = 0; i < ALN_UNMAPPED_SEEN * 3; ++i) crowd[i] = 1000 + static_cast<uint32_t>(i);
-    for (const uint32_t id : crowd) {
-        aln_unmapped_forget_absent(&seen, crowd, ALN_UNMAPPED_SEEN * 3);
-        CHECK(aln_unmapped_first_sight(&seen, id) == 1 && seen.count <= ALN_UNMAPPED_SEEN);
-    }
+
+    // More joysticks at once than it holds, scanned the way runtime_pad.c scans them: the first scan reports as many as
+    // it holds, later scans of the same joysticks report nothing, and one leaving lets one waiting joystick through.
+    const auto scan = [&seen](const uint32_t* present, size_t count) {
+        unsigned reported = 0;
+        aln_unmapped_forget_absent(&seen, present, count);
+        for (size_t i = 0; i < count; ++i) reported += static_cast<unsigned>(aln_unmapped_first_sight(&seen, present[i]));
+        return reported;
+    };
+    constexpr size_t kCrowd = ALN_UNMAPPED_SEEN * 3;
+    uint32_t crowd[kCrowd];
+    for (size_t i = 0; i < kCrowd; ++i) crowd[i] = 1000 + static_cast<uint32_t>(i);
+    CHECK(scan(crowd, kCrowd) == ALN_UNMAPPED_SEEN);
+    for (int again = 0; again < 100; ++again) CHECK(scan(crowd, kCrowd) == 0);
+    CHECK(seen.count == ALN_UNMAPPED_SEEN);
+    CHECK(scan(crowd + 1, kCrowd - 1) == 1);
+    CHECK(scan(crowd + 1, kCrowd - 1) == 0);
+    CHECK(scan(crowd, 0) == 0 && seen.count == 0);
+    CHECK(scan(crowd, kCrowd) == ALN_UNMAPPED_SEEN);
     CHECK(static_cast<size_t>(sizeof(seen)) <= ALN_UNMAPPED_SEEN * sizeof(uint32_t) + sizeof(size_t));
 }
 

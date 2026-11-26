@@ -19,22 +19,22 @@ static inline int aln_gamepad_db_path(const char *settings_file, char *out, size
     return 1;
 }
 
-/* The joysticks already reported as having no gamepad mapping; bounded, the oldest is forgotten first. */
+/* The connected joysticks already reported as having no gamepad mapping. When it is full, a new one waits unreported
+ * until one leaves: dropping an entry would report it again on every scan. */
 #define ALN_UNMAPPED_SEEN 16
 typedef struct { uint32_t ids[ALN_UNMAPPED_SEEN]; size_t count; } AlnUnmappedSeen;
 
 static inline int aln_unmapped_first_sight(AlnUnmappedSeen *seen, uint32_t id) {
     for (size_t i=0;i<seen->count;++i) if (seen->ids[i]==id) return 0;
-    if (seen->count==ALN_UNMAPPED_SEEN) {
-        memmove(seen->ids,seen->ids+1,(ALN_UNMAPPED_SEEN-1)*sizeof(*seen->ids));
-        --seen->count;
-    }
+    if (seen->count==ALN_UNMAPPED_SEEN) return 0;
     seen->ids[seen->count++]=id;
     return 1;
 }
 
-/* A joystick that went away is forgotten, so one that comes back is reported again. */
+/* A joystick that went away is forgotten, so one that comes back is reported again. No list (a failed query)
+ * forgets nothing. */
 static inline void aln_unmapped_forget_absent(AlnUnmappedSeen *seen, const uint32_t *present, size_t count) {
+    if (!present) return;
     size_t kept=0;
     for (size_t i=0;i<seen->count;++i) {
         int found=0;

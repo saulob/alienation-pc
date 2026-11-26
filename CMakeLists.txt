@@ -467,7 +467,7 @@ target_compile_options(aln-sdl-compat-tests PRIVATE -Wall -Wextra -Werror)
 # Focused tests of the game window's cursor visibility (tools/test.ps1); not part of the default build.
 add_executable(aln-cursor-tests EXCLUDE_FROM_ALL tests/cursor_tests.cpp)
 set_target_properties(aln-cursor-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_include_directories(aln-cursor-tests PRIVATE gpu/shim)
+target_include_directories(aln-cursor-tests PRIVATE gpu/shim src)
 target_compile_definitions(aln-cursor-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_options(aln-cursor-tests PRIVATE -Wall -Wextra -Werror)
 

@@ -309,9 +309,31 @@ void TestDiagnosticsStay() {
              "Vulkan layers: path C:\\ProgramData\\obs-studio-hook\\graphics-hook64.json",
              "Vulkan layers: path C:\\WINDOWS\\System32\\DriverStore\\nvoglv64.dll",
              "Matching2: join room 4096 as member 0x20 (error code 123456)",
+             "Runtime: joystick without a gamepad mapping: Generic USB Joystick (guid 03000000790000000600000000000000, "
+             "0079:0006); add a line for this GUID to gamecontrollerdb.txt in the user folder",
+             "Runtime: joystick without a gamepad mapping: (guid 00000000000000000000000000000000); add a line for this GUID to "
+             "gamecontrollerdb.txt in the user folder",
+             "PadDiag: player 2 connected: name=Steam Virtual Gamepad, type=xbox360, vid=0x28de, pid=0x11ff, virtual=yes, "
+             "steam_input=yes",
          }) {
         CHECK(Scrub(line) == line);
     }
+}
+
+// The gamepad mapping lines name the file by its full path, and a device can carry its owner's name: neither reaches a report.
+void TestGamepadLinesKeepNothingPrivate() {
+    CHECK(Scrub("Runtime: 3 gamepad mappings read from D:\\Jogos\\Zefa\\ALN\\user\\gamecontrollerdb.txt") ==
+          "Runtime: 3 gamepad mappings read from <install>\\user\\gamecontrollerdb.txt");
+    CHECK(Scrub("Runtime: 0 gamepad mappings read from C:\\Users\\Zefa Tester\\Games\\ALN\\user\\gamecontrollerdb.txt") ==
+          "Runtime: 0 gamepad mappings read from <home>\\Games\\ALN\\user\\gamecontrollerdb.txt");
+    CHECK(Scrub("Runtime: gamepad mappings not read from /home/ana/ALN/user/gamecontrollerdb.txt: Couldn't open "
+                "/home/ana/ALN/user/gamecontrollerdb.txt: Permission denied") ==
+          "Runtime: gamepad mappings not read from <home>/ALN/user/gamecontrollerdb.txt: Couldn't open "
+          "<home>/ALN/user/gamecontrollerdb.txt: Permission denied");
+    const std::string owned = Scrub("Runtime: joystick without a gamepad mapping: Zefa Tester's Pad (guid "
+                                    "05000000c82d00000161000000010000, 2dc8:6101); add a line for this GUID to gamecontrollerdb.txt "
+                                    "in the user folder");
+    CHECK(!Has(owned, "Zefa") && Has(owned, "(guid 05000000c82d00000161000000010000, 2dc8:6101); add a line"));
 }
 
 void TestLocalPaths() {
@@ -1604,6 +1626,7 @@ int main() {
     TestOneChosenLogIsSent();
     TestAddresses();
     TestDiagnosticsStay();
+    TestGamepadLinesKeepNothingPrivate();
     TestLocalPaths();
     TestNames();
     TestSecrets();

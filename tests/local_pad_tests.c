@@ -5,11 +5,13 @@
 #include "runtime.h"
 #include "aln_pad_axes.h"
 #include "aln_pad_diag.h"
+#include "aln_pad_mapping.h"
 #include <SDL3/SDL.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static int checks, failures;
 #define CHECK(condition) do { ++checks; if (!(condition)) { ++failures; printf("FAIL line %d: %s\n", __LINE__, #condition); } } while (0)
@@ -343,22 +345,26 @@ static int logged_in(void) {
 /* Gamepad mapping file and unmapped joysticks. runtime_pad.c reads the file once per process, so each scenario runs in a
  * fresh child process of this executable. The unmapped joysticks are SDL virtual joysticks of an unknown type: SDL
  * lists them but offers none as a gamepad until a mapping for their GUID exists. */
-static Virtual attach_unmapped(int n) {
+static Virtual attach_unknown(const char *name, Uint16 vendor, Uint16 product) {
     SDL_VirtualJoystickDesc desc;
     SDL_INIT_INTERFACE(&desc);
     desc.type=SDL_JOYSTICK_TYPE_UNKNOWN;
     desc.naxes=6;
     desc.nbuttons=15;
-    desc.vendor_id=0x1234;
-    desc.product_id=(Uint16)(0x5000+n);
-    char name[32];
-    snprintf(name,sizeof(name),"Unmapped pad %d",n);
+    desc.vendor_id=vendor;
+    desc.product_id=product;
     desc.name=name;
     Virtual v={SDL_AttachVirtualJoystick(&desc),NULL};
     CHECK(v.id!=0);
     v.joystick=SDL_OpenJoystick(v.id);
     CHECK(v.joystick!=NULL);
     return v;
+}
+
+static Virtual attach_unmapped(int n) {
+    char name[32];
+    snprintf(name,sizeof(name),"Unmapped pad %d",n);
+    return attach_unknown(name,0x1234,(Uint16)(0x5000+n));
 }
 
 static void guid_text(SDL_JoystickID id, char guid[33]) { SDL_GUIDToString(SDL_GetJoystickGUIDForID(id),guid,33); }
@@ -413,6 +419,10 @@ static int scenario_unmapped(const char *name, const char *dir) {
     snprintf(path,sizeof(path),"%s/gamecontrollerdb.txt",dir);
     if (!strcmp(name,"invalid-dir")) CHECK(SDL_CreateDirectory(path));
     if (!strcmp(name,"invalid-text")) write_text(path,"this is not a mapping\n0,1,2\n\n# nothing\n");
+    if (!strcmp(name,"unreadable")) {
+        write_text(path,"# nothing\n");
+        CHECK(chmod(path,0)==0); /* unreadable on Linux (unless root); read-only on Windows */
+    }
     scenario_init_sdl();
     CHECK(((Init)pad("scePadInit"))()==0);
     const int32_t p1=((Open)pad("scePadOpen"))(1,0,0,NULL);
@@ -496,6 +506,11 @@ static int scenario_valid(const char *dir) {
     CHECK(!SDL_IsGamepad(extra.id));
 
     char text[4096]="# the player's own mappings\n\nnot a mapping line\n0300000000000000000000000000dead,Another platform,a:b0,platform:NotThisPlatform,\n";
+    {
+        char stale[512];
+        db_line(stale,sizeof(stale),u[3].id,"Old 4"); /* the same GUID again further down: the later line wins */
+        strncat(text,stale,sizeof(text)-strlen(text)-1);
+    }
     for (int n=0;n<4;++n) {
         char name[32], line[512];
         snprintf(name,sizeof(name),"Mapped %d",n+1);
@@ -505,6 +520,7 @@ static int scenario_valid(const char *dir) {
     char path[600];
     snprintf(path,sizeof(path),"%s/gamecontrollerdb.txt",dir);
     write_text(path,text);
+    CHECK(chmod(path,S_IRUSR)==0); /* a read-only file is read as usual */
 
     /* The first read starts the runtime's SDL setup: the file is read there, before it looks for gamepads. */
     CHECK(((Init)pad("scePadInit"))()==0);
@@ -599,10 +615,53 @@ static int scenario_env(const char *dir) {
     return 0;
 }
 
+/* More unmapped joysticks at once than the runtime remembers: at most one line each per connection, never one per scan. */
+static int scenario_crowd(const char *dir) {
+    scenario_start(dir);
+    scenario_init_sdl();
+    int none=-1;
+    SDL_JoystickID *empty=SDL_GetJoysticks(&none);
+    CHECK(empty!=NULL && none==0); /* no joysticks is an empty list, so NULL only ever means a failed call */
+    SDL_free(empty);
+    CHECK(((Init)pad("scePadInit"))()==0);
+    const int32_t p1=((Open)pad("scePadOpen"))(1,0,0,NULL);
+    CHECK(p1==1);
+
+    Virtual odd=attach_unknown("Odd\nname\twith\rcontrols",0,0);
+    enum { CROWD=ALN_UNMAPPED_SEEN+3 };
+    Virtual crowd[CROWD];
+    for (int n=0;n<CROWD;++n) crowd[n]=attach_unmapped(20+n);
+    scan_for(1000,p1);
+    CHECK(diag_lines_with("",UNMAPPED_LINE)==ALN_UNMAPPED_SEEN);
+    scan_for(1500,p1);
+    CHECK(diag_lines_with("",UNMAPPED_LINE)==ALN_UNMAPPED_SEEN);
+
+    /* Control characters never split the line; no VID:PID means none is printed. */
+    char guid[33];
+    guid_text(odd.id,guid);
+    CHECK(unmapped_lines_for("Odd name with controls (guid ")==1 && diag_lines_with(guid,"); add a line")==1);
+    for (int i=0;i<diag_count;++i) CHECK(!strpbrk(diag_lines[i],"\n\r\t") && !strstr(diag_lines[i],"0000:0000"));
+
+    /* A reported joystick leaves: one that was waiting is reported in its place, once. */
+    CHECK(unmapped_lines_for("Unmapped pad 20 ")==1 && unmapped_lines_for("Unmapped pad 35 ")==0);
+    SDL_CloseJoystick(crowd[0].joystick);
+    CHECK(SDL_DetachVirtualJoystick(crowd[0].id));
+    scan_for(800,p1);
+    CHECK(diag_lines_with("",UNMAPPED_LINE)==ALN_UNMAPPED_SEEN+1 && unmapped_lines_for("Unmapped pad 35 ")==1);
+    scan_for(800,p1);
+    CHECK(diag_lines_with("",UNMAPPED_LINE)==ALN_UNMAPPED_SEEN+1);
+    CHECK(runtime_pad_slot_human(0) && !runtime_pad_slot_human(1));
+
+    SDL_CloseJoystick(odd.joystick);
+    for (int n=1;n<CROWD;++n) SDL_CloseJoystick(crowd[n].joystick);
+    return 0;
+}
+
 static int run_scenario(const char *name, const char *dir) {
     int result=0;
     if (!strcmp(name,"valid")) result=scenario_valid(dir);
     else if (!strcmp(name,"env")) result=scenario_env(dir);
+    else if (!strcmp(name,"crowd")) result=scenario_crowd(dir);
     else result=scenario_unmapped(name,dir);
     printf("scenario %s: %s (%d checks, %d failures)\n",name,failures ? "FAILED" : "ok",checks,failures);
     SDL_Quit();
@@ -612,6 +671,7 @@ static int run_scenario(const char *name, const char *dir) {
 static void remove_scenario_files(const char *dir) {
     char path[600];
     snprintf(path,sizeof(path),"%s/gamecontrollerdb.txt",dir);
+    chmod(path,S_IRUSR|S_IWUSR);
     SDL_RemovePath(path);
     snprintf(path,sizeof(path),"%s/alienation.ini",dir);
     SDL_RemovePath(path);
@@ -619,7 +679,7 @@ static void remove_scenario_files(const char *dir) {
 }
 
 static void run_scenarios(const char *self) {
-    static const char *const names[]={"missing","invalid-dir","invalid-text","valid","env"};
+    static const char *const names[]={"missing","invalid-dir","invalid-text","unreadable","valid","env","crowd"};
     const char *temp=getenv("TEMP");
     if (!temp || !*temp) temp=getenv("TMPDIR");
     if (!temp || !*temp) temp="/tmp";

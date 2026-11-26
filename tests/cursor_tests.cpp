@@ -1,4 +1,5 @@
-// Cursor visibility tests: the last-device state machine and the controller activity edges. No window, no SDL.
+// Cursor visibility tests: the last-device state machine, the controller activity edges against the runtime's own
+// stick and trigger thresholds, and how window.cpp drives them. No window, no SDL.
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -6,6 +7,7 @@
 #include <string>
 
 #include "aln_cursor.h"
+#include "aln_pad_axes.h"
 
 namespace {
 
@@ -180,14 +182,14 @@ void TestHeldStickDoesNotOverrideMouse() {
 void TestTriggerCrossing() {
     AlnCursor::ControllerActivityFilter filter;
     ControllerState pad;
-    pad.left_trigger = TriggerAt(AlnCursor::kTriggerThreshold - 1);
+    pad.left_trigger = TriggerAt(AlnCursor::kTriggerThreshold) + 127;
     CHECK(!filter.Update(pad));
-    pad.left_trigger = TriggerAt(AlnCursor::kTriggerThreshold);
+    pad.left_trigger = TriggerAt(AlnCursor::kTriggerThreshold + 1);
     CHECK(filter.Update(pad));
 
     pad.left_trigger = 0;
     CHECK(!filter.Update(pad));
-    pad.right_trigger = TriggerAt(AlnCursor::kTriggerThreshold);
+    pad.right_trigger = TriggerAt(AlnCursor::kTriggerThreshold + 1);
     CHECK(filter.Update(pad));
 }
 
@@ -195,7 +197,7 @@ void TestHeldTriggerDoesNotOverrideMouse() {
     AlnCursor::State state;
     AlnCursor::ControllerActivityFilter filter;
     ControllerState pad;
-    pad.left_trigger = TriggerAt(AlnCursor::kTriggerThreshold);
+    pad.left_trigger = TriggerAt(AlnCursor::kTriggerThreshold + 1);
     CHECK(filter.Update(pad));
     state.ControllerActivity();
     CHECK(!Apply(state));
@@ -205,12 +207,89 @@ void TestHeldTriggerDoesNotOverrideMouse() {
     CHECK(!filter.Update(pad));
     CHECK(Apply(state));
 
-    pad.left_trigger = TriggerAt(AlnCursor::kTriggerThreshold - 1);
-    CHECK(!filter.Update(pad));
     pad.left_trigger = TriggerAt(AlnCursor::kTriggerThreshold);
+    CHECK(!filter.Update(pad));
+    pad.left_trigger = TriggerAt(AlnCursor::kTriggerThreshold + 1);
     CHECK(filter.Update(pad));
     state.ControllerActivity();
     CHECK(!Apply(state));
+}
+
+// The runtime presses L2/R2 when (raw >> 7) > 30: the cursor reacts to exactly the trigger values the game takes as a press.
+void TestTriggerMatchesGame() {
+    int mismatches = 0;
+    for (int raw = 0; raw <= 32767; ++raw) {
+        AlnCursor::ControllerActivityFilter left, right;
+        ControllerState pad;
+        pad.left_trigger = raw;
+        const bool game_pressed = (raw >> 7) > 30;
+        mismatches += left.Update(pad) != game_pressed;
+        pad.left_trigger = 0;
+        pad.right_trigger = raw;
+        mismatches += right.Update(pad) != game_pressed;
+    }
+    CHECK(mismatches == 0);
+
+    const std::string pad = ReadSource("src/runtime_pad.c");
+    CHECK(Contains(pad, "static uint8_t trigger(int16_t v) { int x=v>>7;"));
+    CHECK(Contains(pad, "if (d->l2>30) d->buttons|=BTN_L2;") && Contains(pad, "if (d->r2>30) d->buttons|=BTN_R2;"));
+}
+
+// A stick the game reads as centred never hides the cursor, so drift the game ignores cannot either.
+void TestStickDriftTheGameIgnores() {
+    CHECK(AlnCursor::kStickDeadzone > static_cast<int>(ALN_STICK_DEADZONE * 32767.0f));
+    int centred_but_active = 0;
+    for (int raw = -32768; raw <= 32767; ++raw) {
+        AlnCursor::ControllerActivityFilter filter;
+        ControllerState pad;
+        pad.left_x = raw;
+        if (aln_stick_axis(static_cast<int16_t>(raw)) == 128 && filter.Update(pad)) ++centred_but_active;
+    }
+    CHECK(centred_but_active == 0);
+
+    // Constant and jittering drift on every axis and trigger just inside the thresholds: never a start.
+    AlnCursor::ControllerActivityFilter filter;
+    ControllerState pad;
+    std::uint32_t seed = 12345;
+    int starts = 0;
+    for (int i = 0; i < 10000; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        const int jitter = static_cast<int>(seed >> 24) % 64;
+        pad.left_x = AlnCursor::kStickDeadzone - 1 - jitter;
+        pad.left_y = -(AlnCursor::kStickDeadzone - 1) + jitter;
+        pad.right_x = (i & 1) ? jitter : -jitter;
+        pad.right_y = 1500;
+        pad.left_trigger = TriggerAt(AlnCursor::kTriggerThreshold) + 127 - jitter;
+        pad.right_trigger = jitter;
+        starts += filter.Update(pad);
+    }
+    CHECK(starts == 0);
+}
+
+void TestDiagonalsAndDirectionChanges() {
+    AlnCursor::ControllerActivityFilter filter;
+    ControllerState pad;
+    pad.left_x = 6000;
+    pad.left_y = -6000;
+    CHECK(!filter.Update(pad));
+    pad.left_x = AlnCursor::kStickDeadzone;
+    CHECK(filter.Update(pad));
+
+    // Straight from one side to the other within one event: still the same push, not a new one.
+    pad.left_x = -AlnCursor::kStickDeadzone;
+    CHECK(!filter.Update(pad));
+    pad.left_x = 32767;
+    CHECK(!filter.Update(pad));
+
+    pad.left_x = 0;
+    pad.left_y = 0;
+    CHECK(!filter.Update(pad));
+    pad.left_x = -20000;
+    pad.left_y = 20000;
+    CHECK(filter.Update(pad));
+    pad.left_x = 20000;
+    pad.left_y = -20000;
+    CHECK(!filter.Update(pad));
 }
 
 void TestOverlayForcesVisible() {
@@ -335,6 +414,147 @@ void TestNoTimeout() {
     CHECK(!Contains(window, "last_motion"));
 }
 
+// SDL_ShowCursor and SDL_HideCursor run only for a real change: Update reports each transition exactly once.
+void TestNoRedundantVisibilityChanges() {
+    AlnCursor::State state;
+    bool shown = true;
+    int changes = 0;
+    const auto frame = [&](bool focused, bool overlay) {
+        if (const auto visible = state.Update(true, focused, overlay)) {
+            CHECK(*visible != shown);
+            shown = *visible;
+            ++changes;
+        }
+        CHECK(shown == state.Visible());
+    };
+    state.ControllerActivity();
+    state.ControllerActivity();
+    frame(true, false);
+    for (int i = 0; i < 5; ++i) frame(true, false);
+    state.KeyboardActivity();
+    frame(true, false);
+    state.MouseMoved();
+    state.MouseMoved();
+    frame(true, false);
+    state.MouseWheelMoved();
+    frame(true, false);
+    frame(false, false);
+    state.ControllerActivity();
+    frame(false, false);
+    frame(true, false);
+    CHECK(changes == 3 && !shown);
+}
+
+// Opened and closed between two frames: the cursor never changes, and the last device is the one from before.
+void TestOverlayBetweenFramesNoFlicker() {
+    AlnCursor::State state;
+    state.ControllerActivity();
+    CHECK(!Apply(state));
+    CHECK(!state.Update(true, true, false).has_value());
+    CHECK(state.LastDevice() == AlnCursor::Device::Controller);
+
+    AlnCursor::State mouse;
+    mouse.MouseMoved();
+    CHECK(!mouse.Update(true, true, true).has_value());
+    CHECK(!mouse.Update(true, true, false).has_value());
+    CHECK(mouse.Visible() && mouse.LastDevice() == AlnCursor::Device::Mouse);
+
+    AlnCursor::State keyboard;
+    keyboard.KeyboardActivity();
+    CHECK(!Apply(keyboard));
+    for (int i = 0; i < 20; ++i) {
+        CHECK(Apply(keyboard, true, true, true));
+        CHECK(!Apply(keyboard, true, true, false));
+    }
+    CHECK(keyboard.LastDevice() == AlnCursor::Device::Keyboard);
+}
+
+// Minimized or behind another window the cursor is the system's; restored, the last device decides again.
+void TestMinimizeAndRestore() {
+    AlnCursor::State state;
+    state.KeyboardActivity();
+    CHECK(!Apply(state));
+    CHECK(Apply(state, true, false, false));
+    CHECK(Apply(state, true, false, false));
+    CHECK(!Apply(state, true, true, false));
+
+    state.MouseMoved();
+    CHECK(Apply(state, true, false, false));
+    CHECK(Apply(state, true, true, false));
+}
+
+// A controller that disconnects and comes back starts with nothing held (window.cpp drops its state on removal).
+void TestReconnectedControllerStartsFresh() {
+    AlnCursor::State state;
+    ControllerState pad;
+    pad.buttons = kCross;
+    {
+        AlnCursor::ControllerActivityFilter before;
+        CHECK(before.Update(pad));
+        CHECK(!before.Update(pad));
+    }
+    state.MouseMoved();
+    CHECK(Apply(state));
+    AlnCursor::ControllerActivityFilter after;
+    CHECK(after.Update(pad));
+    state.ControllerActivity();
+    CHECK(!Apply(state));
+    CHECK(!after.Update(pad));
+
+    const std::string window = ReadSource("gpu/shim/window.cpp");
+    CHECK(Contains(window, "case SDL_EVENT_GAMEPAD_ADDED:\n    case SDL_EVENT_GAMEPAD_REMOVED:\n        pad_activity.erase(event.gdevice.which);"));
+}
+
+// Two controllers with input held and the mouse in use: only a new press on either one takes the cursor away.
+void TestHeldControllersAndMouse() {
+    AlnCursor::State state;
+    AlnCursor::ControllerActivityFilter first, second;
+    ControllerState a, b;
+    a.buttons = kCross;
+    b.right_trigger = TriggerAt(AlnCursor::kTriggerThreshold + 10);
+    b.right_x = -AlnCursor::kStickDeadzone;
+    CHECK(first.Update(a));
+    CHECK(second.Update(b));
+    state.ControllerActivity();
+    CHECK(!Apply(state));
+
+    state.MouseMoved();
+    CHECK(Apply(state));
+    for (int i = 0; i < 100; ++i) {
+        CHECK(!first.Update(a));
+        CHECK(!second.Update(b));
+    }
+    CHECK(Apply(state));
+    b.buttons = kDpadUp;
+    CHECK(second.Update(b));
+    state.ControllerActivity();
+    CHECK(!Apply(state));
+}
+
+// How window.cpp feeds the state machine: one Show/Hide pair, only on a change; the cursor shown again when the window
+// goes; input the overlay takes, repeats and host shortcuts never change the last device.
+void TestWindowIntegration() {
+    const std::string window = ReadSource("gpu/shim/window.cpp");
+    CHECK(!window.empty());
+    CHECK(Count(window, "SDL_HideCursor()") == 1 && Count(window, "SDL_ShowCursor()") == 2);
+    const std::size_t update = window.find("if (const auto visible = cursor.Update(true, focused, AlnOverlay::CapturesInput())) {");
+    CHECK(update != std::string::npos && window.find("SDL_HideCursor()") > update && window.find("SDL_ShowCursor()", update) > update);
+    CHECK(Contains(window, "WindowSDL::~WindowSDL() {\n    SDL_ShowCursor();"));
+    CHECK(Contains(window, "(SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0"));
+
+    const std::size_t overlay = window.find("if (AlnOverlay::HandleEvent(event)) {");
+    CHECK(overlay != std::string::npos);
+    for (const char* change : {"cursor.ControllerActivity()", "cursor.MouseMoved()", "cursor.MouseButtonPressed()",
+                               "cursor.MouseWheelMoved()", "cursor.KeyboardActivity()"}) {
+        CHECK(window.find(change) > overlay && Count(window, change) == 1);
+    }
+    CHECK(Contains(window, "if (controller_activity && !ui) {"));
+    CHECK(Count(window, "            if (!ui) {\n                cursor.Mouse") == 3);
+    CHECK(Contains(window, "const bool host_shortcut = window_shortcut || hud_key;"));
+    CHECK(Contains(window, "AlnCursor::IsGameplayKey(event.key.repeat, host_shortcut) && !ui"));
+    CHECK(Count(window, "UpdateCursor();") == 1);
+}
+
 void TestNoSecondGamepadPath() {
     const std::string header = ReadSource("gpu/shim/aln_cursor.h");
     CHECK(!header.empty());
@@ -360,6 +580,15 @@ int main() {
     TestHeldStickDoesNotOverrideMouse();
     TestTriggerCrossing();
     TestHeldTriggerDoesNotOverrideMouse();
+    TestTriggerMatchesGame();
+    TestStickDriftTheGameIgnores();
+    TestDiagonalsAndDirectionChanges();
+    TestNoRedundantVisibilityChanges();
+    TestOverlayBetweenFramesNoFlicker();
+    TestMinimizeAndRestore();
+    TestReconnectedControllerStartsFresh();
+    TestHeldControllersAndMouse();
+    TestWindowIntegration();
     TestOverlayForcesVisible();
     TestUiInputKeepsLastDevice();
     TestFocus();

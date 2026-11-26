@@ -58,7 +58,7 @@ constexpr bool IsGameplayKey(bool repeat, bool host_shortcut) {
 
 // Stick threshold in the gamepad's raw -32768..32767 units.
 inline constexpr int kStickDeadzone = 7849;
-// Trigger threshold in the runtime's 0..255 trigger units.
+// Trigger threshold in the runtime's 0..255 trigger units; above it the game sees L2/R2 pressed.
 inline constexpr int kTriggerThreshold = 30;
 
 struct ControllerState {
@@ -92,7 +92,7 @@ private:
     }
 
     static bool TriggerCrossed(int value, bool& was_active) {
-        const bool active = value / 128 >= kTriggerThreshold; // raw 0..32767 to 0..255
+        const bool active = value / 128 > kTriggerThreshold; // raw 0..32767 to 0..255
         const bool started = active && !was_active;
         was_active = active;
         return started;

@@ -97,6 +97,8 @@ try {
     $run = Invoke-Gate @('-Filter', 'aln-log-tests', '-BuildDir', (Join-Path $work 'no-build'))
     Check ($run.Code -ne 0 -and $run.Text.Contains('.\tools\test.ps1 -Build') -and $run.Text.Contains('FAILED: aln-log-tests')) 'a missing build folder fails the C++ suite with the command that fixes it'
     Check ($text -notmatch 'New-NotRun') 'no C++ suite can be reported as NOT RUN'
+    $run = Invoke-Gate @('-Filter', 'aln-no-such-suite-tests')
+    Check ($run.Code -ne 0 -and $run.Text.Contains("No suite matches 'aln-no-such-suite-tests'") -and $run.Text -notmatch 'Exception|property') 'a filter that matches no suite fails with a plain message'
 
     # A stand-in build folder whose manifest, like CMake's with CONFIGURE_DEPENDS globs, has an always dirty regeneration
     # edge that does nothing. Its test binary is the real one; "building" it copies the real one again (copy), does nothing

@@ -128,9 +128,9 @@ Add-Exes $s @(
     , @('aln-avplayer-thread-tests', 'AvPlayer thread join')
     , @('aln-video-frame-tests', 'ALN-VUK9PE: decoded video frames land at the 64-byte pitch whatever the decoder''s row size, and the rows below the picture repeat its last row (shadPS4 #4525 green video)')
     , @('aln-runtime-overlay-tests', 'guest file overlay')
-    , @('aln-sdl-compat-tests', 'SDL compatibility: Proton/Wine HIDAPI default and its place before SDL gamepad init; user gamecontrollerdb.txt path beside the settings file (Windows and Linux separators, no directory, null, empty, small buffers); unmapped joystick log line (name, GUID, VID:PID, no serial or path) and its bounded once-per-connection set; the runtime never guesses or overwrites a mapping and loads the file once before the first gamepad enumeration')
+    , @('aln-sdl-compat-tests', 'SDL compatibility: Proton/Wine HIDAPI default and its place before SDL gamepad init; user gamecontrollerdb.txt path beside the settings file (Windows and Linux separators, no directory, null, empty, small buffers); unmapped joystick log line (name, GUID, VID:PID, no serial or path) and its bounded once-per-connection set (more joysticks than it holds are never reported again on every scan; a failed joystick list forgets nothing); the runtime never guesses or overwrites a mapping and loads the file once before the first gamepad enumeration')
     , @('aln-trophy-tests', 'trophies; ALN-VUK9PE: contexts create, register and unlock without trophy data or a trophy key (the upstream #4498 regression that lost XP and gear)')
-    , @('aln-incident-tests', 'bug reports and incident report; ALN-U3T5UQ: the report names the build the selected log''s session ran; ALN-YB9NZA: crash detection by exact dump, Attach crash report, name, path and size checks; second dumps (_K) of a session, whole minidumps only (a real dbghelp dump, truncated or unfinished ones refused), a dump changed after its check is never announced or read, a device loss named by the log without any dump, launcher and shutdown crashes')
+    , @('aln-incident-tests', 'bug reports and incident report; ALN-U3T5UQ: the report names the build the selected log''s session ran; ALN-YB9NZA: crash detection by exact dump, Attach crash report, name, path and size checks; second dumps (_K) of a session, whole minidumps only (a real dbghelp dump, truncated or unfinished ones refused), a dump changed after its check is never announced or read, a device loss named by the log without any dump, launcher and shutdown crashes; gamepad mapping and unmapped joystick lines stay readable with paths and owner names scrubbed')
     , @('aln-paths-tests', 'data folder beside the program (Linux: beside the AppImage, XDG fallback)')
 )
 
@@ -154,7 +154,7 @@ Add-Exes $s @(
     , @('aln-renderer-selection-tests', 'renderer selection')
     , @('aln-opengl-backend-tests', 'OpenGL backend (no context)')
     , @('aln-opengl-perf-tests', 'OpenGL write watch and stream (no context)')
-    , @('aln-cursor-tests', 'cursor visibility')
+    , @('aln-cursor-tests', 'cursor visibility: last device (mouse move, click, wheel, keyboard, controller), key repeat and host shortcuts ignored, overlay and focus restore the previous state without flicker, stick and trigger thresholds match the game''s (drift the game ignores never hides it), held input on several controllers never overrides the mouse, reconnect starts fresh, one Show/Hide per real change, cursor shown when the window goes')
     , @('aln-window-tests', 'window fit: fit only when needed, no 80 percent cap, border fallback, centring per monitor, launcher offers every size and the saved size is never rewritten; window titles: game and launcher window and branding are Alienation, the SFO TITLE never controls the caption')
     , @('aln-launcher-renderer-tests', 'launcher renderer and frame cap: Windows asks for Direct3D 11 first and software second, Linux keeps SDL''s first working renderer and software, d3d11.dll and dxgi.dll pinned before the Direct3D 11 renderer is created (a failed pin skips it, no explicit unload), only the named renderers are created, teardown textures then ImGui then renderer then window then SDL, the launcher closes before the game starts in this process and a separate game process is started only from the frame, the explain dialog uses the same host and loop, never the game renderer; 60 Hz deadline cap independent of the display refresh, events pumped before every frame, no spin, minimized and hidden behavior; telemetry (renderer selected, pacing mode, loop sample, present stall, excessive rate) as tokens only, with no path or free text')
     , @('aln-present-tests', 'presentation: swapchain image count, present mode, Gamescope detection and flip pacing; swapchain health: acquire and present results classified (success, suboptimal, out of date or lost surface, failure), a suboptimal acquire is a usable image consumed like a success (ALN-XXJJ7R), 120 persistently suboptimal frames give one recreation with none skipped, recovery and a later suboptimal allowed once more after 240 presents, suppression ends only after a clean acquire and present, a surface alternating clean and suboptimal frames recreates at most once per 240 presents, a device loss while creating the swapchain goes to the device-lost owner, out of date and window, VSync and HDR recreations are never held back, the loading frame honors a pending recreation, no device wait on the frame path')
@@ -206,7 +206,7 @@ Add-Suite $s 'exe' 'aln-content-tests' 'DLC runtime survives a full system-event
 Add-Suite $s 'exe' 'aln-addon-install-tests' 'DLC catalog (19 entries), unknown-DLC diagnostics, staging/idempotence, folder batch, safe removal, SupportedBuilds/language parity, startup logging, launcher DLC page contract and optional real packages' @{ DlcPackages = $true; MinChecks = 200 }
 
 $s = 'Local multiplayer'
-Add-Exes $s @(, @('aln-local-pad-tests', 'one to four virtual gamepads: user and pad mapping, join order, disconnect, reconnect, slot reuse, fifth refused; Issue #2: left stick diagonals keep both axes (every direction, half and asymmetric deflection, dead zone edge, 10,000 held samples, X/Y event order, 45 degree circle, players 1 and 2) and keyboard stick keys; PadDiag log lines: controller metadata, bounded left-stick capture classifying stable, source-side and guest-side alternation, no log spam over 10,000 reads, per-pad isolation and reset; user gamecontrollerdb.txt in fresh processes on real SDL virtual joysticks: a missing file is silent, an unreadable or mapping-less file is one concise line and startup goes on, a valid file turns unmapped joysticks into gamepads before the first enumeration and loads once, players 1 to 4 take them in slot order, SDL_GAMECONTROLLERCONFIG keeps priority for its GUID; joysticks without a mapping are logged once per connection (second joystick, reconnect, connect cycles) and never for mapped pads', 80000))
+Add-Exes $s @(, @('aln-local-pad-tests', 'one to four virtual gamepads: user and pad mapping, join order, disconnect, reconnect, slot reuse, fifth refused; Issue #2: left stick diagonals keep both axes (every direction, half and asymmetric deflection, dead zone edge, 10,000 held samples, X/Y event order, 45 degree circle, players 1 and 2) and keyboard stick keys; PadDiag log lines: controller metadata, bounded left-stick capture classifying stable, source-side and guest-side alternation, no log spam over 10,000 reads, per-pad isolation and reset; user gamecontrollerdb.txt in fresh processes on real SDL virtual joysticks: a missing file is silent, an unreadable or mapping-less file is one concise line and startup goes on, a valid file turns unmapped joysticks into gamepads before the first enumeration and loads once, players 1 to 4 take them in slot order, SDL_GAMECONTROLLERCONFIG keeps priority for its GUID, a repeated GUID takes the later line, read-only and unreadable files; joysticks without a mapping are logged once per connection (second joystick, reconnect, connect cycles, control characters, no VID:PID, 20 at once: 16 lines and none per scan) and never for mapped pads', 80000))
 
 $s = 'Online multiplayer'
 Add-Exes $s @(
@@ -244,7 +244,7 @@ if ($Release) {
 }
 
 $s = 'Final static checks'
-Add-Suite $s 'script' 'tests\gate_tests.ps1' 'this script: parses, derives every path from the repository, runs from any folder, propagates a failing npm test, reports a missing build folder' @{ Host = $hostExe }
+Add-Suite $s 'script' 'tests\gate_tests.ps1' 'this script: parses, derives every path from the repository, runs from any folder, propagates a failing npm test, reports a missing build folder and a filter that matches no suite' @{ Host = $hostExe }
 Add-Suite $s 'check' 'repository hygiene' 'no markers, local paths, secrets, logs, saves, game data or build output in tracked or new files' @{ Run = 'Test-Hygiene' }
 Add-Suite $s 'check' 'every test is wired in' 'each CMake test target, test script and test source is run by this script or excluded with a reason' @{ Run = 'Test-Coverage' }
 Add-Suite $s 'check' 'git diff --check' 'no whitespace errors or conflict markers in the changes, staged or not, nor in new files' @{ Run = 'Test-GitWhitespace' }
@@ -268,6 +268,10 @@ if ($List) {
     }
     Write-Host ("{0} suites" -f $suites.Count)
     exit 0
+}
+if ($suites.Count -eq 0) {
+    Write-Host "No suite matches '$Filter' (one wildcard pattern; -List shows the names)." -ForegroundColor Red
+    exit 1
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
