@@ -229,8 +229,8 @@ Add-Suite $s 'check' 'Worker protection wiring' 'every abuse-protection test fil
 
 $s = 'Packaging and install'
 Add-Suite $s 'exe' 'aln-game-install-tests' 'Install game and Install update: EUR base and 1.06, complete package, ASIA/KR base, refusals' @{ Packages = $true }
-Add-Suite $s 'exe' 'aln-update-tests' 'updater (no network)'
-Add-Suite $s 'exe' 'aln-update-network-tests' 'updater on a loopback server: no release yet (404), failures, stalls, redirects, retries, production address and asset names'
+Add-Suite $s 'exe' 'aln-update-tests' 'updater (no network); address policy: hosts, ports, user info and dot segments that would leave the release prefix'
+Add-Suite $s 'exe' 'aln-update-network-tests' 'updater on a loopback server: no release yet (404), failures, stalls, redirects, retries, production address and asset names; transient and final statuses without automatic retry, Content-Length (exact, missing, short, chunked, cut) and byte limits, silent and dripping servers against the total timeout, cancel and controller teardown mid-transfer, .part never replacing the previous file, caller headers kept from other origins, large redirect bodies; Linux: curl ignores .curlrc, curl exit 0 without an HTTP status refused, poll() errors and interruptions with curl killed and reaped, private workspace'
 Add-Suite $s 'exe' 'aln-update-helper-tests' 'update helper'
 Add-Suite $s 'python' 'tests\release_contract_tests.py' 'one version source, updater address and asset names, desktop entry, AppStream metadata, packager lists, LGPL FFmpeg pin, release notes'
 Add-Suite $s 'script' 'tools\test-release-check.ps1' 'release checker: a clean folder and ZIP pass; game data, player data, logs, updater leftovers, debug markers and local paths are refused' @{ Host = $hostExe }

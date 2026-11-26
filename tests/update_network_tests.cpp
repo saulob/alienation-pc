@@ -4,10 +4,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -23,8 +28,11 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -41,6 +49,33 @@
 #include "update_config.h"
 
 using namespace trg::update;
+
+#ifndef _WIN32
+namespace {
+
+enum class PollFault { kNone, kFail, kInterrupt };
+std::atomic<PollFault> g_poll_fault{PollFault::kNone};
+std::atomic<int> g_poll_interrupts{0};
+std::filesystem::path g_poll_fail_after;
+
+}  // namespace
+
+// Replaces the C library's poll in this test program, so the curl transport can be given poll() errors.
+extern "C" int poll(pollfd* fds, nfds_t count, int timeout) {
+  using Poll = int (*)(pollfd*, nfds_t, int);
+  static const Poll real = reinterpret_cast<Poll>(dlsym(RTLD_NEXT, "poll"));
+  const PollFault fault = g_poll_fault.load();
+  if (fault == PollFault::kFail && std::filesystem::exists(g_poll_fail_after)) {
+    errno = ENOMEM;
+    return -1;
+  }
+  if (fault == PollFault::kInterrupt && g_poll_interrupts.fetch_sub(1) > 0) {
+    errno = EINTR;
+    return -1;
+  }
+  return real(fds, count, timeout);
+}
+#endif
 
 namespace {
 
@@ -77,7 +112,7 @@ bool Readable(Socket socket, int milliseconds) {
 }
 
 struct Step {
-  enum class Kind { kBody, kStatus, kRedirect, kCutShort, kStall };
+  enum class Kind { kBody, kStatus, kRedirect, kCutShort, kStall, kNoLength, kChunked, kChunkedCut, kDrip, kSilent };
   Kind kind = Kind::kBody;
   int status = 200;
   std::string body;
@@ -89,6 +124,16 @@ Step Status(int status) { return {Step::Kind::kStatus, status, "unavailable", {}
 Step Redirect(std::string location) { return {Step::Kind::kRedirect, 302, {}, std::move(location)}; }
 Step CutShort(std::string body) { return {Step::Kind::kCutShort, 200, std::move(body), {}}; }
 Step Stall(std::string body) { return {Step::Kind::kStall, 200, std::move(body), {}}; }
+Step RedirectWithBody(std::string location, std::string body) {
+  return {Step::Kind::kRedirect, 302, std::move(body), std::move(location)};
+}
+Step NoLength(std::string body) { return {Step::Kind::kNoLength, 200, std::move(body), {}}; }
+Step Chunked(std::string body) { return {Step::Kind::kChunked, 200, std::move(body), {}}; }
+Step ChunkedCut(std::string body) { return {Step::Kind::kChunkedCut, 200, std::move(body), {}}; }
+// One byte every 100 ms, each well inside the receive timeout.
+Step Drip(std::string body) { return {Step::Kind::kDrip, 200, std::move(body), {}}; }
+// Reads the request and never answers.
+Step Silent() { return {Step::Kind::kSilent, 200, {}, {}}; }
 
 // Serves one connection at a time. A path's steps answer its requests in order; the last one repeats.
 class Server {
@@ -131,6 +176,10 @@ class Server {
     std::lock_guard<std::mutex> lock(mutex_);
     return counts_[path];
   }
+  std::string LastRequest(const std::string& path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return requests_[path];
+  }
 
  private:
   void Run() {
@@ -169,6 +218,7 @@ class Server {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       const auto script = scripts_.find(path);
+      requests_[path] = request;
       if (script != scripts_.end()) {
         const int index = counts_[path]++;
         step = script->second[std::min<size_t>(size_t(index), script->second.size() - 1)];
@@ -185,7 +235,7 @@ class Server {
         Send(client, head(step.status, step.body.size(), "") + step.body);
         break;
       case Step::Kind::kRedirect:
-        Send(client, head(step.status, 0, "Location: " + step.location + "\r\n"));
+        Send(client, head(step.status, step.body.size(), "Location: " + step.location + "\r\n") + step.body);
         break;
       case Step::Kind::kCutShort:
         Send(client, head(200, step.body.size(), "") + step.body.substr(0, step.body.size() / 2));
@@ -193,6 +243,33 @@ class Server {
       case Step::Kind::kStall:
         Send(client, head(200, step.body.size(), "") + step.body.substr(0, step.body.size() / 2));
         while (!stop_ && Readable(client, 50) == false) {
+        }
+        break;
+      case Step::Kind::kNoLength:
+        Send(client, "HTTP/1.1 200 Scripted\r\nConnection: close\r\n\r\n" + step.body);
+        break;
+      case Step::Kind::kChunked:
+      case Step::Kind::kChunkedCut: {
+        char size[32];
+        std::snprintf(size, sizeof(size), "%zx\r\n", step.body.size());
+        std::string text = "HTTP/1.1 200 Scripted\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+                           std::string(size) + step.body;
+        if (step.kind == Step::Kind::kChunked) {
+          text += "\r\n0\r\n\r\n";
+        } else {
+          text.resize(text.size() - step.body.size() / 2);
+        }
+        Send(client, text);
+        break;
+      }
+      case Step::Kind::kDrip:
+        Send(client, head(200, step.body.size(), ""));
+        for (size_t i = 0; i < step.body.size() && !stop_ && !Readable(client, 100); ++i) {
+          Send(client, step.body.substr(i, 1));
+        }
+        break;
+      case Step::Kind::kSilent:
+        while (!stop_ && !Readable(client, 50)) {
         }
         break;
     }
@@ -205,6 +282,7 @@ class Server {
   std::mutex mutex_;
   std::map<std::string, std::vector<Step>> scripts_;
   std::map<std::string, int> counts_;
+  std::map<std::string, std::string> requests_;
 };
 
 class TempDir {
@@ -762,6 +840,499 @@ void TestTransportTimeouts() {
   CHECK(!trg::HttpGet("http://127.0.0.1:1/ok", out, nullptr, options).empty());
 }
 
+struct Fetched {
+  std::string error;
+  std::string body;
+  trg::HttpReport report;
+  long long elapsed_ms = 0;
+};
+
+long long MillisecondsSince(std::chrono::steady_clock::time_point started) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+}
+
+Fetched Fetch(const std::string& url, trg::HttpOptions options) {
+  Fetched result;
+  options.report = &result.report;
+  const auto started = std::chrono::steady_clock::now();
+  result.error = trg::HttpGet(url, result.body, nullptr, options);
+  result.elapsed_ms = MillisecondsSince(started);
+  return result;
+}
+
+trg::HttpOptions LoopbackOptions(Server& server) {
+  trg::HttpOptions options;
+  options.connect_timeout_ms = 2000;
+  options.receive_timeout_ms = 400;
+  options.total_timeout_ms = 10000;
+  options.allow_url = [&server](const std::string& url) { return server.Allows(url); };
+  return options;
+}
+
+bool WaitForRequest(Server& server, const std::string& path, int count = 1) {
+  for (int i = 0; i < 500 && server.Requests(path) < count; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return server.Requests(path) >= count;
+}
+
+std::string LowerText(std::string text) {
+  for (char& c : text) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return text;
+}
+
+std::string ReadText(const std::filesystem::path& path) {
+  std::ifstream file(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+}
+
+void WriteText(const std::filesystem::path& path, const std::string& text) {
+  std::ofstream file(path, std::ios::binary | std::ios::trunc);
+  file << text;
+}
+
+void TestStatusClassification() {
+  std::printf("HTTP status classification\n");
+  Server server;
+  for (const int status : {408, 429, 500, 502, 503, 504, 400, 401, 403, 404, 410}) {
+    const std::string path = "/status" + std::to_string(status);
+    server.Script(path, {Status(status)});
+    const Fetched fetched = Fetch(server.Url(path), LoopbackOptions(server));
+    const bool transient = status == 408 || status == 429 || status >= 500;
+    CHECK(fetched.error.find(std::to_string(status)) != std::string::npos);
+    CHECK(fetched.report.status == status);
+    CHECK(fetched.report.transient == transient);
+    CHECK(!fetched.report.timed_out && !fetched.report.cancelled && !fetched.report.interrupted);
+    CHECK(fetched.body.empty());
+    CHECK(server.Requests(path) == 1);
+  }
+
+  // A transient answer offers a retry; it is never repeated on its own.
+  Fixture fixture;
+  UpdateController controller(fixture.Config());
+  fixture.ServeRelease(true);
+  CHECK(CheckAndSettle(controller).state == UpdateState::kAvailable);
+  fixture.server.Script("/package", {Status(429), Body(fixture.package)});
+  const UpdateSnapshot snapshot = DownloadAndSettle(controller);
+  ExpectFailedWithRetry(snapshot);
+  CHECK(snapshot.error.find("429") != std::string::npos);
+  CHECK(fixture.server.Requests("/package") == 1);
+  CHECK(RetryAndSettle(controller).state == UpdateState::kReadyToRestart);
+  CHECK(controller.snapshot().error.empty());
+  CHECK(fixture.server.Requests("/package") == 2);
+}
+
+void TestContentLength() {
+  std::printf("content length and size limits\n");
+  Server server;
+  const auto get = [&server](const std::string& path, Step step, long long max_bytes = 0) {
+    server.Script(path, {std::move(step)});
+    trg::HttpOptions options = LoopbackOptions(server);
+    options.max_bytes = max_bytes;
+    return Fetch(server.Url(path), options);
+  };
+
+  const Fetched exact = get("/exact", Body("hello"));
+  CHECK(exact.error.empty() && exact.body == "hello" && exact.report.bytes == 5);
+  const Fetched empty = get("/empty", Body(""));
+  CHECK(empty.error.empty() && empty.body.empty() && empty.report.bytes == 0);
+  const Fetched unsized = get("/unsized", NoLength("no length"));
+  CHECK(unsized.error.empty() && unsized.body == "no length");
+  const Fetched chunked = get("/chunked", Chunked("chunked body"));
+  CHECK(chunked.error.empty() && chunked.body == "chunked body");
+
+  const Fetched cut = get("/cut", CutShort("0123456789"));
+  CHECK(!cut.error.empty() && cut.body.empty());
+  CHECK(cut.report.interrupted && cut.report.transient && !cut.report.timed_out);
+  const Fetched chunk_cut = get("/chunk-cut", ChunkedCut("0123456789abcdef"));
+  CHECK(!chunk_cut.error.empty() && chunk_cut.body.empty());
+
+  CHECK(get("/limit", Body("12345"), 5).error.empty());
+  const Fetched over = get("/over", Body("123456"), 5);
+  CHECK(over.error.find("more data") != std::string::npos && over.body.empty() && over.report.bytes == 0);
+  const Fetched unsized_over = get("/unsized-over", NoLength(std::string(200000, 'x')), 100000);
+  CHECK(unsized_over.error.find("more data") != std::string::npos && unsized_over.body.empty());
+  CHECK(unsized_over.report.bytes <= 100000);
+  const Fetched chunked_over = get("/chunked-over", Chunked(std::string(200000, 'x')), 100000);
+  CHECK(chunked_over.error.find("more data") != std::string::npos && chunked_over.body.empty());
+  CHECK(chunked_over.report.bytes <= 100000);
+}
+
+void TestStalledResponses() {
+  std::printf("stalled and slow responses\n");
+  Server server;
+  trg::HttpOptions options = LoopbackOptions(server);
+  options.connect_timeout_ms = 300;
+  options.receive_timeout_ms = 300;
+  options.total_timeout_ms = 5000;
+  server.Script("/silent", {Silent()});
+  const Fetched silent = Fetch(server.Url("/silent"), options);
+  CHECK(!silent.error.empty() && silent.report.timed_out && silent.report.transient);
+  CHECK(silent.report.status == 0 && silent.body.empty());
+  CHECK(silent.elapsed_ms < 3000);
+
+  // Bytes inside the receive timeout cannot outlast the total timeout, which also covers the redirect before them.
+  options.receive_timeout_ms = 1000;
+  options.total_timeout_ms = 1200;
+  server.Script("/to-drip", {Redirect(server.Url("/drip"))});
+  server.Script("/drip", {Drip(std::string(100, 'x'))});
+  const Fetched drip = Fetch(server.Url("/to-drip"), options);
+  CHECK(!drip.error.empty() && drip.report.timed_out && drip.body.empty());
+  CHECK(drip.report.redirects == 1);
+  CHECK(drip.elapsed_ms >= 1000 && drip.elapsed_ms < 4000);
+}
+
+void TestCancellation() {
+  std::printf("cancellation\n");
+  Server server;
+  trg::HttpOptions options = LoopbackOptions(server);
+  options.receive_timeout_ms = 20000;
+  options.total_timeout_ms = 0;
+  server.Script("/cancel-silent", {Silent()});
+  server.Script("/cancel-stall", {Stall(std::string(1000, 'x'))});
+  for (const std::string path : {"/cancel-silent", "/cancel-stall"}) {
+    trg::HttpReport report;
+    trg::HttpOptions cancellable = options;
+    cancellable.report = &report;
+    std::string body;
+    const std::string url = server.Url(path);
+    trg::Task task;
+    CHECK(task.Start("cancel", [&](trg::Task& self) { return trg::HttpGet(url, body, &self, cancellable); }));
+    CHECK(WaitForRequest(server, path));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto started = std::chrono::steady_clock::now();
+    task.Cancel();
+    while (task.running() && MillisecondsSince(started) < 5000) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(MillisecondsSince(started) < 2000);
+    CHECK(task.Finish() == trg::Task::State::kCancelled);
+    CHECK(report.cancelled && !report.timed_out);
+    CHECK(body.empty());
+  }
+
+  Fixture fixture;
+  UpdateConfig config = fixture.Config();
+  config.receive_timeout_ms = 20000;
+  fixture.ServeRelease(true);
+  fixture.server.Script("/package", {Stall(fixture.package), Body(fixture.package)});
+  const int workspaces = Workspaces();
+  {
+    UpdateController controller(config);
+    CHECK(CheckAndSettle(controller).state == UpdateState::kAvailable);
+    controller.StartDownload();
+    CHECK(WaitForRequest(fixture.server, "/package"));
+    controller.Poll();
+    CHECK(controller.Busy() && controller.snapshot().state == UpdateState::kDownloading);
+    CHECK(Workspaces() == workspaces + 1);
+    controller.StartDownload();
+    controller.Retry();
+    CHECK(fixture.server.Requests("/package") == 1);
+    const auto started = std::chrono::steady_clock::now();
+    controller.Cancel();
+    const UpdateSnapshot cancelled = Settle(controller, 5000);
+    CHECK(MillisecondsSince(started) < 2000);
+    ExpectFailedWithRetry(cancelled);
+    CHECK(Workspaces() == workspaces);
+    const UpdateSnapshot retried = RetryAndSettle(controller);
+    CHECK(retried.state == UpdateState::kReadyToRestart && retried.error.empty());
+#ifndef _WIN32
+    std::error_code ec;
+    const std::string prefix = "trg-update-" + std::to_string(CurrentProcessId()) + "-";
+    for (std::filesystem::directory_iterator it(std::filesystem::temp_directory_path(), ec), end; !ec && it != end;
+         it.increment(ec)) {
+      if (Utf8Path(it->path().filename()).rfind(prefix, 0) == 0) {
+        const std::filesystem::perms others = std::filesystem::perms::group_all | std::filesystem::perms::others_all;
+        CHECK((std::filesystem::symlink_status(it->path()).permissions() & others) == std::filesystem::perms::none);
+      }
+    }
+#endif
+  }
+  CHECK(Workspaces() == workspaces);
+
+  // Closing the launcher mid-download: the destructor stops the transfer and removes the workspace.
+  Fixture closing;
+  UpdateConfig closing_config = closing.Config();
+  closing_config.receive_timeout_ms = 20000;
+  closing.ServeRelease(true);
+  closing.server.Script("/package", {Stall(closing.package)});
+  auto started = std::chrono::steady_clock::now();
+  {
+    UpdateController controller(closing_config);
+    CHECK(CheckAndSettle(controller).state == UpdateState::kAvailable);
+    controller.StartDownload();
+    CHECK(WaitForRequest(closing.server, "/package"));
+    started = std::chrono::steady_clock::now();
+  }
+  CHECK(MillisecondsSince(started) < 2000);
+  CHECK(Workspaces() == workspaces);
+}
+
+void TestDownloadFileDestination() {
+  std::printf("download file, .part and the previous file\n");
+  Server server;
+  TempDir temp;
+  trg::HttpOptions options = LoopbackOptions(server);
+  const std::filesystem::path target = temp.path / "asset.bin";
+  const std::filesystem::path part = temp.path / "asset.bin.part";
+  const auto download = [&](const std::string& path, Step step, const std::filesystem::path& destination) {
+    server.Script(path, {std::move(step)});
+    trg::Task task;
+    return trg::DownloadFile(task, server.Url(path), Utf8Path(destination), options);
+  };
+  WriteText(target, "previous");
+
+  CHECK(!download("/cut", CutShort("replacement"), target).empty());
+  CHECK(ReadText(target) == "previous" && !std::filesystem::exists(part));
+  CHECK(download("/missing", Status(404), target).find("404") != std::string::npos);
+  CHECK(ReadText(target) == "previous" && !std::filesystem::exists(part));
+  options.max_bytes = 4;
+  CHECK(!download("/large", Body("replacement"), target).empty());
+  CHECK(ReadText(target) == "previous" && !std::filesystem::exists(part));
+  options.max_bytes = 0;
+
+  WriteText(part, "stale part from an earlier run");
+  CHECK(download("/ok", Body("replacement"), target).empty());
+  CHECK(ReadText(target) == "replacement" && !std::filesystem::exists(part));
+
+  CHECK(!download("/ok", Body("replacement"), temp.path / "missing" / "asset.bin").empty());
+  CHECK(!std::filesystem::exists(temp.path / "missing"));
+
+  // The destination cannot be replaced (it is a folder): the folder stays, the .part goes.
+  const std::filesystem::path blocked = temp.path / "blocked";
+  std::filesystem::create_directories(blocked / "keep");
+  CHECK(!download("/ok", Body("replacement"), blocked).empty());
+  CHECK(std::filesystem::is_directory(blocked / "keep"));
+  CHECK(!std::filesystem::exists(temp.path / "blocked.part"));
+
+  options.receive_timeout_ms = 20000;
+  server.Script("/stall", {Stall(std::string(1000, 'y'))});
+  trg::Task task;
+  std::thread canceller([&] {
+    WaitForRequest(server, "/stall");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    task.Cancel();
+  });
+  const std::string cancelled = trg::DownloadFile(task, server.Url("/stall"), Utf8Path(target), options);
+  canceller.join();
+  CHECK(cancelled == "Cancelled.");
+  CHECK(ReadText(target) == "replacement" && !std::filesystem::exists(part));
+}
+
+void TestRedirectTargets() {
+  std::printf("redirect targets and request headers\n");
+  Server first;
+  Server second;
+  trg::HttpOptions options = LoopbackOptions(first);
+  options.allow_url = [&](const std::string& url) { return first.Allows(url) || second.Allows(url); };
+  options.headers = {{"Authorization", "Bearer test-secret"}, {"X-Custom-Token", "token-value"}};
+
+  first.Script("/dir/relative", {Redirect("target")});
+  first.Script("/dir/target", {Body("target")});
+  const Fetched relative = Fetch(first.Url("/dir/relative"), options);
+  CHECK(relative.error.empty() && relative.body == "target" && relative.report.redirects == 1);
+  first.Script("/rooted", {Redirect("/dir/target")});
+  CHECK(Fetch(first.Url("/rooted"), options).body == "target");
+
+  first.Script("/same", {Redirect(first.Url("/same-target"))});
+  first.Script("/same-target", {Body("same")});
+  CHECK(Fetch(first.Url("/same"), options).body == "same");
+  CHECK(first.LastRequest("/same-target").find("Bearer test-secret") != std::string::npos);
+
+  // Another origin (here another port) gets none of the caller's headers.
+  first.Script("/cross", {Redirect(second.Url("/cross-target"))});
+  second.Script("/cross-target", {Body("cross")});
+  const Fetched cross = Fetch(first.Url("/cross"), options);
+  CHECK(cross.error.empty() && cross.body == "cross");
+  CHECK(first.LastRequest("/cross").find("Bearer test-secret") != std::string::npos);
+  const std::string forwarded = LowerText(second.LastRequest("/cross-target"));
+  CHECK(!forwarded.empty());
+  CHECK(forwarded.find("authorization") == std::string::npos);
+  CHECK(forwarded.find("test-secret") == std::string::npos);
+  CHECK(forwarded.find("x-custom-token") == std::string::npos);
+  CHECK(forwarded.find("cookie") == std::string::npos);
+
+  trg::HttpOptions first_only = options;
+  first_only.allow_url = [&](const std::string& url) { return first.Allows(url); };
+  first.Script("/escape", {Redirect(second.Url("/never"))});
+  CHECK(Fetch(first.Url("/escape"), first_only).error.find("not allowed") != std::string::npos);
+  CHECK(second.Requests("/never") == 0);
+
+  // A redirect page large enough to be streamed never ends up in front of the real body.
+  first.Script("/big-redirect", {RedirectWithBody(first.Url("/dir/target"), std::string(200000, 'r'))});
+  const Fetched big = Fetch(first.Url("/big-redirect"), options);
+  CHECK(big.error.empty() ? big.body == "target" : big.body.empty());
+#ifndef _WIN32
+  CHECK(!big.error.empty());
+#endif
+
+  options.max_redirects = 2;
+  first.Script("/two", {Redirect("/one")});
+  first.Script("/one", {Redirect("/dir/target")});
+  CHECK(Fetch(first.Url("/two"), options).body == "target");
+  first.Script("/three", {Redirect("/two")});
+  const Fetched three = Fetch(first.Url("/three"), options);
+  CHECK(three.error.find("redirected too many times") != std::string::npos && three.report.redirects == 2);
+}
+
+#ifndef _WIN32
+// A .curlrc could turn off certificate checks, follow redirects or send the body elsewhere.
+void TestCurlIgnoresUserConfig() {
+  std::printf("curl ignores the user's .curlrc\n");
+  Server server;
+  TempDir temp;
+  const std::filesystem::path captured = temp.path / "captured";
+  WriteText(temp.path / ".curlrc", "output = \"" + Utf8Path(captured) + "\"\nheader = \"X-From-Curlrc: 1\"\n");
+  const char* previous = std::getenv("CURL_HOME");
+  const std::string saved = previous ? previous : "";
+  setenv("CURL_HOME", temp.path.c_str(), 1);
+  server.Script("/ok", {Body("hello")});
+  const Fetched fetched = Fetch(server.Url("/ok"), LoopbackOptions(server));
+  if (previous) {
+    setenv("CURL_HOME", saved.c_str(), 1);
+  } else {
+    unsetenv("CURL_HOME");
+  }
+  CHECK(fetched.error.empty() && fetched.body == "hello");
+  CHECK(!std::filesystem::exists(captured));
+  CHECK(server.LastRequest("/ok").find("X-From-Curlrc") == std::string::npos);
+}
+#endif
+
+#ifndef _WIN32
+// A stand-in curl first on PATH: it runs through the real spawn, pipes and result-line parsing of the transport.
+class FakeCurl {
+ public:
+  FakeCurl() {
+    WriteText(dir_.path / "curl",
+              "#!/bin/sh\n"
+              "dir=$(dirname \"$0\")\n"
+              "echo $$ > \"$dir/pid.tmp\" && mv \"$dir/pid.tmp\" \"$dir/pid\"\n"
+              "case $(cat \"$dir/mode\") in\n"
+              "  ok) cat \"$dir/body\"; printf 'ALNHTTP 200 \\n' >&2 ;;\n"
+              "  status0) cat \"$dir/body\"; printf 'ALNHTTP 000 \\n' >&2 ;;\n"
+              "  unmarked) cat \"$dir/body\" ;;\n"
+              "  hang) exec sleep 5 ;;\n"
+              "esac\n");
+    chmod((dir_.path / "curl").c_str(), 0755);
+    const char* path = std::getenv("PATH");
+    saved_path_ = path ? path : "";
+    setenv("PATH", (Utf8Path(dir_.path) + ":" + saved_path_).c_str(), 1);
+  }
+  ~FakeCurl() { setenv("PATH", saved_path_.c_str(), 1); }
+
+  void Mode(const std::string& mode) {
+    std::error_code ec;
+    std::filesystem::remove(PidFile(), ec);
+    WriteText(dir_.path / "mode", mode);
+  }
+  void Body(const std::string& body) { WriteText(dir_.path / "body", body); }
+  std::filesystem::path PidFile() const { return dir_.path / "pid"; }
+  pid_t Pid() const { return static_cast<pid_t>(std::atol(ReadText(PidFile()).c_str())); }
+
+ private:
+  TempDir dir_;
+  std::string saved_path_;
+};
+
+bool Reaped(pid_t pid) { return pid > 0 && kill(pid, 0) == -1 && errno == ESRCH; }
+
+constexpr const char* kFakeUrl = "http://127.0.0.1:9/file";
+
+// curl ending with exit code 0 but no HTTP status (000, or no result line at all) is not a download.
+void TestCurlWithoutStatus() {
+  std::printf("curl exit 0 without an HTTP status\n");
+  FakeCurl curl;
+  curl.Body("not a response");
+  trg::HttpOptions options;
+  options.total_timeout_ms = 5000;
+  for (const char* mode : {"status0", "unmarked"}) {
+    curl.Mode(mode);
+    std::vector<std::string> lines;
+    trg::HttpOptions logged = options;
+    logged.log = [&lines](const std::string& line) { lines.push_back(line); };
+    const Fetched fetched = Fetch(kFakeUrl, logged);
+    CHECK(!fetched.error.empty() && fetched.body.empty());
+    CHECK(fetched.report.status == 0);
+    CHECK(std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
+      return line.find("http request: failed") != std::string::npos && line.find("status=0") != std::string::npos;
+    }));
+    CHECK(Reaped(curl.Pid()));
+  }
+  curl.Mode("ok");
+  const Fetched answered = Fetch(kFakeUrl, options);
+  CHECK(answered.error.empty() && answered.body == "not a response" && answered.report.status == 200);
+
+  TempDir temp;
+  const std::filesystem::path target = temp.path / "asset.bin";
+  WriteText(target, "previous");
+  curl.Mode("status0");
+  trg::Task task;
+  CHECK(!trg::DownloadFile(task, kFakeUrl, Utf8Path(target), options).empty());
+  CHECK(ReadText(target) == "previous" && !std::filesystem::exists(temp.path / "asset.bin.part"));
+
+  Fixture fixture;
+  const std::filesystem::path release = fixture.temp.path / "release.json";
+  WriteText(release, fixture.ReleaseJson(true));
+  LogLines log;
+  UpdateConfig config = fixture.Config();
+  config.release_json_override = release;
+  config.log = log.Sink();
+  UpdateController controller(config);
+  CHECK(CheckAndSettle(controller).state == UpdateState::kAvailable);
+  curl.Body(fixture.package);
+  const int workspaces = Workspaces();
+  UpdateSnapshot snapshot = DownloadAndSettle(controller);
+  ExpectFailedWithRetry(snapshot);
+  CHECK(!snapshot.retry_check);
+  CHECK(Workspaces() == workspaces);
+  CHECK(log.Contains("http update package: failed") && log.Contains("status=0"));
+  CHECK(log.Contains("Update error: " + snapshot.error));
+  CHECK(fixture.server.Requests("/package") == 0);
+  curl.Mode("ok");
+  snapshot = RetryAndSettle(controller);
+  CHECK(snapshot.state == UpdateState::kReadyToRestart && snapshot.error.empty());
+}
+
+// A failing poll() returns at once and curl is killed and reaped, never waited for while its output is unread.
+void TestCurlPollFailures() {
+  std::printf("curl transport: poll failures, interruptions and teardown\n");
+  FakeCurl curl;
+  curl.Body("hello");
+  trg::HttpOptions options;
+  options.receive_timeout_ms = 20000;
+
+  curl.Mode("hang");
+  g_poll_fail_after = curl.PidFile();
+  g_poll_fault = PollFault::kFail;
+  const Fetched failed = Fetch(kFakeUrl, options);
+  g_poll_fault = PollFault::kNone;
+  CHECK(!failed.error.empty() && failed.body.empty());
+  CHECK(failed.report.system_error == ENOMEM && failed.report.transient && !failed.report.timed_out);
+  CHECK(failed.elapsed_ms < 2000);
+  CHECK(Reaped(curl.Pid()));
+
+  curl.Mode("ok");
+  g_poll_interrupts = 3;
+  g_poll_fault = PollFault::kInterrupt;
+  const Fetched interrupted = Fetch(kFakeUrl, options);
+  g_poll_fault = PollFault::kNone;
+  CHECK(g_poll_interrupts.load() < 0);
+  CHECK(interrupted.error.empty() && interrupted.body == "hello");
+  CHECK(Reaped(curl.Pid()));
+
+  curl.Mode("hang");
+  options.connect_timeout_ms = 300;
+  options.receive_timeout_ms = 300;
+  options.total_timeout_ms = 1000;
+  const Fetched stalled = Fetch(kFakeUrl, options);
+  CHECK(stalled.report.timed_out && stalled.elapsed_ms < 2000);
+  CHECK(Reaped(curl.Pid()));
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -777,6 +1348,17 @@ int main() {
   TestAppImageReplacementAndRelaunch();
 #endif
   TestTransportTimeouts();
+  TestStatusClassification();
+  TestContentLength();
+  TestStalledResponses();
+  TestCancellation();
+  TestDownloadFileDestination();
+  TestRedirectTargets();
+#ifndef _WIN32
+  TestCurlIgnoresUserConfig();
+  TestCurlWithoutStatus();
+  TestCurlPollFailures();
+#endif
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

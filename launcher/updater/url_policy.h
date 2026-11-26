@@ -49,9 +49,34 @@ inline bool UrlHostAllowed(std::string_view url, const std::vector<std::string>&
   return false;
 }
 
-// UrlHostAllowed, and the address starts with `prefix` when one is given.
+// A "." or ".." path segment, plain or percent-encoded: curl and servers collapse them, which would leave the prefix.
+inline bool HasDotSegment(std::string_view url) {
+  std::string path;
+  for (size_t i = 0; i < url.size() && url[i] != '?' && url[i] != '#'; ++i) {
+    if (url[i] == '%' && i + 2 < url.size() && url[i + 1] == '2' && (url[i + 2] == 'e' || url[i + 2] == 'E')) {
+      path += '.';
+      i += 2;
+    } else {
+      path += url[i];
+    }
+  }
+  for (size_t start = 0;;) {
+    const size_t end = path.find('/', start);
+    const std::string_view segment = std::string_view(path).substr(start, end - start);
+    if (segment == "." || segment == "..") {
+      return true;
+    }
+    if (end == std::string::npos) {
+      return false;
+    }
+    start = end + 1;
+  }
+}
+
+// UrlHostAllowed, and the address stays under `prefix` when one is given.
 inline bool UrlAllowed(std::string_view url, const std::vector<std::string>& hosts, std::string_view prefix) {
-  return UrlHostAllowed(url, hosts) && (prefix.empty() || url.substr(0, prefix.size()) == prefix);
+  return UrlHostAllowed(url, hosts) &&
+         (prefix.empty() || (url.substr(0, prefix.size()) == prefix && !HasDotSegment(url)));
 }
 
 }  // namespace trg::update

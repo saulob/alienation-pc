@@ -127,8 +127,8 @@ endif()
 set_target_properties(aln-update-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-update-tests PRIVATE -Wall -Wextra)
 
-# The update controller against a scripted loopback HTTP server: no release yet (404), 504, dropped connections,
-# stalls, redirects, retries, and the production address and asset names. Never contacts GitHub.
+# The update controller and TRG downloads against a scripted loopback HTTP server: statuses, lengths, stalls,
+# cancellation, .part handling, redirects, retries, and the production address and asset names. Never contacts GitHub.
 add_executable(aln-update-network-tests EXCLUDE_FROM_ALL ../tests/update_network_tests.cpp update_config.cpp
     updater/github_release.cpp updater/install_transaction.cpp updater/json.cpp updater/sha256.cpp
     updater/update_controller.cpp updater/update_job.cpp updater/update_paths.cpp updater/update_platform.cpp
@@ -138,6 +138,8 @@ target_compile_definitions(aln-update-network-tests PRIVATE ALN_PORT_VERSION="${
 target_link_libraries(aln-update-network-tests PRIVATE trg_core)
 if (WIN32)
     target_link_libraries(aln-update-network-tests PRIVATE shell32 ws2_32)
+else()
+    target_link_libraries(aln-update-network-tests PRIVATE ${CMAKE_DL_LIBS})
 endif()
 set_target_properties(aln-update-network-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-update-network-tests PRIVATE -Wall -Wextra)

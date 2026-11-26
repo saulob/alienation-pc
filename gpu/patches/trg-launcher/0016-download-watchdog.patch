@@ -62,7 +62,7 @@ index cda6755..09d076b 100644
                           const HttpOptions& options = {});
  
 diff --git a/src/download.cpp b/src/download.cpp
-index 3096280..2621b23 100644
+index 3096280..77bdfc3 100644
 --- a/src/download.cpp
 +++ b/src/download.cpp
 @@ -1,11 +1,16 @@
@@ -721,7 +721,7 @@ index 3096280..2621b23 100644
  long long Seconds(int milliseconds) {
    if (milliseconds <= 0) {
      return 0;
-@@ -204,78 +594,345 @@ long long Seconds(int milliseconds) {
+@@ -204,78 +594,359 @@ long long Seconds(int milliseconds) {
    return std::max<long long>(1, (static_cast<long long>(milliseconds) + 999) / 1000);
  }
  
@@ -744,21 +744,29 @@ index 3096280..2621b23 100644
 +    }
 +    if (pid > 0) {
 +      kill(pid, SIGKILL);
-+      int status = 0;
-+      waitpid(pid, &status, 0);
++      Reap();
 +    }
    }
 -  for (const char c : url) {
 -    if (c == '\'' || c == '"' || c == '\\' || c == '`' || c == '$' || static_cast<unsigned char>(c) < 0x21) {
 -      return "Not a valid web address.";
 +  int Wait() {
-+    int status = 0;
-+    if (pid > 0 && waitpid(pid, &status, 0) == pid) {
-+      pid = -1;
-+      return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
++    const int status = Reap();
++    return status >= 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
++  }
++
++ private:
++  int Reap() {
++    if (pid <= 0) {
++      return -1;
      }
++    int status = 0;
++    pid_t result;
++    do {
++      result = waitpid(pid, &status, 0);
++    } while (result < 0 && errno == EINTR);
 +    pid = -1;
-+    return -1;
++    return result > 0 ? status : -1;
    }
 +};
  
@@ -859,8 +867,9 @@ index 3096280..2621b23 100644
 +  report.expected = -1;
 +  report.system_error = 0;
 +
++  // -q must stay first: it keeps a user's .curlrc from turning off certificate checks or following redirects.
 +  std::vector<std::string> arguments = {
-+      "-sS", "-f", "-N", "--proto", target.Secure() ? "=https" : "=http", "--connect-timeout",
++      "-q", "-sS", "-f", "-N", "--proto", target.Secure() ? "=https" : "=http", "--connect-timeout",
 +      std::to_string(Seconds(options.connect_timeout_ms)), "--speed-limit", "1", "--speed-time",
 +      std::to_string(Seconds(options.receive_timeout_ms)), "-A", options.user_agent, "-w",
 +      "%{stderr}" + std::string(kResultMarker) + "%{http_code} %{redirect_url}\\n"};
@@ -920,8 +929,12 @@ index 3096280..2621b23 100644
 +  while (out_open || err_open) {
 +    pollfd fds[2] = {{out_open ? child.out : -1, POLLIN, 0}, {err_open ? child.err : -1, POLLIN, 0}};
 +    const int ready = poll(fds, 2, 100);
++    // Returning lets ~Child kill curl first; waiting for it while its pipe is no longer read could block forever.
 +    if (ready < 0 && errno != EINTR) {
-+      break;
++      report.system_error = static_cast<unsigned long>(errno);
++      report.transient = true;
++      error = receiving ? kInterrupted : kUnreachable;
++      return Hop::kFailed;
 +    }
 +    const auto now = Clock::now();
 +    if (task && task->cancelled()) {
@@ -980,7 +993,8 @@ index 3096280..2621b23 100644
 +
 +  if (exit_code == 0 && IsRedirectStatus(report.status)) {
 +    location = result.redirect;
-+    if (!location.empty()) {
++    // A redirect body large enough to have been released already reached the sink.
++    if (!location.empty() && !releasing) {
 +      return Hop::kRedirect;
 +    }
 +    error = StatusError(report);
@@ -990,7 +1004,7 @@ index 3096280..2621b23 100644
 -  if (error.empty() && status != 0) {
 -    error = "The download failed. Check your internet connection and try again.";
 +  if (exit_code == 0) {
-+    if (report.status != 200 && report.status != 0) {
++    if (report.status != 200) {
 +      error = StatusError(report);
 +      return Hop::kFailed;
 +    }

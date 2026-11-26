@@ -20,6 +20,7 @@
 #include "updater/update_job.h"
 #include "updater/update_paths.h"
 #include "updater/update_zip.h"
+#include "updater/url_policy.h"
 #include "updater/version.h"
 
 using namespace trg::update;
@@ -606,6 +607,35 @@ void TestAppImageTarget() {
   CHECK(!IsRunningAppImage(appimage, root / "not-a-mount", program));
 }
 
+void TestUrlPolicy() {
+  std::printf("update address policy\n");
+  const std::vector<std::string> hosts = GitHubReleaseHosts();
+  const std::string prefix = "https://github.com/saulob/alienation-pc/releases/download/";
+  CHECK(UrlHostAllowed("https://github.com:443/x", hosts));
+  CHECK(UrlHostAllowed("HTTPS://GitHub.com/x", hosts));
+  CHECK(!UrlHostAllowed("https://github.com:8443/x", hosts));
+  CHECK(!UrlHostAllowed("https://github.com:/x", hosts));
+  CHECK(!UrlHostAllowed("https://github.com./x", hosts));
+  CHECK(!UrlHostAllowed("https://api.github.com@example.com/x", hosts));
+  CHECK(!UrlHostAllowed("https://example.com/github.com", hosts));
+  CHECK(!UrlHostAllowed("https://example.com?github.com", hosts));
+  CHECK(!UrlHostAllowed("https://github.com\\@example.com/x", hosts));
+  CHECK(!UrlHostAllowed("https://xgithub.com/x", hosts));
+  CHECK(!UrlHostAllowed("ftp://github.com/x", hosts));
+  CHECK(!UrlHostAllowed("https://", hosts));
+  CHECK(!UrlHostAllowed("", hosts));
+
+  CHECK(UrlAllowed(prefix + "v0.2.0/AlienationPC-v0.2.0-windows-x64.zip", hosts, prefix));
+  CHECK(UrlAllowed(prefix + "v0.2.0/AlienationPC-v0.2.0-x86_64.AppImage.sha256?x=1#top", hosts, prefix));
+  CHECK(UrlAllowed(prefix + "v0.2.0/..AlienationPC", hosts, prefix));
+  CHECK(!UrlAllowed("https://github.com/saulob/alienation-pc/releases/download-v1/x", hosts, prefix));
+  for (const char* escape : {"../../../evil/repo/releases/download/v1/x", "v1/../../../../evil/x", "v1/./x", "v1/..",
+                             "%2e%2e/%2E%2e/x", "v1/.%2E/x", "v1/%2e/x"}) {
+    CHECK(!UrlAllowed(prefix + escape, hosts, prefix));
+  }
+  CHECK(UrlAllowed(prefix + "v1/x?a=../../b", hosts, prefix));
+}
+
 }  // namespace
 
 int main() {
@@ -622,6 +652,7 @@ int main() {
   TestPaths();
   TestRestartArguments();
   TestAppImageTarget();
+  TestUrlPolicy();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -604,24 +604,30 @@ bool UpdateController::MakeWorkspace(std::string& error) {
                        std::chrono::system_clock::now().time_since_epoch())
                        .count();
   std::filesystem::path workspace;
-  bool found = false;
-  for (int attempt = 0; attempt < 1000; ++attempt) {
+  bool created = false;
+  for (int attempt = 0; attempt < 1000 && !created; ++attempt) {
     workspace = root / ("trg-update-" + std::to_string(CurrentProcessId()) + "-" + std::to_string(now) +
                         (attempt == 0 ? std::string() : "-" + std::to_string(attempt)));
-    if (!std::filesystem::exists(workspace, ec) && !ec) {
-      found = true;
-      break;
+    if (PathIsWithin(workspace, config_.install_dir) || PathIsWithin(config_.install_dir, workspace)) {
+      error = "The update workspace cannot be inside the installation.";
+      return false;
     }
+    // Created here, never reused: in a shared temporary folder another account could have prepared that name.
+    created = std::filesystem::create_directory(workspace, ec) && !ec;
     ec.clear();
   }
-  if (!found) {
+  if (!created) {
     error = "Cannot find a free temporary folder for the update.";
     return false;
   }
-  if (PathIsWithin(workspace, config_.install_dir) || PathIsWithin(config_.install_dir, workspace)) {
-    error = "The update workspace cannot be inside the installation.";
+#ifndef _WIN32
+  std::filesystem::permissions(workspace, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, ec);
+  if (ec) {
+    std::filesystem::remove_all(workspace, ec);
+    error = "Cannot create the update workspace.";
     return false;
   }
+#endif
   std::filesystem::create_directories(workspace / "staging", ec);
   if (ec) {
     std::filesystem::remove_all(workspace, ec);
