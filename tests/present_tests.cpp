@@ -1,5 +1,6 @@
 // Focused tests of the swapchain image count, the present mode choice, Gamescope detection, the Gamescope-only flip
 // pacing, the latency trace switch and the swapchain health rules (suboptimal acquire and present, recreation).
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -10,6 +11,7 @@
 
 #include "aln_latency_trace.h"
 #include "aln_present.h"
+#include "aln_present_blit.h"
 
 namespace {
 
@@ -585,6 +587,112 @@ void TestPadSamplingUntouched() {
 
 } // namespace
 
+// ALN-BCTMSR: the presented frame through the presenter's own arithmetic, from the surface size to the blit rectangle.
+struct Presented {
+    AlnPresentBlit::Size frame;
+    AlnPresentBlit::Rect rect;
+};
+
+Presented PresentOn(int surface_width, int surface_height, int image_width, int image_height, bool stretch = false) {
+    const float image_ratio = static_cast<float>(image_width) / static_cast<float>(image_height);
+    const auto frame = AlnPresentBlit::FrameSize(surface_width, surface_height, image_ratio);
+    const auto rect = stretch ? AlnPresentBlit::Stretch(surface_width, surface_height)
+                              : AlnPresentBlit::Fit(int(frame.width), int(frame.height), surface_width, surface_height);
+    return {frame, rect};
+}
+
+bool Full(const AlnPresentBlit::Rect& r, int width, int height) {
+    return r.x0 == 0 && r.y0 == 0 && r.x1 == width && r.y1 == height;
+}
+
+// The report's Borderless Fullscreen 4K: the frame is the whole swapchain image, so its clear is redundant.
+void TestBctmsrReportSizes() {
+    const Presented borderless = PresentOn(3840, 2160, 3840, 2160);
+    CHECK(borderless.frame.width == 3840 && borderless.frame.height == 2160);
+    CHECK(Full(borderless.rect, 3840, 2160) && AlnPresentBlit::Covers(borderless.rect, 3840, 2160));
+
+    // Its Windowed fit (3571x2009) is a hair wider than 16:9: a row stays outside the frame and is still cleared.
+    const Presented windowed = PresentOn(3571, 2009, 3840, 2160);
+    CHECK(windowed.frame.width == 3571 && windowed.frame.height == 2008);
+    CHECK(!AlnPresentBlit::Covers(windowed.rect, 3571, 2009));
+    CHECK(windowed.rect.x0 == 0 && windowed.rect.x1 == 3571 && windowed.rect.y1 - windowed.rect.y0 <= 2008);
+
+    for (const auto& [sw, sh, iw, ih] : {std::array{2560, 1440, 3840, 2160}, std::array{3840, 2160, 2560, 1440},
+                                         std::array{1920, 1080, 3840, 2160}, std::array{2560, 1440, 2560, 1440}}) {
+        const Presented p = PresentOn(sw, sh, iw, ih);
+        CHECK(p.frame.width == unsigned(sw) && p.frame.height == unsigned(sh));
+        CHECK(Full(p.rect, sw, sh) && AlnPresentBlit::Covers(p.rect, sw, sh));
+    }
+}
+
+// Ultrawide keeps its pillarbox clear with a 16:9 image, and needs none when the render resolution matches.
+void TestBctmsrUltrawide() {
+    const Presented original = PresentOn(3440, 1440, 3840, 2160);
+    CHECK(original.frame.width == 2560 && original.rect.x0 == 440 && original.rect.x1 == 3000);
+    CHECK(!AlnPresentBlit::Covers(original.rect, 3440, 1440));
+    const Presented super = PresentOn(5120, 1440, 2560, 1440);
+    CHECK(!AlnPresentBlit::Covers(super.rect, 5120, 1440) && super.rect.x0 == 1280);
+    const Presented native = PresentOn(3440, 1440, 3440, 1440);
+    CHECK(Full(native.rect, 3440, 1440) && AlnPresentBlit::Covers(native.rect, 3440, 1440));
+    const Presented four_three = PresentOn(1920, 1080, 1440, 1080);
+    CHECK(!AlnPresentBlit::Covers(four_three.rect, 1920, 1080) && four_three.rect.x0 == 240);
+    for (const auto& [iw, ih] : {std::array{3840, 2160}, std::array{1440, 1080}}) {
+        const Presented stretched = PresentOn(3440, 1440, iw, ih, true);
+        CHECK(Full(stretched.rect, 3440, 1440) && AlnPresentBlit::Covers(stretched.rect, 3440, 1440));
+    }
+}
+
+// Borderless, Windowed and back, as the player switched: the clear follows each swapchain size.
+void TestBctmsrWindowModeSwitches() {
+    const std::array<std::array<int, 2>, 5> sizes{{{3840, 2160}, {3571, 2009}, {3840, 2160}, {3571, 2009}, {3840, 2160}}};
+    const bool expected[] = {true, false, true, false, true};
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+        const auto [w, h] = sizes[i];
+        CHECK(AlnPresentBlit::Covers(PresentOn(w, h, 3840, 2160).rect, unsigned(w), unsigned(h)) == expected[i]);
+    }
+}
+
+// Every surface and image ratio: the rectangle stays inside the image, and the clear is skipped exactly when the blit
+// writes every pixel.
+void TestBctmsrCoverageProperty() {
+    const std::array<std::array<int, 2>, 6> images{{{3840, 2160}, {2560, 1440}, {3440, 1440}, {5120, 1440},
+                                                    {1440, 1080}, {2560, 1080}}};
+    long long cases = 0, covered = 0, inside = 0, exact = 0;
+    for (int w = 320; w <= 5120; w += 7) {
+        for (int h = 200; h <= 2160; h += 13) {
+            for (const auto& [iw, ih] : images) {
+                for (const bool stretch : {false, true}) {
+                    const Presented p = PresentOn(w, h, iw, ih, stretch);
+                    const auto& r = p.rect;
+                    ++cases;
+                    inside += r.x0 >= 0 && r.y0 >= 0 && r.x1 <= w && r.y1 <= h && r.x0 < r.x1 && r.y0 < r.y1;
+                    const bool covers = AlnPresentBlit::Covers(r, unsigned(w), unsigned(h));
+                    covered += covers;
+                    exact += covers == Full(r, w, h);
+                    if (stretch) {
+                        CHECK(covers);
+                    }
+                }
+            }
+        }
+    }
+    CHECK(inside == cases && exact == cases);
+    CHECK(covered > cases / 2 && covered < cases);
+    std::printf("  ALN-BCTMSR: %lld presents checked, %lld skip the clear\n", cases, covered);
+}
+
+void TestBctmsrPresenterWiring() {
+    const std::string presenter = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp");
+    CHECK(Count(presenter, "clearColorImage(swapchain_image") == 1);
+    CHECK(InOrder(presenter, "const vk::ImageBlit blit = stretch",
+                  "if (!AlnPresentBlit::Covers(blit_rect, extent.width, extent.height)) {"));
+    CHECK(InOrder(presenter, "if (!AlnPresentBlit::Covers(blit_rect, extent.width, extent.height)) {",
+                  "cmdbuf.clearColorImage(swapchain_image"));
+    CHECK(InOrder(presenter, "cmdbuf.clearColorImage(swapchain_image", "cmdbuf.blitImage(frame->image"));
+    CHECK(Contains(presenter, "AlnPresentBlit::Fit(frame_width, frame_height, swapchain_width, swapchain_height)"));
+    CHECK(Contains(presenter, "AlnPresentBlit::FrameSize(width, height, expected_ratio.load("));
+}
+
 int main() {
     TestDefaultImageCount();
     TestGamescopeImageCount();
@@ -608,6 +716,11 @@ int main() {
     TestLoadingFrameHonorsPendingRecreation();
     TestWindowAndVsyncRecreationsStayRequired();
     TestPadSamplingUntouched();
+    TestBctmsrReportSizes();
+    TestBctmsrUltrawide();
+    TestBctmsrWindowModeSwitches();
+    TestBctmsrCoverageProperty();
+    TestBctmsrPresenterWiring();
     if (g_failures) {
         std::printf("%d present test(s) failed\n", g_failures);
         return 1;

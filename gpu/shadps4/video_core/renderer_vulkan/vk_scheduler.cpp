@@ -399,12 +399,11 @@ void Scheduler::Flush() {
 void Scheduler::Finish(std::source_location caller) {
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
-    const bool diagnose = WaitDiagnostics::Enabled();
-    const auto start = diagnose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto start = std::chrono::steady_clock::now();
     SubmitInfo info{};
     SubmitExecution(info);
-    const u64 submit_ns = diagnose ? std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - start).count() : 0;
+    const u64 submit_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start).count();
     Wait(presubmit_tick, caller, submit_ns);
 }
 
@@ -416,22 +415,19 @@ void Scheduler::WaitSubmitted(std::source_location caller) {
 }
 
 void Scheduler::Wait(u64 tick, std::source_location caller, u64 submit_ns) {
-    const bool diagnose = WaitDiagnostics::Enabled();
-    auto start = diagnose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto start = std::chrono::steady_clock::now();
     if (tick >= work_semaphore.CurrentTick()) {
         // Make sure we are not waiting for the current tick without signalling
         SubmitInfo info{};
         Flush(info);
     }
-    AlnStats::WaitTimer timer{AlnStats::tick_wait_ns};
-    const auto submitted = diagnose ? std::chrono::steady_clock::now() : start;
+    const auto submitted = std::chrono::steady_clock::now();
     work_semaphore.Wait(tick);
-    if (diagnose) {
-        const auto completed = std::chrono::steady_clock::now();
-        WaitDiagnostics::Get().Add(caller.file_name(), caller.line(),
-            submit_ns + std::chrono::duration_cast<std::chrono::nanoseconds>(submitted - start).count(),
-            std::chrono::duration_cast<std::chrono::nanoseconds>(completed - submitted).count());
-    }
+    const u64 wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - submitted).count();
+    AlnStats::tick_wait_ns.fetch_add(wait_ns, std::memory_order_relaxed);
+    WaitDiagnostics::Get().Add(caller.file_name(), caller.line(),
+        submit_ns + std::chrono::duration_cast<std::chrono::nanoseconds>(submitted - start).count(), wait_ns);
 }
 
 void Scheduler::PopPendingOperations() {

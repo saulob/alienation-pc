@@ -12,6 +12,7 @@
 #include <functional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -19,7 +20,9 @@
 #include "aln_frame_report.h"
 #include "aln_title.h"
 #include "common/thread.h"
+#include "log_line.h"
 #include "stepper_diag.h"
+#include "video_core/renderer_vulkan/vk_wait_diagnostics.h"
 
 namespace {
 
@@ -1123,6 +1126,156 @@ void TestIssue5StepperReportRate() {
     CHECK(Contains(loader, "puts(\"Issue5Diag: stepper unavailable for an unknown game build: not a supported build\");"));
 }
 
+// ALN-BCTMSR: the report's Frame rate settings on its 120 Hz display. A game making 39 to 47 frames a second keeps its
+// flips, steps and game speed at 60, 90 and 120, and when switched between them; only repeats differ, never past the
+// cadence. With one step a frame the game speed is the frame rate over 59.94, as the report's lines show.
+void TestBctmsrPresentationKeepsGameSpeed() {
+    constexpr double kDisplay = 120.0, seconds = 20.0;
+    for (const int fps : {39, 43, 47}) {
+        const auto work = WorkForFlipRate(fps);
+        const auto run = [&](int setting) {
+            return Simulate({.setting = setting, .display_hz = kDisplay, .seconds = seconds, .step_cost = 0.017,
+                             .work = work});
+        };
+        const Outcome at60 = run(60), at90 = run(90), at120 = run(120);
+        CHECK(at60.repeats == 0 && at60.shown == at60.flips && std::llabs(at60.flips - fps * 20) <= 1);
+        CHECK(std::abs(stepper_window_game_speed(&at60.stepper) - 100.0 * fps / 59.94) < 0.3);
+        CHECK(at60.max_steps == 1 && at60.stepper.steps == at60.stepper.frames);
+        for (const Outcome* other : {&at90, &at120}) {
+            CHECK(other->flips == at60.flips && other->shown == at60.flips && other->steps == at60.steps);
+            CHECK(SameStepper(other->stepper, at60.stepper));
+        }
+        CHECK(std::abs(Presents(at90) / seconds - 90.0) <= 1.1 && at90.max_presents_per_vblank <= 2);
+        CHECK(std::abs(Presents(at120) / seconds - 120.0) <= 1.1 && at120.max_presents_per_vblank == 2);
+        CHECK(std::abs(at120.repeats / seconds - (120.0 - fps)) <= 1.1);
+
+        const auto schedule = [](double now) { return now < 7 ? 120 : now < 14 ? 90 : 60; };
+        const Outcome switching = Simulate({.setting = 120, .display_hz = kDisplay, .seconds = seconds,
+                                            .step_cost = 0.017, .work = work, .setting_at = schedule});
+        CHECK(switching.flips == at60.flips && switching.shown == at60.flips && SameStepper(switching.stepper, at60.stepper));
+        CHECK(switching.repeats < at120.repeats && switching.repeats > at90.repeats / 3);
+    }
+}
+
+using Waits = Vulkan::WaitDiagnostics;
+
+// The minute summary of GPU waits: ranked by time waited, three sites by name, the rest summed, and the presentation
+// frames the GPU command thread waited for.
+void TestBctmsrWaitSummaryLine() {
+    Waits waits;
+    for (int i = 0; i < 3; ++i) {
+        waits.Add("s:\\repo\\gpu\\shadps4\\video_core\\renderer_vulkan\\vk_presenter.cpp", 443, 1000, 11'000'000);
+    }
+    waits.Add("/home/user/alienation-pc/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp", 247, 0, 40'000'000);
+    waits.Add("vk_rasterizer.cpp", 1289, 0, 2'000'000);
+    waits.Add("vk_rasterizer.cpp", 1289, 0, 1'000'000);
+    waits.Add("buffer.cpp", 315, 0, 500'000);
+    waits.Add("fault_manager.cpp", 89, 0, 100'000);
+    const std::string line = Waits::SummaryLine(waits.Take(), 3, 12'000'000);
+    CHECK(line == "GPU waits: 0.08 s in 8, longest 40.0 ms; buffer_cache.cpp:247 0.04 s in 1 (max 40.0 ms); "
+                  "vk_presenter.cpp:443 0.03 s in 3 (max 11.0 ms); vk_rasterizer.cpp:1289 0.00 s in 2 (max 2.0 ms); "
+                  "2 more sites 0.00 s; presentation frame waits 0.01 s over 3 frames");
+    CHECK(Waits::SummaryLine(waits.Take(), 0, 0) == "GPU waits: none; presentation frame waits 0.00 s over 0 frames");
+
+    // A tick already done waits 0 ns and still counts; it never hides behind empty slots.
+    for (int i = 0; i < 5; ++i) {
+        waits.Add("buffer.cpp", 315, 0, 0);
+    }
+    CHECK(Waits::SummaryLine(waits.Take(), 1, 0) ==
+          "GPU waits: 0.00 s in 5, longest 0.0 ms; buffer.cpp:315 0.00 s in 5 (max 0.0 ms); "
+          "presentation frame waits 0.00 s over 1 frames");
+}
+
+// More distinct sites than slots: the extra ones share one row, and nothing is lost.
+void TestBctmsrWaitSiteOverflow() {
+    Waits waits;
+    for (unsigned line = 1; line <= 70; ++line) {
+        waits.Add("many.cpp", line, 0, line > 63 ? 9'000'000 : 1'000);
+    }
+    const Waits::Entries rows = waits.Take();
+    unsigned calls = 0;
+    for (const auto& row : rows) {
+        calls += row.calls;
+    }
+    CHECK(calls == 70 && rows.back().file == "other wait sites" && rows.back().line == 0 && rows.back().calls == 7);
+    const std::string line = Waits::SummaryLine(rows, 0, 0);
+    CHECK(Contains(line, "GPU waits: 0.06 s in 70, longest 9.0 ms; other wait sites 0.06 s in 7 (max 9.0 ms); "));
+    CHECK(Contains(line, "; 61 more sites 0.00 s;"));
+}
+
+// The GPU command thread, the recording thread and readbacks on behalf of guest threads all wait: no update is lost.
+void TestBctmsrWaitSummaryConcurrent() {
+    Waits waits;
+    const char* files[] = {"vk_presenter.cpp", "buffer_cache.cpp", "texture_cache.cpp", "vk_rasterizer.cpp"};
+    std::vector<std::thread> threads;
+    for (unsigned t = 0; t < 4; ++t) {
+        threads.emplace_back([&waits, &files, t] {
+            for (unsigned i = 0; i < 20000; ++i) {
+                waits.Add(files[(t + i) % 4], 100 + (t + i) % 4, 10, 1000);
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    std::uint64_t calls = 0, wait = 0, submit = 0;
+    unsigned used = 0;
+    for (const auto& row : waits.Take()) {
+        calls += row.calls;
+        wait += row.wait_ns;
+        submit += row.submit_ns;
+        used += row.calls != 0;
+    }
+    CHECK(calls == 80000 && wait == 80000ull * 1000 && submit == 80000ull * 10 && used == 4);
+}
+
+// The report's 39.4 FPS minute, as the line would show it if the frame-ahead bound took most of the wait: one line,
+// well under the log line limit, the bound first.
+void TestBctmsrWaitSummaryReportMinute() {
+    Waits waits;
+    for (int frame = 0; frame < 2363; ++frame) {
+        waits.Add("vk_presenter.cpp", 443, 2'000, 9'000'000 + (frame % 7) * 1'000'000);
+        if (frame % 8 == 0) {
+            waits.Add("buffer_cache.cpp", 247, 5'000, 3'000'000);
+        }
+        if (frame % 3 == 0) {
+            waits.Add("buffer.cpp", 315, 0, 50'000);
+        }
+    }
+    const std::string line = Waits::SummaryLine(waits.Take(), 2363, 2363ull * 20'000);
+    std::printf("  %s\n", line.c_str());
+    CHECK(line.size() < 400 && line.size() + 2 < ALN_LOG_LINE_MAX && line.find('\n') == std::string::npos);
+    CHECK(Contains(line, "GPU waits: 29.28 s in 3447, longest 15.0 ms; vk_presenter.cpp:443 28.35 s in 2363 (max 15.0 ms); "
+                         "buffer_cache.cpp:247 0.89 s in 296 (max 3.0 ms); buffer.cpp:315 0.04 s in 788 (max 0.1 ms); "
+                         "presentation frame waits 0.05 s over 2363 frames"));
+}
+
+std::string FunctionBody(const std::string& source, const std::string& signature) {
+    const std::size_t at = source.find(signature);
+    return at == std::string::npos ? "" : source.substr(at, source.find("\n}\n", at) - at);
+}
+
+// Every tick wait is attributed, not only under ALN_PERF_DIAG, and the line follows the Frame rate line once a minute.
+void TestBctmsrWaitWiring() {
+    const std::string scheduler = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp");
+    const std::string wait = FunctionBody(scheduler, "void Scheduler::Wait(u64 tick, std::source_location caller, u64 submit_ns) {");
+    CHECK(!wait.empty() && !Contains(wait, "Enabled()") && !Contains(wait, "if (diagnose)"));
+    CHECK(InOrder(wait, "work_semaphore.Wait(tick);", "AlnStats::tick_wait_ns.fetch_add(wait_ns"));
+    CHECK(InOrder(wait, "AlnStats::tick_wait_ns.fetch_add(wait_ns", "WaitDiagnostics::Get().Add(caller.file_name(), caller.line(),"));
+    const std::string finish = FunctionBody(scheduler, "void Scheduler::Finish(std::source_location caller) {");
+    CHECK(Contains(finish, "Wait(presubmit_tick, caller, submit_ns);") && !Contains(finish, "Enabled()"));
+
+    const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
+    CHECK(InOrder(driver, "aln_log_line(stdout, AlnFrameReport::SummaryLine(rates, load).c_str());",
+                  "aln_log_line(stdout, Vulkan::WaitDiagnostics::SummaryLine("));
+    CHECK(InOrder(driver, "if (!AlnStats::enabled) {\n            Vulkan::WaitDiagnostics::Get().Take();", "counters_ = AlnOverlay::FrameCounters();"));
+
+    const std::string presenter = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp");
+    const std::string render_frame = FunctionBody(presenter, "Frame* Presenter::GetRenderFrame() {");
+    CHECK(InOrder(render_frame, "const auto wait_start = std::chrono::steady_clock::now();", "free_cv.wait(lock"));
+    CHECK(InOrder(render_frame, "WaitFrameFence(frame, \"prsfence\");", "AlnStats::present_frame_wait_ns.fetch_add("));
+}
+
 } // namespace
 
 int main() {
@@ -1163,6 +1316,12 @@ int main() {
     TestCountersAtNinety();
     TestIssue5StepperGameSpeed();
     TestIssue5StepperReportRate();
+    TestBctmsrPresentationKeepsGameSpeed();
+    TestBctmsrWaitSummaryLine();
+    TestBctmsrWaitSiteOverflow();
+    TestBctmsrWaitSummaryConcurrent();
+    TestBctmsrWaitSummaryReportMinute();
+    TestBctmsrWaitWiring();
     if (g_failures) {
         std::printf("%d check(s) failed\n", g_failures);
         return 1;

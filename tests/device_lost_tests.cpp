@@ -763,6 +763,9 @@ void CallSitesGoThroughTheMonitor() {
                              "renderer_vulkan/vk_semaphore.cpp", "buffer_cache/buffer_cache.cpp"}) {
         CHECK(!Has(ReadFile(root + file), "eErrorDeviceLost"));
     }
+    // ALN-BCTMSR: every tick wait still goes through the semaphore's device-lost wait.
+    const size_t wait = scheduler.find("void Scheduler::Wait(u64 tick, std::source_location caller, u64 submit_ns) {");
+    CHECK(wait != std::string::npos && scheduler.find("work_semaphore.Wait(tick);", wait) < scheduler.find("\n}\n", wait));
 }
 
 // ALN-S396F4: lines printed while a device loss is reported, and the periodic lines written beside them, reach the
@@ -781,6 +784,7 @@ void DiagnosticLinesAreSingleWrites() {
     const std::string driver = ReadFile(ALN_SOURCE_DIR "/gpu/shadps4/core/libraries/videoout/driver.cpp");
     CHECK(Has(driver, "aln_log_line(stdout, stepper);"));
     CHECK(Has(driver, "aln_log_line(stdout, AlnFrameReport::SummaryLine(rates, load).c_str());"));
+    CHECK(Has(driver, "aln_log_line(stdout, Vulkan::WaitDiagnostics::SummaryLine("));
     const std::string audio = ReadFile(ALN_SOURCE_DIR "/src/runtime_audio.c");
     CHECK(Has(audio, "aln_log_linef(stdout,\"Audio stats port %d:"));
     CHECK(Has(audio, "aln_log_linef(stdout,\"Runtime: audio port %d dropped %.0f ms of backlog"));

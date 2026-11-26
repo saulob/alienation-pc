@@ -509,6 +509,7 @@ set_target_properties(aln-frame-pacing-tests PROPERTIES CXX_STANDARD 20 CXX_STAN
 target_include_directories(aln-frame-pacing-tests PRIVATE gpu/shim src gpu/shadps4)
 target_compile_definitions(aln-frame-pacing-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_options(aln-frame-pacing-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-frame-pacing-tests PRIVATE Threads::Threads)
 
 # Focused tests of the stale audio backlog protection (tools/test.ps1); no SDL, no audio device. Not part of the default
 # build.

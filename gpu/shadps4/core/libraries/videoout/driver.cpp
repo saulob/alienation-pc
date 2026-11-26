@@ -758,11 +758,21 @@ private:
                 .draws_per_frame = flips ? double(draws - draws_) / double(flips) : 0.0,
             };
             aln_log_line(stdout, AlnFrameReport::SummaryLine(rates, load).c_str());
+            aln_log_line(stdout, Vulkan::WaitDiagnostics::SummaryLine(
+                                     Vulkan::WaitDiagnostics::Get().Take(),
+                                     AlnStats::present_frame_waits.load() - frame_waits_,
+                                     AlnStats::present_frame_wait_ns.load() - frame_wait_ns_)
+                                     .c_str());
         }
     }
 
     void Restart(std::chrono::steady_clock::time_point now) {
         clock_.Restart(now);
+        if (!AlnStats::enabled) {
+            Vulkan::WaitDiagnostics::Get().Take();
+        }
+        frame_waits_ = AlnStats::present_frame_waits.load();
+        frame_wait_ns_ = AlnStats::present_frame_wait_ns.load();
         counters_ = AlnOverlay::FrameCounters();
         cpu_ns_ = GpuThreadCpuNs();
         idle_ns_ = AlnStats::gpu_idle_ns.load();
@@ -775,6 +785,7 @@ private:
     AlnFrameReport::SummaryClock clock_;
     AlnFrameReport::Counters counters_{};
     u64 cpu_ns_ = 0, idle_ns_ = 0, tick_wait_ns_ = 0, recorder_ns_ = 0, copies_ns_ = 0, draws_ = 0;
+    u64 frame_waits_ = 0, frame_wait_ns_ = 0;
 };
 } // namespace
 

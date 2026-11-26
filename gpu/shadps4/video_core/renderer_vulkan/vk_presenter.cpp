@@ -15,8 +15,10 @@
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "aln_overlay.h"
+#include "aln_present_blit.h"
 #include "aln_settings.h"
 #include "aln_graphics.h"
+#include "aln_toggles.h"
 #include "video_side_fill.h"
 #include "video_core/pipeline_cache_policy.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
@@ -109,22 +111,8 @@ bool CanBlitToSwapchain(const vk::PhysicalDevice physical_device, vk::Format for
 
 static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_width,
                            s32 swapchain_height) {
-    float frame_aspect = static_cast<float>(frame_width) / frame_height;
-    float swapchain_aspect = static_cast<float>(swapchain_width) / swapchain_height;
-
-    u32 dst_width = swapchain_width;
-    u32 dst_height = swapchain_height;
-
-    if (frame_aspect > swapchain_aspect) {
-        dst_height = static_cast<s32>(swapchain_width / frame_aspect);
-    } else {
-        dst_width = static_cast<s32>(swapchain_height * frame_aspect);
-    }
-
-    const s32 offset_x = (swapchain_width - dst_width) / 2;
-    const s32 offset_y = (swapchain_height - dst_height) / 2;
-
-    return vk::Rect2D{{offset_x, offset_y}, {dst_width, dst_height}};
+    const auto fit = AlnPresentBlit::Fit(frame_width, frame_height, swapchain_width, swapchain_height);
+    return vk::Rect2D{{fit.x0, fit.y0}, {u32(fit.x1 - fit.x0), u32(fit.y1 - fit.y0)}};
 }
 
 [[nodiscard]] vk::ImageBlit MakeImageBlitFit(s32 frame_width, s32 frame_height, s32 swapchain_width,
@@ -663,18 +651,22 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
                                vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
                                {}, {}, pre_barriers);
-        const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
-        cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
-        const vk::MemoryBarrier clear_done{
-            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-        };
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
-                               vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
         const bool stretch = AlnSettings::Get().presentation.load() == AlnGraphics::Stretch;
         const vk::ImageBlit blit = stretch
                                        ? MakeImageBlitStretch(frame->width, frame->height, extent.width, extent.height)
                                        : MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height);
+        const AlnPresentBlit::Rect blit_rect{blit.dstOffsets[0].x, blit.dstOffsets[0].y, blit.dstOffsets[1].x,
+                                             blit.dstOffsets[1].y};
+        if (!AlnPresentBlit::Covers(blit_rect, extent.width, extent.height)) {
+            const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+            cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
+            const vk::MemoryBarrier clear_done{
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+                                   vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+        }
         cmdbuf.blitImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
                          vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
         // The overlay over the frame, at display resolution: it needs the swapchain image as a colour attachment,
@@ -763,6 +755,7 @@ void Presenter::RetireFrame(Frame* frame) {
 Frame* Presenter::GetRenderFrame() {
     // Wait for free presentation frames
     Frame* frame;
+    const auto wait_start = std::chrono::steady_clock::now();
     {
         std::unique_lock lock{free_mutex};
         free_cv.wait(lock, [this] { return !free_queue.empty(); });
@@ -775,6 +768,10 @@ Frame* Presenter::GetRenderFrame() {
 
     // Wait for the presentation to be finished so all frame resources are free
     WaitFrameFence(frame, "prsfence");
+    AlnStats::present_frame_waits.fetch_add(1, std::memory_order_relaxed);
+    AlnStats::present_frame_wait_ns.fetch_add(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_start).count(),
+        std::memory_order_relaxed);
 
     const u64 expected_size = expected_frame_size.load(std::memory_order_relaxed);
     const u32 expected_width = u32(expected_size), expected_height = u32(expected_size >> 32);
@@ -790,17 +787,9 @@ void Presenter::SetExpectedGameSize(s32 width, s32 height) {
     if (width <= 0 || height <= 0) {
         return; // no surface (minimized window): keep the last frame size
     }
-    const float ratio = (float)width / (float)height;
-    const float image_ratio = expected_ratio.load(std::memory_order_relaxed);
-
-    u32 frame_width = u32(width), frame_height = u32(height);
-    if (ratio > image_ratio) {
-        frame_width = static_cast<u32>(height * image_ratio);
-    } else {
-        frame_height = static_cast<u32>(width / image_ratio);
-    }
+    const auto frame = AlnPresentBlit::FrameSize(width, height, expected_ratio.load(std::memory_order_relaxed));
     // Present thread; the GPU thread reads it in GetRenderFrame: one value, never half of an update.
-    expected_frame_size.store(u64(frame_width) | u64(frame_height) << 32, std::memory_order_relaxed);
+    expected_frame_size.store(u64(frame.width) | u64(frame.height) << 32, std::memory_order_relaxed);
 }
 
 } // namespace Vulkan
