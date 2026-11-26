@@ -143,6 +143,8 @@ public:
               std::string* refusal = nullptr);
     // The answer, or nullopt with `code` set ("timeout" or the lobby's error code).
     std::optional<Json> call(const std::string& op, Json body, std::string* code);
+    // The last answer to call, refused or not; null when none arrived.
+    const Json& last_reply() const { return last_reply_; }
     // One binary message, in order with the calls; false once the socket is gone.
     bool send_binary(const uint8_t* data, size_t size);
     bool connected() const { return socket_ != nullptr; }
@@ -151,6 +153,7 @@ public:
 private:
     std::unique_ptr<WebSocket> socket_;
     uint32_t seq_ = 0;
+    Json last_reply_;
 };
 
 } // namespace aln::net

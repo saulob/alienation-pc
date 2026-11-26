@@ -29,6 +29,8 @@ public:
     // Starts a status check of My reports and returns at once.
     void CheckReports(const net::OnlineConfig& config) { my_reports_.Refresh(config); }
     bool HasReportUpdates() { return my_reports_.HasUpdates(); }
+    // True until the game logs were listed the first time; later lists replace the shown one only once they are complete.
+    bool Loading() const { return !logs_found_; }
     // Takes in a finished send or crash report retry while another page is shown, so the report still reaches My reports.
     void Poll() {
         CollectDelivery();
@@ -42,13 +44,20 @@ private:
         IncidentReceipt receipt;
         std::shared_ptr<const IncidentPackage> package;
     };
+    // The game logs, listed off the UI thread. `newest` asks for the newest log to be chosen, else the chosen one stays.
+    struct LogScan {
+        std::atomic<bool> done{false};
+        bool newest = false;
+        std::vector<GameLog> logs;
+    };
     // The crash dump of a filed report sent again, with the receipt the report came with.
     struct DumpRetry {
         std::atomic<bool> done{false};
         CrashUpload outcome = CrashUpload::kFailed;
     };
 
-    void FindLogs();
+    void FindLogs(bool newest = false);
+    void CollectLogScan();
     void CollectDelivery();
     void CollectDumpRetry();
     void RetryDump(trg::Ui& ui);
@@ -84,6 +93,9 @@ private:
     bool bring_result_into_view_ = false;
     bool sent_report_remembered_ = true;
     MyReports my_reports_;
+    std::shared_ptr<LogScan> scan_;
+    float form_top_ = 0.0f;
+    bool bring_form_into_view_ = false;
     int last_drawn_frame_ = -2;
 };
 

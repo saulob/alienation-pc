@@ -25,6 +25,9 @@ constexpr float kActionShare = 0.4f;
 constexpr float kFactLabelShare = 0.28f, kFactLabelMin = 130.0f, kFactLabelMax = 220.0f;
 constexpr float kHeaderRoom = 140.0f;
 constexpr float kScrollRatio = 0.1f;
+constexpr float kMessagePadding = 12.0f, kMessageBar = 4.0f, kMessageRounding = 8.0f, kMessageGap = 6.0f;
+constexpr float kMessageTint = 0.12f, kMessageBorderQuiet = 0.45f, kBadgePadding = 8.0f;
+constexpr float kMarkerDot = 3.5f, kMarkerGap = 6.0f;
 constexpr auto kFreshCheck = std::chrono::seconds(30);
 constexpr char kDot[] = " \xC2\xB7 ";
 
@@ -48,8 +51,9 @@ void HelpLine(const ImVec4& color, const std::string& text, bool wrap = false) {
     ImGui::PopFont();
 }
 
+// "New reply" has its own marker under this line.
 std::string StatusText(const TrackedReport& report) {
-    const char* note = report.message_unseen ? "New reply" : report.unseen ? "Updated" : nullptr;
+    const char* note = report.unavailable ? "No longer available" : report.unseen && !report.message_unseen ? "Updated" : nullptr;
     return ReportStatusLine(report) + (note ? kDot + std::string(Tr(note)) : std::string());
 }
 
@@ -73,6 +77,85 @@ void KeepInView(float top, float scale) {
     const ImGuiWindow* window = ImGui::GetCurrentWindow();
     if (top < window->InnerRect.Min.y || top > window->InnerRect.Max.y - kHeaderRoom * scale) ImGui::SetScrollHereY(kScrollRatio);
 }
+
+void NewReplyMarker(trg::Ui& ui) {
+    const float radius = kMarkerDot * ui.scale();
+    ImGui::PushFont(ui.fonts().semibold, trg::layout::kTextHelp);
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(at.x + radius, at.y + ImGui::GetTextLineHeight() * 0.5f), radius,
+                                                ImGui::GetColorU32(ui.theme().accent));
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + radius * 2.0f + kMarkerGap * ui.scale());
+    ImGui::PushStyleColor(ImGuiCol_Text, ui.theme().accent);
+    ImGui::TextUnformatted(Tr("New reply"));
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+}
+
+// The developer message in a panel of its own, apart from the status, with a "New reply" badge while the report that showed
+// it first stays open.
+void DrawDeveloperMessage(trg::Ui& ui, const std::string& message, bool fresh) {
+    const trg::Theme& theme = ui.theme();
+    const float scale = ui.scale();
+    const float pad = kMessagePadding * scale, bar = kMessageBar * scale, rounding = kMessageRounding * scale;
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float text_width = std::max(width - pad * 2.0f - bar, 1.0f);
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float left = origin.x + bar + pad;
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+
+    ImGui::PushFont(ui.fonts().semibold, trg::layout::kTextHelp);
+    const char* badge_text = Tr("New reply");
+    const ImVec2 badge_size = ImGui::CalcTextSize(badge_text);
+    ImGui::PopFont();
+    const ImVec2 badge(badge_size.x + kBadgePadding * 2.0f * scale, badge_size.y + kBadgePadding * 0.5f * scale);
+
+    ImGui::PushFont(ui.fonts().semibold, trg::layout::kTextLabel);
+    const char* title = Tr("Message from developer");
+    const float title_height = std::max(ImGui::GetTextLineHeight(), fresh ? badge.y : 0.0f);
+    ImGui::PopFont();
+
+    ImGui::PushFont(nullptr, trg::layout::kTextBody);
+    ImFont* body_font = ImGui::GetFont();
+    const float body_size = ImGui::GetFontSize();
+    const float text_height = ImGui::CalcTextSize(message.c_str(), nullptr, false, text_width).y;
+    ImGui::PopFont();
+
+    const float title_top = origin.y + pad;
+    const float text_top = title_top + title_height + kMessageGap * scale;
+    const ImVec2 end(origin.x + width, text_top + text_height + pad);
+    const float line = trg::layout::PanelBorderWidth(scale);
+    const ImVec2 outer(std::floor(origin.x), std::floor(origin.y)), outer_end(std::floor(end.x), std::floor(end.y));
+
+    draw->AddRectFilled(outer, outer_end, Tint(theme.accent, kMessageTint), rounding);
+    draw->AddRect(outer, outer_end, Tint(theme.accent, fresh ? 1.0f : kMessageBorderQuiet), rounding, 0, line);
+    draw->AddRectFilled(outer, ImVec2(outer.x + bar, outer_end.y), ImGui::GetColorU32(theme.accent), rounding, ImDrawFlags_RoundCornersLeft);
+
+    ImGui::PushFont(ui.fonts().semibold, trg::layout::kTextLabel);
+    draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(left, title_top + (title_height - ImGui::GetTextLineHeight()) * 0.5f),
+                  ImGui::GetColorU32(theme.accent), title);
+    ImGui::PopFont();
+    if (fresh) {
+        const ImVec2 badge_min(origin.x + width - pad - badge.x, title_top + (title_height - badge.y) * 0.5f);
+        draw->AddRectFilled(badge_min, ImVec2(badge_min.x + badge.x, badge_min.y + badge.y), ImGui::GetColorU32(theme.accent), badge.y * 0.5f);
+        ImGui::PushFont(ui.fonts().semibold, trg::layout::kTextHelp);
+        draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                      ImVec2(badge_min.x + kBadgePadding * scale, badge_min.y + (badge.y - badge_size.y) * 0.5f),
+                      ImGui::GetColorU32(theme.on_accent), badge_text);
+        ImGui::PopFont();
+    }
+    draw->AddText(body_font, body_size, ImVec2(left, text_top), ImGui::GetColorU32(theme.text), message.c_str(), nullptr, text_width);
+    ImGui::Dummy(ImVec2(width, end.y - origin.y));
+}
+
+void QuestionLabel(trg::Ui& ui, const char* text) {
+    ImGui::PushFont(ui.fonts().semibold, trg::layout::kTextLabel);
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(Tr(text));
+    ImGui::PopTextWrapPos();
+    ImGui::PopFont();
+}
+
+float ButtonWidth(const char* label) { return ImGui::CalcTextSize(Tr(label)).x + ImGui::GetStyle().FramePadding.x * 2.0f; }
 
 void DrawSummary(trg::Ui& ui, const TrackedReport& report, std::string& toggled) {
     const float scale = ui.scale();
@@ -133,7 +216,6 @@ void DrawFacts(trg::Ui& ui, const TrackedReport& report) {
     Fact(ui, "Status", status ? Tr(status) : report.status);
     Fact(ui, "Status updated", DateText(report.status_updated_at));
     if (report.status == "fixed" && !report.fixed_version.empty()) Fact(ui, "Fixed in version", report.fixed_version, true);
-    if (!report.player_message.empty()) Fact(ui, "Message from developer", report.player_message, true);
     ImGui::EndTable();
 }
 
@@ -143,11 +225,17 @@ MyReports::MyReports(std::filesystem::path history_file) : history_(std::move(hi
 
 void MyReports::Refresh(const net::OnlineConfig& config, bool asked_by_player) {
     Collect();
-    if (check_ || history_.reports().empty()) return;
+    if (check_) return;
+    std::vector<TrackedReport> reports;
+    for (const TrackedReport& report : history_.reports()) {
+        if (!report.unavailable || asked_by_player) reports.push_back(report);
+    }
+    if (reports.empty()) return;
     check_ = std::make_shared<StatusCheck>();
+    for (const TrackedReport& report : reports) check_->asked.push_back(report.ticket);
     last_check_ = std::chrono::steady_clock::now();
     asked_by_player_ = asked_by_player;
-    std::thread([check = check_, config, reports = history_.reports()] {
+    std::thread([check = check_, config, reports = std::move(reports)] {
         check->statuses = FetchReportStatuses(config, reports);
         check->done = true;
     }).detach();
@@ -165,10 +253,42 @@ void MyReports::Collect() {
         }
         reading_.reset();
     }
+    CollectFeedback();
     if (!check_ || !check_->done) return;
     check_failed_ = asked_by_player_ && !check_->statuses;
-    if (check_->statuses && history_.Apply(*check_->statuses)) SaveHistory();
+    if (check_->statuses && history_.Apply(*check_->statuses, check_->asked)) SaveHistory();
     check_.reset();
+}
+
+void MyReports::CollectFeedback() {
+    if (!feedback_ || !feedback_->done) return;
+    const std::shared_ptr<FeedbackSend> sent = std::move(feedback_);
+    const FeedbackAnswer& answer = sent->answer;
+    const FeedbackFollowUp follow = FeedbackFollowUpOf(answer.outcome);
+    std::printf("Bug report feedback: ticket=%s result=%s revision=%lld stage=%s code=%s detail=%s\n", sent->ticket.c_str(),
+                sent->result.c_str(), static_cast<long long>(sent->revision), answer.stage.c_str(), answer.code.c_str(),
+                answer.detail.c_str());
+    feedback_note_ticket_ = follow.note == FeedbackNote::kNone ? std::string() : sent->ticket;
+    feedback_note_ = follow.note;
+    bool refresh = follow.refresh;
+    if (follow.record) {
+        if (history_.RecordTestFeedback(sent->ticket, sent->revision, sent->result)) SaveHistory();
+        else refresh = true;
+    }
+    refresh_wanted_ = refresh_wanted_ || refresh;
+}
+
+void MyReports::SendFeedback(const TrackedReport& report, std::string_view result, const net::OnlineConfig& config) {
+    if (feedback_) return;
+    feedback_note_ticket_.clear();
+    feedback_ = std::make_shared<FeedbackSend>();
+    feedback_->ticket = report.ticket;
+    feedback_->revision = report.status_updated_at;
+    feedback_->result = std::string(result);
+    std::thread([send = feedback_, config, report, facts = facts_] {
+        send->answer = SendTestFeedback(config, report, send->result, facts);
+        send->done = true;
+    }).detach();
 }
 
 void MyReports::SaveHistory() {
@@ -208,6 +328,7 @@ void MyReports::ForgetSentReport() {
 
 void MyReports::Collapse() {
     open_ticket_.clear();
+    fresh_reply_.clear();
     ForgetSentReport();
 }
 
@@ -217,6 +338,7 @@ void MyReports::Open(const std::string& ticket) {
         return;
     }
     open_ticket_ = ticket;
+    fresh_reply_.clear();
     bring_detail_into_view_ = true;
     ForgetSentReport();
 }
@@ -233,8 +355,13 @@ void MyReports::ReadSentReport(const TrackedReport& report, const net::OnlineCon
     }).detach();
 }
 
-void MyReports::Draw(trg::Ui& ui) {
+void MyReports::Draw(trg::Ui& ui, const ReportFacts& facts) {
+    facts_ = facts;
     Collect();
+    if (refresh_wanted_ && !check_) {
+        refresh_wanted_ = false;
+        Refresh(LobbyConfig(ui));
+    }
     DrawHeader(ui);
     if (history_.reports().empty()) {
         ui.Paragraph("No reports sent from this PC");
@@ -285,7 +412,8 @@ void MyReports::DrawReports(trg::Ui& ui) {
 void MyReports::DrawRow(trg::Ui& ui, const TrackedReport& report, size_t index, std::string& toggled) {
     const std::string preview = ReportPreview(report.description);
     ui.RowLeft(report.ticket.c_str(), preview.c_str());
-    HelpLine(ui.theme().accent, StatusText(report));
+    HelpLine(report.unavailable ? ui.theme().dim : ui.theme().accent, StatusText(report));
+    if (report.message_unseen) NewReplyMarker(ui);
     HelpLine(ui.theme().dim, DateText(report.submitted_at));
     ui.RowControl();
     ImGui::PushID(int(index));
@@ -295,6 +423,7 @@ void MyReports::DrawRow(trg::Ui& ui, const TrackedReport& report, size_t index, 
 
 void MyReports::DrawExpanded(trg::Ui& ui, const TrackedReport& report, size_t index, std::string& toggled, std::string& removed) {
     ui.EndRows();
+    if (report.message_unseen) fresh_reply_ = report.ticket;
     if (history_.MarkSeen(report.ticket)) SaveHistory();
     const float scale = ui.scale();
     const float pad = kFramePadding * scale;
@@ -316,6 +445,15 @@ void MyReports::DrawExpanded(trg::Ui& ui, const TrackedReport& report, size_t in
 
     DrawSummary(ui, report, toggled);
     ImGui::Dummy(ImVec2(0, kDetailGap * scale));
+    if (report.unavailable) {
+        HelpLine(ui.theme().warn_dot, Tr("This report was removed from the online service. The last known status is shown."), true);
+        ImGui::Dummy(ImVec2(0, kDetailGap * scale));
+    }
+    if (!report.player_message.empty()) {
+        DrawDeveloperMessage(ui, report.player_message, fresh_reply_ == report.ticket);
+        ImGui::Dummy(ImVec2(0, kDetailGap * scale));
+    }
+    if (!report.unavailable) DrawPlayerTest(ui, report);
     DrawFacts(ui, report);
     ImGui::Dummy(ImVec2(0, kDetailGap * scale));
     DrawActions(ui, report, removed);
@@ -330,6 +468,34 @@ void MyReports::DrawExpanded(trg::Ui& ui, const TrackedReport& report, size_t in
     DrawFrame(ui, origin, ImVec2(origin.x + width, bottom));
     layers.Merge(draw);
     ImGui::PopID();
+}
+
+void MyReports::DrawPlayerTest(trg::Ui& ui, const TrackedReport& report) {
+    const PlayerTest state = PlayerTestOf(report);
+    if (state == PlayerTest::kNone) return;
+    const float scale = ui.scale();
+    if (state == PlayerTest::kConfirmedFixed) {
+        HelpLine(ui.theme().accent, Tr("You confirmed that this issue is fixed"), true);
+    } else if (state == PlayerTest::kStillHappening) {
+        QuestionLabel(ui, "You reported that the issue is still happening");
+        HelpLine(ui.theme().dim, Tr("Send a new report with the log of a session where it happened, so the developer gets fresh details."), true);
+        if (ImGui::Button(Tr("Send a new report"))) new_report_requested_ = true;
+    } else {
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const bool sending = feedback_ != nullptr;
+        const float yes = ButtonWidth("Yes, fixed"), no = ButtonWidth("No, still happening");
+        QuestionLabel(ui, "Did this fix the issue?");
+        ImGui::BeginDisabled(sending);
+        if (ImGui::Button(Tr("Yes, fixed"), ImVec2(yes, 0))) SendFeedback(report, kTestFixed, LobbyConfig(ui));
+        if (ImGui::GetContentRegionAvail().x >= no + style.ItemSpacing.x) ImGui::SameLine();
+        if (ImGui::Button(Tr("No, still happening"), ImVec2(no, 0))) SendFeedback(report, kTestNotFixed, LobbyConfig(ui));
+        ImGui::EndDisabled();
+        if (sending && feedback_->ticket == report.ticket) HelpLine(ui.theme().dim, Tr("Sending your answer..."));
+    }
+    if (!feedback_ && feedback_note_ticket_ == report.ticket) {
+        if (const char* note = FeedbackNoteText(feedback_note_)) HelpLine(ui.theme().warn_dot, Tr(note), true);
+    }
+    ImGui::Dummy(ImVec2(0, kDetailGap * scale));
 }
 
 void MyReports::DrawActions(trg::Ui& ui, const TrackedReport& report, std::string& removed) {

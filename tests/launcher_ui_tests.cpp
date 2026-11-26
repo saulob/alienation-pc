@@ -1,6 +1,17 @@
-// The launcher window's placement, sizes per display scale, startup order, Escape handling and the Bug Report text field.
-// ImGui runs without a window or renderer; no SDL window is created.
+// The launcher window's placement, sizes per display scale, startup order, Escape handling, the Bug Report text field and
+// the Bug Report page with My reports. ImGui runs without a window or renderer; no SDL window is created.
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
+#include <chrono>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +25,8 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -21,6 +34,7 @@
 #include <imgui_internal.h>
 
 #include "aln_displays.h"
+#include "incident_page.h"
 #include "launcher_quit.h"
 #include "options.h"
 #include "placement.h"
@@ -1080,10 +1094,314 @@ void TestSidebarLabelsFit() {
     }
 }
 
+
+// ---- Lote 11: the Bug Report page and My reports on a real ImGui frame ----
+
+// Every item ImGui submits this frame, through its test-engine hooks: where it is, its label, whether it is disabled.
+struct SeenItem {
+    ImGuiID id = 0;
+    ImRect rect;
+    std::string label;
+    bool disabled = false;
+};
+std::vector<SeenItem> g_items;
+
+std::string_view VisibleLabel(std::string_view label) { return label.substr(0, label.find("##")); }
+
+void SetLobby(const std::string& url) {
+#ifdef _WIN32
+    _putenv_s("ALN_LOBBY", url.c_str());
+#else
+    setenv("ALN_LOBBY", url.c_str(), 1);
+#endif
+}
+
+// A loopback port that takes connections and never answers, so a request stays on its way until this closes.
+class SilentLobby {
+public:
+    SilentLobby() {
+#ifdef _WIN32
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+        socket_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in at{};
+        at.sin_family = AF_INET;
+        at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t size = sizeof(at);
+        bind(socket_, reinterpret_cast<sockaddr*>(&at), sizeof(at));
+        listen(socket_, 8);
+        getsockname(socket_, reinterpret_cast<sockaddr*>(&at), &size);
+        url_ = "ws://127.0.0.1:" + std::to_string(ntohs(at.sin_port)) + "/";
+    }
+    ~SilentLobby() { Close(); }
+    SilentLobby(const SilentLobby&) = delete;
+    SilentLobby& operator=(const SilentLobby&) = delete;
+    const std::string& url() const { return url_; }
+    void Close() {
+        if (closed_) return;
+        closed_ = true;
+#ifdef _WIN32
+        closesocket(socket_);
+        WSACleanup();
+#else
+        close(socket_);
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    SOCKET socket_ = INVALID_SOCKET;
+#else
+    int socket_ = -1;
+#endif
+    std::string url_;
+    bool closed_ = false;
+};
+
+// A page drawn as the launcher draws it, in a window tall enough that nothing is clipped. The lobby is never reached:
+// ALN_LOBBY points at a closed loopback port (see main) or at a SilentLobby.
+class BugReportFrames {
+public:
+    explicit BugReportFrames(IncidentPage::Places places) {
+        context_ = ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.LogFilename = nullptr;
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+        io.Fonts->AddFontDefault();
+        io.DisplaySize = ImVec2(1400, 6000);
+        GImGui->TestEngineHookItems = true;
+        page_ = std::make_unique<IncidentPage>(std::move(places));
+        trg::LauncherConfig config;
+        config.settings = &settings_;
+        config.fonts.size = trg::layout::kTextBody;
+        trg::Page page;
+        page.name = "Bug Report";
+        page.draw = [this](trg::Ui& ui) { page_->Draw(ui, {"0.2.0", "CUSA00062 1.06", "1.06", "CUSA00062", "Windows 11"}); };
+        config.pages.push_back(std::move(page));
+        launcher_ = std::make_unique<trg::Launcher>(std::move(config));
+    }
+    ~BugReportFrames() {
+        launcher_.reset();
+        page_.reset();
+        ImGui::DestroyContext(context_);
+    }
+    BugReportFrames(const BugReportFrames&) = delete;
+    BugReportFrames& operator=(const BugReportFrames&) = delete;
+
+    void Frames(int count = 1) {
+        for (int i = 0; i < count; ++i) {
+            g_items.clear();
+            ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            launcher_->Frame();
+            ImGui::Render();
+        }
+    }
+
+    // Frames until `done` holds, a few milliseconds apart, for work the page runs off the UI thread.
+    template <typename Done>
+    bool FramesUntil(Done&& done, int seconds = 15) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        while (std::chrono::steady_clock::now() < until) {
+            Frames();
+            if (done()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    }
+
+    std::vector<SeenItem> Items(std::string_view label) const {
+        std::vector<SeenItem> found;
+        for (const SeenItem& item : g_items) {
+            if (VisibleLabel(item.label) == label) found.push_back(item);
+        }
+        return found;
+    }
+    bool Shows(std::string_view label) const { return !Items(label).empty(); }
+
+    bool Click(std::string_view label, size_t which = 0) {
+        const std::vector<SeenItem> found = Items(label);
+        if (which >= found.size() || found[which].disabled) return false;
+        const ImVec2 at = found[which].rect.GetCenter();
+        ImGui::GetIO().AddMousePosEvent(at.x, at.y);
+        Frames();
+        ImGui::GetIO().AddMouseButtonEvent(0, true);
+        Frames();
+        ImGui::GetIO().AddMouseButtonEvent(0, false);
+        Frames(2);
+        return true;
+    }
+
+    IncidentPage& page() { return *page_; }
+    void ClosePage() { page_.reset(); }
+
+private:
+    ImGuiContext* context_ = nullptr;
+    MemorySettings settings_;
+    std::unique_ptr<IncidentPage> page_;
+    std::unique_ptr<trg::Launcher> launcher_;
+};
+
+const std::string kGameplayLog = "[run] 2026-11-05T03:51:00\nLauncher: closed, starting the game\nALN: game build CUSA00062 1.06\n"
+                                 "Runtime: guest thread 'guest' created (stack=1048576, prio=700)\nGame: it froze\n";
+const std::string kReceipt(64, 'a');
+constexpr char kClosedLobby[] = "ws://127.0.0.1:1/";
+
+std::string HistoryEntry(const std::string& ticket, int64_t submitted, const std::string& status, int64_t updated,
+                         const std::string& message, bool unseen, const std::string& extra = {}) {
+    return "{\"ticket\":\"" + ticket + "\",\"receipt\":\"" + kReceipt + "\",\"submitted_at\":" + std::to_string(submitted) +
+           ",\"description\":\"It froze\",\"log_file\":\"alienation_001.log\",\"status\":\"" + status +
+           "\",\"status_updated_at\":" + std::to_string(updated) + ",\"fixed_version\":\"\",\"player_message\":\"" + message +
+           "\",\"unseen\":" + (unseen ? "true" : "false") + ",\"message_unseen\":" + (unseen && !message.empty() ? "true" : "false") +
+           extra + "}";
+}
+
+struct BugReportFolders {
+    TempFolder temp;
+    fs::path logs = temp.path / "logs";
+    fs::path user = temp.path / "user";
+    BugReportFolders(const std::vector<std::string>& entries) {
+        fs::create_directories(logs);
+        fs::create_directories(user);
+        std::ofstream(logs / "alienation_001.log", std::ios::binary) << kGameplayLog;
+        std::string list;
+        for (const std::string& entry : entries) list += (list.empty() ? "" : ",") + entry;
+        std::ofstream(user / kReportHistoryFile, std::ios::binary) << "{\"version\":1,\"reports\":[" + list + "]}";
+    }
+    IncidentPage::Places Places() const { return {logs, {}, user, {temp.path}}; }
+    TrackedReport Saved(const std::string& ticket) const {
+        ReportHistory history(user / kReportHistoryFile);
+        history.Load();
+        for (const TrackedReport& report : history.reports()) {
+            if (report.ticket == ticket) return report;
+        }
+        return {};
+    }
+};
+
+void TestBugReportLoadsItsLogsOffTheUiThread() {
+    BugReportFolders folders({});
+    BugReportFrames frames(folders.Places());
+    frames.Frames();
+    // The first frame is the loading view: no form that could send with a list still being made.
+    CHECK(frames.page().Loading() && !frames.Shows("Send report"));
+    CHECK(frames.FramesUntil([&] { return !frames.page().Loading(); }));
+    frames.Frames(2);
+    CHECK(frames.Shows("Send report") && frames.Items("Send this log").size() == 1);
+}
+
+void TestNewReplyOpensItsOwnReportFirst() {
+    BugReportFolders folders({HistoryEntry("ALN-AAAAAA", 3000, "investigating", 9000, "", true),
+                              HistoryEntry("ALN-BBBBBB", 2000, kAwaitingPlayerTest, 5000, "Please try 0.2.1", true)});
+    BugReportFrames frames(folders.Places());
+    CHECK(frames.FramesUntil([&] { return !frames.page().Loading(); }));
+    frames.Frames(2);
+    CHECK(frames.page().HasReportUpdates() && frames.Shows("Show"));
+    CHECK(!frames.Shows("Yes, fixed"));
+    // The reply opens before the newer plain update, and opening it marks only that report seen.
+    CHECK(frames.Click("Show"));
+    CHECK(frames.Shows("Yes, fixed") && frames.Shows("No, still happening") && frames.Items("Hide details").size() == 1);
+    CHECK(!folders.Saved("ALN-BBBBBB").message_unseen && !folders.Saved("ALN-BBBBBB").unseen);
+    CHECK(folders.Saved("ALN-AAAAAA").unseen);
+    // The next notice opens the other report, which asks nothing.
+    CHECK(frames.Click("Show"));
+    CHECK(!frames.Shows("Yes, fixed") && frames.Items("Hide details").size() == 1);
+    CHECK(!folders.Saved("ALN-AAAAAA").unseen && !frames.Shows("Show"));
+}
+
+void TestAnAnswerThatCannotBeSentIsNotKept() {
+    BugReportFolders folders({HistoryEntry("ALN-BBBBBB", 2000, kAwaitingPlayerTest, 5000, "Please try 0.2.1", false)});
+    BugReportFrames frames(folders.Places());
+    CHECK(frames.FramesUntil([&] { return !frames.page().Loading(); }));
+    CHECK(frames.Click("View details"));
+    SilentLobby lobby;
+    SetLobby(lobby.url());
+    CHECK(frames.Click("Yes, fixed"));
+    // While the answer is on its way neither answer can be sent again, and the page keeps drawing.
+    frames.Frames(10);
+    const std::vector<SeenItem> yes = frames.Items("Yes, fixed"), no = frames.Items("No, still happening");
+    CHECK(yes.size() == 1 && no.size() == 1 && yes[0].disabled && no[0].disabled);
+    CHECK(!frames.Click("No, still happening"));
+    lobby.Close();
+    SetLobby(kClosedLobby);
+    CHECK(frames.FramesUntil([&] {
+        const std::vector<SeenItem> yes = frames.Items("Yes, fixed");
+        return !yes.empty() && !yes[0].disabled;
+    }));
+    // The lobby could not be reached: nothing is recorded and the question stays open.
+    CHECK(folders.Saved("ALN-BBBBBB").test_feedback.empty() && PlayerTestOf(folders.Saved("ALN-BBBBBB")) == PlayerTest::kAwaitingAnswer);
+    CHECK(frames.Shows("No, still happening"));
+}
+
+void TestStillHappeningLeadsToANewReport() {
+    const std::string answered = ",\"test_feedback\":\"not_fixed\",\"test_feedback_revision\":5000";
+    BugReportFolders folders({HistoryEntry("ALN-BBBBBB", 2000, kAwaitingPlayerTest, 5000, "Please try 0.2.1", false, answered)});
+    BugReportFrames frames(folders.Places());
+    CHECK(frames.FramesUntil([&] { return !frames.page().Loading(); }));
+    CHECK(frames.Click("View details"));
+    CHECK(!frames.Shows("Yes, fixed") && frames.Shows("Send a new report"));
+    // A newer session's log, written after the page listed the logs: a new report offers it, without sending anything.
+    std::ofstream(folders.logs / "alienation_002.log", std::ios::binary) << kGameplayLog;
+    fs::last_write_time(folders.logs / "alienation_002.log", fs::file_time_type::clock::now() + std::chrono::seconds(5));
+    CHECK(frames.Click("Send a new report"));
+    CHECK(!frames.page().Loading() && frames.Shows("Send report"));
+    CHECK(frames.FramesUntil([&] { return frames.Items("Send this log").size() == 2; }));
+    CHECK(PlayerTestOf(folders.Saved("ALN-BBBBBB")) == PlayerTest::kStillHappening);
+    CHECK(folders.Saved("ALN-BBBBBB").test_feedback == kTestNotFixed);
+}
+
+void TestClosingWithWorkInFlight() {
+    BugReportFolders folders({HistoryEntry("ALN-BBBBBB", 2000, kAwaitingPlayerTest, 5000, "Please try 0.2.1", false)});
+    SilentLobby lobby;
+    SetLobby(lobby.url());
+    {
+        // Closed while the logs are still being listed and My reports is still being checked.
+        BugReportFrames frames(folders.Places());
+        frames.Frames();
+        frames.ClosePage();
+    }
+    {
+        BugReportFrames frames(folders.Places());
+        CHECK(frames.FramesUntil([&] { return !frames.page().Loading(); }));
+        CHECK(frames.Click("View details") && frames.Click("No, still happening"));
+        frames.page().Poll();
+        frames.ClosePage();
+    }
+    // The threads own what they write to; once the lobby goes they finish against nothing that was closed.
+    lobby.Close();
+    SetLobby(kClosedLobby);
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    CHECK(PlayerTestOf(folders.Saved("ALN-BBBBBB")) == PlayerTest::kAwaitingAnswer);
+}
+
+} // namespace
+
+void ImGuiTestEngineHook_ItemAdd(ImGuiContext*, ImGuiID id, const ImRect& bb, const ImGuiLastItemData* item) {
+    if (id == 0) return;
+    g_items.push_back({id, bb, {}, item && (item->ItemFlags & ImGuiItemFlags_Disabled) != 0});
+}
+
+void ImGuiTestEngineHook_ItemInfo(ImGuiContext*, ImGuiID id, const char* label, ImGuiItemStatusFlags) {
+    for (auto it = g_items.rbegin(); it != g_items.rend(); ++it) {
+        if (it->id == id) {
+            if (label) it->label = label;
+            return;
+        }
+    }
+}
+
+void ImGuiTestEngineHook_Log(ImGuiContext*, const char*, ...) {}
+
+const char* ImGuiTestEngine_FindItemDebugLabel(ImGuiContext*, ImGuiID) { return nullptr; }
+
+namespace {
 } // namespace
 
 int main() {
     const fs::path source(ALN_SOURCE_DIR);
+    SetLobby(kClosedLobby);
     TestOpenPlacement();
     TestTracker();
     TestSettingsRoundTrip();
@@ -1097,6 +1415,11 @@ int main() {
     TestSidebarScrollRange();
     TestSidebarScrollFrames();
     TestSidebarLabelsFit();
+    TestBugReportLoadsItsLogsOffTheUiThread();
+    TestNewReplyOpensItsOwnReportFirst();
+    TestAnAnswerThatCannotBeSentIsNotKept();
+    TestStillHappeningLeadsToANewReport();
+    TestClosingWithWorkInFlight();
     std::printf("%d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

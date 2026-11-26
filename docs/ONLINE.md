@@ -94,9 +94,47 @@ report is filed but the dump does not arrive, the page says so and offers **Retr
 the receipt and never files a second report.
 
 `incident.status` and `incident.read` take no `hello` and accept only a ticket with its receipt, so a lookup never involves
-the account. My reports shows the status the developer set in `/admin` (New, Investigating, Fixed, Cannot reproduce,
-Duplicate, Not a bug, Closed). An account may file 2 accepted reports per rolling hour and 10 per 24 hours; the Worker
-alone decides.
+the account. My reports shows the status the developer set in `/admin` (New, Investigating, Awaiting player test, Fixed,
+Cannot reproduce, Duplicate, Not a bug, Closed). An account may file 2 accepted reports per rolling hour and 10 per 24 hours;
+the Worker alone decides.
+
+### Replies, test requests and the player's answer
+
+- **Status and message are separate.** A new or changed developer message shows as **New reply** (a marker on the report's
+  row, the sidebar dot and "A report has a new reply" with **Show**); a status change without a new message shows only
+  **Updated**. Show opens the report with a reply first, then the most recently updated one; opening a report marks only
+  that report seen, and the next one is shown after it. The message has its own panel, "Message from developer".
+- **Awaiting player test** means a possible fix waits for the player's confirmation; the developer's message holds the
+  test instructions. Only then does the open report ask **Did this fix the issue?** with **Yes, fixed** and **No, still
+  happening**. Nothing changes the status on its own: Fixed stays the developer's decision, and only Fixed carries a fixed
+  version.
+- **The request's revision is its `status_updated_at`.** Every saved change moves it forward (at least one millisecond, so
+  two saves never share it), so a changed message asks again. The launcher sends the revision it showed; an answer to any
+  other revision is `stale_request` and stores nothing, and the page checks again and shows the new instructions.
+- **`incident.feedback`** {ticket, receipt, revision, result: `fixed` | `not_fixed`, launcher_version, game_build} takes no
+  `hello`, no account and no free text; an unknown field, another result or a malformed value is `bad_request` naming the
+  field. Answers: `ok` with {ticket, revision, test_feedback, test_feedback_at}, `stale_request`, `already_answered`,
+  `not_found` (a wrong receipt and an unknown report read the same) and `limit` (its own per-address budget, 10 then one
+  per 30 s; it never uses the report quota). The first answer to a revision is final: the same answer again is `ok` and
+  changes nothing (a safe retry), the other one is `already_answered`. The Worker keeps one answer per report (the last
+  one, with its revision, time, launcher version and game build) and no address.
+- **What the launcher shows.** After Yes: "You confirmed that this issue is fixed". After No: "You reported that the issue
+  is still happening" and **Send a new report**, which scrolls to the form and lists the logs again (the newest gameplay
+  log is chosen; nothing is sent and the text already typed stays). The buttons are disabled while an answer is on its
+  way. When the reply is lost (the connection dropped after the Worker took the answer) the next status check brings the
+  stored answer back, for the revision it belongs to; `user/bug_reports.json` keeps `test_feedback` and
+  `test_feedback_revision`, so a restart never asks the same request again.
+- **Deleted reports.** A report deleted in `/admin` (log, status, receipt hash, answer, dump and its chunks) is left out of
+  the next status answer; My reports keeps its last known state and marks it **No longer available**. Automatic checks no
+  longer ask about it; **Refresh** does.
+- **Compatibility.** The Worker change is additive (five columns added to `incident_tracking` with defaults; old rows read as
+  never answered). A launcher from before Lote 11 shows an Awaiting player test report with its previous status and
+  ignores the new fields. A Worker from before Lote 11 never sends that status, and refuses `incident.feedback` without
+  naming a field, which the launcher reports as "cannot take answers yet". `bug_reports.json` saves Awaiting player test as
+  `"status": "investigating"` with `"current_status": "awaiting_player_test"`: an older launcher, which drops a report
+  whose status it does not know (receipt included), keeps it as Investigating, and this launcher gets the real status and
+  any answer back from the Worker's next answer.
+- **Nothing is sent automatically:** not a report, not an answer, not a log, not a dump; an answer carries no log or dump.
 
 ## Settings
 
@@ -466,7 +504,8 @@ connections (see the manual A/B test in the delivery notes).
 ## Deploying the lobby
 
 See [server/lobby/README.md](../server/lobby/README.md): `wrangler secret put ALN_DASHBOARD_TOKEN`, then
-`.\tools\worker.ps1 -DryRun` and `.\tools\worker.ps1` from the repository root.
+`.\tools\worker.ps1 -DryRun` and `.\tools\worker.ps1` from the repository root. Deploy the Worker before releasing a
+launcher that relies on a Worker change; Lote 11 needs no order (an older launcher keeps working with the new Worker).
 
 ## Known limits
 

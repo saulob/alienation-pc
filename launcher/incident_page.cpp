@@ -160,6 +160,7 @@ bool DrawLogFacts(trg::Ui& ui, const GameLog& log) {
 IncidentPage::IncidentPage(Places places) : places_(std::move(places)), my_reports_(places_.user_dir / kReportHistoryFile) {}
 
 void IncidentPage::Draw(trg::Ui& ui, const ReportFacts& facts) {
+    CollectLogScan();
     if (!logs_found_) FindLogs();
     CollectDelivery();
     CollectDumpRetry();
@@ -167,6 +168,10 @@ void IncidentPage::Draw(trg::Ui& ui, const ReportFacts& facts) {
         net::OnlineConfig config = OnlineConfigOf(ui.settings());
         net::apply_environment(config);
         my_reports_.RefreshIfStale(config);
+    }
+    if (Loading()) {
+        ui.StatusCard(trg::Status::kBusy, "Loading Bug Report...", "Looking for the game logs.");
+        return;
     }
     const bool sending = delivery_ != nullptr || dump_retry_ != nullptr;
     if (CheckDraft(description_, !logs_.empty()) != problem_) problem_ = DraftProblem::kNone;
@@ -180,6 +185,8 @@ void IncidentPage::Draw(trg::Ui& ui, const ReportFacts& facts) {
             my_reports_.ShowUpdate();
         }
     }
+    form_top_ = ImGui::GetCursorPosY();
+    if (std::exchange(bring_form_into_view_, false)) ImGui::SetScrollY(form_top_);
     ui.Heading("1. Report the problem");
     DrawDescription(ui, sending);
     ui.Heading("2. Choose one game log");
@@ -189,14 +196,45 @@ void IncidentPage::Draw(trg::Ui& ui, const ReportFacts& facts) {
     ui.Heading("4. Send");
     DrawSend(ui, facts, sending);
     ui.EndRows();
-    my_reports_.Draw(ui);
+    my_reports_.Draw(ui, facts);
     ui.EndRows();
+    // A new report about the same problem starts from the form with the logs as they are now; the text typed so far stays.
+    if (my_reports_.TakeNewReportRequest()) {
+        bring_form_into_view_ = true;
+        FindLogs(true);
+    }
 }
 
-void IncidentPage::FindLogs() {
-    logs_ = FindGameLogs(places_.logs_dir, places_.running_log);
+void IncidentPage::FindLogs(bool newest) {
+    if (scan_) {
+        scan_->newest = scan_->newest || newest;
+        return;
+    }
+    scan_ = std::make_shared<LogScan>();
+    scan_->newest = newest || !logs_found_;
+    std::thread([scan = scan_, folder = places_.logs_dir, running_log = places_.running_log] {
+        scan->logs = FindGameLogs(folder, running_log);
+        scan->done = true;
+    }).detach();
+}
+
+void IncidentPage::CollectLogScan() {
+    if (!scan_ || !scan_->done) return;
+    const std::shared_ptr<LogScan> scan = std::move(scan_);
+    const std::filesystem::path chosen = logs_.empty() ? std::filesystem::path() : logs_[selected_].path;
+    logs_ = std::move(scan->logs);
     logs_found_ = true;
+    const auto kept = std::find_if(logs_.begin(), logs_.end(), [&](const GameLog& log) { return log.path == chosen; });
+    if (!scan->newest && kept != logs_.end()) {
+        selected_ = size_t(kept - logs_.begin());
+        return;
+    }
     SelectLog(DefaultGameLog(logs_));
+    // A preview of another log no longer says what goes out; a read failure stays on the page.
+    if (logs_.empty() || logs_[selected_].path != chosen) {
+        previewed_.reset();
+        preview_text_.clear();
+    }
 }
 
 void IncidentPage::CollectDelivery() {
@@ -233,7 +271,7 @@ std::shared_ptr<const IncidentPackage> IncidentPage::BuildPackage(const ReportFa
     if (!package) {
         log_failed_ = true;
         bring_problem_into_view_ = true;
-        FindLogs();
+        FindLogs(true);
         return nullptr;
     }
     return std::make_shared<const IncidentPackage>(std::move(*package));

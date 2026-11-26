@@ -150,10 +150,10 @@ if ! grep -qs "CMAKE_BUILD_TYPE:STRING=$config" "$build_dir/CMakeCache.txt" || [
 fi
 step 'Building'
 targets=(alienation)
-tests=(aln-image-format-tests aln-resolution-patch-tests aln-frame-pacing-tests aln-runtime-tests aln-sigpipe-tests aln-fault-signal-tests aln-runtime-overlay-tests aln-savedata-tests aln-content-tests aln-addon-install-tests aln-np-tests aln-online-status-tests aln-online-view-tests aln-local-pad-tests aln-controller-prompts-tests aln-true-ultrawide-tests aln-exit-game-tests aln-exit-game-menu-tests aln-store-shortcut-tests aln-text-fix-tests aln-menu-buttons-tests aln-cheats-tests aln-script-hook-tests aln-skip-intro-tests aln-stepper-diag-tests aln-module-history-tests aln-rtc-tests aln-ime-keyboard-tests aln-json2-tests aln-thread-cancel-tests aln-avplayer-thread-tests aln-tiling-tests aln-gds-lane-offset-tests aln-spawn-loop-bound-tests aln-gpu-crash-trace-tests aln-gpu-recording-tests aln-pipeline-cache-tests aln-renderer-selection-tests aln-opengl-backend-tests aln-opengl-perf-tests aln-cursor-tests aln-window-tests aln-sdl-compat-tests aln-present-tests aln-trophy-tests aln-incident-tests aln-paths-tests aln-game-install-tests aln-build-diagnostics-tests aln-update-tests aln-update-network-tests aln-audio-backlog-tests aln-buffer-arena-tests aln-command-snapshot-tests aln-device-lost-tests aln-incident-upload-tests aln-launcher-renderer-tests aln-launcher-startup-tests aln-launcher-ui-tests aln-render-lifetime-tests aln-shader-interface-tests aln-video-frame-tests aln-wave64-lowering-tests)
+tests=(aln-image-format-tests aln-resolution-patch-tests aln-frame-pacing-tests aln-runtime-tests aln-sigpipe-tests aln-fault-signal-tests aln-runtime-overlay-tests aln-savedata-tests aln-content-tests aln-addon-install-tests aln-np-tests aln-online-status-tests aln-online-view-tests aln-local-pad-tests aln-controller-prompts-tests aln-true-ultrawide-tests aln-exit-game-tests aln-exit-game-menu-tests aln-store-shortcut-tests aln-text-fix-tests aln-menu-buttons-tests aln-cheats-tests aln-script-hook-tests aln-skip-intro-tests aln-stepper-diag-tests aln-module-history-tests aln-rtc-tests aln-ime-keyboard-tests aln-json2-tests aln-thread-cancel-tests aln-avplayer-thread-tests aln-tiling-tests aln-gds-lane-offset-tests aln-spawn-loop-bound-tests aln-gpu-crash-trace-tests aln-gpu-recording-tests aln-pipeline-cache-tests aln-renderer-selection-tests aln-opengl-backend-tests aln-opengl-perf-tests aln-cursor-tests aln-window-tests aln-sdl-compat-tests aln-present-tests aln-trophy-tests aln-incident-tests aln-paths-tests aln-game-install-tests aln-build-diagnostics-tests aln-update-tests aln-update-network-tests aln-audio-backlog-tests aln-buffer-arena-tests aln-command-snapshot-tests aln-device-lost-tests aln-launcher-renderer-tests aln-launcher-startup-tests aln-launcher-ui-tests aln-render-lifetime-tests aln-shader-interface-tests aln-video-frame-tests aln-wave64-lowering-tests)
 # Run with a loopback development lobby below. The Windows-only suites (memory, log, crash guard, update helper) are
 # not defined here; tests/feature_parity_tests.py names their Linux counterparts.
-lobby_tests=(aln-online-hle-tests)
+lobby_tests=(aln-online-hle-tests aln-incident-upload-tests)
 ((test)) && targets+=("${tests[@]}" "${lobby_tests[@]}")
 ninja -C "$build_dir" "${targets[@]}"
 loader=$build_dir/bin/alienation
@@ -164,7 +164,7 @@ python_tests=(tests/game_profile_tests.py tests/feature_parity_tests.py tests/re
 if ((test)); then
     # Every suite runs even after one fails; a missing dependency fails its suites by name.
     export SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy
-    unset ALN_LOBBY ALN_ONLINE ALN_ONLINE_NAME ALN_UPNP ALN_UDP_PORT ALN_STUN ALN_TEST_LOBBY
+    unset ALN_LOBBY ALN_ONLINE ALN_ONLINE_NAME ALN_UPNP ALN_UDP_PORT ALN_STUN ALN_TEST_LOBBY ALN_TEST_ADMIN_TOKEN
     passed=() failed=() skipped=()
     checks=0
     out=$(mktemp)
@@ -213,18 +213,30 @@ if ((test)); then
         suite 'lobby backend tests' bash -c "cd '$root/server/lobby' && node --no-warnings --test 'test/*.test.js'"
         # The development lobby in memory on a free loopback port; it never reaches the production service.
         port=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')
-        node --no-warnings "$root/server/lobby/local/server.js" --host 127.0.0.1 --port "$port" >/dev/null 2>&1 &
+        # A token of this run only, for the lobby's loopback /admin API (the developer's side of Bug Report tests).
+        admin_token=$(node -e 'console.log(require("crypto").randomBytes(16).toString("hex"))')
+        ALN_TEST_ADMIN_TOKEN="$admin_token" node --no-warnings "$root/server/lobby/local/server.js" --host 127.0.0.1 --port "$port" \
+            --test-admin >/dev/null 2>&1 &
         lobby_pid=$!
         for _ in $(seq 1 40); do
             curl -fs "http://127.0.0.1:$port/" >/dev/null 2>&1 && break
             sleep 0.25
         done
         if curl -fs "http://127.0.0.1:$port/" >/dev/null; then
-            for t in "${lobby_tests[@]}"; do suite "$t" env ALN_TEST_LOBBY="ws://127.0.0.1:$port/" "$build_dir/bin/$t"; done
+            for t in "${lobby_tests[@]}"; do
+                suite "$t" env ALN_TEST_LOBBY="ws://127.0.0.1:$port/" ALN_TEST_ADMIN_TOKEN="$admin_token" "$build_dir/bin/$t"
+            done
         else
             for t in "${lobby_tests[@]}"; do missing "$t" 'the development lobby did not start'; done
         fi
         kill "$lobby_pid" 2>/dev/null || true
+        # The Worker on workerd needs the Wrangler already installed; nothing is installed for it.
+        wrangler_js=$(command -v wrangler >/dev/null && readlink -f "$(command -v wrangler)" || true)
+        if [[ $wrangler_js == *.js ]]; then
+            suite 'Worker on workerd (Durable Object SQLite)' node --no-warnings "$root/tests/worker_do_migration_tests.mjs" "$wrangler_js"
+        else
+            echo 'Worker on workerd (Durable Object SQLite): skipped, Wrangler is not installed (npm install -g wrangler)' >>"$out.skipped"
+        fi
     fi
 
     if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then

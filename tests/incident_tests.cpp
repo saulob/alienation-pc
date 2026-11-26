@@ -13,6 +13,8 @@
 
 #include "game_profile.h"
 #include "incident_report.h"
+#include "legacy_report_history/legacy_report_history.h"
+#include "net/crypto.h"
 #include "localization/ui_text.h"
 #include "log_scrubber.h"
 #include "net/lobby_link.h"
@@ -649,7 +651,7 @@ TrackedReport Tracked(const std::string& ticket, int64_t submitted_at) {
 
 ReportStatus StatusOf(const std::string& ticket, const std::string& status, int64_t updated_at, const std::string& version = {},
                       const std::string& message = {}) {
-    return {ticket, status, updated_at, version, message};
+    return {ticket, status, updated_at, version, message, {}};
 }
 
 void TestSentReportIsRemembered() {
@@ -924,12 +926,13 @@ void TestStatusProtocol() {
 }
 
 void TestStatusTexts() {
-    for (const char* status : {"new", "investigating", "fixed", "cannot_reproduce", "duplicate", "not_a_bug", "closed"}) {
+    for (const char* status : {"new", "investigating", "awaiting_player_test", "fixed", "cannot_reproduce", "duplicate", "not_a_bug", "closed"}) {
         CHECK(ReportStatusText(status) != nullptr);
         CHECK(Has(ReadAll(kSource / "server" / "lobby" / "src" / "incidents.js"), std::string("'") + status + "'"));
     }
     CHECK(ReportStatusText("something_new") == nullptr);
     CHECK(std::string(ReportStatusText("cannot_reproduce")) == "Cannot reproduce");
+    CHECK(std::string(ReportStatusText(kAwaitingPlayerTest)) == "Awaiting player test");
     TrackedReport report = Tracked("ALN-AAAAAA", 1000);
     report.status = "closed";
     report.fixed_version = "0.9.3";
@@ -964,13 +967,13 @@ void TestLookupsTakeNoAccountAndNeverBlock() {
     const size_t fetch = report.find("FetchReportStatuses(const");
     CHECK(fetch != std::string::npos);
     const std::string lookups = report.substr(fetch);
-    CHECK(CountOf(lookups, "session.connect(config.lobby, &error)") == 2);
+    CHECK(CountOf(lookups, "session.connect(config.lobby, &error)") == 3);
     CHECK(!Has(lookups, "load_identity") && !Has(lookups, "hello_body") && !Has(lookups, "session.open"));
     CHECK(!Has(lookups, "printf"));
 
     const std::string page = ReadAll(kSource / "launcher" / "my_reports.cpp");
-    CHECK(CountOf(page, "std::thread(") == 2 && CountOf(page, ".detach();") == 2);
-    CHECK(CountOf(page, "FetchReportStatuses(") == 1 && CountOf(page, "FetchSentReport(") == 1);
+    CHECK(CountOf(page, "std::thread(") == 3 && CountOf(page, ".detach();") == 3);
+    CHECK(CountOf(page, "FetchReportStatuses(") == 1 && CountOf(page, "FetchSentReport(") == 1 && CountOf(page, "SendTestFeedback(") == 1);
     const std::string launcher = ReadAll(kSource / "launcher" / "launcher.cpp");
     CHECK(Has(launcher, "incident_page_->CheckReports(online);"));
     CHECK(Has(launcher, "[this] { return incident_page_->HasReportUpdates(); }, nullptr};"));
@@ -983,7 +986,8 @@ void TestNewStatusesCollectOnTheUiThread() {
     const size_t save = page.find("void MyReports::SaveHistory()");
     CHECK(collect != std::string::npos && collect < save);
     const std::string collected = page.substr(collect, save - collect);
-    CHECK(Has(collected, "check_->statuses && history_.Apply(*check_->statuses)"));
+    CHECK(Has(collected, "check_->statuses && history_.Apply(*check_->statuses, check_->asked)"));
+    CHECK(Has(collected, "CollectFeedback();"));
     CHECK(Has(collected, "check_failed_ = asked_by_player_ && !check_->statuses;"));
     const std::string thread = page.substr(page.find("check->statuses = FetchReportStatuses"), 90);
     CHECK(Has(thread, "check->done = true;") && !Has(thread, "history_"));
@@ -1073,14 +1077,16 @@ void TestDetailsExpandInPlace() {
     CHECK(Has(row, "ImGui::Button(Tr(\"View details\")") && Has(row, "toggled = report.ticket;"));
     CHECK(Has(row, "ReportPreview(report.description)") && Has(row, "StatusText(report)") && Has(row, "DateText(report.submitted_at)"));
     const std::string status = Body(page, "std::string StatusText(");
-    CHECK(Has(status, "report.message_unseen ? \"New reply\" : report.unseen ? \"Updated\"") && Has(status, "Tr(note)"));
+    CHECK(Has(status, "report.unavailable ? \"No longer available\" : report.unseen && !report.message_unseen ? \"Updated\"") &&
+          Has(status, "Tr(note)"));
+    CHECK(Has(row, "if (report.message_unseen) NewReplyMarker(ui);"));
 }
 
 void TestExpandedReportIsOneFramedItem() {
     const std::string page = ReadAll(kSource / "launcher" / "my_reports.cpp");
     const std::string expanded = Body(page, "void MyReports::DrawExpanded(");
     const char* order[] = {"history_.MarkSeen(report.ticket)", "layers.Split(draw, 2);", "layers.SetCurrentChannel(draw, 1);", "DrawSummary(",
-                           "DrawFacts(", "DrawActions(", "DrawSentReport(ui);", "layers.SetCurrentChannel(draw, 0);", "DrawFrame(",
+                           "DrawDeveloperMessage(", "DrawPlayerTest(", "DrawFacts(", "DrawActions(", "DrawSentReport(ui);", "layers.SetCurrentChannel(draw, 0);", "DrawFrame(",
                            "layers.Merge(draw);"};
     size_t at = 0;
     for (const char* part : order) {
@@ -1106,10 +1112,14 @@ void TestExpandedReportIsOneFramedItem() {
 
     const std::string facts = Body(page, "void DrawFacts(");
     for (const char* label : {"Report ID", "Submitted", "Description", "Selected log", "Game build", "Launcher version", "Status",
-                              "Status updated", "Fixed in version", "Message from developer"}) {
+                              "Status updated", "Fixed in version"}) {
         CHECK(Has(facts, std::string("\"") + label + "\""));
     }
-    CHECK(Has(facts, "report.status == \"fixed\" && !report.fixed_version.empty()") && Has(facts, "!report.player_message.empty()"));
+    CHECK(Has(facts, "report.status == \"fixed\" && !report.fixed_version.empty()") && !Has(facts, "player_message"));
+    // The developer message has its own panel, apart from the status facts.
+    const std::string message = Body(page, "void DrawDeveloperMessage(");
+    CHECK(Has(message, "\"Message from developer\"") && Has(message, "\"New reply\"") && Has(message, "AddRect("));
+    CHECK(Has(expanded, "DrawDeveloperMessage(ui, report.player_message, fresh_reply_ == report.ticket);"));
     CHECK(!Has(page, "BeginChild") && !Has(page, "SetScrollHereY(1.0f)"));
     CHECK(Has(Body(page, "void KeepInView("), "top < window->InnerRect.Min.y"));
 }
@@ -1733,6 +1743,385 @@ void TestReplyNotice() {
     CHECK(Has(Body(reports, "bool MyReports::HasUpdates("), "history_.HasUnseen() || history_.HasUnseenMessage()"));
 }
 
+
+// ---- Lote 11: test requests, the player's answer, reports deleted online ----
+
+ReportStatus TestStatusOf(const std::string& ticket, int64_t revision, const std::string& feedback = {},
+                          const std::string& message = "Please try 0.2.1") {
+    return {ticket, kAwaitingPlayerTest, revision, {}, message, feedback};
+}
+
+void TestPlayerTestFollowsItsRequest() {
+    TrackedReport report = Tracked("ALN-AAAAAA", 1000);
+    CHECK(PlayerTestOf(report) == PlayerTest::kNone);
+    report.status = kAwaitingPlayerTest;
+    report.status_updated_at = 2000;
+    CHECK(PlayerTestOf(report) == PlayerTest::kAwaitingAnswer);
+    report.test_feedback = kTestFixed;
+    report.test_feedback_revision = 2000;
+    CHECK(PlayerTestOf(report) == PlayerTest::kConfirmedFixed);
+    report.test_feedback = kTestNotFixed;
+    CHECK(PlayerTestOf(report) == PlayerTest::kStillHappening);
+    // A newer request: the earlier answer is not an answer to it.
+    report.status_updated_at = 2001;
+    CHECK(PlayerTestOf(report) == PlayerTest::kAwaitingAnswer);
+    // Any other status asks nothing, Fixed included.
+    for (const char* status : {"new", "investigating", "fixed", "cannot_reproduce", "duplicate", "not_a_bug", "closed"}) {
+        report.status = status;
+        report.test_feedback_revision = report.status_updated_at;
+        CHECK(PlayerTestOf(report) == PlayerTest::kNone);
+    }
+}
+
+void TestAnswersBelongToTheirRequest() {
+    TempFolder temp;
+    const fs::path file = temp.path / kReportHistoryFile;
+    ReportHistory history(file);
+    history.Add(Tracked("ALN-AAAAAA", 1000));
+    CHECK(!history.RecordTestFeedback("ALN-AAAAAA", 1000, kTestFixed));
+
+    CHECK(history.Apply({TestStatusOf("ALN-AAAAAA", 2000)}));
+    CHECK(PlayerTestOf(history.reports()[0]) == PlayerTest::kAwaitingAnswer && history.reports()[0].message_unseen);
+    CHECK(!history.RecordTestFeedback("ALN-AAAAAA", 1999, kTestFixed));
+    CHECK(!history.RecordTestFeedback("ALN-AAAAAA", 2000, "maybe"));
+    CHECK(!history.RecordTestFeedback("ALN-ZZZZZZ", 2000, kTestFixed));
+    CHECK(history.RecordTestFeedback("ALN-AAAAAA", 2000, kTestNotFixed));
+    CHECK(PlayerTestOf(history.reports()[0]) == PlayerTest::kStillHappening);
+    CHECK(history.Save());
+
+    // After a restart the answer stays and nothing asks again; a status answer without the field erases nothing.
+    ReportHistory restarted(file);
+    restarted.Load();
+    CHECK(PlayerTestOf(restarted.reports()[0]) == PlayerTest::kStillHappening);
+    CHECK(!restarted.Apply({TestStatusOf("ALN-AAAAAA", 2000)}));
+    CHECK(restarted.reports()[0].test_feedback == kTestNotFixed);
+
+    // A new request (the message changed) asks again and keeps the old answer apart.
+    CHECK(restarted.Apply({TestStatusOf("ALN-AAAAAA", 3000, "", "Please try 0.2.2")}));
+    CHECK(PlayerTestOf(restarted.reports()[0]) == PlayerTest::kAwaitingAnswer && restarted.reports()[0].message_unseen);
+    CHECK(restarted.reports()[0].test_feedback_revision == 2000);
+
+    // The service's record of an answer this PC never heard back about is taken, for the request it names.
+    CHECK(restarted.Apply({TestStatusOf("ALN-AAAAAA", 3000, kTestFixed, "Please try 0.2.2")}));
+    CHECK(PlayerTestOf(restarted.reports()[0]) == PlayerTest::kConfirmedFixed && restarted.reports()[0].test_feedback_revision == 3000);
+    CHECK(!restarted.Apply({TestStatusOf("ALN-AAAAAA", 3000, kTestFixed, "Please try 0.2.2")}));
+
+    // Fixed by the developer: nothing to answer any more, and the same message under it is no new reply.
+    CHECK(restarted.MarkSeen("ALN-AAAAAA"));
+    CHECK(restarted.Apply({StatusOf("ALN-AAAAAA", "fixed", 4000, "0.2.2", "Please try 0.2.2")}));
+    CHECK(PlayerTestOf(restarted.reports()[0]) == PlayerTest::kNone && !restarted.reports()[0].message_unseen);
+    CHECK(!restarted.RecordTestFeedback("ALN-AAAAAA", 4000, kTestFixed));
+}
+
+void TestTwoRepliesShowOneAfterTheOther() {
+    TempFolder temp;
+    ReportHistory history(temp.path / kReportHistoryFile);
+    history.Add(Tracked("ALN-AAAAAA", 1000));
+    history.Add(Tracked("ALN-BBBBBB", 2000));
+    history.Add(Tracked("ALN-CCCCCC", 3000));
+    CHECK(history.Apply({TestStatusOf("ALN-AAAAAA", 5000), StatusOf("ALN-BBBBBB", "investigating", 6000, "", "Send a newer log"),
+                         StatusOf("ALN-CCCCCC", "investigating", 7000)}));
+    CHECK(history.NextUnseen() == "ALN-BBBBBB");
+    CHECK(history.MarkSeen("ALN-BBBBBB"));
+    // Opening one report leaves the others' notices alone.
+    CHECK(history.NextUnseen() == "ALN-AAAAAA" && history.HasUnseenMessage());
+    CHECK(history.MarkSeen("ALN-AAAAAA"));
+    CHECK(!history.HasUnseenMessage() && history.NextUnseen() == "ALN-CCCCCC");
+    CHECK(history.MarkSeen("ALN-CCCCCC"));
+    CHECK(!history.HasUnseen() && history.NextUnseen().empty());
+    // The same request again is no new notice.
+    CHECK(!history.Apply({TestStatusOf("ALN-AAAAAA", 5000)}));
+    CHECK(!history.HasUnseen());
+}
+
+void TestReportsDeletedOnlineKeepTheirLastState() {
+    TempFolder temp;
+    const fs::path file = temp.path / kReportHistoryFile;
+    ReportHistory history(file);
+    history.Add(Tracked("ALN-AAAAAA", 1000));
+    history.Add(Tracked("ALN-BBBBBB", 2000));
+    history.Apply({StatusOf("ALN-AAAAAA", "investigating", 3000, "", "Looking")});
+    // A failed check passes no answer at all and changes nothing.
+    CHECK(!history.Apply({}, {}));
+    // An answer that leaves an asked report out: deleted online. The other, not asked, stays as it was.
+    CHECK(history.Apply({}, {"ALN-AAAAAA"}));
+    const TrackedReport& gone = history.reports()[1];
+    CHECK(gone.ticket == "ALN-AAAAAA" && gone.unavailable && gone.status == "investigating" && gone.player_message == "Looking");
+    CHECK(!history.reports()[0].unavailable);
+    CHECK(!history.Apply({}, {"ALN-AAAAAA"}));
+    CHECK(history.Save());
+    ReportHistory restarted(file);
+    restarted.Load();
+    CHECK(restarted.reports().size() == 2 && restarted.reports()[1].unavailable);
+    // Back in an answer (a manual refresh after a restore): available again.
+    CHECK(restarted.Apply({StatusOf("ALN-AAAAAA", "investigating", 3000, "", "Looking")}, {"ALN-AAAAAA"}));
+    CHECK(!restarted.reports()[1].unavailable);
+}
+
+void TestOlderHistoryHasNoAnswers() {
+    TempFolder temp;
+    const fs::path file = temp.path / kReportHistoryFile;
+    std::ofstream(file, std::ios::binary)
+        << "{\"version\":1,\"reports\":[{\"ticket\":\"ALN-AAAAAA\",\"receipt\":\"" + kReceipt +
+               "\",\"submitted_at\":1000,\"description\":\"It froze\",\"status\":\"awaiting_player_test\",\"status_updated_at\":2000,"
+               "\"fixed_version\":\"\",\"player_message\":\"Try it\",\"unseen\":true},"
+               "{\"ticket\":\"ALN-BBBBBB\",\"receipt\":\"" + kReceipt +
+               "\",\"submitted_at\":900,\"description\":\"It crashed\",\"status\":\"awaiting_player_test\",\"status_updated_at\":2000,"
+               "\"fixed_version\":\"\",\"player_message\":\"Try it\",\"test_feedback\":\"<b>maybe</b>\",\"test_feedback_revision\":2000}]}";
+    ReportHistory history(file);
+    history.Load();
+    CHECK(history.reports().size() == 2);
+    if (history.reports().size() != 2) return;
+    CHECK(PlayerTestOf(history.reports()[0]) == PlayerTest::kAwaitingAnswer && !history.reports()[0].unavailable);
+    CHECK(history.reports()[0].message_unseen);
+    CHECK(history.reports()[1].test_feedback.empty() && history.reports()[1].test_feedback_revision == 0);
+    CHECK(PlayerTestOf(history.reports()[1]) == PlayerTest::kAwaitingAnswer);
+}
+
+void TestFeedbackWire() {
+    TrackedReport report = Tracked("ALN-AAAAAA", 1000);
+    report.status = kAwaitingPlayerTest;
+    report.status_updated_at = 1700000000123;
+    const net::Json body = IncidentFeedbackRequest(report, kTestNotFixed, SampleFacts());
+    std::vector<std::string> keys;
+    for (const auto& [key, value] : body.members()) keys.push_back(key);
+    CHECK((keys == std::vector<std::string>{"ticket", "receipt", "revision", "result", "launcher_version", "game_build"}));
+    CHECK(body["revision"].as_int() == 1700000000123 && body["result"].as_string() == "not_fixed");
+    CHECK(body["launcher_version"].as_string() == "0.9.3" && body["game_build"].as_string() == "CUSA04430 1.00");
+    CHECK(!Has(body.dump(), report.description));
+
+    const auto answer = [](const std::string& code, const std::string& reply_text, std::string_view requested = kTestFixed) {
+        const std::optional<net::Json> reply = net::Json::parse(reply_text);
+        return FeedbackAnswerOf(code, reply ? *reply : net::Json(), requested);
+    };
+    CHECK(answer("ok", "{\"code\":\"ok\",\"test_feedback\":\"fixed\"}").outcome == FeedbackOutcome::kSaved);
+    const FeedbackAnswer other = answer("ok", "{\"code\":\"ok\",\"test_feedback\":\"not_fixed\"}");
+    CHECK(other.outcome == FeedbackOutcome::kFailed && other.code == "malformed_reply");
+    CHECK(answer("stale_request", "{}").outcome == FeedbackOutcome::kStale);
+    CHECK(answer("already_answered", "{}").outcome == FeedbackOutcome::kAlreadyAnswered);
+    CHECK(answer("not_found", "{}").outcome == FeedbackOutcome::kGone);
+    // A Worker from before test requests does not know the operation: its exact reply (HEAD server/lobby, Lote 11 probe).
+    CHECK(answer("bad_request", "{\"re\":1,\"code\":\"bad_request\"}").outcome == FeedbackOutcome::kUnsupported);
+    CHECK(answer("bad_request", "{\"re\":1,\"code\":\"bad_request\",\"detail\":\"revision\"}").outcome == FeedbackOutcome::kFailed);
+    const FeedbackAnswer refused = answer("bad_request", "{\"code\":\"bad_request\",\"detail\":\"" + std::string(200, 'x') + "\"}");
+    CHECK(refused.outcome == FeedbackOutcome::kFailed && refused.detail.size() == 80);
+    for (const char* code : {net::kLinkLost, net::kUnreachable, "timeout"}) CHECK(answer(code, "").outcome == FeedbackOutcome::kUnreachable);
+    CHECK(answer("limit", "{}").outcome == FeedbackOutcome::kFailed);
+
+    const net::Json statuses = *net::Json::parse(
+        "{\"reports\":[{\"ticket\":\"ALN-AAAAAA\",\"status\":\"awaiting_player_test\",\"status_updated_at\":5,\"test_feedback\":\"pending\"},"
+        "{\"ticket\":\"ALN-BBBBBB\",\"status\":\"awaiting_player_test\",\"status_updated_at\":6,\"test_feedback\":\"fixed\"},"
+        "{\"ticket\":\"ALN-CCCCCC\",\"status\":\"awaiting_player_test\",\"status_updated_at\":7,\"test_feedback\":\"yes\"},"
+        "{\"ticket\":\"ALN-DDDDDD\",\"status\":\"investigating\",\"status_updated_at\":8}]}");
+    const std::vector<ReportStatus> read = ReadReportStatuses(statuses);
+    CHECK(read.size() == 4 && read[0].test_feedback.empty() && read[1].test_feedback == kTestFixed && read[2].test_feedback.empty() &&
+          read[3].test_feedback.empty());
+}
+
+void TestEveryAnswerHasAFollowUp() {
+    const FeedbackFollowUp saved = FeedbackFollowUpOf(FeedbackOutcome::kSaved);
+    CHECK(saved.record && !saved.refresh && saved.note == FeedbackNote::kNone);
+    // The service's record decides after a refusal or a lost reply, so the page checks again; only a saved answer is kept here.
+    for (const FeedbackOutcome outcome : {FeedbackOutcome::kStale, FeedbackOutcome::kAlreadyAnswered, FeedbackOutcome::kGone,
+                                          FeedbackOutcome::kUnreachable}) {
+        const FeedbackFollowUp follow = FeedbackFollowUpOf(outcome);
+        CHECK(!follow.record && follow.refresh);
+    }
+    for (const FeedbackOutcome outcome : {FeedbackOutcome::kUnsupported, FeedbackOutcome::kFailed}) {
+        const FeedbackFollowUp follow = FeedbackFollowUpOf(outcome);
+        CHECK(!follow.record && !follow.refresh && FeedbackNoteText(follow.note) != nullptr);
+    }
+    CHECK(FeedbackNoteText(FeedbackNote::kNone) == nullptr);
+    CHECK(FeedbackFollowUpOf(FeedbackOutcome::kGone).note == FeedbackNote::kNone);
+
+    const std::string reports = ReadAll(kSource / "launcher" / "my_reports.cpp");
+    const std::string test = Body(reports, "void MyReports::DrawPlayerTest(");
+    CHECK(Has(test, "\"Did this fix the issue?\"") && Has(test, "\"Yes, fixed\"") && Has(test, "\"No, still happening\""));
+    CHECK(Has(test, "\"You confirmed that this issue is fixed\"") && Has(test, "\"You reported that the issue is still happening\""));
+    CHECK(Has(test, "\"Send a new report\"") && Has(test, "ImGui::BeginDisabled(sending);"));
+    CHECK(Has(Body(reports, "void MyReports::Refresh("), "if (!report.unavailable || asked_by_player) reports.push_back(report);"));
+    CHECK(!Has(Body(reports, "void MyReports::CollectFeedback("), "receipt"));
+    // Telling an old Worker apart relies on this Worker naming the field of every refused answer.
+    CHECK(Has(ReadAll(kSource / "server" / "lobby" / "src" / "lobby.js"), "if (!feedback) fail('bad_request', detail, { detail });"));
+}
+
+void TestNewReportStartsFromTheForm() {
+    const std::string page = ReadAll(kSource / "launcher" / "incident_page.cpp");
+    const std::string draw = Body(page, "void IncidentPage::Draw(");
+    CHECK(Has(draw, "if (my_reports_.TakeNewReportRequest()) {") && Has(draw, "FindLogs(true);") && Has(draw, "bring_form_into_view_ = true;"));
+    CHECK(Has(draw, "\"Loading Bug Report...\"") && Has(draw, "my_reports_.Draw(ui, facts);"));
+    // The logs are listed off the UI thread; the page never empties the description for a new report.
+    CHECK(Has(Body(page, "void IncidentPage::FindLogs("), "FindGameLogs(folder, running_log)") &&
+          Has(Body(page, "void IncidentPage::FindLogs("), ".detach();"));
+    CHECK(!Has(Body(page, "void IncidentPage::CollectLogScan("), "description_"));
+}
+
+// ---- Lote 11 (R11H8M): bug_reports.json between this launcher and the one before Awaiting player test ----
+
+std::string Sha256Hex(std::string text) {
+    std::erase(text, '\r');
+    const net::Digest digest = net::sha256(text.data(), text.size());
+    return net::hex_encode(digest.data(), digest.size());
+}
+
+void TestLegacyCopyIsTheOldLauncher() {
+    const fs::path legacy = kSource / "tests" / "legacy_report_history";
+    CHECK(Sha256Hex(ReadAll(legacy / "report_history.h")) == aln_legacy::kLegacyHeaderSha256);
+    CHECK(Sha256Hex(ReadAll(legacy / "report_history.cpp")) == aln_legacy::kLegacySourceSha256);
+    // The old launcher keeps a report only when it knows its status.
+    CHECK(aln_legacy::ReportStatusText(kAwaitingPlayerTest) == nullptr && aln_legacy::ReportStatusText("investigating") != nullptr);
+}
+
+// A copy, empty when the history does not hold the report.
+TrackedReport FindReport(const ReportHistory& history, const std::string& ticket) {
+    for (const TrackedReport& report : history.reports()) {
+        if (report.ticket == ticket) return report;
+    }
+    return {};
+}
+
+aln_legacy::TrackedReport FindLegacy(const aln_legacy::ReportHistory& history, const std::string& ticket) {
+    for (const aln_legacy::TrackedReport& report : history.reports()) {
+        if (report.ticket == ticket) return report;
+    }
+    return {};
+}
+
+std::string ReceiptOf(char c) { return std::string(64, c); }
+
+// One report in each state My reports can hold, each with its own receipt.
+ReportHistory EveryState(const fs::path& file) {
+    ReportHistory history(file);
+    const char* tickets[] = {"ALN-AAAAAA", "ALN-BBBBBB", "ALN-CCCCCC", "ALN-DDDDDD", "ALN-EEEEEE", "ALN-FFFFFF", "ALN-GGGGGG"};
+    for (int i = 0; i < 7; ++i) {
+        TrackedReport report = Tracked(tickets[i], 1000 + i);
+        report.receipt = ReceiptOf(char('a' + i));
+        history.Add(report);
+    }
+    history.Apply({StatusOf("ALN-BBBBBB", "investigating", 2000, "", "Looking at it"),
+                   StatusOf("ALN-CCCCCC", "fixed", 2100, "0.2.1", "Thanks"),
+                   TestStatusOf("ALN-DDDDDD", 2200),
+                   TestStatusOf("ALN-EEEEEE", 2300, kTestFixed),
+                   TestStatusOf("ALN-FFFFFF", 2400, kTestNotFixed),
+                   TestStatusOf("ALN-GGGGGG", 2500)},
+                  {});
+    // Answered once, then asked again: the old answer belongs to the old request.
+    history.Apply({TestStatusOf("ALN-FFFFFF", 2600, "", "Please try 0.2.2")});
+    for (const char* ticket : tickets) history.MarkSeen(ticket);
+    history.Apply({}, {"ALN-GGGGGG"});
+    return history;
+}
+
+void TestOldLauncherKeepsEveryReportAndReceipt() {
+    TempFolder temp;
+    const fs::path file = temp.path / kReportHistoryFile;
+    ReportHistory current = EveryState(file);
+    CHECK(current.Save());
+    const std::string written = ReadAll(file);
+    CHECK(!Has(written, "\"status\":\"awaiting_player_test\"") && Has(written, "\"current_status\":\"awaiting_player_test\""));
+
+    // The launcher before Awaiting player test reads and saves the same file.
+    aln_legacy::ReportHistory old(file);
+    old.Load();
+    CHECK(old.reports().size() == 7);
+    for (const TrackedReport& report : current.reports()) {
+        const aln_legacy::TrackedReport kept = FindLegacy(old, report.ticket);
+        CHECK(kept.ticket == report.ticket && kept.receipt == report.receipt && kept.status_updated_at == report.status_updated_at);
+        CHECK(kept.ticket == report.ticket && kept.player_message == report.player_message && kept.fixed_version == report.fixed_version);
+        CHECK(kept.ticket == report.ticket && aln_legacy::ReportStatusText(kept.status) != nullptr);
+    }
+    // It shows what it can, never a fix that was not confirmed, and asks nothing it cannot.
+    CHECK(FindLegacy(old, "ALN-DDDDDD").status == "investigating" && FindLegacy(old, "ALN-AAAAAA").status == "new");
+    CHECK(FindLegacy(old, "ALN-CCCCCC").status == "fixed" && FindLegacy(old, "ALN-EEEEEE").status == "investigating");
+    CHECK(old.Save());
+    CHECK(!Has(ReadAll(file), "current_status") && !Has(ReadAll(file), "test_feedback"));
+
+    // Back on this launcher: every report and receipt is there; the states the old file could not hold come back from the
+    // service with its next answer, as for a fresh install of the history.
+    ReportHistory back(file);
+    back.Load();
+    CHECK(back.reports().size() == 7);
+    for (const TrackedReport& report : current.reports()) {
+        const TrackedReport kept = FindReport(back, report.ticket);
+        CHECK(kept.ticket == report.ticket && kept.receipt == report.receipt && kept.player_message == report.player_message);
+    }
+    CHECK(FindReport(back, "ALN-DDDDDD").status == "investigating" && PlayerTestOf(FindReport(back, "ALN-DDDDDD")) == PlayerTest::kNone);
+    const std::vector<ReportStatus> service = {
+        StatusOf("ALN-AAAAAA", "new", 1000), StatusOf("ALN-BBBBBB", "investigating", 2000, "", "Looking at it"),
+        StatusOf("ALN-CCCCCC", "fixed", 2100, "0.2.1", "Thanks"), TestStatusOf("ALN-DDDDDD", 2200),
+        TestStatusOf("ALN-EEEEEE", 2300, kTestFixed), TestStatusOf("ALN-FFFFFF", 2600, "", "Please try 0.2.2")};
+    std::vector<std::string> asked;
+    for (const TrackedReport& report : back.reports()) asked.push_back(report.ticket);
+    CHECK(back.Apply(service, asked));
+    CHECK(PlayerTestOf(FindReport(back, "ALN-DDDDDD")) == PlayerTest::kAwaitingAnswer);
+    CHECK(PlayerTestOf(FindReport(back, "ALN-EEEEEE")) == PlayerTest::kConfirmedFixed);
+    CHECK(PlayerTestOf(FindReport(back, "ALN-FFFFFF")) == PlayerTest::kAwaitingAnswer);
+    CHECK(FindReport(back, "ALN-GGGGGG").unavailable && FindReport(back, "ALN-GGGGGG").receipt == ReceiptOf('g'));
+    // Getting the real status back is not news; nothing was seen as new before the downgrade either.
+    CHECK(!back.HasUnseen() && !back.HasUnseenMessage());
+}
+
+void TestThisLauncherKeepsItsOwnStates() {
+    TempFolder temp;
+    const fs::path file = temp.path / kReportHistoryFile;
+    ReportHistory current = EveryState(file);
+    CHECK(current.Save());
+    ReportHistory again(file);
+    again.Load();
+    CHECK(again.reports().size() == 7);
+    for (const TrackedReport& report : current.reports()) {
+        const TrackedReport kept = FindReport(again, report.ticket);
+        CHECK(kept.ticket == report.ticket && kept.status == report.status && kept.test_feedback == report.test_feedback &&
+              kept.test_feedback_revision == report.test_feedback_revision && kept.unavailable == report.unavailable);
+        CHECK(kept.ticket == report.ticket && PlayerTestOf(kept) == PlayerTestOf(report));
+    }
+    // A status file someone changed by hand: the plain status wins when the two disagree.
+    std::ofstream(file, std::ios::binary) << "{\"version\":1,\"reports\":[{\"ticket\":\"ALN-AAAAAA\",\"receipt\":\"" + kReceipt +
+                                                 "\",\"submitted_at\":1,\"status\":\"fixed\",\"current_status\":\"awaiting_player_test\","
+                                                 "\"status_updated_at\":2},{\"ticket\":\"ALN-BBBBBB\",\"receipt\":\"" + kReceipt +
+                                                 "\",\"submitted_at\":0,\"status\":\"investigating\",\"current_status\":\"maybe\","
+                                                 "\"status_updated_at\":2}]}";
+    ReportHistory edited(file);
+    edited.Load();
+    CHECK(edited.reports().size() == 2 && edited.reports()[0].status == "fixed" && edited.reports()[1].status == "investigating");
+}
+
+void TestOldLauncherHistoryOpensHere() {
+    TempFolder temp;
+    const fs::path file = temp.path / kReportHistoryFile;
+    aln_legacy::ReportHistory old(file);
+    aln_legacy::TrackedReport report;
+    report.ticket = "ALN-AAAAAA";
+    report.receipt = kReceipt;
+    report.submitted_at = 1000;
+    report.description = "It froze";
+    old.Add(report);
+    CHECK(old.Apply({{"ALN-AAAAAA", "investigating", 2000, "", "Send a newer log"}}));
+    CHECK(old.Save());
+    ReportHistory current(file);
+    current.Load();
+    CHECK(current.reports().size() == 1 && current.reports()[0].receipt == kReceipt);
+    CHECK(current.reports()[0].message_unseen && current.reports()[0].status == "investigating");
+    CHECK(current.reports()[0].test_feedback.empty() && !current.reports()[0].unavailable);
+}
+
+void TestDamagedHistoryIsKeptByBothLaunchers() {
+    TempFolder temp;
+    const fs::path file = temp.path / kReportHistoryFile;
+    const std::string damaged = "{\"version\":1,\"reports\":[{\"ticket\":\"ALN-AAAAAA\",\"receipt\":\"" + kReceipt;
+    std::ofstream(file, std::ios::binary) << damaged;
+    aln_legacy::ReportHistory old(file);
+    old.Load();
+    fs::path aside = file;
+    aside += ".damaged";
+    CHECK(old.reports().empty() && fs::exists(aside) && ReadAll(aside) == damaged);
+    std::ofstream(file, std::ios::binary) << damaged;
+    ReportHistory current(file);
+    current.Load();
+    // Neither launcher deletes it: it is set aside with its receipts.
+    CHECK(current.reports().empty() && ReadAll(aside) == damaged);
+}
+
 int main() {
     TestReportNamesTheSessionBuild();
     TestNewestFiveFirst();
@@ -1807,6 +2196,19 @@ int main() {
     TestDumpChangedAfterItWasChecked();
     TestDeviceLostIsNamedByTheLog();
     TestStartupAndShutdownCrashesPair();
+    TestPlayerTestFollowsItsRequest();
+    TestAnswersBelongToTheirRequest();
+    TestTwoRepliesShowOneAfterTheOther();
+    TestReportsDeletedOnlineKeepTheirLastState();
+    TestOlderHistoryHasNoAnswers();
+    TestFeedbackWire();
+    TestEveryAnswerHasAFollowUp();
+    TestNewReportStartsFromTheForm();
+    TestLegacyCopyIsTheOldLauncher();
+    TestOldLauncherKeepsEveryReportAndReceipt();
+    TestThisLauncherKeepsItsOwnStates();
+    TestOldLauncherHistoryOpensHere();
+    TestDamagedHistoryIsKeptByBothLaunchers();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

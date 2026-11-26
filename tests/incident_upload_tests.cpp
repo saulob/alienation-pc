@@ -1,7 +1,18 @@
 // ALN-YB9NZA: the launcher's own crash dump upload against the development lobby (tools/test.ps1 starts one and passes it as
 // ALN_TEST_LOBBY): a report and its dump under one Report ID, a log-only report, a dump that cannot be sent, a retry that
-// resumes the report it belongs to, and the receipt that guards it. No window, no production service, a few kilobytes of
-// fake dump.
+// resumes the report it belongs to, and the receipt that guards it. Lote 11: a test request answered from the launcher, with
+// the developer's side driven through the lobby's dashboard API (ALN_TEST_ADMIN_TOKEN). No window, no production service, a
+// few kilobytes of fake dump.
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -9,10 +20,12 @@
 #include <fstream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include "incident_report.h"
+#include "legacy_report_history/legacy_report_history.h"
 #include "net/identity.h"
 #include "net/lobby_link.h"
 #include "net/online_version.h"
@@ -32,6 +45,8 @@ int g_checks = 0, g_failures = 0;
             std::printf("FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); \
         }                                                                 \
     } while (0)
+
+bool Has(const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; }
 
 struct TempFolder {
     fs::path path;
@@ -280,6 +295,272 @@ void TestUnreachableServiceIsAFailure() {
     CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(30));
 }
 
+
+// ---- Lote 11: the developer's side through the development lobby's /admin API ----
+
+struct HttpAnswer {
+    int status = 0;
+    std::string body;
+};
+
+// One HTTP/1.1 request to the loopback lobby that `url` (ws://127.0.0.1:PORT/) names, with the test token.
+HttpAnswer AdminCall(const std::string& url, const std::string& method, const std::string& path, const std::string& body = {}) {
+    HttpAnswer answer;
+    const char* token = std::getenv("ALN_TEST_ADMIN_TOKEN");
+    const size_t colon = url.rfind(':');
+    if (!token || !*token || colon == std::string::npos) return answer;
+    const int port = std::atoi(url.c_str() + colon + 1);
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return answer;
+    const SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == INVALID_SOCKET) return answer;
+#else
+    const int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) return answer;
+#endif
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(static_cast<uint16_t>(port));
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    std::string text;
+    if (connect(sock, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == 0) {
+        const std::string request = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + token +
+                                    "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+                                    "\r\nConnection: close\r\n\r\n" + body;
+        send(sock, request.data(), int(request.size()), 0);
+        char buffer[4096];
+        for (int got; (got = int(recv(sock, buffer, sizeof(buffer), 0))) > 0;) text.append(buffer, size_t(got));
+    }
+#ifdef _WIN32
+    closesocket(sock);
+    WSACleanup();
+#else
+    close(sock);
+#endif
+    const size_t space = text.find(' '), head_end = text.find("\r\n\r\n");
+    if (space == std::string::npos || head_end == std::string::npos) return answer;
+    answer.status = std::atoi(text.c_str() + space + 1);
+    answer.body = text.substr(head_end + 4);
+    return answer;
+}
+
+// The developer saves a status and message; the answer is the saved status.
+std::optional<net::Json> SaveStatus(const std::string& url, const std::string& ticket, const std::string& status,
+                                    const std::string& message) {
+    net::Json change = net::Json::Object();
+    change.set("status", status);
+    change.set("player_message", message);
+    const HttpAnswer answer = AdminCall(url, "POST", "/admin/api/incidents/" + ticket + "/status", change.dump());
+    return answer.status == 200 ? net::Json::parse(answer.body) : std::nullopt;
+}
+
+std::optional<net::Json> AdminReport(const std::string& url, const std::string& ticket) {
+    const HttpAnswer answer = AdminCall(url, "GET", "/admin/api/incidents/" + ticket);
+    return answer.status == 200 ? net::Json::parse(answer.body) : std::nullopt;
+}
+
+// My reports' own steps: ask for the statuses, take them in, as the page does off and on the UI thread.
+bool CheckReports(const std::string& url, ReportHistory& history) {
+    std::vector<std::string> asked;
+    for (const TrackedReport& report : history.reports()) asked.push_back(report.ticket);
+    const auto statuses = FetchReportStatuses(ConfigFor(url), history.reports());
+    if (!statuses) return false;
+    history.Apply(*statuses, asked);
+    return true;
+}
+
+void TestPlayerAnswersATestRequest(const std::string& url) {
+    if (!std::getenv("ALN_TEST_ADMIN_TOKEN")) {
+        std::printf("incident-upload: ALN_TEST_ADMIN_TOKEN is not set (tools/test.ps1 sets it); the test request cases cannot run\n");
+        CHECK(false);
+        return;
+    }
+    TempFolder temp;
+    const GameLog log = CrashedLog(temp.path, false);
+    const auto package = BuildIncidentPackage("It froze when the boss appeared", log, Facts(), {}, false);
+    CHECK(package.has_value());
+    if (!package) return;
+    const IncidentReceipt receipt = FileIncident(ConfigFor(url), temp.path / "user", net::kOnlineGame, *package);
+    CHECK(receipt.outcome == IncidentOutcome::kSent);
+    if (receipt.outcome != IncidentOutcome::kSent) return;
+    ReportHistory history(temp.path / "user" / kReportHistoryFile);
+    CHECK(history.Add(TrackedReportOf(*package, receipt)));
+    const ReportFacts facts = Facts();
+
+    // Nothing is being asked yet: an answer is refused and stores nothing.
+    CHECK(SendTestFeedback(ConfigFor(url), history.reports()[0], kTestFixed, facts).outcome == FeedbackOutcome::kStale);
+
+    // The developer asks for a test; the launcher sees the request and its instructions as a new reply.
+    const auto asked = SaveStatus(url, receipt.ticket, kAwaitingPlayerTest, "Please try 0.2.1 and tell me if it still freezes");
+    CHECK(asked && (*asked)["player_feedback"].as_string() == "pending");
+    CHECK(CheckReports(url, history));
+    const TrackedReport request = history.reports()[0];
+    CHECK(request.status == kAwaitingPlayerTest && request.message_unseen && PlayerTestOf(request) == PlayerTest::kAwaitingAnswer);
+    CHECK(asked && request.status_updated_at == (*asked)["status_updated_at"].as_int());
+
+    // Someone with only the Report ID cannot answer.
+    TrackedReport stranger = request;
+    stranger.receipt = std::string(64, 'f');
+    CHECK(SendTestFeedback(ConfigFor(url), stranger, kTestFixed, facts).outcome == FeedbackOutcome::kGone);
+
+    // The player answers; the first answer is final, a retry of it is safe, the other answer is refused.
+    const FeedbackAnswer saved = SendTestFeedback(ConfigFor(url), request, kTestNotFixed, facts);
+    CHECK(saved.outcome == FeedbackOutcome::kSaved);
+    CHECK(history.RecordTestFeedback(request.ticket, request.status_updated_at, kTestNotFixed));
+    CHECK(SendTestFeedback(ConfigFor(url), request, kTestNotFixed, facts).outcome == FeedbackOutcome::kSaved);
+    CHECK(SendTestFeedback(ConfigFor(url), request, kTestFixed, facts).outcome == FeedbackOutcome::kAlreadyAnswered);
+
+    // The dashboard shows exactly that answer, and the status is still the developer's.
+    const auto admin = AdminReport(url, receipt.ticket);
+    CHECK(admin && (*admin)["status"].as_string() == kAwaitingPlayerTest && (*admin)["player_feedback"].as_string() == "not_fixed");
+    if (admin) {
+        const net::Json& last = (*admin)["player_feedback_last"];
+        CHECK(last["result"].as_string() == "not_fixed" && last["revision"].as_int() == request.status_updated_at);
+        CHECK(last["launcher_version"].as_string() == facts.launcher_version && last["game_build"].as_string() == facts.game_build);
+        CHECK(!Has((*admin).dump(), receipt.credential));
+    }
+
+    // A launcher that lost the reply learns the answer from the next check, for the request it was given to.
+    ReportHistory other_pc_copy(temp.path / "copy.json");
+    TrackedReport unanswered = request;
+    other_pc_copy.Add(unanswered);
+    CHECK(CheckReports(url, other_pc_copy));
+    CHECK(PlayerTestOf(other_pc_copy.reports()[0]) == PlayerTest::kStillHappening);
+
+    // A new request: the old answer no longer counts, and an answer to the old request is stale.
+    const auto again = SaveStatus(url, receipt.ticket, kAwaitingPlayerTest, "Please try 0.2.2 instead");
+    CHECK(again && (*again)["player_feedback"].as_string() == "pending");
+    CHECK(SendTestFeedback(ConfigFor(url), request, kTestFixed, facts).outcome == FeedbackOutcome::kStale);
+    CHECK(CheckReports(url, history));
+    const TrackedReport second = history.reports()[0];
+    CHECK(second.status_updated_at > request.status_updated_at && PlayerTestOf(second) == PlayerTest::kAwaitingAnswer);
+    CHECK(second.message_unseen && second.player_message == "Please try 0.2.2 instead");
+    CHECK(SendTestFeedback(ConfigFor(url), second, kTestFixed, facts).outcome == FeedbackOutcome::kSaved);
+    const auto confirmed = AdminReport(url, receipt.ticket);
+    CHECK(confirmed && (*confirmed)["player_feedback"].as_string() == "fixed" && (*confirmed)["status"].as_string() == kAwaitingPlayerTest);
+
+    // Deleted by the developer: the launcher keeps what it knew and marks the report as no longer available.
+    CHECK(AdminCall(url, "DELETE", "/admin/api/incidents/" + receipt.ticket).status == 200);
+    CHECK(CheckReports(url, history));
+    CHECK(history.reports()[0].unavailable && history.reports()[0].status == kAwaitingPlayerTest);
+    CHECK(SendTestFeedback(ConfigFor(url), second, kTestNotFixed, facts).outcome == FeedbackOutcome::kGone);
+}
+
+// The launcher before Awaiting player test, checking its reports: its own lookup is ReadReportStatuses without the new
+// field, so the lobby answer reaches it the same way.
+bool CheckReportsAsOldLauncher(const std::string& url, aln_legacy::ReportHistory& history) {
+    std::vector<TrackedReport> claims;
+    for (const aln_legacy::TrackedReport& report : history.reports()) {
+        TrackedReport claim;
+        claim.ticket = report.ticket;
+        claim.receipt = report.receipt;
+        claims.push_back(claim);
+    }
+    const auto statuses = FetchReportStatuses(ConfigFor(url), claims);
+    if (!statuses) return false;
+    std::vector<aln_legacy::ReportStatus> old;
+    for (const ReportStatus& status : *statuses) {
+        old.push_back({status.ticket, status.status, status.updated_at, status.fixed_version, status.player_message});
+    }
+    history.Apply(old);
+    return true;
+}
+
+// A downgrade and an upgrade between this launcher and the one before Awaiting player test, on one bug_reports.json, with
+// the developer's side on the lobby: no report and no receipt is lost, and the real state comes back from the service.
+void TestDowngradeKeepsReportsAndReceipts(const std::string& url) {
+    if (!std::getenv("ALN_TEST_ADMIN_TOKEN")) {
+        CHECK(false);
+        return;
+    }
+    TempFolder temp;
+    const GameLog log = CrashedLog(temp.path, false);
+    const auto package = BuildIncidentPackage("It froze in the second mission", log, Facts(), {}, false);
+    CHECK(package.has_value());
+    if (!package) return;
+    const IncidentReceipt receipt = FileIncident(ConfigFor(url), temp.path / "user", net::kOnlineGame, *package);
+    CHECK(receipt.outcome == IncidentOutcome::kSent);
+    if (receipt.outcome != IncidentOutcome::kSent) return;
+    const fs::path file = temp.path / "user" / kReportHistoryFile;
+    const ReportFacts facts = Facts();
+    const auto open_here = [&] {
+        ReportHistory history(file);
+        history.Load();
+        return history;
+    };
+    const auto round_trip_through_old = [&](const char* expected_status) {
+        aln_legacy::ReportHistory old(file);
+        old.Load();
+        CHECK(old.reports().size() == 1 && old.reports()[0].receipt == receipt.credential);
+        CHECK(CheckReportsAsOldLauncher(url, old));
+        CHECK(old.reports().size() == 1 && old.reports()[0].status == expected_status);
+        CHECK(old.Save());
+    };
+    {
+        ReportHistory history(file);
+        CHECK(history.Add(TrackedReportOf(*package, receipt)));
+    }
+
+    // Asked to test, answered Yes on this launcher.
+    CHECK(SaveStatus(url, receipt.ticket, kAwaitingPlayerTest, "Please try 0.2.1").has_value());
+    {
+        ReportHistory history = open_here();
+        CHECK(CheckReports(url, history));
+        CHECK(SendTestFeedback(ConfigFor(url), history.reports()[0], kTestFixed, facts).outcome == FeedbackOutcome::kSaved);
+        CHECK(history.RecordTestFeedback(receipt.ticket, history.reports()[0].status_updated_at, kTestFixed));
+        CHECK(history.MarkSeen(receipt.ticket) && history.Save());
+    }
+    // Opened and saved by the old launcher, which knows no Awaiting player test.
+    round_trip_through_old("investigating");
+    {
+        ReportHistory history = open_here();
+        CHECK(history.reports().size() == 1 && history.reports()[0].receipt == receipt.credential);
+        CHECK(CheckReports(url, history));
+        const TrackedReport& back = history.reports()[0];
+        CHECK(back.status == kAwaitingPlayerTest && PlayerTestOf(back) == PlayerTest::kConfirmedFixed);
+        CHECK(!back.unseen && !back.message_unseen && back.player_message == "Please try 0.2.1");
+        // The receipt still proves the report: the stored report reads back with it.
+        const std::optional<IncidentPackage> read = FetchSentReport(ConfigFor(url), back);
+        CHECK(read && read->Value("description") == "It froze in the second mission");
+        CHECK(history.Save());
+    }
+
+    // A new request while the old launcher is in use: it keeps the report; this launcher asks again afterwards.
+    CHECK(SaveStatus(url, receipt.ticket, kAwaitingPlayerTest, "Please try 0.2.2 instead").has_value());
+    round_trip_through_old("investigating");
+    {
+        ReportHistory history = open_here();
+        CHECK(CheckReports(url, history));
+        const TrackedReport& back = history.reports()[0];
+        CHECK(back.status == kAwaitingPlayerTest && PlayerTestOf(back) == PlayerTest::kAwaitingAnswer);
+        CHECK(back.player_message == "Please try 0.2.2 instead" && back.receipt == receipt.credential);
+        CHECK(history.Save());
+    }
+
+    // Fixed: the old launcher shows it as this one does.
+    CHECK(SaveStatus(url, receipt.ticket, "fixed", "Fixed in 0.2.2").has_value());
+    round_trip_through_old("fixed");
+    {
+        ReportHistory history = open_here();
+        CHECK(history.reports()[0].status == "fixed" && history.reports()[0].receipt == receipt.credential);
+        CHECK(CheckReports(url, history));
+        CHECK(PlayerTestOf(history.reports()[0]) == PlayerTest::kNone);
+    }
+}
+
+void TestUnreachableFeedbackIsNotAnAnswer() {
+    TrackedReport report;
+    report.ticket = "ALN-AAAAAA";
+    report.receipt = std::string(64, 'a');
+    report.status = kAwaitingPlayerTest;
+    report.status_updated_at = 1000;
+    const FeedbackAnswer answer = SendTestFeedback(ConfigFor("ws://127.0.0.1:1/"), report, kTestFixed, Facts());
+    CHECK(answer.outcome == FeedbackOutcome::kUnreachable && answer.stage == "connect");
+    CHECK(SendTestFeedback(ConfigFor(""), report, kTestFixed, Facts()).outcome == FeedbackOutcome::kUnreachable);
+    CHECK(!Has(answer.detail, report.receipt));
+}
+
 } // namespace
 
 int main() {
@@ -295,6 +576,9 @@ int main() {
     TestReceiptGuardsTheUpload(url);
     TestChangedDumpIsNotSent(url);
     TestUnreachableServiceIsAFailure();
+    TestPlayerAnswersATestRequest(url);
+    TestDowngradeKeepsReportsAndReceipts(url);
+    TestUnreachableFeedbackIsNotAnAnswer();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

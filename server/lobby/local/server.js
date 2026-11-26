@@ -2,14 +2,17 @@
 // Development lobby: the Worker's lobby (src/lobby.js) over node:http and node:sqlite, without Cloudflare.
 //   node server/lobby/local/server.js [--host 127.0.0.1] [--port 8790] [--db <file>|:memory:] [--verbose]
 //                                     [--seed-friends <identity.ini> --seed-friends <identity.ini>] [--test-observed-address]
+//                                     [--test-admin]
 // Clients use ws://<host>:<port>/. Loopback clients are exempt from the per-address limits. With a --db file, accounts,
 // friend codes and friends survive restarts; rooms never do. With --test-observed-address a loopback client may connect to
-// /?observed=<address> and be treated as coming from it, which is how the tests stand in for a public network.
+// /?observed=<address> and be treated as coming from it, which is how the tests stand in for a public network. With
+// --test-admin the dashboard API answers under /admin with ALN_TEST_ADMIN_TOKEN, so a test can act as the developer.
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
+import { handleAdmin, isAdminPath } from '../src/admin.js';
 import { INCIDENT } from '../src/incidents.js';
 import { Lobby, PROTOCOL } from '../src/lobby.js';
 import { LocalConn, LocalHost, sqliteStore } from './host.js';
@@ -34,6 +37,32 @@ function describe(text) {
   return text.slice(0, 120);
 }
 
+// What the Worker's dashboard reaches through its Durable Object, here straight from the lobby.
+function adminSource(lobby) {
+  return {
+    summary: async () => lobby.metricsSummary(),
+    history: async (days) => lobby.metricsHistory(days),
+    incidents: async () => lobby.incidentList(),
+    incident: async (ticket) => lobby.incidentForAdmin(ticket),
+    incidentDump: async (ticket) => lobby.incidentDump(ticket),
+    setIncidentStatus: async (ticket, change) => lobby.setIncidentStatus(ticket, change),
+    deleteIncident: async (ticket) => lobby.deleteIncident(ticket),
+  };
+}
+
+async function serveAdmin(req, res, lobby, token) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const headers = new Headers();
+  if (req.headers.authorization) headers.set('Authorization', req.headers.authorization);
+  const request = new Request(new URL(req.url, 'http://lobby.local'), { method: req.method, headers,
+    body: ['GET', 'HEAD'].includes(req.method) ? undefined : Buffer.concat(chunks) });
+  const answer = await handleAdmin(request, { ALN_DASHBOARD_TOKEN: token }, adminSource(lobby));
+  const body = Buffer.from(await answer.arrayBuffer());
+  res.writeHead(answer.status, { ...Object.fromEntries(answer.headers), 'Content-Length': body.length });
+  res.end(body);
+}
+
 // A client's online_identity.ini (src/net/identity.cpp): account and secret.
 export function readIdentity(file, name) {
   const lines = readFileSync(file, 'utf8').split(/\r?\n/);
@@ -45,7 +74,7 @@ export function readIdentity(file, name) {
 }
 
 export function startLobbyServer({ host: address = '127.0.0.1', port = 8790, db = ':memory:', verbose = false,
-  seedFriends = [], testObservedAddress = false, log = () => {} } = {}) {
+  seedFriends = [], testObservedAddress = false, adminToken = null, log = () => {} } = {}) {
   const host = new LocalHost(sqliteStore(db), { log });
   const lobby = new Lobby(host, { local: true });
   host.onAlarm = () => lobby.alarm();
@@ -62,6 +91,14 @@ export function startLobbyServer({ host: address = '127.0.0.1', port = 8790, db 
   }
 
   const server = createServer((req, res) => {
+    if (adminToken && isAdminPath(new URL(req.url, 'http://lobby.local').pathname)) {
+      serveAdmin(req, res, lobby, adminToken).catch((error) => {
+        log(`admin: ${error?.message ?? error}`);
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
+      });
+      return;
+    }
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.end(JSON.stringify({ service: 'alienation-lobby (local)', proto: PROTOCOL, sockets: host.conns.size }));
@@ -145,13 +182,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       verbose: { type: 'boolean', default: false },
       'seed-friends': { type: 'string', multiple: true, default: [] },
       'test-observed-address': { type: 'boolean', default: false },
+      'test-admin': { type: 'boolean', default: false },
     },
   });
   const seeds = values['seed-friends'];
   if (seeds.length !== 0 && seeds.length !== 2) throw new Error('--seed-friends takes two identity files');
+  const adminToken = values['test-admin'] ? process.env.ALN_TEST_ADMIN_TOKEN ?? '' : null;
+  if (adminToken !== null && adminToken.length < 16) throw new Error('--test-admin needs ALN_TEST_ADMIN_TOKEN of 16 characters or more');
   const stamp = () => new Date().toISOString().slice(11, 23);
   const log = (text) => console.log(`${stamp()} ${text}`);
   const started = await startLobbyServer({ host: values.host, port: Number(values.port), db: values.db,
-    verbose: values.verbose, testObservedAddress: values['test-observed-address'], seedFriends: seeds.map((file, i) => readIdentity(file, `Client${'AB'[i]}`)), log });
+    verbose: values.verbose, testObservedAddress: values['test-observed-address'], adminToken, seedFriends: seeds.map((file, i) => readIdentity(file, `Client${'AB'[i]}`)), log });
   log(`alienation lobby on ws://${values.host}:${started.port}/ (database ${values.db}); Ctrl+C stops it`);
 }

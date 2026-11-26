@@ -128,3 +128,43 @@ test('a text frame over the size limit is closed by the Worker before the lobby 
   assert.equal(ws.closedWith?.code, 1009);
   assert.equal(handled.length, 0);
 });
+
+async function reportAwaitingTest(state, object) {
+  const player = await state.connect(object, '198.18.7.1');
+  state.deliver(object, player, hello());
+  state.deliver(object, player, call('incident.file', {
+    description: 'It froze', launcher_version: '0.2.0', game_build: 'CUSA00062 1.06', game_version: '1.06', cusa: 'CUSA00062',
+    operating_system: 'Windows 11', log_file: 'alienation_042.log', log_clipped: 'no', log_text: 'Error\n' }));
+  const filed = answers(player).at(-1);
+  assert.equal(filed.code, 'ok');
+  mock.timers.tick(60_000);
+  object.lobby.setIncidentStatus(filed.ticket, { status: 'awaiting_player_test', fixed_version: '', player_message: 'Please test' });
+  return filed;
+}
+
+test('Lote 11: a player test answer crosses the Durable Object model on a socket with no hello, after a wake', async () => {
+  const state = new DurableObjectState();
+  const filed = await reportAwaitingTest(state, await state.wake());
+  const woken = await state.wake();
+  const lookup = await state.connect(woken, '198.18.7.2');
+  state.deliver(woken, lookup, call('incident.status', { reports: [{ ticket: filed.ticket, receipt: filed.receipt }] }));
+  const [status] = answers(lookup).at(-1).reports;
+  assert.deepEqual([status.status, status.test_feedback], ['awaiting_player_test', 'pending']);
+
+  const send = async (body) => {
+    const ws = await state.connect(woken, '198.18.7.3');
+    state.deliver(woken, ws, call('incident.feedback', { ticket: filed.ticket, receipt: filed.receipt, ...body }));
+    assert.equal(ws.closedWith, null);
+    return answers(ws).at(-1);
+  };
+  const request = { revision: status.status_updated_at, result: 'fixed', launcher_version: '0.2.0', game_build: 'CUSA00062 1.06' };
+  const accepted = await send(request);
+  assert.deepEqual([accepted.code, accepted.ticket, accepted.revision, accepted.test_feedback],
+    ['ok', filed.ticket, status.status_updated_at, 'fixed']);
+  assert.equal((await send(request)).code, 'ok');
+  assert.equal((await send({ ...request, result: 'not_fixed' })).code, 'already_answered');
+  assert.equal((await send({ ...request, revision: request.revision - 1 })).code, 'stale_request');
+  const rewoken = await state.wake();
+  assert.equal(rewoken.lobby.incidentForAdmin(filed.ticket).player_feedback, 'fixed');
+  assert.equal(rewoken.lobby.incidentForAdmin(filed.ticket).status, 'awaiting_player_test');
+});

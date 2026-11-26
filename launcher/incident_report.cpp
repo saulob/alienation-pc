@@ -639,8 +639,10 @@ std::vector<ReportStatus> ReadReportStatuses(const net::Json& answer) {
     std::vector<ReportStatus> statuses;
     if (!answer["reports"].is_array()) return statuses;
     for (const net::Json& entry : answer["reports"].items()) {
+        const std::string& feedback = entry["test_feedback"].as_string();
         statuses.push_back({entry["ticket"].as_string(), entry["status"].as_string(), entry["status_updated_at"].as_int(),
-                            entry["fixed_version"].as_string(), entry["player_message"].as_string()});
+                            entry["fixed_version"].as_string(), entry["player_message"].as_string(),
+                            feedback == kTestFixed || feedback == kTestNotFixed ? feedback : std::string()});
     }
     return statuses;
 }
@@ -769,7 +771,8 @@ std::optional<std::vector<ReportStatus>> FetchReportStatuses(const net::OnlineCo
     if (!session.connect(config.lobby, &error)) return std::nullopt;
     const std::optional<net::Json> answer = session.call(kIncidentStatusOperation, IncidentStatusRequest(reports), &code);
     session.close();
-    if (!answer) return std::nullopt;
+    // A report left out of the answer counts as deleted, so an answer without the list is no answer.
+    if (!answer || !(*answer)["reports"].is_array()) return std::nullopt;
     return ReadReportStatuses(*answer);
 }
 
@@ -785,6 +788,88 @@ std::optional<IncidentPackage> FetchSentReport(const net::OnlineConfig& config, 
     session.close();
     if (!answer) return std::nullopt;
     return SentReportOf((*answer)["report"]);
+}
+
+FeedbackAnswer FeedbackAnswerOf(const std::string& code, const net::Json& reply, std::string_view requested) {
+    constexpr size_t kMostDetailBytes = 80;
+    FeedbackAnswer answer{FeedbackOutcome::kFailed, "call", code, reply["detail"].as_string().substr(0, kMostDetailBytes)};
+    if (code == "ok") {
+        answer.outcome = reply["test_feedback"].as_string() == requested ? FeedbackOutcome::kSaved : FeedbackOutcome::kFailed;
+        if (answer.outcome == FeedbackOutcome::kFailed) answer.code = "malformed_reply";
+    } else if (code == "stale_request") {
+        answer.outcome = FeedbackOutcome::kStale;
+    } else if (code == "already_answered") {
+        answer.outcome = FeedbackOutcome::kAlreadyAnswered;
+    } else if (code == "not_found") {
+        answer.outcome = FeedbackOutcome::kGone;
+    } else if (code == "bad_request" && !reply.has("detail")) {
+        // A Worker from before test requests refuses the operation itself and names no field; this one always names it.
+        answer.outcome = FeedbackOutcome::kUnsupported;
+    } else if (code == net::kLinkLost || code == net::kUnreachable || code == "timeout") {
+        answer.outcome = FeedbackOutcome::kUnreachable;
+    }
+    return answer;
+}
+
+FeedbackFollowUp FeedbackFollowUpOf(FeedbackOutcome outcome) {
+    switch (outcome) {
+    case FeedbackOutcome::kSaved:
+        return {true, false, FeedbackNote::kNone};
+    case FeedbackOutcome::kStale:
+        return {false, true, FeedbackNote::kChanged};
+    case FeedbackOutcome::kAlreadyAnswered:
+        return {false, true, FeedbackNote::kAlreadyAnswered};
+    case FeedbackOutcome::kGone:
+        return {false, true, FeedbackNote::kNone};
+    case FeedbackOutcome::kUnsupported:
+        return {false, false, FeedbackNote::kUnsupported};
+    case FeedbackOutcome::kUnreachable:
+        return {false, true, FeedbackNote::kUnreachable};
+    case FeedbackOutcome::kFailed:
+        break;
+    }
+    return {false, false, FeedbackNote::kFailed};
+}
+
+const char* FeedbackNoteText(FeedbackNote note) {
+    switch (note) {
+    case FeedbackNote::kNone:
+        return nullptr;
+    case FeedbackNote::kChanged:
+        return "The developer changed this request. Read the latest instructions and answer again.";
+    case FeedbackNote::kAlreadyAnswered:
+        return "This request was already answered. The answer the developer received is shown.";
+    case FeedbackNote::kUnsupported:
+        return "The online service cannot take answers yet. Try again later.";
+    case FeedbackNote::kUnreachable:
+        return "Could not reach the online service. Your answer was not confirmed; try again.";
+    case FeedbackNote::kFailed:
+        break;
+    }
+    return "Your answer could not be sent. Try again later.";
+}
+
+net::Json IncidentFeedbackRequest(const TrackedReport& report, std::string_view result, const ReportFacts& facts) {
+    net::Json body = net::Json::Object();
+    body.set("ticket", report.ticket);
+    body.set("receipt", report.receipt);
+    body.set("revision", report.status_updated_at);
+    body.set("result", std::string(result));
+    body.set("launcher_version", facts.launcher_version);
+    body.set("game_build", facts.game_build);
+    return body;
+}
+
+FeedbackAnswer SendTestFeedback(const net::OnlineConfig& config, const TrackedReport& report, std::string_view result,
+                                const ReportFacts& facts) {
+    if (config.lobby.empty()) return {FeedbackOutcome::kUnreachable, "connect", net::kUnreachable, "no report service"};
+    net::LobbySession session;
+    std::string error, code;
+    if (!session.connect(config.lobby, &error)) return {FeedbackOutcome::kUnreachable, "connect", net::kUnreachable, error};
+    session.call(kIncidentFeedbackOperation, IncidentFeedbackRequest(report, result, facts), &code);
+    const FeedbackAnswer answer = FeedbackAnswerOf(code, session.last_reply(), result);
+    session.close();
+    return answer;
 }
 
 } // namespace aln

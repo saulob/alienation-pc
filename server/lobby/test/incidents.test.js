@@ -8,6 +8,7 @@ import { handleAdmin, internalIncidentRoute } from '../src/admin.js';
 import { PROTECTION } from '../src/abuse.js';
 import { DUMP_FRAME, INCIDENT, INCIDENT_STATUSES, SESSION_END_MARKS, dumpDownloadName, isTicket, logDownloadName, readIncident, sessionEndOf } from '../src/incidents.js';
 import { LIMITS, Lobby } from '../src/lobby.js';
+import { LocalHost, sqliteStore } from '../local/host.js';
 import { Client, makeLobby } from './harness.js';
 
 const MINUTE_MS = 60 * 1000;
@@ -640,7 +641,7 @@ test('the admin page has a Dashboard tab with every existing section and a Bugs 
   const bugs = ADMIN_HTML.indexOf('id="view-bugs"');
   assert.ok(dashboard > 0 && bugs > dashboard);
   assert.match(ADMIN_HTML, /<button id="tab-dashboard"[^>]*aria-selected="true"[^>]*>Dashboard<\/button>/);
-  assert.match(ADMIN_HTML, /<button id="tab-bugs"[^>]*aria-selected="false"[^>]*>Bugs<\/button>/);
+  assert.match(ADMIN_HTML, /<button id="tab-bugs"[^>]*aria-selected="false"[^>]*>Bugs <span id="bug-new-count"[^>]*>–<\/span><\/button>/);
   assert.match(ADMIN_HTML, /id="view-bugs"[^>]*hidden/);
   assert.ok(!/id="view-dashboard"[^>]*hidden/.test(ADMIN_HTML));
   for (const id of ['range', 'refresh', 'c-online', 'c-peak', 'compare', 'activity', 'lobby-cards', 'usage', 'h-sessions', 'daily',
@@ -687,9 +688,10 @@ test('the Bugs tab lists reports newest first, opens one and filters by version,
   assert.deepEqual(ticketButtons(page).map((b) => b.textContent), [newer.ticket, older.ticket]);
   assert.equal(page.get('bug-count').textContent, '2 reports');
   const rows = bugRows(page);
-  assert.deepEqual(rows[0], ['Report ID', 'Status', 'Submitted', 'Launcher', 'Game build', 'Operating system', 'Description']);
-  assert.deepEqual([rows[2][0], rows[2][1], rows[2][3], rows[2][4], rows[2][5], rows[2][6]],
-    [older.ticket, 'New', '0.9.2', 'CUSA07001 1.03 Japan', report().operating_system, 'Older report']);
+  assert.deepEqual(rows[0], ['Report ID', 'Status', 'Player feedback', 'Submitted', 'Launcher', 'Game build', 'Operating system',
+    'Description']);
+  assert.deepEqual([rows[2][0], rows[2][1], rows[2][2], rows[2][4], rows[2][5], rows[2][6], rows[2][7]],
+    [older.ticket, 'New', '–', '0.9.2', 'CUSA07001 1.03 Japan', report().operating_system, 'Older report']);
   assert.equal(page.get('bug-detail').hidden, true);
 
   ticketButtons(page)[1].fire('click');
@@ -1228,8 +1230,9 @@ for (const status of INCIDENT_STATUSES) {
   });
 }
 
-test('the status list is exactly the seven statuses', () => {
-  assert.deepEqual(INCIDENT_STATUSES, ['new', 'investigating', 'fixed', 'cannot_reproduce', 'duplicate', 'not_a_bug', 'closed']);
+test('the status list is exactly the eight statuses, Awaiting player test included', () => {
+  assert.deepEqual(INCIDENT_STATUSES, ['new', 'investigating', 'awaiting_player_test', 'fixed', 'cannot_reproduce', 'duplicate', 'not_a_bug',
+    'closed']);
 });
 
 test('a bad status, version or message is refused and changes nothing', async () => {
@@ -1316,7 +1319,8 @@ test('a filed report starts as New, and a stored report is unchanged by anything
   const env = makeLobby();
   const { ticket } = file(greeted(env));
   const before = JSON.stringify(env.lobby.incident(ticket));
-  assert.deepEqual(env.lobby.incidents.status(ticket), { status: 'new', status_updated_at: env.clock.now, fixed_version: '', player_message: '' });
+  assert.deepEqual(env.lobby.incidents.status(ticket),
+    { status: 'new', status_updated_at: env.clock.now, fixed_version: '', player_message: '', player_feedback: '' });
   await saveStatus(env, ticket, { status: 'fixed', fixed_version: '0.9.3', player_message: 'Done' });
   assert.equal(JSON.stringify(env.lobby.incident(ticket)), before);
   assert.equal(env.host.sql.get('SELECT COUNT(*) AS n FROM incidents').n, 1);
@@ -1624,16 +1628,17 @@ async function signedIn(env, options) {
   return page;
 }
 
-test('the Bugs table reads Report ID, Status, Submitted, Launcher, Game build, Operating system, Description', async () => {
+test('the Bugs table reads Report ID, Status, Player feedback, Submitted, Launcher, Game build, Operating system, Description', async () => {
   const env = makeLobby();
   const { ticket } = file(greeted(env), { game_build: 'CUSA10209 1.02 Asia/Hong Kong', cusa: 'CUSA10209' });
   const page = await adminPage(env);
   await openBugs(page);
   const [header, row] = bugRows(page);
-  assert.deepEqual(header, ['Report ID', 'Status', 'Submitted', 'Launcher', 'Game build', 'Operating system', 'Description']);
+  assert.deepEqual(header, ['Report ID', 'Status', 'Player feedback', 'Submitted', 'Launcher', 'Game build', 'Operating system',
+    'Description']);
   assert.ok(!header.includes('CUSA'));
   assert.equal(row[1], 'New');
-  assert.equal(row[4], 'CUSA10209 1.02 Asia/Hong Kong');
+  assert.equal(row[5], 'CUSA10209 1.02 Asia/Hong Kong');
   assert.ok(!row.includes('CUSA10209'));
   const detail = await (await adminGet(env, `/admin/api/incidents/${ticket}`)).json();
   assert.equal(detail.cusa, 'CUSA10209');
@@ -1643,7 +1648,7 @@ test('the Bugs table reads Report ID, Status, Submitted, Launcher, Game build, O
 
 test('the Bugs table keeps its important columns in view: wrapping text, columns that give way, a status near the left', () => {
   const columns = ADMIN_JS.match(/BUG_COLUMN_CLASSES = \[([^\]]+)\]/)[1];
-  assert.match(columns, /^'col-id', 'col-status', 'col-submitted'/);
+  assert.match(columns, /^'col-id', 'col-status', 'col-feedback', 'col-submitted'/);
   assert.match(ADMIN_CSS, /#bug-list td\.bug-summary \{[^}]*white-space: normal[^}]*width: 100%/);
   assert.match(ADMIN_CSS, /#bug-list td\.col-build, #bug-list td\.col-os \{ white-space: normal/);
   assert.match(ADMIN_CSS, /@media \(max-width: 1000px\) \{\s*#bug-list \.col-os \{ display: none; \}/);
@@ -2326,4 +2331,342 @@ test('Lote 4: a finished dump outlives the pending-upload limit; only unfinished
   assert.equal(env.lobby.incidents.dump(pending.ticket), null);
   assert.deepEqual([INCIDENT.dumpBytes, INCIDENT.dumpChunkBytes, INCIDENT.dumpsKept, INCIDENT.dumpPendingMs, INCIDENT.kept],
     [8 * 1024 * 1024, 64 * 1024, 100, 24 * 3600 * 1000, 500]);
+});
+
+// ---- Lote 11: Awaiting player test and the player's answer (incident.feedback) ----
+
+const AWAITING = 'awaiting_player_test';
+
+function filedFor(env) {
+  const answer = file(greeted(env));
+  return { ticket: answer.ticket, receipt: answer.receipt };
+}
+
+async function askToTest(env, ticket, message = 'Please try 0.2.1 and tell me') {
+  const saved = await saveStatus(env, ticket, { status: AWAITING, player_message: message });
+  assert.equal(saved.status, 200);
+  return (await saved.json()).status_updated_at;
+}
+
+const lookupOwned = (env, owned, ip = '198.18.4.1') => env.connect(ip).call('incident.status', { reports: [owned] }).reports;
+
+const answerTest = (env, owned, revision, result, extra = {}, ip = '198.18.4.2') => env.connect(ip).call('incident.feedback',
+  { ...owned, revision, result, launcher_version: '0.2.0', game_build: 'CUSA00062 1.06', ...extra });
+
+test('Lote 11: only Awaiting player test adds the test fields; every other status answers exactly as before', async () => {
+  const env = makeLobby();
+  const owned = filedFor(env);
+  const [fresh] = lookupOwned(env, owned);
+  assert.deepEqual(Object.keys(fresh).sort(), ['status', 'status_updated_at', 'ticket']);
+  await saveStatus(env, owned.ticket, { status: 'investigating', player_message: 'Looking' });
+  const [investigating] = lookupOwned(env, owned);
+  assert.deepEqual(Object.keys(investigating).sort(), ['player_message', 'status', 'status_updated_at', 'ticket']);
+  env.advance(1000);
+  const revision = await askToTest(env, owned.ticket);
+  const [awaiting] = lookupOwned(env, owned);
+  assert.deepEqual(awaiting, { ticket: owned.ticket, status: AWAITING, status_updated_at: revision,
+    player_message: 'Please try 0.2.1 and tell me', test_feedback: 'pending' });
+  assert.equal(env.lobby.incidentForAdmin(owned.ticket).player_feedback, 'pending');
+});
+
+test('Lote 11: an accepted answer is stored with its request, time, launcher and build, and never changes the status', async () => {
+  const env = makeLobby();
+  const owned = filedFor(env);
+  const revision = await askToTest(env, owned.ticket);
+  env.advance(5000);
+  const answered = answerTest(env, owned, revision, 'fixed');
+  assert.deepEqual(answered, { re: answered.re, code: 'ok', ticket: owned.ticket, revision, test_feedback: 'fixed', test_feedback_at: env.clock.now });
+  assert.ok(!JSON.stringify(answered).includes(owned.receipt));
+  const [status] = lookupOwned(env, owned);
+  assert.deepEqual([status.status, status.test_feedback, status.test_feedback_at], [AWAITING, 'fixed', env.clock.now]);
+  const admin = env.lobby.incidentForAdmin(owned.ticket);
+  assert.equal(admin.status, AWAITING);
+  assert.equal(admin.player_feedback, 'fixed');
+  assert.deepEqual(admin.player_feedback_last, { result: 'fixed', revision, current: true, at: env.clock.now, launcher_version: '0.2.0',
+    game_build: 'CUSA00062 1.06' });
+  assert.equal(env.lobby.incidentList().incidents[0].player_feedback, 'fixed');
+});
+
+test('Lote 11: the first answer is final; the same answer again is a safe retry and another one is already_answered', async () => {
+  const env = makeLobby();
+  const owned = filedFor(env);
+  const revision = await askToTest(env, owned.ticket);
+  const first = answerTest(env, owned, revision, 'not_fixed');
+  assert.equal(first.code, 'ok');
+  env.advance(60_000);
+  const retry = answerTest(env, owned, revision, 'not_fixed', { launcher_version: '0.2.1' });
+  assert.deepEqual([retry.code, retry.test_feedback, retry.test_feedback_at], ['ok', 'not_fixed', first.test_feedback_at]);
+  const other = answerTest(env, owned, revision, 'fixed');
+  assert.equal(other.code, 'already_answered');
+  const last = env.lobby.incidentForAdmin(owned.ticket).player_feedback_last;
+  assert.deepEqual([last.result, last.at, last.launcher_version], ['not_fixed', first.test_feedback_at, '0.2.0']);
+});
+
+test('Lote 11: an answer to an older request, or to a report not awaiting a test, is stale_request and stores nothing', async () => {
+  const env = makeLobby();
+  const owned = filedFor(env);
+  const [fresh] = lookupOwned(env, owned);
+  assert.equal(answerTest(env, owned, fresh.status_updated_at, 'fixed').code, 'stale_request');
+  const first = await askToTest(env, owned.ticket, 'Try the first fix');
+  assert.equal(answerTest(env, owned, first, 'not_fixed').code, 'ok');
+  // A changed message is a new request: the earlier answer stays stored, the new request reads as pending.
+  const second = await askToTest(env, owned.ticket, 'Try the second fix');
+  assert.ok(second > first);
+  const [status] = lookupOwned(env, owned);
+  assert.deepEqual([status.status_updated_at, status.test_feedback], [second, 'pending']);
+  const admin = env.lobby.incidentForAdmin(owned.ticket);
+  assert.equal(admin.player_feedback, 'pending');
+  assert.deepEqual([admin.player_feedback_last.result, admin.player_feedback_last.revision, admin.player_feedback_last.current],
+    ['not_fixed', first, false]);
+  assert.equal(answerTest(env, owned, first, 'fixed').code, 'stale_request');
+  assert.equal(env.lobby.incidentForAdmin(owned.ticket).player_feedback_last.result, 'not_fixed');
+  assert.equal(answerTest(env, owned, second, 'fixed').code, 'ok');
+  assert.equal(env.lobby.incidentForAdmin(owned.ticket).player_feedback, 'fixed');
+  // Fixed by the developer: no request is open, the last answer stays visible to the developer only.
+  await saveStatus(env, owned.ticket, { status: 'fixed', fixed_version: '0.2.1', player_message: 'Thanks' });
+  const [closed] = lookupOwned(env, owned);
+  assert.ok(!('test_feedback' in closed));
+  assert.equal(answerTest(env, owned, closed.status_updated_at, 'fixed').code, 'stale_request');
+  assert.equal(env.lobby.incidentForAdmin(owned.ticket).player_feedback, '');
+  assert.equal(env.lobby.incidentForAdmin(owned.ticket).player_feedback_last.result, 'fixed');
+});
+
+test('Lote 11: saves in the same millisecond still give every test request its own revision', async () => {
+  const env = makeLobby();
+  const owned = filedFor(env);
+  const revisions = [];
+  for (const message of ['one', 'two', 'three']) revisions.push(await askToTest(env, owned.ticket, message));
+  assert.ok(revisions[0] > env.clock.now - 1 && revisions[1] > revisions[0] && revisions[2] > revisions[1]);
+  assert.equal(answerTest(env, owned, revisions[1], 'fixed').code, 'stale_request');
+  assert.equal(answerTest(env, owned, revisions[2], 'fixed').code, 'ok');
+  // Unchanged saves keep their revision, so an answer to it stays current.
+  await askToTest(env, owned.ticket, 'three');
+  assert.equal(env.lobby.incidentForAdmin(owned.ticket).player_feedback, 'fixed');
+});
+
+test('Lote 11: only the receipt opens an answer; a wrong or missing one tells nothing about the report', async () => {
+  const env = makeLobby();
+  const owned = filedFor(env);
+  const revision = await askToTest(env, owned.ticket);
+  const wrong = answerTest(env, { ticket: owned.ticket, receipt: 'f'.repeat(64) }, revision, 'fixed');
+  const unknown = answerTest(env, { ticket: 'ALN-ZZZZZZ', receipt: owned.receipt }, revision, 'fixed');
+  assert.deepEqual([wrong.code, unknown.code], ['not_found', 'not_found']);
+  assert.deepEqual(Object.keys(wrong).sort(), Object.keys(unknown).sort());
+  const missing = env.connect('198.18.4.9').call('incident.feedback', { ticket: owned.ticket, revision, result: 'fixed' });
+  assert.deepEqual([missing.code, missing.detail], ['bad_request', 'receipt']);
+  assert.equal(env.lobby.incidentForAdmin(owned.ticket).player_feedback, 'pending');
+});
+
+test('Lote 11: an answer takes no free text and no account; each wrong field is named, never its value', async () => {
+  const env = makeLobby();
+  const owned = filedFor(env);
+  const revision = await askToTest(env, owned.ticket);
+  const good = { ...owned, revision, result: 'fixed' };
+  const cases = [
+    [{ ...good, result: 'maybe' }, 'result'], [{ ...good, result: 'FIXED' }, 'result'], [{ ...good, revision: String(revision) }, 'revision'],
+    [{ ...good, revision: 0 }, 'revision'], [{ ...good, revision: -1 }, 'revision'], [{ ...good, revision: 1.5 }, 'revision'],
+    [{ ...good, comment: 'it still crashes on level 2' }, 'fields'], [{ ...good, account: '1234' }, 'fields'],
+    [{ ...good, launcher_version: '<b>' }, 'launcher_version'], [{ ...good, launcher_version: 7 }, 'launcher_version'],
+    [{ ...good, game_build: 'x'.repeat(INCIDENT.metadataChars + 1) }, 'game_build'], [{ ...good, game_build: 'a\nb' }, 'game_build'],
+    [{ ...good, receipt: 'zz' }, 'receipt'], [{ ...good, ticket: 'DCP-AAAAAA' }, 'receipt'],
+  ];
+  let ip = 10;
+  for (const [body, field] of cases) {
+    const refused = env.connect(`198.18.5.${ip++}`).call('incident.feedback', body);
+    assert.deepEqual([refused.code, refused.detail], ['bad_request', field], field);
+    assert.ok(!JSON.stringify(refused).includes(owned.receipt));
+  }
+  assert.equal(env.lobby.incidentForAdmin(owned.ticket).player_feedback, 'pending');
+  const columns = env.host.sql.all('PRAGMA table_info(incident_tracking)').map((c) => c.name);
+  assert.deepEqual(columns.filter((c) => c.startsWith('feedback')),
+    ['feedback', 'feedback_revision', 'feedback_ms', 'feedback_launcher_version', 'feedback_game_build']);
+  assert.equal(columns.length, 12);
+});
+
+test('Lote 11: answers have their own per-address limit, which neither uses nor blocks the report quota', async () => {
+  const env = makeLobby();
+  const owned = filedFor(env);
+  const revision = await askToTest(env, owned.ticket);
+  const ip = '198.18.6.1';
+  const quota = quotaRows(env);
+  const burst = PROTECTION.incidentFeedbackAddress.burst;
+  for (let i = 0; i < burst; i++) assert.equal(answerTest(env, owned, revision, 'fixed', {}, ip).code, 'ok');
+  assert.equal(answerTest(env, owned, revision, 'fixed', {}, ip).code, 'limit');
+  assert.equal(quotaRows(env), quota);
+  assert.equal(lookupOwned(env, owned, ip)[0].test_feedback, 'fixed');
+  assert.equal(file(greeted(env, ip)).code, 'ok');
+  env.advance(1000 / PROTECTION.incidentFeedbackAddress.perSecond + 1);
+  assert.equal(answerTest(env, owned, revision, 'fixed', {}, ip).code, 'ok');
+});
+
+test('Lote 11: deleting a report removes its answer too; the receipt then opens nothing', async () => {
+  const env = makeLobby();
+  const owned = filedFor(env);
+  const revision = await askToTest(env, owned.ticket);
+  assert.equal(answerTest(env, owned, revision, 'fixed').code, 'ok');
+  assert.equal((await adminDelete(env, `/admin/api/incidents/${owned.ticket}`)).status, 200);
+  assert.equal(env.host.sql.get('SELECT COUNT(*) AS n FROM incident_tracking WHERE ticket = ?', owned.ticket).n, 0);
+  assert.deepEqual(lookupOwned(env, owned), []);
+  assert.equal(answerTest(env, owned, revision, 'not_fixed').code, 'not_found');
+  const publicDelete = env.connect('198.18.6.9').call('incident.delete', owned);
+  assert.equal(publicDelete.code, 'bad_request');
+  const anonymous = await adminDelete(env, `/admin/api/incidents/${owned.ticket}`, '');
+  assert.equal(anonymous.status, 401);
+});
+
+test('Lote 11: a fixed version still exists only on a Fixed report, Awaiting player test included', async () => {
+  const env = makeLobby();
+  const owned = filedFor(env);
+  const saved = await (await saveStatus(env, owned.ticket, { status: AWAITING, fixed_version: '0.2.1', player_message: 'Try it' })).json();
+  assert.deepEqual([saved.status, saved.fixed_version], [AWAITING, '']);
+  const [status] = lookupOwned(env, owned);
+  assert.ok(!('fixed_version' in status));
+});
+
+test('Lote 11: the answer columns are added to an existing status table; old rows read as never answered and lose nothing', () => {
+  const sql = sqliteStore();
+  sql.run(`CREATE TABLE incident_tracking (ticket TEXT PRIMARY KEY, receipt_hash TEXT NOT NULL, submitted_ms INTEGER NOT NULL,
+    status TEXT NOT NULL, status_ms INTEGER NOT NULL, fixed_version TEXT NOT NULL, player_message TEXT NOT NULL)`);
+  sql.run(`INSERT INTO incident_tracking VALUES ('ALN-AAAAAA', 'hash-a', 1000, 'investigating', 2000, '', 'Looking')`);
+  sql.run(`INSERT INTO incident_tracking VALUES ('ALN-BBBBBB', 'hash-b', 1000, 'fixed', 3000, '0.2.0', '')`);
+  const before = sql.all('SELECT * FROM incident_tracking ORDER BY ticket');
+  const host = new LocalHost(sql, { now: () => 5000, log: (text) => { throw new Error(text); } });
+  const lobby = new Lobby(host, { local: true });
+  const after = sql.all('SELECT * FROM incident_tracking ORDER BY ticket');
+  assert.deepEqual(after.map((row) => Object.fromEntries(Object.keys(before[0]).map((k) => [k, row[k]]))), before);
+  assert.deepEqual(after.map((row) => [row.feedback, row.feedback_revision, row.feedback_ms]), [['', 0, 0], ['', 0, 0]]);
+  assert.deepEqual(lobby.incidents.status('ALN-AAAAAA'),
+    { status: 'investigating', status_updated_at: 2000, fixed_version: '', player_message: 'Looking', player_feedback: '' });
+  // An old row asked to test reads as pending; building the object again adds nothing twice.
+  lobby.setIncidentStatus('ALN-AAAAAA', { status: AWAITING, fixed_version: '', player_message: 'Try it' });
+  assert.equal(lobby.incidents.status('ALN-AAAAAA').player_feedback, 'pending');
+  const again = new Lobby(host, { local: true });
+  assert.equal(again.incidents.status('ALN-AAAAAA').player_feedback, 'pending');
+  assert.equal(sql.all('PRAGMA table_info(incident_tracking)').filter((c) => c.name.startsWith('feedback')).length, 5);
+});
+
+async function feedbackReports() {
+  const env = makeLobby();
+  const owned = [];
+  for (let i = 0; i < 4; i++) {
+    owned.push(filedFor(env));
+    env.advance(HOUR_MS);
+  }
+  const [pending, fixed, notFixed, untouched] = owned;
+  await askToTest(env, pending.ticket);
+  answerTest(env, fixed, await askToTest(env, fixed.ticket), 'fixed');
+  answerTest(env, notFixed, await askToTest(env, notFixed.ticket), 'not_fixed');
+  const page = await adminPage(env);
+  await openBugs(page);
+  return { env, page, pending, fixed, notFixed, untouched };
+}
+
+const rowOf = (page, ticket) => bugRows(page).find((row) => row[0] === ticket);
+
+test('Lote 11: the Player feedback column and filter show the Worker\'s state, beside an unchanged Status', async () => {
+  const { page, pending, fixed, notFixed, untouched } = await feedbackReports();
+  assert.deepEqual(bugRows(page)[0].slice(0, 3), ['Report ID', 'Status', 'Player feedback']);
+  assert.deepEqual(rowOf(page, pending.ticket).slice(1, 3), ['Awaiting player test', 'Awaiting response']);
+  assert.deepEqual(rowOf(page, fixed.ticket).slice(1, 3), ['Awaiting player test', 'Player confirmed fixed']);
+  assert.deepEqual(rowOf(page, notFixed.ticket).slice(1, 3), ['Awaiting player test', 'Still happening']);
+  assert.deepEqual(rowOf(page, untouched.ticket).slice(1, 3), ['New', '–']);
+  const filtered = (value) => {
+    page.get('bug-feedback-filter').value = value;
+    page.get('bug-feedback-filter').fire('change');
+    return ticketButtons(page).map((b) => b.textContent);
+  };
+  assert.deepEqual(filtered('pending'), [pending.ticket]);
+  assert.deepEqual(filtered('fixed'), [fixed.ticket]);
+  assert.deepEqual(filtered('not_fixed'), [notFixed.ticket]);
+  assert.equal(filtered('').length, 4);
+  assert.match(ADMIN_HTML, /<select id="bug-feedback-filter">\s*<option value="">All<\/option>\s*<option value="pending">Awaiting response<\/option>\s*<option value="fixed">Player confirmed fixed<\/option>\s*<option value="not_fixed">Still happening<\/option>/);
+  // The page reads the state; it never works it out from revisions itself.
+  assert.ok(!/feedback_revision|status_ms|\.revision\s*===/.test(ADMIN_JS));
+});
+
+test('Lote 11: the Bugs tab counts only reports that are really New; awaiting a test and answers are not New', async () => {
+  const { env, page, untouched } = await feedbackReports();
+  assert.equal(page.get('bug-new-count').textContent, '1');
+  assert.equal(page.get('bug-new-count').className, 'tab-count active');
+  page.get('bug-status').value = 'investigating';
+  await clickTicket(page, untouched.ticket);
+  page.get('bug-status').value = 'investigating';
+  page.get('bug-status-save').fire('click');
+  await page.settle();
+  assert.equal(page.get('bug-new-count').textContent, '0');
+  assert.equal(page.get('bug-new-count').className, 'tab-count');
+  assert.equal(env.lobby.incidentForAdmin(untouched.ticket).status, 'investigating');
+  page.get('signout').fire('click');
+  await page.settle();
+  assert.equal(page.get('bug-new-count').textContent, '–');
+});
+
+test('Lote 11: an open report shows the test request, its revision and the answer with time, launcher and build', async () => {
+  const { env, page, fixed, untouched } = await feedbackReports();
+  await clickTicket(page, fixed.ticket);
+  const admin = env.lobby.incidentForAdmin(fixed.ticket);
+  assert.equal(page.get('bug-feedback').hidden, false);
+  assert.equal(page.get('bug-feedback-state').textContent, 'Player confirmed fixed');
+  const facts = page.get('bug-feedback-facts').textContent;
+  for (const part of ['Test request', `(revision ${admin.status_updated_at})`, 'Response', 'Player confirmed fixed', 'Response time',
+    'Launcher version', '0.2.0', 'Game build', 'CUSA00062 1.06']) {
+    assert.ok(facts.includes(part), part);
+  }
+  assert.equal(page.get('bug-status').value, 'awaiting_player_test');
+  assert.equal(page.get('bug-message').value, 'Please try 0.2.1 and tell me');
+  await clickTicket(page, untouched.ticket);
+  assert.equal(page.get('bug-feedback').hidden, true);
+});
+
+test('Lote 11: asking again from the dashboard returns the row to Awaiting response and keeps the earlier answer visible', async () => {
+  const { env, page, fixed } = await feedbackReports();
+  await clickTicket(page, fixed.ticket);
+  page.get('bug-message').value = 'Please try 0.2.2 instead';
+  page.get('bug-status-save').fire('click');
+  await page.settle();
+  assert.equal(page.get('bug-status-note').textContent, 'Saved.');
+  assert.equal(rowOf(page, fixed.ticket)[2], 'Awaiting response');
+  assert.equal(page.get('bug-feedback-state').textContent, 'Awaiting response');
+  assert.ok(page.get('bug-feedback-facts').textContent.includes('Last response (earlier request)'));
+  assert.equal(env.lobby.incidentForAdmin(fixed.ticket).player_feedback_last.result, 'fixed');
+});
+
+test('Lote 11: a failed reload keeps the reports and filters already shown', async () => {
+  const env = makeLobby();
+  filedFor(env);
+  let failing = false;
+  const page = await adminPage(env, {
+    route: (path, options) => {
+      if (failing) return new Response(JSON.stringify({ error: 'unavailable' }), { status: 502 });
+      return path.startsWith('/admin/api/incidents') ? adminGet(env, path, options.headers.Authorization.slice(7)) : adminGet(env, path);
+    },
+  });
+  await openBugs(page);
+  page.get('bug-feedback-filter').value = '';
+  const shown = bugRows(page);
+  failing = true;
+  page.get('bug-refresh').fire('click');
+  await page.settle();
+  assert.deepEqual(bugRows(page), shown);
+  assert.equal(page.get('bug-new-count').textContent, '1');
+});
+
+test('R11H8M: a migration stopped between two columns completes on the next start and loses no row', () => {
+  const sql = sqliteStore();
+  sql.run(`CREATE TABLE incident_tracking (ticket TEXT PRIMARY KEY, receipt_hash TEXT NOT NULL, submitted_ms INTEGER NOT NULL,
+    status TEXT NOT NULL, status_ms INTEGER NOT NULL, fixed_version TEXT NOT NULL, player_message TEXT NOT NULL)`);
+  sql.run(`INSERT INTO incident_tracking VALUES ('ALN-AAAAAA', 'hash-a', 1000, 'fixed', 2000, '0.2.0', 'Thanks')`);
+  let alters = 0;
+  const failing = { ...sql, run: (query, ...args) => {
+    if (query.startsWith('ALTER TABLE incident_tracking') && ++alters === 3) throw new Error('storage interrupted');
+    return sql.run(query, ...args);
+  } };
+  const quiet = { now: () => 5000, log: (text) => { throw new Error(text); } };
+  assert.throws(() => new Lobby(new LocalHost(failing, quiet), { local: true }), /storage interrupted/);
+  assert.equal(sql.all('PRAGMA table_info(incident_tracking)').filter((c) => c.name.startsWith('feedback')).length, 2);
+  const lobby = new Lobby(new LocalHost(sql, quiet), { local: true });
+  assert.deepEqual(sql.all('PRAGMA table_info(incident_tracking)').filter((c) => c.name.startsWith('feedback')).map((c) => c.name),
+    ['feedback', 'feedback_revision', 'feedback_ms', 'feedback_launcher_version', 'feedback_game_build']);
+  assert.deepEqual(lobby.incidents.status('ALN-AAAAAA'),
+    { status: 'fixed', status_updated_at: 2000, fixed_version: '0.2.0', player_message: 'Thanks', player_feedback: '' });
 });

@@ -177,7 +177,9 @@ The launcher has a built-in **Bug Report** page.
 
 - Nothing is sent automatically: a report goes out only when **you** press **Send report**.
 - **Open preview** shows exactly what would be sent, including the log after the privacy filter, before you decide. Automatic filtering cannot promise to catch everything, so check the preview if you want to be sure.
-- **My reports** shows the status of the reports you sent from this PC; that list exists only on this PC.
+- **My reports** shows the status of the reports you sent from this PC; that list exists only on this PC. A message from the developer is marked **New reply** until you open that report.
+- When a possible fix is ready, the report shows **Awaiting player test** and asks **Did this fix the issue?** Answer **Yes, fixed** or **No, still happening**; only your answer is sent, with the launcher version and game build. If it still happens, **Send a new report** takes you back to the form so you can choose a current log.
+- A crash dump goes only with the log of its own session, when you leave **Attach crash report** checked; if its upload fails, **Retry crash report upload** sends it to the same report.
 
 How reports work and what they contain: [docs/ONLINE.md](docs/ONLINE.md#bug-reports).
 

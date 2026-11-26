@@ -13,6 +13,9 @@ namespace aln {
 // statusBatch in server/lobby/src/incidents.js.
 inline constexpr size_t kMostTrackedReports = 50;
 inline constexpr char kReportHistoryFile[] = "bug_reports.json";
+inline constexpr char kAwaitingPlayerTest[] = "awaiting_player_test";
+inline constexpr char kTestFixed[] = "fixed";
+inline constexpr char kTestNotFixed[] = "not_fixed";
 
 struct ReportStatus {
     std::string ticket;
@@ -20,6 +23,8 @@ struct ReportStatus {
     int64_t updated_at = 0;
     std::string fixed_version;
     std::string player_message;
+    // kTestFixed or kTestNotFixed once the open test request was answered; empty while it waits or none is open.
+    std::string test_feedback;
 };
 
 struct TrackedReport {
@@ -39,7 +44,16 @@ struct TrackedReport {
     bool unseen = false;
     // The developer message appeared or changed and the report has not been opened since.
     bool message_unseen = false;
+    // The player's answer and the test request (its status_updated_at) it answered; an answer to an older request is not
+    // an answer to the current one.
+    std::string test_feedback;
+    int64_t test_feedback_revision = 0;
+    // A check answered without this report, so it was deleted online. Its last known state stays.
+    bool unavailable = false;
 };
+
+enum class PlayerTest { kNone, kAwaitingAnswer, kConfirmedFixed, kStillHappening };
+PlayerTest PlayerTestOf(const TrackedReport& report);
 
 // English, for Tr; nullptr for a status this launcher does not know.
 const char* ReportStatusText(std::string_view status);
@@ -67,8 +81,11 @@ public:
     // The history changes in memory even when saving fails; false says it was not saved.
     bool Add(TrackedReport report);
     // Newer facts for the reports held here; a difference marks the report unseen, and a new or changed developer message
-    // also marks its message unseen. False when nothing changed.
-    bool Apply(const std::vector<ReportStatus>& statuses);
+    // also marks its message unseen. A report in `asked` that the answer leaves out is marked unavailable. False when nothing
+    // changed.
+    bool Apply(const std::vector<ReportStatus>& statuses, const std::vector<std::string>& asked = {});
+    // The service took `result` for the test request `revision`; false unless that request is still the report's open one.
+    bool RecordTestFeedback(std::string_view ticket, int64_t revision, std::string_view result);
     bool MarkSeen(std::string_view ticket);
     bool Remove(std::string_view ticket);
 

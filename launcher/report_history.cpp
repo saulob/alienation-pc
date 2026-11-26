@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iterator>
 #include <system_error>
+#include <utility>
 
 #include "incident_report.h"
 #include "localization/ui_text.h"
@@ -20,12 +21,26 @@ constexpr size_t kPreviewCharacters = 60;
 constexpr std::string_view kStatuses[][2] = {
     {"new", "New"},
     {"investigating", "Investigating"},
+    {kAwaitingPlayerTest, "Awaiting player test"},
     {"fixed", "Fixed"},
     {"cannot_reproduce", "Cannot reproduce"},
     {"duplicate", "Duplicate"},
     {"not_a_bug", "Not a bug"},
     {"closed", "Closed"},
 };
+
+std::string KnownFeedback(std::string_view feedback) {
+    return feedback == kTestFixed || feedback == kTestNotFixed ? std::string(feedback) : std::string();
+}
+
+// Launchers from before Awaiting player test drop a report whose status they do not know, receipt included, when they save;
+// such a status is saved as one they know, with the real one in current_status (which they leave out).
+std::string_view SavedStatus(std::string_view status) { return status == kAwaitingPlayerTest ? "investigating" : status; }
+
+TrackedReport* Find(std::vector<TrackedReport>& reports, std::string_view ticket) {
+    const auto found = std::find_if(reports.begin(), reports.end(), [&](const TrackedReport& r) { return r.ticket == ticket; });
+    return found == reports.end() ? nullptr : &*found;
+}
 
 net::Json EntryJson(const TrackedReport& report) {
     net::Json entry = net::Json::Object();
@@ -38,12 +53,16 @@ net::Json EntryJson(const TrackedReport& report) {
     entry.set("game_build", report.game_build);
     entry.set("cusa", report.cusa);
     entry.set("operating_system", report.operating_system);
-    entry.set("status", report.status);
+    entry.set("status", SavedStatus(report.status));
+    if (SavedStatus(report.status) != report.status) entry.set("current_status", report.status);
     entry.set("status_updated_at", report.status_updated_at);
     entry.set("fixed_version", report.fixed_version);
     entry.set("player_message", report.player_message);
     entry.set("unseen", report.unseen);
     entry.set("message_unseen", report.message_unseen);
+    entry.set("test_feedback", report.test_feedback);
+    entry.set("test_feedback_revision", report.test_feedback_revision);
+    entry.set("unavailable", report.unavailable);
     return entry;
 }
 
@@ -59,6 +78,8 @@ TrackedReport EntryOf(const net::Json& entry) {
     report.cusa = entry["cusa"].as_string();
     report.operating_system = entry["operating_system"].as_string();
     report.status = entry["status"].as_string();
+    const std::string& current = entry["current_status"].as_string();
+    if (ReportStatusText(current) && SavedStatus(current) == report.status) report.status = current;
     report.status_updated_at = entry["status_updated_at"].as_int();
     report.fixed_version = entry["fixed_version"].as_string();
     report.player_message = entry["player_message"].as_string();
@@ -66,6 +87,9 @@ TrackedReport EntryOf(const net::Json& entry) {
     // Older files have no message_unseen: an unseen report with a message counts as an unseen reply.
     report.message_unseen = !report.player_message.empty() &&
                             (entry.has("message_unseen") ? entry["message_unseen"].as_bool() : report.unseen);
+    report.test_feedback = KnownFeedback(entry["test_feedback"].as_string());
+    report.test_feedback_revision = report.test_feedback.empty() ? 0 : entry["test_feedback_revision"].as_int();
+    report.unavailable = entry["unavailable"].as_bool();
     return report;
 }
 
@@ -84,6 +108,13 @@ void SetAside(const fs::path& file) {
 }
 
 } // namespace
+
+PlayerTest PlayerTestOf(const TrackedReport& report) {
+    if (report.status != kAwaitingPlayerTest) return PlayerTest::kNone;
+    if (report.test_feedback_revision != report.status_updated_at) return PlayerTest::kAwaitingAnswer;
+    if (report.test_feedback == kTestFixed) return PlayerTest::kConfirmedFixed;
+    return report.test_feedback == kTestNotFixed ? PlayerTest::kStillHappening : PlayerTest::kAwaitingAnswer;
+}
 
 const char* ReportStatusText(std::string_view status) {
     const auto found = std::find_if(std::begin(kStatuses), std::end(kStatuses), [&](const auto& pair) { return pair[0] == status; });
@@ -179,25 +210,53 @@ bool ReportHistory::Add(TrackedReport report) {
     return Save();
 }
 
-bool ReportHistory::Apply(const std::vector<ReportStatus>& statuses) {
+bool ReportHistory::Apply(const std::vector<ReportStatus>& statuses, const std::vector<std::string>& asked) {
     bool changed = false;
     for (const ReportStatus& status : statuses) {
         if (!ReportStatusText(status.status)) continue;
-        const auto found = std::find_if(reports_.begin(), reports_.end(), [&](const TrackedReport& r) { return r.ticket == status.ticket; });
-        if (found == reports_.end()) continue;
+        TrackedReport* found = Find(reports_, status.ticket);
+        if (!found) continue;
+        if (std::exchange(found->unavailable, false)) changed = true;
+        // The service's own record of an answer, as after a reply that never arrived here; an absent one erases nothing.
+        const std::string feedback = KnownFeedback(status.test_feedback);
+        if (status.status == kAwaitingPlayerTest && !feedback.empty() &&
+            (found->test_feedback != feedback || found->test_feedback_revision != status.updated_at)) {
+            found->test_feedback = feedback;
+            found->test_feedback_revision = status.updated_at;
+            changed = true;
+        }
         if (found->status == status.status && found->status_updated_at == status.updated_at &&
             found->fixed_version == status.fixed_version && found->player_message == status.player_message) {
             continue;
         }
+        // The real status of a report an older launcher saved under the status it knows is no update.
+        const bool restored = found->status_updated_at == status.updated_at && found->status == SavedStatus(status.status) &&
+                              found->fixed_version == status.fixed_version && found->player_message == status.player_message;
         if (found->player_message != status.player_message) found->message_unseen = !status.player_message.empty();
         found->status = status.status;
         found->status_updated_at = status.updated_at;
         found->fixed_version = status.fixed_version;
         found->player_message = status.player_message;
-        found->unseen = true;
+        found->unseen = found->unseen || !restored;
+        changed = true;
+    }
+    for (const std::string& ticket : asked) {
+        const bool answered = std::any_of(statuses.begin(), statuses.end(), [&](const ReportStatus& s) { return s.ticket == ticket; });
+        TrackedReport* found = Find(reports_, ticket);
+        if (answered || !found || found->unavailable) continue;
+        found->unavailable = true;
         changed = true;
     }
     return changed;
+}
+
+bool ReportHistory::RecordTestFeedback(std::string_view ticket, int64_t revision, std::string_view result) {
+    const std::string feedback = KnownFeedback(result);
+    TrackedReport* found = Find(reports_, ticket);
+    if (feedback.empty() || !found || found->status != kAwaitingPlayerTest || found->status_updated_at != revision) return false;
+    found->test_feedback = feedback;
+    found->test_feedback_revision = revision;
+    return true;
 }
 
 bool ReportHistory::MarkSeen(std::string_view ticket) {

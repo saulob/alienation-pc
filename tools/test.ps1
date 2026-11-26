@@ -105,8 +105,8 @@ Add-Suite $s 'python' 'tests\game_profile_tests.py' 'build fingerprints, regions
 Add-Suite $s 'python' 'tests\feature_parity_tests.py' 'feature matrix of the four builds against patch tables, DLC policy, tests and docs; Local co-op only where it exists'
 Add-Suite $s 'python' 'tests\patch_site_tests.py' 'patch sites, byte fingerprints and overlap against the real executables and stream.dat; Issue #5: the Issue5Diag stepper, hook, state object and its upd/skip debug text in every build'
 Add-Exes $s @(, @('aln-image-format-tests', 'boot image and content profile contract'))
-$scriptTests = 'build_script_tests.ps1', 'build_log_tests.ps1', 'angle_dependency_tests.ps1'
-foreach ($name in $scriptTests) { Add-Suite $s 'script' "tests\$name" 'build script, log and ANGLE dependency contracts (stand-in commands, no network)' @{ Host = $hostExe } }
+$scriptTests = 'build_script_tests.ps1', 'build_log_tests.ps1', 'angle_dependency_tests.ps1', 'worker_script_tests.ps1'
+foreach ($name in $scriptTests) { Add-Suite $s 'script' "tests\$name" 'build script, log, ANGLE dependency and tools\worker.ps1 contracts (stand-in commands: worker.ps1 DryRun, folder, arguments, exit codes, missing configuration, entry point or Wrangler; no network, no deploy)' @{ Host = $hostExe } }
 if ($pwsh -and $pwsh.Source -ne $hostExe) {
     foreach ($name in $scriptTests) { Add-Suite $s 'script' "tests\$name" 'the same under PowerShell 7' @{ Host = $pwsh.Source; Label = ' (PowerShell 7)' } }
 } elseif (-not $pwsh) {
@@ -130,7 +130,7 @@ Add-Exes $s @(
     , @('aln-runtime-overlay-tests', 'guest file overlay')
     , @('aln-sdl-compat-tests', 'SDL compatibility: Proton/Wine HIDAPI default and its place before SDL gamepad init; user gamecontrollerdb.txt path beside the settings file (Windows and Linux separators, no directory, null, empty, small buffers); unmapped joystick log line (name, GUID, VID:PID, no serial or path) and its bounded once-per-connection set (more joysticks than it holds are never reported again on every scan; a failed joystick list forgets nothing); the runtime never guesses or overwrites a mapping and loads the file once before the first gamepad enumeration')
     , @('aln-trophy-tests', 'trophies; ALN-VUK9PE: contexts create, register and unlock without trophy data or a trophy key (the upstream #4498 regression that lost XP and gear)')
-    , @('aln-incident-tests', 'bug reports and incident report; ALN-U3T5UQ: the report names the build the selected log''s session ran; ALN-YB9NZA: crash detection by exact dump, Attach crash report, name, path and size checks; second dumps (_K) of a session, whole minidumps only (a real dbghelp dump, truncated or unfinished ones refused), a dump changed after its check is never announced or read, a device loss named by the log without any dump, launcher and shutdown crashes; gamepad mapping and unmapped joystick lines stay readable with paths and owner names scrubbed; developer replies told apart from status changes (notice, which report opens first, kept seen after a restart, older history files), a send that ends on another page still reaches My reports')
+    , @('aln-incident-tests', 'bug reports and incident report; ALN-U3T5UQ: the report names the build the selected log''s session ran; ALN-YB9NZA: crash detection by exact dump, Attach crash report, name, path and size checks; second dumps (_K) of a session, whole minidumps only (a real dbghelp dump, truncated or unfinished ones refused), a dump changed after its check is never announced or read, a device loss named by the log without any dump, launcher and shutdown crashes; gamepad mapping and unmapped joystick lines stay readable with paths and owner names scrubbed; developer replies told apart from status changes (notice, which report opens first, kept seen after a restart, older history files), a send that ends on another page still reaches My reports; Lote 11: Awaiting player test and its Yes/No answer bound to the request revision (new request asks again, an old answer never counts, the service record after a lost reply, Fixed ends the question), feedback wire and every outcome (stale, already answered, deleted, old Worker, unreachable), reports deleted online keep their last state and are not checked again automatically, two new replies shown one after the other, older history files without answers, Send a new report rescans the logs; R11H8M: bug_reports.json opened and saved by the real My reports code from before Awaiting player test (byte-identical copy of 3a255ef) keeps every report and receipt in every state, this launcher gets the real status back without a false update, damaged files set aside by both')
     , @('aln-paths-tests', 'data folder beside the program (Linux: beside the AppImage, XDG fallback)')
 )
 
@@ -170,7 +170,7 @@ $s = 'Controller and UI'
 Add-Exes $s @(
     , @('aln-controller-prompts-tests', 'prompt style, patch identity and glyph table')
     , @('aln-menu-buttons-tests', 'Asian Menu Buttons: Confirm and Cancel per build')
-    , @('aln-launcher-ui-tests', 'launcher window: saved placement restored on any display (negative coordinates, partly visible), rejected when its display is gone or the area shrank with maximized and fullscreen kept, healed once settled, never saved while minimized, maximized or fullscreen; settings round trip, old and damaged values, failed save keeps the file; default and minimum size at 100, 150 and 225 percent; placement and display log lines; Escape and the gamepad cancel leave the Bug Report description without losing typed text (real ImGui, no window), a held Escape is one press, a pop-up closes without quitting, Quit, Alt+F4 and the close button; startup stages once each, window shown only after its first frame is presented, the graphics card probe after the loop''s frames; sidebar scrolling on TRG''s real launcher frame (patch 0019) at 100, 150 and 225 percent: no scrollbar and no scroll when every page fits, scroll range and clamps, the current page revealed when it changes or the window is resized and the scroll kept otherwise, wheel over the sidebar scrolls only it and over the page only the page, clicks on scrolled rows, arrows, Tab and Shift+Tab, D-pad and A keep the focused row in view, badge on its row, drawing clipped to the sidebar, continuous resizing, labels in the system font beside the scrollbar')
+    , @('aln-launcher-ui-tests', 'launcher window: saved placement restored on any display (negative coordinates, partly visible), rejected when its display is gone or the area shrank with maximized and fullscreen kept, healed once settled, never saved while minimized, maximized or fullscreen; settings round trip, old and damaged values, failed save keeps the file; default and minimum size at 100, 150 and 225 percent; placement and display log lines; Escape and the gamepad cancel leave the Bug Report description without losing typed text (real ImGui, no window), a held Escape is one press, a pop-up closes without quitting, Quit, Alt+F4 and the close button; startup stages once each, window shown only after its first frame is presented, the graphics card probe after the loop''s frames; sidebar scrolling on TRG''s real launcher frame (patch 0019) at 100, 150 and 225 percent: no scrollbar and no scroll when every page fits, scroll range and clamps, the current page revealed when it changes or the window is resized and the scroll kept otherwise, wheel over the sidebar scrolls only it and over the page only the page, clicks on scrolled rows, arrows, Tab and Shift+Tab, D-pad and A keep the focused row in view, badge on its row, drawing clipped to the sidebar, continuous resizing, labels in the system font beside the scrollbar; Lote 11: the real Bug Report page and My reports on headless ImGui frames (loading view while the logs are listed off the UI thread, Show opens the reply first and marks only that report seen, Yes/No disabled while an answer is on its way and not kept when unreachable, Still happening offers Send a new report and the current logs, closing with work in flight)')
 )
 Add-Suite $s 'python' 'tests\controller_prompts_static_tests.py' 'Xbox and PlayStation prompt data, mapping and callout scenes'
 Add-Suite $s 'python' 'tests\prompt_language_tests.py' 'prompt glyph atlases, font cells per language and build, and DLC language independence'
@@ -221,12 +221,25 @@ if ($pwsh -and $pwsh.Source -ne $hostExe) {
 } elseif (-not $pwsh) {
     Add-NotRun $s 'online instance script under PowerShell 7' 'PowerShell 7 (pwsh) is not installed: winget install Microsoft.PowerShell'
 }
-Add-Suite $s 'hle' 'aln-incident-upload-tests' 'ALN-YB9NZA: the launcher uploads a report and its crash dump under one Report ID on a loopback lobby; log-only, unsendable dump, resumed retry and receipt guard; a dump changed before filing or before a retry is not sent'
+Add-Suite $s 'hle' 'aln-incident-upload-tests' 'ALN-YB9NZA: the launcher uploads a report and its crash dump under one Report ID on a loopback lobby; log-only, unsendable dump, resumed retry and receipt guard; a dump changed before filing or before a retry is not sent; Lote 11: a test request asked through the lobby''s /admin API and answered by the launcher code (no request yet, wrong receipt, first answer final, safe retry, already answered, new revision, lost reply recovered by the next check, dashboard shows the same answer, deleted report); R11H8M: downgrade and upgrade through the old My reports code with the lobby asking, answering, asking again and fixing, receipt still valid'
 Add-Suite $s 'hle' 'aln-online-hle-tests' 'Matching2 rooms of 2, 3 and 4 players with a full mesh of peers, four-player invitations, launcher Accept and play, sessions, relay and DGRAM_P2P on a loopback lobby; ALN-YB9NZA: the game joining a squad already in a mission'
 
 $s = 'Online Worker'
-Add-Suite $s 'node' 'server\lobby (npm test)' 'the whole Worker suite (ALN-YB9NZA: crash dump upload, storage, admin metadata and download): protocol, friends, rooms, sessions, relay, edge and ingress abuse protection, hibernation, write budgets, diagnostics, admin data (in memory, no network)'
+Add-Suite $s 'node' 'server\lobby (npm test)' 'the whole Worker suite (ALN-YB9NZA: crash dump upload, storage, admin metadata and download; Lote 11: Awaiting player test, incident.feedback with receipt, revision, first answer final, stale and already answered, its own rate limit, additive migration of old status rows, delete removes the answer, dashboard Player feedback column, filter, detail and New count): protocol, friends, rooms, sessions, relay, edge and ingress abuse protection, hibernation, write budgets, diagnostics, admin data (in memory, no network)'
 Add-Suite $s 'check' 'Worker protection wiring' 'every abuse-protection test file exists and npm test runs them; limiter binding, unique namespace, ping auto-response and edge gate in the sources' @{ Run = 'Test-WorkerWiring' }
+# The Wrangler already installed, as its JavaScript entry point, or $null; never installs one.
+function Get-WranglerScript {
+    $command = Get-Command wrangler -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $command) { return $null }
+    $script = Join-Path (Split-Path -Parent $command.Source) 'node_modules\wrangler\bin\wrangler.js'
+    if (Test-Path -LiteralPath $script -PathType Leaf) { return $script }
+    return $null
+}
+if (Get-WranglerScript) {
+    Add-Suite $s 'check' 'Worker on workerd (Durable Object SQLite)' 'R11H8M: wrangler dev --local from copies in a temporary folder: reports filed on the Worker before Lote 11 (3a255ef) migrate to this one, keep every field and status, take a test answer (safe retry, already answered, stale, wrong receipt), survive two restarts and a delete; the Wrangler configuration of this PC is untouched' @{ Run = 'Test-WorkerDurableObject' }
+} else {
+    Add-NotRun $s 'Worker on workerd (Durable Object SQLite)' 'Wrangler installed on this PC (npm install -g wrangler); nothing is installed for you'
+}
 
 $s = 'Packaging and install'
 Add-Suite $s 'exe' 'aln-game-install-tests' 'Install game and Install update: EUR base and 1.06, complete package, ASIA/KR base, refusals' @{ Packages = $true }
@@ -405,6 +418,12 @@ function Test-Coverage {
     return New-Result 0 (@($summary) + $skipped + ($excluded | ForEach-Object { "excluded $_ : $($excludedTargets[$_])" }))
 }
 
+function Test-WorkerDurableObject {
+    $problem = Get-NodeProblem
+    if ($problem) { return New-Result 1 @($problem) }
+    return Invoke-Process 'node' @('--no-warnings', (Join-Path $root 'tests\worker_do_migration_tests.mjs'), (Get-WranglerScript)) $root 600
+}
+
 function Test-WorkerWiring {
     $lobby = Join-Path $root 'server\lobby'
     $problems = New-Object System.Collections.Generic.List[string]
@@ -576,9 +595,11 @@ function Start-DevLobby {
     $probe = [System.Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     $probe.Start(); $lobby.Port = $probe.LocalEndpoint.Port; $probe.Stop()
     $server = Join-Path $root 'server\lobby\local\server.js'
+    # A token of this run only, for the lobby's loopback /admin API (the developer's side of Bug Report tests).
+    $env:ALN_TEST_ADMIN_TOKEN = [guid]::NewGuid().ToString('N')
     $lobby.Process = Start-Process -FilePath $node.Source -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput (Join-Path $lobby.Dir 'out.log') -RedirectStandardError (Join-Path $lobby.Dir 'err.log') `
-        -ArgumentList @('--no-warnings', "`"$server`"", '--host', '127.0.0.1', '--port', $lobby.Port)
+        -ArgumentList @('--no-warnings', "`"$server`"", '--host', '127.0.0.1', '--port', $lobby.Port, '--test-admin')
     $ready = $false
     for ($i = 0; $i -lt 80 -and -not $ready -and -not $lobby.Process.HasExited; $i++) {
         Start-Sleep -Milliseconds 250
@@ -697,6 +718,7 @@ function Invoke-SuiteRun($Suite) {
                 return Invoke-Process $exe @() $root 600
             } finally {
                 $env:ALN_TEST_LOBBY = $null
+                $env:ALN_TEST_ADMIN_TOKEN = $null
                 Stop-DevLobby $lobby
             }
         }
@@ -782,7 +804,7 @@ $script:Finished = $false
 
 # Nothing may open a window or an audio device, and nothing may reach a real lobby by environment.
 $environment = [ordered]@{ SDL_VIDEODRIVER = 'dummy'; SDL_AUDIODRIVER = 'dummy'; ALN_LOBBY = $null; ALN_ONLINE = $null; ALN_ONLINE_NAME = $null;
-    ALN_UPNP = $null; ALN_UDP_PORT = $null; ALN_STUN = $null; ALN_TEST_LOBBY = $null;
+    ALN_UPNP = $null; ALN_UDP_PORT = $null; ALN_STUN = $null; ALN_TEST_LOBBY = $null; ALN_TEST_ADMIN_TOKEN = $null;
     NPM_CONFIG_UPDATE_NOTIFIER = 'false'; NPM_CONFIG_FUND = 'false'; NPM_CONFIG_AUDIT = 'false' }
 $savedEnvironment = @{}
 foreach ($name in $environment.Keys) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name) }

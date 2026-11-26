@@ -201,6 +201,37 @@ inline constexpr char kIncidentStatusOperation[] = "incident.status";
 inline constexpr char kIncidentReadOperation[] = "incident.read";
 inline constexpr char kIncidentDumpOperation[] = "incident.dump";
 inline constexpr char kIncidentDumpEndOperation[] = "incident.dump_end";
+inline constexpr char kIncidentFeedbackOperation[] = "incident.feedback";
+
+// kStale: the test request changed or closed, so the answer was not taken. kAlreadyAnswered: this request already has the
+// other answer. kGone: the service no longer has the report. kUnsupported: a service from before test requests.
+enum class FeedbackOutcome { kSaved, kStale, kAlreadyAnswered, kGone, kUnsupported, kUnreachable, kFailed };
+
+// What happened to one answer, for the log and the page: `stage` is "connect" or "call", `code` the lobby's or the
+// transport's, `detail` the field the lobby named. Never a receipt.
+struct FeedbackAnswer {
+    FeedbackOutcome outcome = FeedbackOutcome::kFailed;
+    std::string stage;
+    std::string code;
+    std::string detail;
+};
+
+// `reply` is the lobby's answer, null when none arrived. An accepted answer must confirm `requested`.
+FeedbackAnswer FeedbackAnswerOf(const std::string& code, const net::Json& reply, std::string_view requested);
+
+enum class FeedbackNote { kNone, kChanged, kAlreadyAnswered, kUnsupported, kUnreachable, kFailed };
+
+// What My reports does after an answer: keep it, check the report again (the service's record decides what is shown, as
+// after a reply that was lost on the way), and what to tell the player.
+struct FeedbackFollowUp {
+    bool record = false;
+    bool refresh = false;
+    FeedbackNote note = FeedbackNote::kNone;
+};
+FeedbackFollowUp FeedbackFollowUpOf(FeedbackOutcome outcome);
+// English, for Tr; nullptr for kNone.
+const char* FeedbackNoteText(FeedbackNote note);
+net::Json IncidentFeedbackRequest(const TrackedReport& report, std::string_view result, const ReportFacts& facts);
 
 // Signs in without showing the player online, sends the package and closes. Blocks: run it off the UI thread. Online Play
 // does not have to be on, and the online identity is made if this PC has none.
@@ -216,5 +247,8 @@ CrashUpload UploadCrashDump(const net::OnlineConfig& config, const std::string& 
 // not answer, or for FetchSentReport when it no longer has the report.
 std::optional<std::vector<ReportStatus>> FetchReportStatuses(const net::OnlineConfig& config, const std::vector<TrackedReport>& reports);
 std::optional<IncidentPackage> FetchSentReport(const net::OnlineConfig& config, const TrackedReport& report);
+// The answer to the report's open test request (its status_updated_at). Blocks, takes no account: run it off the UI thread.
+FeedbackAnswer SendTestFeedback(const net::OnlineConfig& config, const TrackedReport& report, std::string_view result,
+                                const ReportFacts& facts);
 
 } // namespace aln

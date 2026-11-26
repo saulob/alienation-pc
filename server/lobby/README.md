@@ -53,6 +53,15 @@ node local/server.js --db lobby.sqlite    # keeps accounts, friend codes and fri
 node --test "test/*.test.js"              # protocol, rooms, builds, friends, relay, limits, dashboard, bug reports
 ```
 
+`node local/server.js --test-admin` also answers the `/admin` API on that loopback server, with the token in
+`ALN_TEST_ADMIN_TOKEN` (16 characters or more); `tools\test.ps1` and `tools/build.sh --test` set a random one per run so
+the launcher's bug report tests can act as the developer. The production Worker never reads that variable.
+
+`node tests/worker_do_migration_tests.mjs <wrangler/bin/wrangler.js>` (run by `tools\test.ps1` and `tools/build.sh --test`
+when Wrangler is installed) checks the bug report tables on real workerd: `wrangler dev --local` from copies in a temporary
+folder files reports on the Worker from before Lote 11, then opens the same Durable Object storage with this one, twice.
+It deploys nothing and keeps Wrangler's configuration, logs and registry in that folder.
+
 `tools\online-lobby.ps1` wraps the `--db` form with `user\online-test-lobby\lobby.sqlite` (`-Reset`, `-SeedTestFriends`,
 `-Memory`, `-Lan`). `tools\test.ps1` runs the tests above and the game-side HLE test against a loopback lobby it starts
 and stops itself.
@@ -66,8 +75,10 @@ Nothing in the repository logs in, stores a token or deploys by itself.
    and the `WS_UPGRADE_LIMITER` rate limit (`namespace_id` 2701, which must be unique in the account).
 3. For `/admin`: `wrangler secret put ALN_DASHBOARD_TOKEN` (a long random value, at least 16 characters; without it the
    admin API answers 503).
-4. From the repository root: `.\tools\worker.ps1 -DryRun` bundles without uploading; `.\tools\worker.ps1` deploys. It uses
-   the Wrangler already installed (`npx --no-install` never downloads one).
+4. From the repository root: `.\tools\worker.ps1 -DryRun` runs Wrangler's own `deploy --dry-run` (bundles, uploads
+   nothing); `.\tools\worker.ps1` deploys. It checks `wrangler.toml` (name `alienation-lobby`, the `main` entry point),
+   runs in `server\lobby`, uses the Wrangler already installed (`npx --no-install` never downloads one), never logs in and
+   keeps Wrangler's exit code. `tests\worker_script_tests.ps1` checks all of this with stand-in commands.
 5. Check it: `curl https://alienation-lobby.<your subdomain>.workers.dev/` answers
    `{"service":"alienation-lobby","proto":1,"backend":"1.1.0"}`, and the launcher's Connection test says Lobby: Ready.
 6. If the subdomain differs from the one in `kDefaultLobbyUrl`, change that constant (players must not need `ALN_LOBBY`).
@@ -114,6 +125,14 @@ created and squad invitations sent, accepted and declined (`activity`), and the 
 Friends, Abuse protection, history with period comparisons) and Bugs tabs. The live summary also shows the backend
 version, the lobby protocol, the connected players per game build and online protocol, the joinable rooms, and the
 open rooms by players and seats and by game build.
+
+The Bugs tab counts the reports whose status is New (Awaiting player test and answers are not New). Its **Player
+feedback** column, beside Status, shows Awaiting response, Player confirmed fixed or Still happening while a test request
+is open, and – otherwise; the filter of the same name uses that state as the Worker computes it. To ask for a test, set the
+status to **Awaiting player test** and write the instructions as the message; saving a changed message asks again. An open
+report shows the request time and revision and the answer with its time, launcher version and game build, or the last
+answer of an earlier request. The answer never changes the status. Delete report removes the report, its log, status,
+message, receipt hash, answer and crash dump; the player's launcher then shows it as no longer available.
 
 ```
 curl -H "Authorization: Bearer <token>" https://alienation-lobby.<subdomain>.workers.dev/admin/api/summary

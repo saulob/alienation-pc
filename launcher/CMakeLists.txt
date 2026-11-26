@@ -170,32 +170,33 @@ target_link_libraries(aln-cheats-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-cheats-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-cheats-tests PRIVATE -Wall -Wextra -Werror)
 
-# Focused tests of the Bug Report page's logic, on synthetic logs in temporary folders: no window, no network.
-add_executable(aln-incident-tests EXCLUDE_FROM_ALL ../tests/incident_tests.cpp)
+# Focused tests of the Bug Report page's logic, on synthetic logs in temporary folders: no window, no network. Both incident
+# suites also run the launcher's My reports code from before Awaiting player test (tests/legacy_report_history).
+add_executable(aln-incident-tests EXCLUDE_FROM_ALL ../tests/incident_tests.cpp ../tests/legacy_report_history/legacy_report_history.cpp)
 target_compile_definitions(aln-incident-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(aln-incident-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-incident-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-incident-tests PRIVATE -Wall -Wextra)
 
-# The launcher window's placement, sizes per display scale, startup order, Escape handling and the Bug Report text field,
-# with Dear ImGui and no window or renderer.
+# The launcher window's placement, sizes per display scale, startup order, Escape handling, the Bug Report text field and
+# the Bug Report page, with Dear ImGui and no window or renderer. The test-engine hooks let the tests find items by label.
 set(ALN_TEST_IMGUI_SOURCES ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp
     ${IMGUI_DIR}/imgui_widgets.cpp)
 set_source_files_properties(${ALN_TEST_IMGUI_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
 # TRG's launcher on Dear ImGui alone, so the tests draw its real frames (sidebar scrolling, navigation, DPI).
 add_library(trg_launcher_headless STATIC EXCLUDE_FROM_ALL ${TRG_DIR}/src/launcher.cpp ${ALN_TEST_IMGUI_SOURCES})
 target_include_directories(trg_launcher_headless PUBLIC ${IMGUI_DIR})
-target_compile_definitions(trg_launcher_headless PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_compile_definitions(trg_launcher_headless PRIVATE _CRT_SECURE_NO_WARNINGS PUBLIC IMGUI_ENABLE_TEST_ENGINE)
 target_link_libraries(trg_launcher_headless PUBLIC trg_core)
 set_target_properties(trg_launcher_headless PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-add_executable(aln-launcher-ui-tests EXCLUDE_FROM_ALL ../tests/launcher_ui_tests.cpp text_field.cpp)
+add_executable(aln-launcher-ui-tests EXCLUDE_FROM_ALL ../tests/launcher_ui_tests.cpp text_field.cpp incident_page.cpp my_reports.cpp)
 target_compile_definitions(aln-launcher-ui-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(aln-launcher-ui-tests PRIVATE aln_launcher_core trg_launcher_headless)
 set_target_properties(aln-launcher-ui-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-launcher-ui-tests PRIVATE -Wall -Wextra)
 
 # The launcher's crash dump upload against a loopback development lobby (tools/test.ps1 starts one): no window.
-add_executable(aln-incident-upload-tests EXCLUDE_FROM_ALL ../tests/incident_upload_tests.cpp)
+add_executable(aln-incident-upload-tests EXCLUDE_FROM_ALL ../tests/incident_upload_tests.cpp ../tests/legacy_report_history/legacy_report_history.cpp)
 target_link_libraries(aln-incident-upload-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-incident-upload-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-incident-upload-tests PRIVATE -Wall -Wextra)

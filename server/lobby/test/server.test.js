@@ -133,3 +133,25 @@ test('the development server refuses unmasked frames and non-upgrade requests', 
   const body = await response.json();
   assert.equal(body.proto, 1);
 });
+
+test('Lote 11: the development server answers /admin only with --test-admin, and then only to its token', async () => {
+  const plain = await fetch(`http://127.0.0.1:${server.port}/admin/api/incidents`);
+  assert.equal((await plain.json()).proto, 1);
+  const token = 'local-test-admin-token';
+  const testing = await startLobbyServer({ port: 0, adminToken: token });
+  try {
+    const base = `http://127.0.0.1:${testing.port}/admin/api/incidents`;
+    assert.equal((await fetch(base)).status, 401);
+    assert.equal((await fetch(`${base}?token=${token}`)).status, 401);
+    const listed = await fetch(base, { headers: { Authorization: `Bearer ${token}` } });
+    assert.equal(listed.status, 200);
+    assert.equal(listed.headers.get('cache-control'), 'no-store');
+    assert.deepEqual((await listed.json()).incidents, []);
+    const missing = await fetch(`${base}/ALN-AAAAAA/status`, { method: 'POST', headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ status: 'awaiting_player_test', player_message: 'Try it' }) });
+    assert.equal(missing.status, 404);
+  } finally {
+    await testing.close();
+  }
+  assert.ok(!readFileSync(new URL('../src/worker.js', import.meta.url), 'utf8').includes('ALN_TEST_ADMIN_TOKEN'));
+});

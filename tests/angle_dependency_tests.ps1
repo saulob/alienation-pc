@@ -193,6 +193,30 @@ function Test-PackageGate {
     Check ($checker -notmatch 'Read-AnglePin|Get-AngleDlls') 'the release checker expects no ANGLE'
 }
 
+# ANGLE named on its own (ANGLE, angleproject, angle-runtime, gl_angle, Sync-AngleRuntime) or its Windows DLLs; a word that only
+# contains the letters, such as Wrangler, is not a reference. The system libEGL.so of a Linux package is not ANGLE.
+function Get-AngleReference([string]$Text) {
+    $match = [regex]::Match($Text, '(?i)(?<![a-z])angle|lib(egl|glesv2)\.dll')
+    if ($match.Success) { return $match.Value }
+    return $null
+}
+
+function Test-AngleRecognition {
+    foreach ($text in 'wrangler_js=$(command -v wrangler)', 'name = "alienation-lobby" # wrangler.toml',
+                      "suite 'Worker on workerd (Durable Object SQLite)' node tests/worker_do_migration_tests.mjs", 'npm install -g wrangler',
+                      'triangle rectangle', 'excluded=''^(libGL|libEGL|libOpenGL)\.so''') {
+        Check (-not (Get-AngleReference $text)) "not ANGLE: $text"
+    }
+    foreach ($text in 'ANGLE', 'uses angle for OpenGL', 'mingw-w64-clang-x86_64-angleproject', 'gpu/angle-runtime.txt', 'Sync-AngleRuntime $tc.Bin',
+                      'renderer_opengl/gl_angle.cpp', 'cp libEGL.dll "$dist"', 'cp LIBGLESV2.DLL dist', 'Wrangler and ANGLE') {
+        Check ([bool](Get-AngleReference $text)) "ANGLE: $text"
+    }
+    # The real build.sh: its Worker test is not ANGLE, and ANGLE added to it would be found.
+    $buildSh = Read-Source 'tools/build.sh'
+    Check ($buildSh -match 'worker_do_migration_tests\.mjs' -and -not (Get-AngleReference $buildSh)) 'tools/build.sh keeps its Worker test and no ANGLE'
+    Check ([bool](Get-AngleReference ($buildSh + "`ncp gpu/angle-runtime.txt `"`$dist`"`n"))) 'ANGLE added to tools/build.sh is found'
+}
+
 function Test-Boundaries {
     $package = Read-Source 'tools/package.ps1'
     $common = Read-Source 'tools/_common.ps1'
@@ -214,7 +238,8 @@ function Test-Boundaries {
         Check ($text -notmatch '(?i)(-l|target_link_libraries[^)]*)(libegl|libglesv2|angle)') "$source does not link it"
     }
     foreach ($source in 'tools/build.sh', 'tools/package-linux.sh', 'tools/package-release-linux.sh', 'tools/build-appimage-runtime.sh', 'tools/test-linux-launcher.sh') {
-        Check ((Read-Source $source) -notmatch '(?i)angle') "$source has nothing to do with ANGLE"
+        $found = Get-AngleReference (Read-Source $source)
+        Check (-not $found) "$source has nothing to do with ANGLE$(if ($found) { " (found '$found')" })"
     }
     Check ((Read-Source 'gpu/shadps4/video_core/renderer_opengl/gl_angle.cpp').TrimStart().StartsWith('// SPDX') -and
            (Read-Source 'gpu/shadps4/video_core/renderer_opengl/gl_angle.cpp') -match '#ifdef _WIN32') 'the ANGLE code exists only on Windows'
@@ -249,6 +274,7 @@ try {
     Test-Integrity
     Test-Staging
     Test-PackageGate
+    Test-AngleRecognition
     Test-Boundaries
     Test-NothingStartsTheGame
 }
