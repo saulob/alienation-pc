@@ -191,10 +191,13 @@ inline std::string PacingModeLine(std::string_view renderer, const VsyncState& v
     return line;
 }
 
-inline std::string RendererSelectedLine(std::string_view renderer, bool fallback, int pinned_modules) {
-    char line[160];
-    std::snprintf(line, sizeof(line), "Launcher telemetry: renderer_selected renderer=%s fallback=%d pinned_modules=%d",
-                  RendererLabel(renderer).c_str(), fallback ? 1 : 0, pinned_modules);
+inline std::string RendererSelectedLine(std::string_view renderer, bool fallback, int pinned_modules,
+                                        std::string_view requested, bool experimental) {
+    char line[224];
+    std::snprintf(line, sizeof(line),
+                  "Launcher telemetry: renderer_selected renderer=%s fallback=%d pinned_modules=%d requested=%s experimental=%d",
+                  RendererLabel(renderer).c_str(), fallback ? 1 : 0, pinned_modules, RendererLabel(requested).c_str(),
+                  experimental ? 1 : 0);
     return line;
 }
 

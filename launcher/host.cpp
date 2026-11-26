@@ -15,6 +15,7 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -88,20 +89,21 @@ constexpr bool kWindows = true;
 constexpr bool kWindows = false;
 #endif
 
-SDL_Renderer* CreateLauncherRenderer(SDL_Window* window, bool& fallback, int& pinned) {
-    const std::vector<std::string_view> order = LauncherRendererOrder(kWindows);
-    for (size_t i = 0; i < order.size(); ++i) {
-        const std::string name(order[i]);
-        if (!PinRendererModules(name, pinned)) {
-            continue;
+SDL_Renderer* CreateLauncherRenderer(SDL_Window* window, const RendererRequest& request, bool& fallback, int& pinned) {
+    const auto pin = [&pinned](std::string_view name) { return PinRendererModules(name, pinned); };
+    const auto create = [window](std::string_view name) -> SDL_Renderer* {
+        const std::string driver(name);
+        if (kWindows && name == kLauncherRendererSoftware) {
+            // Keeps the window surface on GDI: an environment hint could otherwise put a Direct3D device behind it.
+            SDL_SetHintWithPriority(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0", SDL_HINT_OVERRIDE);
         }
-        if (SDL_Renderer* renderer = SDL_CreateRenderer(window, name.empty() ? nullptr : name.c_str())) {
-            fallback = i > 0;
-            return renderer;
+        SDL_Renderer* renderer = SDL_CreateRenderer(window, driver.empty() ? nullptr : driver.c_str());
+        if (!renderer) {
+            std::printf("Launcher: no %s renderer (%s)\n", driver.empty() ? "accelerated" : driver.c_str(), SDL_GetError());
         }
-        std::printf("Launcher: no %s renderer (%s)\n", name.empty() ? "accelerated" : name.c_str(), SDL_GetError());
-    }
-    return nullptr;
+        return renderer;
+    };
+    return CreateFirstRenderer<SDL_Renderer>(LauncherRendererOrder(kWindows, request.name), pin, create, fallback);
 }
 
 } // namespace
@@ -169,16 +171,24 @@ bool LauncherHost::Open(const HostOptions& options) {
     SDL_SetWindowMinimumSize(window_, std::min(static_cast<int>(options.min_width * target->scale), width),
                              std::min(static_cast<int>(options.min_height * target->scale), height));
 
+    const RendererRequest request = ParseLauncherRendererRequest(std::getenv(kLauncherRendererVariable), kWindows);
+    if (!request.valid) {
+        std::printf("Launcher: %s has an unknown value, using the default renderer\n", kLauncherRendererVariable);
+    } else if (request.experimental()) {
+        std::printf("Launcher: experimental %s renderer requested by %s\n", std::string(request.name).c_str(),
+                    kLauncherRendererVariable);
+    }
     bool fallback = false;
     int pinned = 0;
-    renderer_ = CreateLauncherRenderer(window_, fallback, pinned);
+    renderer_ = CreateLauncherRenderer(window_, request, fallback, pinned);
     if (!renderer_) {
         std::printf("Launcher: cannot create a renderer: %s\n", SDL_GetError());
         Close();
         return false;
     }
     renderer_name_ = SDL_GetRendererName(renderer_);
-    std::printf("%s\n", RendererSelectedLine(renderer_name_, fallback, pinned).c_str());
+    std::printf("%s\n",
+                RendererSelectedLine(renderer_name_, fallback, pinned, request.label(), request.experimental()).c_str());
     ConfigureVsync();
 
     IMGUI_CHECKVERSION();
@@ -257,6 +267,9 @@ void LauncherHost::DestroyTexture(ImTextureID texture) {
 }
 
 void LauncherHost::Close() {
+    if (!video_) {
+        return;
+    }
     aln_startup_phase("launcher host closing");
     for (SDL_Texture* texture : textures_) {
         SDL_DestroyTexture(texture);
