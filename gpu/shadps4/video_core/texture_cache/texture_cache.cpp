@@ -12,6 +12,7 @@
 #include "common/scope_exit.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
+#include "log_line.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -909,8 +910,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
 
     RefreshImage(new_image);
     runtime.CopyImage(&src_image, &new_image);
-    ++gc_expansions;
-    gc_expanded_bytes += src_image.HostBytes();
+    gc_report.Expanded(src_image.HostBytes());
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;
@@ -1028,6 +1028,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     if (!image_id) {
         image_id = slot_images.insert(instance, runtime, slot_image_views, info);
         RegisterImage(image_id);
+        if (eviction_history.Recreated({info.guest_address, info.guest_size,
+                                        static_cast<u32>(info.pixel_format)})) {
+            gc_report.Recreated(info.guest_size);
+        }
     }
 
     Image& image = slot_images[image_id];
@@ -1480,9 +1484,8 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
 
 void TextureCache::GarbageCollectImages() {
     AlnStats::Timer gc_timer{AlnStats::t_gc};
-    u64 driver_usage = 0;
     if (instance.CanReportMemoryUsage()) {
-        total_used_memory = driver_usage = instance.GetDeviceMemoryUsage();
+        total_used_memory = instance.GetDeviceMemoryUsage();
         // aln: on integrated GPUs the usage covers system-memory heaps holding much more than
         // images (buffers backing guest memory): against the startup budget it stayed above the
         // critical mark and recent images were evicted on every submission. The driver's current
@@ -1501,58 +1504,53 @@ void TextureCache::GarbageCollectImages() {
     }
     std::scoped_lock lock{mutex};
     const u64 usage_before = total_used_memory;
-    const auto classify = [this](ImageId image_id) {
+    const auto verdict = [](const Image& image) {
+        return ClassifyForEviction(EvictionState(image.flags, image.info.IsTiled()));
+    };
+    const auto classify = [this, &verdict](ImageId image_id) {
         auto& image = slot_images[image_id];
         ResolveReadbacks(image.info.guest_address, image.info.guest_size, true,
                          ReadbackSource::CacheCleanup);
-        if (!image.SafeToDownload()) {
-            return GcCandidate::Free;
-        }
-        // Non-linear images cannot be downloaded yet.
-        return image.info.IsTiled() ? GcCandidate::Pinned : GcCandidate::WriteBackThenFree;
+        return verdict(image).candidate;
     };
-    const auto evict = [this](ImageId image_id, bool write_back) {
+    size_t written_back = 0;
+    const auto evict = [this, &verdict, &written_back](ImageId image_id, bool write_back) {
+        const Image& image = slot_images[image_id];
+        const EvictedContent content = verdict(image).content;
+        gc_report.Evicted(content);
+        if (content == EvictedContent::GpuOnlyDropped) {
+            gc_report.Dropped({image.info.guest_address, image.info.size.width,
+                               image.info.size.height, static_cast<u32>(image.info.pixel_format),
+                               bool(image.usage.render_target), bool(image.usage.storage),
+                               bool(image.usage.depth_target), image.info.IsTiled()});
+        }
+        eviction_history.Evicted({image.info.guest_address, image.info.guest_size,
+                                  static_cast<u32>(image.info.pixel_format)});
         if (write_back) {
             // aln: synchronously, while the image still protects its pages. A deferred
             // write-back landed after FreeImage had unprotected them, over whatever the game
             // had meanwhile stored there (e.g. its heap after unloading an area).
             DownloadImageMemory(image_id, true);
-            ++gc_downloads;
+            ++written_back;
         }
-        ++gc_evictions;
         FreeImage(image_id);
     };
-    const GcRun run =
-        CollectUnused(lru_cache, gc_tick, {pressure_gc_memory, critical_gc_memory},
-                      [this] { return total_used_memory; }, classify, evict);
-    const bool pressured = run.pressured;
-    // aln: evictions under memory pressure, at most every 5 s (ALN_FRAME_STATS or not).
-    if (pressured || gc_downloads != 0) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now - gc_report_time >= std::chrono::seconds(5)) {
-            u64 cache_images = 0, cache_bytes = 0;
-            for (const Image& image : slot_images) {
-                ++cache_images;
-                cache_bytes += image.HostBytes();
-            }
-            std::printf("Texture cache: memory pressure, %llu of %llu MiB (critical %llu): "
-                        "%llu images evicted, %llu written back since the last report\n",
-                        (unsigned long long)(usage_before >> 20),
-                        (unsigned long long)(pressure_gc_memory >> 20),
-                        (unsigned long long)(critical_gc_memory >> 20),
-                        (unsigned long long)gc_evictions, (unsigned long long)gc_downloads);
-            std::printf("Texture cache: driver usage %llu MiB, device images %llu MiB (cache %llu "
-                        "images, %llu MiB, %llu MiB awaiting release), %llu expansions copied "
-                        "%llu MiB\n",
-                        (unsigned long long)(driver_usage >> 20),
-                        (unsigned long long)(device_image_bytes.load() >> 20),
-                        (unsigned long long)cache_images, (unsigned long long)(cache_bytes >> 20),
-                        (unsigned long long)(pending_release_bytes.load() >> 20),
-                        (unsigned long long)gc_expansions,
-                        (unsigned long long)(gc_expanded_bytes >> 20));
-            gc_report_time = now;
-            gc_evictions = gc_downloads = gc_expansions = gc_expanded_bytes = 0;
+    const GcLimits limits{pressure_gc_memory, critical_gc_memory};
+    const GcRun run = CollectUnused(lru_cache, gc_tick, limits,
+                                    [this] { return total_used_memory; }, classify, evict);
+    if (run.pressured || written_back != 0) {
+        gc_report.Pass(usage_before, run.evicted, written_back);
+    }
+    const auto now = GcReport::Clock::now();
+    if (gc_report.Due(now)) {
+        GcCacheSize cache{.device_image_bytes = device_image_bytes.load(),
+                          .awaiting_release_bytes = pending_release_bytes.load()};
+        for (const Image& image : slot_images) {
+            ++cache.images;
+            cache.image_bytes += image.HostBytes();
         }
+        const auto format_name = [](u32 format) { return vk::to_string(vk::Format(format)); };
+        aln_log_line(stdout, gc_report.Take(now, limits, cache, format_name).c_str());
     }
 }
 

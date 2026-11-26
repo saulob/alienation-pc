@@ -632,6 +632,207 @@ void BufferFallbackRetriesOnlyBudgetRefusals() {
     CHECK(unbudgeted.result == VK_ERROR_OUT_OF_DEVICE_MEMORY && unbudgeted.attempts.size() == 1);
 }
 
+// ALN-7E2Z9T: the eviction decisions are unchanged (only a clean GPU-written image is downloadable, tiled ones stay),
+// and each evicted image says what its next use rebuilds it from.
+void EvictionVerdictsKeepTheCacheRule() {
+    constexpr ImageFlagBits bits[] = {ImageFlagBits::GpuModified, ImageFlagBits::CpuDirty,
+                                      ImageFlagBits::MaybeCpuDirty, ImageFlagBits::GpuDirty};
+    for (u32 mask = 0; mask < 32; ++mask) {
+        ImageFlagBits flags = ImageFlagBits::Registered;
+        for (u32 bit = 0; bit < 4; ++bit) {
+            if (mask & (1u << bit)) flags |= bits[bit];
+        }
+        const bool tiled = mask & 16;
+        const GcVerdict verdict = ClassifyForEviction(EvictionState(flags, tiled));
+        const bool gpu_written = True(flags & ImageFlagBits::GpuModified);
+        const bool clean = False(flags & ImageFlagBits::Dirty);
+        const GcCandidate expected = !(gpu_written && clean) ? GcCandidate::Free
+                                     : tiled                 ? GcCandidate::Pinned
+                                                             : GcCandidate::WriteBackThenFree;
+        CHECK(verdict.candidate == expected);
+        const EvictedContent content =
+            !gpu_written                                  ? EvictedContent::GuestMemory
+            : True(flags & ImageFlagBits::GpuDirty)       ? EvictedContent::GpuBuffers
+            : True(flags & ImageFlagBits::CpuDirty)       ? EvictedContent::CpuOverwritten
+            : True(flags & ImageFlagBits::MaybeCpuDirty)  ? EvictedContent::GpuOnlyDropped
+            : tiled                                       ? EvictedContent::GpuOnlyDropped
+                                                          : EvictedContent::WrittenBack;
+        CHECK(verdict.content == content);
+    }
+
+    // A tiled render target the GPU drew stays under critical pressure; the same target after a neighbour's
+    // CPU write on its page goes, and is counted as dropped GPU content.
+    struct Entry {
+        ImageFlagBits flags;
+        bool tiled;
+        bool alive = true;
+        size_t lru_id = 0;
+    };
+    std::vector<Entry> entries = {
+        {ImageFlagBits::GpuModified, true},
+        {ImageFlagBits::GpuModified | ImageFlagBits::MaybeCpuDirty, true},
+        {ImageFlagBits::Empty, true},
+        {ImageFlagBits::GpuModified | ImageFlagBits::GpuDirty, true},
+        {ImageFlagBits::GpuModified, false},
+    };
+    Lru lru;
+    for (u32 id = 0; id < entries.size(); ++id) entries[id].lru_id = lru.Insert(id, 0);
+    u64 usage = 1000;
+    std::array<u64, NumEvictedContents> evicted{};
+    std::vector<bool> written_back(entries.size());
+    const auto verdict = [&](u32 id) { return ClassifyForEviction(EvictionState(entries[id].flags, entries[id].tiled)); };
+    CollectUnused(
+        lru, 100, {.pressure = 10, .critical = 20}, [&] { return usage; }, [&](u32 id) { return verdict(id).candidate; },
+        [&](u32 id, bool write_back) {
+            ++evicted[size_t(verdict(id).content)];
+            written_back[id] = write_back;
+            entries[id].alive = false;
+            lru.Free(entries[id].lru_id);
+        });
+    CHECK(entries[0].alive);
+    CHECK(!entries[1].alive && !entries[2].alive && !entries[3].alive && !entries[4].alive);
+    CHECK(written_back[4] && !written_back[1] && !written_back[2] && !written_back[3]);
+    CHECK(evicted[size_t(EvictedContent::GpuOnlyDropped)] == 1);
+    CHECK(evicted[size_t(EvictedContent::GuestMemory)] == 1);
+    CHECK(evicted[size_t(EvictedContent::GpuBuffers)] == 1);
+    CHECK(evicted[size_t(EvictedContent::WrittenBack)] == 1);
+}
+
+// ALN-7E2Z9T: images created again for the same memory, size and format among the last 256 evicted.
+void EvictionHistoryFindsRecreatedImages() {
+    EvictionHistory history;
+    const EvictedImage snow{0x10000000, 4 << 20, 37};
+    history.Evicted(snow);
+    history.Evicted({0x20000000, 1 << 20, 37});
+    CHECK(!history.Recreated({snow.address, snow.size, 97}));
+    CHECK(!history.Recreated({snow.address, snow.size / 2, 37}));
+    CHECK(!history.Recreated({0x30000000, snow.size, 37}));
+    CHECK(history.Recreated(snow));
+    CHECK(!history.Recreated(snow));
+    history.Evicted(snow);
+    for (u64 i = 0; i < EvictionHistory::Capacity; ++i) history.Evicted({0x40000000 + (i << 20), 1 << 20, 37});
+    CHECK(!history.Recreated(snow));
+    CHECK(history.Recreated({0x40000000 + ((EvictionHistory::Capacity - 1) << 20), 1 << 20, 37}));
+}
+
+// ALN-7E2Z9T: the report's 1035 s of pressure (5128 evictions, at most 357 at once) leaves most of the 64 KiB log
+// tail a bug report keeps for the startup lines, and every eviction is still counted.
+void PressureSummaryFitsTheBugReportLog() {
+    constexpr u64 MiB = 1ull << 20;
+    const GcLimits limits{.pressure = 2633 * MiB, .critical = 5267 * MiB};
+    const GcCacheSize cache{.device_image_bytes = 900 * MiB, .images = 812, .image_bytes = 1500 * MiB,
+                            .awaiting_release_bytes = 0};
+    const auto format_name = [](u32 format) { return "Format" + std::to_string(format); };
+    GcReport report;
+    GcReport::Clock::time_point now{};
+    CHECK(!report.Due(now));
+
+    constexpr u64 seconds = 207 * 5, passes_per_second = 120;
+    constexpr u64 passes = seconds * passes_per_second;
+    std::mt19937_64 random{0x7E2D9};
+    u64 evicted_total = 0, scattered = 0, largest = 0, usage_min = ~0ull, lines = 0, bytes = 0;
+    u64 line_evictions = 0, first_line_pass = ~0ull;
+    std::string last_line;
+    for (u64 pass = 0; pass < passes; ++pass) {
+        now += std::chrono::microseconds(1000000 / passes_per_second);
+        const u64 usage = (2681 + random() % (3040 - 2681 + 1)) * MiB;
+        u64 evicted = 0;
+        if (pass == passes / 2) {
+            evicted = 357;
+        } else if (random() % 30 == 0) {
+            evicted = std::min<u64>(random() % 6, 5128 - 357 - scattered);
+            scattered += evicted;
+        }
+        evicted_total += evicted;
+        largest = std::max(largest, evicted);
+        usage_min = std::min(usage_min, usage);
+        report.Pass(usage, evicted, 0);
+        for (u64 i = 0; i < evicted; ++i) report.Evicted(EvictedContent::GuestMemory);
+        if (report.Due(now)) {
+            if (first_line_pass == ~0ull) first_line_pass = pass;
+            last_line = report.Take(now, limits, cache, format_name);
+            ++lines;
+            bytes += last_line.size() + 1;
+            unsigned long long count = 0;
+            if (const auto at = last_line.find("); "); at != std::string::npos &&
+                std::sscanf(last_line.c_str() + at + 3, "%llu evicted", &count) == 1) {
+                line_evictions += count;
+            }
+            CHECK(last_line.size() + 1 < 2048);
+        }
+    }
+    std::printf("  ALN-7E2Z9T: %llu s of pressure, %llu evictions: %llu lines, %llu bytes (%.1f%% of the 64 KiB tail)\n",
+                (unsigned long long)seconds, (unsigned long long)evicted_total, (unsigned long long)lines,
+                (unsigned long long)bytes, bytes * 100.0 / (64 * 1024));
+    CHECK(first_line_pass == 0);
+    CHECK(lines <= seconds / 60 + 2);
+    CHECK(bytes * 6 < 64 * 1024);
+    CHECK(largest == 357);
+    CHECK(last_line.find("of 2633 MiB (critical 5267)") != std::string::npos);
+
+    // Whatever the last line left is in the next one: no eviction is lost between lines.
+    now += GcReport::Period;
+    report.Pass(usage_min, 0, 0);
+    if (report.Due(now)) {
+        const std::string tail = report.Take(now, limits, cache, format_name);
+        unsigned long long count = 0;
+        if (const auto at = tail.find("); "); at != std::string::npos &&
+            std::sscanf(tail.c_str() + at + 3, "%llu evicted", &count) == 1) {
+            line_evictions += count;
+        }
+    }
+    CHECK(line_evictions == evicted_total);
+    CHECK(evicted_total == 5128);
+}
+
+// ALN-7E2Z9T: a summary line names exactly what it counted, starts again after it, and prints nothing without
+// pressure.
+void PressureSummaryLineIsExact() {
+    constexpr u64 MiB = 1ull << 20;
+    const GcLimits limits{.pressure = 2633 * MiB, .critical = 5267 * MiB};
+    const GcCacheSize cache{.device_image_bytes = 901 * MiB, .images = 640, .image_bytes = 1210 * MiB,
+                            .awaiting_release_bytes = 3 * MiB};
+    const auto format_name = [](u32 format) { return format == 97 ? std::string("R16G16B16A16Sfloat") : std::string("?"); };
+    GcReport report;
+    GcReport::Clock::time_point now{};
+    report.Pass(2681 * MiB, 3, 0);
+    report.Pass(3040 * MiB, 357, 1);
+    for (int i = 0; i < 300; ++i) report.Evicted(EvictedContent::GuestMemory);
+    for (int i = 0; i < 50; ++i) report.Evicted(EvictedContent::GpuBuffers);
+    for (int i = 0; i < 7; ++i) report.Evicted(EvictedContent::CpuOverwritten);
+    report.Evicted(EvictedContent::GpuOnlyDropped);
+    report.Evicted(EvictedContent::GpuOnlyDropped);
+    report.Evicted(EvictedContent::WrittenBack);
+    report.Dropped({0x2001000, 64, 32, 97, true, false, false, true});
+    report.Recreated(4 * MiB);
+    report.Recreated(2 * MiB);
+    report.Expanded(16 * MiB);
+    CHECK(report.Due(now));
+    const std::string line = report.Take(now, limits, cache, format_name);
+    std::printf("  %s\n", line.c_str());
+    CHECK(line ==
+          "Texture cache: pressure 2681-3040 of 2633 MiB (critical 5267), device images 901 MiB, cache 640 images "
+          "1210 MiB (3 MiB awaiting release); 360 evicted in 2 passes (most 357), 1 written back; evicted content: "
+          "guest 300, GPU buffers 50, CPU overwritten 7, GPU-only dropped 2; 2 re-created (6 MiB), 1 expansions "
+          "(16 MiB); last GPU-only dropped 0x2001000 64x32 R16G16B16A16Sfloat target tiled");
+    CHECK(!report.Due(now + GcReport::Period * 10));
+    report.Pass(2700 * MiB, 0, 0);
+    CHECK(!report.Due(now + GcReport::Period - std::chrono::seconds(1)));
+    CHECK(report.Due(now + GcReport::Period));
+    const std::string next = report.Take(now + GcReport::Period, limits, cache, format_name);
+    CHECK(next.find("pressure 2700-2700") != std::string::npos);
+    CHECK(next.find("0 evicted in 1 passes") != std::string::npos);
+    CHECK(next.find("dropped 0;") != std::string::npos);
+    CHECK(next.find("last GPU-only dropped") == std::string::npos);
+
+    GcReport extreme;
+    extreme.Pass(~0ull, ~size_t{0}, ~size_t{0});
+    extreme.Dropped({~0ull, ~0u, ~0u, 0, true, true, true, false});
+    const std::string longest = extreme.Take(now, {~0ull, ~0ull}, {~0ull, ~0ull, ~0ull, ~0ull},
+                                             [](u32) { return std::string(200, 'F'); });
+    CHECK(longest.size() + 1 < 2048);
+}
+
 } // namespace
 
 int main() {
@@ -652,6 +853,10 @@ int main() {
     SamplerEvictionRetiresThroughTheScheduler();
     ImageFallbackKeepsItsRequirements();
     BufferFallbackRetriesOnlyBudgetRefusals();
+    EvictionVerdictsKeepTheCacheRule();
+    EvictionHistoryFindsRecreatedImages();
+    PressureSummaryFitsTheBugReportLog();
+    PressureSummaryLineIsExact();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

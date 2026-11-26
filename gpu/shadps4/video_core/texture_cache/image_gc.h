@@ -2,7 +2,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstddef>
+#include <cstdio>
+#include <string>
 #include "common/types.h"
 
 namespace VideoCore {
@@ -12,6 +16,187 @@ enum class GcCandidate { Free, WriteBackThenFree, Pinned };
 struct GcLimits {
     u64 pressure;
     u64 critical;
+};
+
+/// What the next use of an evicted image rebuilds it from.
+enum class EvictedContent : u8 {
+    GuestMemory,    ///< never GPU-written: the same bytes are uploaded again
+    GpuBuffers,     ///< GPU-written, then rewritten through buffers that the rebuild reads
+    CpuOverwritten, ///< GPU-written, then written by the CPU: guest memory is newer where it wrote
+    GpuOnlyDropped, ///< GPU-written, only a neighbour's page changed: guest memory is stale
+    WrittenBack,    ///< linear GPU-written image copied to guest memory first
+};
+inline constexpr size_t NumEvictedContents = 5;
+
+struct GcImageState {
+    bool gpu_modified;
+    bool cpu_dirty;       ///< CpuDirty
+    bool maybe_cpu_dirty; ///< MaybeCpuDirty
+    bool gpu_dirty;
+    bool tiled;
+};
+
+struct GcVerdict {
+    GcCandidate candidate;
+    EvictedContent content;
+};
+
+/// Only a clean GPU-written image is downloadable, and tiled ones cannot be written back yet.
+constexpr GcVerdict ClassifyForEviction(const GcImageState& image) {
+    if (!image.gpu_modified) {
+        return {GcCandidate::Free, EvictedContent::GuestMemory};
+    }
+    if (image.gpu_dirty) {
+        return {GcCandidate::Free, EvictedContent::GpuBuffers};
+    }
+    if (image.cpu_dirty) {
+        return {GcCandidate::Free, EvictedContent::CpuOverwritten};
+    }
+    if (image.maybe_cpu_dirty) {
+        return {GcCandidate::Free, EvictedContent::GpuOnlyDropped};
+    }
+    return image.tiled ? GcVerdict{GcCandidate::Pinned, EvictedContent::GpuOnlyDropped}
+                       : GcVerdict{GcCandidate::WriteBackThenFree, EvictedContent::WrittenBack};
+}
+
+struct EvictedImage {
+    u64 address;
+    u64 size;
+    u32 format;
+};
+
+/// The last evicted images, to count those created again for the same memory and format.
+class EvictionHistory {
+public:
+    static constexpr size_t Capacity = 256;
+
+    void Evicted(const EvictedImage& image) {
+        entries[next] = image;
+        next = (next + 1) % Capacity;
+        count = std::min(count + 1, Capacity);
+    }
+
+    bool Recreated(const EvictedImage& image) {
+        for (size_t i = 0; i < count; ++i) {
+            EvictedImage& entry = entries[i];
+            if (entry.address == image.address && entry.size == image.size &&
+                entry.format == image.format) {
+                entry = {};
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    std::array<EvictedImage, Capacity> entries{};
+    size_t next = 0;
+    size_t count = 0;
+};
+
+struct GcDroppedImage {
+    u64 address;
+    u32 width, height, format;
+    bool render_target, storage, depth, tiled;
+};
+
+struct GcCacheSize {
+    u64 device_image_bytes, images, image_bytes, awaiting_release_bytes;
+};
+
+/// Texture cache pressure, summarized at most once a period: a bug report keeps only the last
+/// 64 KiB of the log, and the startup lines must survive in it.
+class GcReport {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::seconds Period{60};
+
+    void Pass(u64 usage, size_t evicted, size_t written_back) {
+        usage_min = passes ? std::min(usage_min, usage) : usage;
+        usage_max = std::max(usage_max, usage);
+        ++passes;
+        evictions += evicted;
+        write_backs += written_back;
+        largest_pass = std::max<u64>(largest_pass, evicted);
+    }
+
+    void Evicted(EvictedContent content) {
+        ++by_content[static_cast<size_t>(content)];
+    }
+
+    void Dropped(const GcDroppedImage& image) {
+        last_dropped = image;
+        has_dropped = true;
+    }
+
+    void Recreated(u64 bytes) {
+        ++recreated;
+        recreated_bytes += bytes;
+    }
+
+    void Expanded(u64 bytes) {
+        ++expansions;
+        expanded_bytes += bytes;
+    }
+
+    /// The first pressured pass reports at once, later ones when a period has passed.
+    bool Due(Clock::time_point now) const {
+        return passes != 0 && (!reported || now - last_report >= Period);
+    }
+
+    /// The summary since the last one; starts the next period. `format_name(format)` names the
+    /// last dropped image's format.
+    template <typename FormatName>
+    std::string Take(Clock::time_point now, const GcLimits& limits, const GcCacheSize& cache,
+                     FormatName&& format_name) {
+        const auto content = [this](EvictedContent c) { return N(by_content[size_t(c)]); };
+        char text[640];
+        int size = std::snprintf(
+            text, sizeof(text),
+            "Texture cache: pressure %llu-%llu of %llu MiB (critical %llu), device images %llu MiB, "
+            "cache %llu images %llu MiB (%llu MiB awaiting release); %llu evicted in %llu passes "
+            "(most %llu), %llu written back; evicted content: guest %llu, GPU buffers %llu, CPU "
+            "overwritten %llu, GPU-only dropped %llu; %llu re-created (%llu MiB), %llu expansions "
+            "(%llu MiB)",
+            MiB(usage_min), MiB(usage_max), MiB(limits.pressure), MiB(limits.critical),
+            MiB(cache.device_image_bytes), N(cache.images), MiB(cache.image_bytes),
+            MiB(cache.awaiting_release_bytes), N(evictions), N(passes), N(largest_pass),
+            N(write_backs), content(EvictedContent::GuestMemory),
+            content(EvictedContent::GpuBuffers), content(EvictedContent::CpuOverwritten),
+            content(EvictedContent::GpuOnlyDropped), N(recreated), MiB(recreated_bytes),
+            N(expansions), MiB(expanded_bytes));
+        std::string line(text, std::clamp(size, 0, int(sizeof(text)) - 1));
+        if (has_dropped) {
+            const GcDroppedImage& image = last_dropped;
+            const std::string format = format_name(image.format);
+            std::snprintf(text, sizeof(text), "; last GPU-only dropped %#llx %ux%u %s%s%s%s%s",
+                          N(image.address), image.width, image.height, format.c_str(),
+                          image.render_target ? " target" : "", image.storage ? " storage" : "",
+                          image.depth ? " depth" : "", image.tiled ? " tiled" : " linear");
+            line += text;
+        }
+        *this = GcReport{};
+        reported = true;
+        last_report = now;
+        return line;
+    }
+
+private:
+    static unsigned long long N(u64 value) {
+        return value;
+    }
+    static unsigned long long MiB(u64 bytes) {
+        return bytes >> 20;
+    }
+
+    u64 passes = 0, evictions = 0, write_backs = 0, largest_pass = 0;
+    u64 usage_min = 0, usage_max = 0;
+    std::array<u64, NumEvictedContents> by_content{};
+    u64 recreated = 0, recreated_bytes = 0, expansions = 0, expanded_bytes = 0;
+    GcDroppedImage last_dropped{};
+    bool has_dropped = false;
+    bool reported = false;
+    Clock::time_point last_report{};
 };
 
 struct GcRun {

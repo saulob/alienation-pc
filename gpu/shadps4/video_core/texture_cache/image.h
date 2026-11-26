@@ -7,6 +7,7 @@
 #include "common/incremental_id.h"
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/texture_cache/image_gc.h"
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view.h"
 
@@ -41,6 +42,16 @@ enum ImageFlagBits : u32 {
     Aliased = 1 << 8,     ///< aln: another image has the same guest address (alias_states)
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
+
+constexpr GcImageState EvictionState(ImageFlagBits flags, bool tiled) {
+    return {
+        .gpu_modified = True(flags & ImageFlagBits::GpuModified),
+        .cpu_dirty = True(flags & ImageFlagBits::CpuDirty),
+        .maybe_cpu_dirty = True(flags & ImageFlagBits::MaybeCpuDirty),
+        .gpu_dirty = True(flags & ImageFlagBits::GpuDirty),
+        .tiled = tiled,
+    };
+}
 
 /// Bytes held by live UniqueImages (VMA allocation sizes), whoever owns them.
 inline std::atomic<u64> device_image_bytes{0};

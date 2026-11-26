@@ -28,6 +28,7 @@
 #include "video_core/multi_level_page_table.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
+#include "video_core/texture_cache/image_gc.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/sampler.h"
 #include "video_core/texture_cache/tile_manager.h"
@@ -440,12 +441,11 @@ private:
     tsl::robin_map<u64, Sampler> samplers;
     std::unordered_set<ImageId> download_images;
     u64 total_used_memory = 0;
-    u64 gc_evictions = 0, gc_downloads = 0; ///< aln: pressure report
-    u64 gc_expansions = 0, gc_expanded_bytes = 0;
+    GcReport gc_report;
+    EvictionHistory eviction_history;
     /// Device bytes of deleted images whose destruction is still deferred; the driver's usage
     /// figure still contains them.
     std::atomic<u64> pending_release_bytes{0};
-    std::chrono::steady_clock::time_point gc_report_time{};
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;
