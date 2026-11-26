@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <thread>
 #ifdef _WIN32
@@ -22,6 +23,11 @@
 #include "video_core/texture_cache/image.h"
 
 extern "C" void alngpu_set_fatal_stop(void (*stop)(const char* what, int status));
+
+// Normally the loader's: this test links the video core without it.
+extern "C" {
+std::uint64_t runtime_disabled_optimizations = 0;
+}
 
 namespace {
 
@@ -331,6 +337,269 @@ void AssertionReachesFatalStop(const char* self, const std::string& path) {
     CHECK(stop != std::string::npos && stop > stop_line);
 }
 
+using VideoCore::CoversResources;
+using VideoCore::Image;
+using VideoCore::RangeWithin;
+using VideoCore::SubresourceExtent;
+using VideoCore::SubresourceRange;
+
+struct BarrierImage {
+    std::unique_ptr<Image> image;
+
+    BarrierImage(u32 levels, u32 layers, vk::ImageAspectFlags aspect) {
+        VideoCore::ImageInfo info{};
+        info.resources = {levels, layers};
+        image = std::make_unique<Image>(info);
+        image->aspect_mask = aspect;
+    }
+};
+
+constexpr auto kColor = vk::ImageAspectFlagBits::eColor;
+constexpr auto kDepthStencil = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+constexpr auto kStorage = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+// The transition of the report's minidump: a storage binding of levels 0+1, layers 0+16.
+constexpr SubresourceRange kReportRange{.base = {0, 0}, .extent = {1, 16}};
+
+void SubresourceRangeBounds() {
+    const SubresourceExtent image{3, 4};
+    CHECK(RangeWithin({{0, 0}, {1, 1}}, {1, 1}));
+    CHECK(RangeWithin({{0, 0}, {3, 4}}, image));
+    CHECK(RangeWithin({{2, 3}, {1, 1}}, image));
+    CHECK(RangeWithin({{1, 2}, {2, 2}}, image));
+    CHECK(!RangeWithin({{3, 0}, {1, 1}}, image));
+    CHECK(!RangeWithin({{0, 4}, {1, 1}}, image));
+    CHECK(!RangeWithin({{1, 0}, {3, 1}}, image));
+    CHECK(!RangeWithin({{0, 1}, {1, 4}}, image));
+    CHECK(RangeWithin({{0, 0}, {0, 0}}, image));
+    CHECK(RangeWithin({{2, 3}, {0, 0}}, image));
+    CHECK(!RangeWithin({{3, 0}, {0, 1}}, image));
+    CHECK(!RangeWithin({{0, 4}, {1, 0}}, image));
+    CHECK(!RangeWithin({{4, 0}, {0, 1}}, image));
+    // u32 sums would wrap to 0 and pass.
+    CHECK(!RangeWithin({{0xFFFFFFFFu, 0}, {1, 1}}, image));
+    CHECK(!RangeWithin({{0, 0xFFFFFFFFu}, {1, 1}}, image));
+    CHECK(!RangeWithin({{1, 1}, {0xFFFFFFFFu, 0xFFFFFFFFu}}, image));
+    CHECK(!RangeWithin(kReportRange, {1, 1}));
+    CHECK(RangeWithin(kReportRange, {1, 16}));
+}
+
+// ALN-X3L4LH: FindImage freed a resolved image "clearly picked up wrong" only when its resources
+// compared less, levels first: 5 levels x 1 layer passed for a 1 x 16 request.
+void ResolvedImageCoversEachCount() {
+    const SubresourceExtent resolved{5, 1}, request{1, 16};
+    CHECK(!(resolved < request));
+    CHECK(!CoversResources(resolved, request));
+    CHECK(!CoversResources({1, 6}, {2, 1}));
+    CHECK(CoversResources({1, 16}, {1, 16}));
+    CHECK(CoversResources({2, 6}, {1, 6}));
+    CHECK(CoversResources({1, 1}, {1, 1}));
+}
+
+bool BarrierIs(const vk::ImageMemoryBarrier2& barrier, u32 mip, u32 layer) {
+    const auto& range = barrier.subresourceRange;
+    return range.baseMipLevel == mip && range.levelCount == 1 && range.baseArrayLayer == layer &&
+           range.layerCount == 1;
+}
+
+// Partial, full and repeated transitions through Image::GetBarriers, with the indexes they use.
+void ImageBarrierSubresources() {
+    using Stage = vk::PipelineStageFlagBits2;
+    constexpr auto read = vk::AccessFlagBits2::eShaderRead;
+    BarrierImage target{3, 4, kColor};
+    Image& image = *target.image;
+    auto& states = image.backing->subresource_states;
+
+    Image::Barriers barriers;
+    image.GetBarriers(barriers, vk::ImageLayout::eShaderReadOnlyOptimal, read, Stage::eAllCommands,
+                      SubresourceRange{{1, 2}, {2, 2}});
+    CHECK(barriers.size() == 4 && states.size() == 12);
+    CHECK(BarrierIs(barriers[0], 1, 2) && BarrierIs(barriers[1], 1, 3) &&
+          BarrierIs(barriers[2], 2, 2) && BarrierIs(barriers[3], 2, 3));
+    CHECK(barriers[0].oldLayout == vk::ImageLayout::eUndefined &&
+          barriers[0].newLayout == vk::ImageLayout::eShaderReadOnlyOptimal);
+    CHECK(states[1 * 4 + 2].layout == vk::ImageLayout::eShaderReadOnlyOptimal);
+    CHECK(states[0].layout == vk::ImageLayout::eUndefined);
+
+    barriers.clear();
+    image.GetBarriers(barriers, vk::ImageLayout::eShaderReadOnlyOptimal, read, Stage::eAllCommands,
+                      SubresourceRange{{1, 2}, {2, 2}});
+    CHECK(barriers.empty());
+
+    image.GetBarriers(barriers, vk::ImageLayout::eShaderReadOnlyOptimal, read, Stage::eAllCommands,
+                      SubresourceRange{{2, 3}, {1, 1}});
+    CHECK(barriers.empty() && states[11].layout == vk::ImageLayout::eShaderReadOnlyOptimal);
+    image.GetBarriers(barriers, vk::ImageLayout::eGeneral, kStorage, Stage::eAllCommands,
+                      SubresourceRange{{2, 3}, {1, 1}});
+    CHECK(barriers.size() == 1 && BarrierIs(barriers[0], 2, 3));
+
+    // Full after partial: every subresource on its own, then whole-image tracking again.
+    barriers.clear();
+    image.GetBarriers(barriers, vk::ImageLayout::eTransferDstOptimal,
+                      vk::AccessFlagBits2::eTransferWrite, Stage::eCopy);
+    CHECK(barriers.size() == 12 && states.empty());
+    barriers.clear();
+    image.GetBarriers(barriers, vk::ImageLayout::eShaderReadOnlyOptimal, read, Stage::eAllCommands);
+    CHECK(barriers.size() == 1 &&
+          barriers[0].subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS &&
+          barriers[0].subresourceRange.layerCount == VK_REMAINING_ARRAY_LAYERS &&
+          barriers[0].oldLayout == vk::ImageLayout::eTransferDstOptimal);
+
+    // Partial after full starts from the whole-image state.
+    barriers.clear();
+    image.GetBarriers(barriers, vk::ImageLayout::eGeneral, kStorage, Stage::eAllCommands,
+                      SubresourceRange{{0, 0}, {1, 1}});
+    CHECK(barriers.size() == 1 && states.size() == 12 &&
+          barriers[0].oldLayout == vk::ImageLayout::eShaderReadOnlyOptimal &&
+          states[5].layout == vk::ImageLayout::eShaderReadOnlyOptimal);
+
+    barriers.clear();
+    image.GetBarriers(barriers, vk::ImageLayout::eGeneral, kStorage, Stage::eAllCommands,
+                      SubresourceRange{{0, 0}, {0, 0}});
+    CHECK(barriers.empty());
+}
+
+// ALN-X3L4LH: the storage binding of the report reaches its own 16-layer image once the depth
+// redirect refuses it, and a stencil view in range still reaches the depth-stencil image.
+void ReportBindingStaysInBounds() {
+    using Stage = vk::PipelineStageFlagBits2;
+    BarrierImage storage{1, 16, kColor};
+    Image::Barriers barriers;
+    storage.image->GetBarriers(barriers, vk::ImageLayout::eGeneral, kStorage, Stage::eAllCommands,
+                               kReportRange);
+    CHECK(barriers.size() == 1 &&
+          barriers[0].subresourceRange.layerCount == VK_REMAINING_ARRAY_LAYERS);
+    CHECK(storage.image->backing->subresource_states.empty());
+
+    BarrierImage depth{1, 1, kDepthStencil};
+    barriers.clear();
+    depth.image->GetBarriers(barriers, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+                             vk::AccessFlagBits2::eShaderRead, Stage::eAllCommands,
+                             SubresourceRange{{0, 0}, {1, 1}});
+    CHECK(barriers.size() == 1 && barriers[0].subresourceRange.aspectMask == kDepthStencil);
+    CHECK(RangeWithin({{0, 0}, {1, 1}}, depth.image->info.resources));
+    CHECK(!RangeWithin(kReportRange, depth.image->info.resources));
+}
+
+// The report's transition on the image it reached: the 1 x 1 depth-stencil image, last a copy
+// destination. Index 1 has no state: the assertion, after a log line with the image metadata.
+int ReportTransitionChild(const std::string& path) {
+    if (!std::freopen(path.c_str(), "w", stderr)) {
+        return 2;
+    }
+    alngpu_set_fatal_stop(RecordFatalStop);
+    BarrierImage depth{1, 1, kDepthStencil};
+    depth.image->backing->state = {vk::PipelineStageFlagBits2::eCopy,
+                                   vk::AccessFlagBits2::eTransferWrite,
+                                   vk::ImageLayout::eTransferDstOptimal};
+    Image::Barriers barriers;
+    depth.image->GetBarriers(barriers, vk::ImageLayout::eGeneral, kStorage,
+                             vk::PipelineStageFlagBits2::eAllCommands, kReportRange);
+    return 3;
+}
+
+void ReportTransitionAsserts(const char* self, const std::string& path) {
+    const std::string command = std::string{"\""} + self + "\" --report-transition-child";
+    int status = std::system(command.c_str());
+#ifndef _WIN32
+    status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+    CHECK(status == 23 + StopMarkStatus);
+    const std::string text = ReadFile(path.c_str());
+    const size_t line = text.find("Image barrier outside the image: uid 0 ");
+    const size_t assertion = text.find("GetBarriers: Assertion Failed!");
+    const size_t stop = text.find("fatal stop: GPU library assertion failed, status 23");
+    CHECK(line != std::string::npos && assertion != std::string::npos && line < assertion);
+    CHECK(stop != std::string::npos && stop > assertion);
+    CHECK(text.find("1 levels x 1 layers, aspect { Depth | Stencil }; range levels 0+1 layers 0+16 "
+                    "(last index 15, 1 states); TransferDstOptimal -> General") != std::string::npos);
+    CHECK(text.find("Image barrier outside the image", line + 1) == std::string::npos);
+}
+
+std::string ReadSource(const char* relative) {
+    return ReadFile((std::string{ALN_SOURCE_DIR} + "/" + relative).c_str());
+}
+
+using VideoCore::DepthLink;
+using VideoCore::ResolveDepthLink;
+
+// A depth-stencil image and the image found at its stencil address, linked as FindDepthTarget
+// links them.
+struct LinkedDepthPair {
+    static constexpr u64 kDepthUid = 7;
+    BarrierImage depth;
+    BarrierImage found;
+
+    LinkedDepthPair(SubresourceExtent depth_resources, SubresourceExtent found_resources)
+        : depth{depth_resources.levels, depth_resources.layers, kDepthStencil},
+          found{found_resources.levels, found_resources.layers, kColor} {
+        depth.image->image_uid = kDepthUid;
+        depth.image->flags |= VideoCore::ImageFlagBits::Registered;
+        found.image->AssociateDepth(VideoCore::ImageId{3}, kDepthUid);
+    }
+
+    DepthLink Resolve(const SubresourceRange& range) const {
+        return ResolveDepthLink(*found.image, depth.image.get(), range);
+    }
+};
+
+// ALN-X3L4LH: the redirect is taken only when the depth-stencil image holds the view.
+void DepthRedirectNeedsTheViewRange() {
+    LinkedDepthPair report{{1, 1}, {1, 16}};
+    CHECK(report.Resolve(kReportRange) == DepthLink::OwnImage);
+    CHECK(report.Resolve({{0, 0}, {1, 1}}) == DepthLink::Redirect);
+    CHECK(report.found.image->depth_uid == LinkedDepthPair::kDepthUid);
+
+    LinkedDepthPair array{{2, 6}, {1, 6}};
+    CHECK(array.Resolve({{0, 0}, {1, 6}}) == DepthLink::Redirect);
+    CHECK(array.Resolve({{1, 5}, {1, 1}}) == DepthLink::Redirect);
+    CHECK(array.Resolve({{0, 2}, {2, 4}}) == DepthLink::Redirect);
+    CHECK(array.Resolve({{2, 0}, {1, 1}}) == DepthLink::OwnImage);
+    CHECK(array.Resolve({{1, 0}, {2, 1}}) == DepthLink::OwnImage);
+    CHECK(array.Resolve({{0, 6}, {1, 1}}) == DepthLink::OwnImage);
+    CHECK(array.Resolve({{0, 3}, {1, 4}}) == DepthLink::OwnImage);
+    // Counts checked on their own: more levels never make up for missing layers, nor the reverse.
+    CHECK(array.Resolve({{0, 0}, {1, 7}}) == DepthLink::OwnImage);
+    CHECK(array.Resolve({{0, 0}, {3, 1}}) == DepthLink::OwnImage);
+    CHECK(array.Resolve({{0, 0}, {0, 0}}) == DepthLink::Redirect);
+    CHECK(array.Resolve({{2, 0}, {0, 1}}) == DepthLink::OwnImage);
+    CHECK(array.Resolve({{0xFFFFFFFFu, 0}, {2, 1}}) == DepthLink::OwnImage);
+    CHECK(array.Resolve({{0, 0xFFFFFFFFu}, {1, 7}}) == DepthLink::OwnImage);
+    CHECK(array.Resolve({{1, 1}, {0xFFFFFFFFu, 0xFFFFFFFFu}}) == DepthLink::OwnImage);
+}
+
+void DepthLinkLifetime() {
+    BarrierImage plain{1, 16, kColor};
+    CHECK(ResolveDepthLink(*plain.image, nullptr, kReportRange) == DepthLink::None);
+    CHECK(ResolveDepthLink(*plain.image, plain.image.get(), {{0, 0}, {1, 1}}) == DepthLink::None);
+
+    LinkedDepthPair freed{{1, 1}, {1, 1}};
+    CHECK(ResolveDepthLink(*freed.found.image, nullptr, {{0, 0}, {1, 1}}) == DepthLink::Stale);
+    LinkedDepthPair replaced{{1, 1}, {1, 1}};
+    replaced.depth.image->image_uid = LinkedDepthPair::kDepthUid + 1;
+    CHECK(replaced.Resolve({{0, 0}, {1, 1}}) == DepthLink::Stale);
+    LinkedDepthPair unregistered{{1, 1}, {1, 1}};
+    unregistered.depth.image->flags &= ~VideoCore::ImageFlagBits::Registered;
+    CHECK(unregistered.Resolve({{0, 0}, {1, 1}}) == DepthLink::Stale);
+}
+
+// Every depth redirect of a texture binding passes the binding's view range to the decision.
+void DepthRedirectChecksTheViewRange() {
+    const std::string cache = ReadSource("gpu/shadps4/video_core/texture_cache/texture_cache.h");
+    const std::string find = ReadSource("gpu/shadps4/video_core/texture_cache/texture_cache.cpp");
+    const std::string rasterizer = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp");
+    CHECK(!cache.empty() && !find.empty() && !rasterizer.empty());
+    CHECK(cache.find("ImageId GetAssociatedDepth(Image& image, const SubresourceRange& view_range) {") !=
+          std::string::npos);
+    CHECK(Count(cache, "switch (ResolveDepthLink(image, depth, view_range)) {") == 1);
+    CHECK(Count(rasterizer, "LinkedDepth(*image") == 3);
+    CHECK(Count(rasterizer, "LinkedDepth(*image, entry.found_desc.view_info.range)") == 1);
+    CHECK(Count(rasterizer, "LinkedDepth(*image, desc_entry.found_desc.view_info.range)") == 1);
+    CHECK(Count(rasterizer, "LinkedDepth(*image, desc.view_info.range)") == 1);
+    CHECK(Count(rasterizer, "GetAssociatedDepth(image, view_range)") == 1);
+    CHECK(find.find("} else if (!CoversResources(image_resolved.info.resources, info.resources)) {") !=
+          std::string::npos);
+}
+
 int fault_reports = 0;
 
 void CountFaultReport() {
@@ -559,6 +828,10 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string{argv[1]} == "--lines-child") {
         return LinesChild(lines_path);
     }
+    const std::string transition_path = self + ".transition.txt";
+    if (argc == 2 && std::string{argv[1]} == "--report-transition-child") {
+        return ReportTransitionChild(transition_path);
+    }
     RingBoundsMaxVertOut();
     MaxVertOutWhenRingIsLarger();
     MaxVertOutWithoutRingLayout();
@@ -569,6 +842,15 @@ int main(int argc, char** argv) {
     MemoryHeapKinds();
     AssertionReachesFatalStop(self.c_str(), assert_path);
     std::remove(assert_path.c_str());
+    SubresourceRangeBounds();
+    ResolvedImageCoversEachCount();
+    ImageBarrierSubresources();
+    ReportBindingStaysInBounds();
+    ReportTransitionAsserts(self.c_str(), transition_path);
+    std::remove(transition_path.c_str());
+    DepthRedirectNeedsTheViewRange();
+    DepthLinkLifetime();
+    DepthRedirectChecksTheViewRange();
     TimelinesStaySeparate(self.c_str(), timeline_path);
     std::remove(timeline_path.c_str());
     TraceLinesStayWhole(self.c_str(), lines_path);

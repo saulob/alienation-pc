@@ -414,6 +414,7 @@ add_executable(aln-gpu-crash-trace-tests EXCLUDE_FROM_ALL tests/gpu_crash_trace_
 set_target_properties(aln-gpu-crash-trace-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(aln-gpu-crash-trace-tests PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
     gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+target_compile_definitions(aln-gpu-crash-trace-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(aln-gpu-crash-trace-tests PRIVATE alngpu)
 
 # Focused tests of the graceful device-lost path: first-fault ownership, stopped submissions and waits, the crash report

@@ -240,20 +240,21 @@ public:
         return slot_image_views[id];
     }
 
-    /// Get the associated depth stencil image if it is still valid.
-    ImageId GetAssociatedDepth(Image& image) {
-        if (!image.depth_id) {
+    /// Get the associated depth stencil image if it is still valid and holds `view_range`.
+    ImageId GetAssociatedDepth(Image& image, const SubresourceRange& view_range) {
+        const Image* depth = image.depth_id && slot_images.is_allocated(image.depth_id)
+                                 ? &slot_images[image.depth_id]
+                                 : nullptr;
+        switch (ResolveDepthLink(image, depth, view_range)) {
+        case DepthLink::Redirect:
+            return image.depth_id;
+        case DepthLink::Stale:
+            image.DisassociateDepth();
+            return {};
+        case DepthLink::None:
+        case DepthLink::OwnImage:
             return {};
         }
-        if (slot_images.is_allocated(image.depth_id)) {
-            auto& depth_image = slot_images[image.depth_id];
-            if (depth_image.image_uid == image.depth_uid &&
-                depth_image.flags & ImageFlagBits::Registered) {
-                return image.depth_id;
-            }
-        }
-        // The linked depth image is no longer valid, disassociate it.
-        image.DisassociateDepth();
         return {};
     }
 

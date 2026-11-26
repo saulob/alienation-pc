@@ -73,6 +73,20 @@ struct SubresourceRange {
     auto operator<=>(const SubresourceRange&) const = default;
 };
 
+/// The base subresource and every level and layer of `range` exist in an image with `resources`.
+constexpr bool RangeWithin(const SubresourceRange& range,
+                           const SubresourceExtent& resources) noexcept {
+    return range.base.level < resources.levels && range.base.layer < resources.layers &&
+           u64{range.base.level} + range.extent.levels <= resources.levels &&
+           u64{range.base.layer} + range.extent.layers <= resources.layers;
+}
+
+/// Unlike operator<=> (levels first), each count is compared on its own.
+constexpr bool CoversResources(const SubresourceExtent& image,
+                               const SubresourceExtent& request) noexcept {
+    return image.levels >= request.levels && image.layers >= request.layers;
+}
+
 struct ImageCopy {
     SubresourceLayers src_subresource;
     SubresourceLayers dst_subresource;

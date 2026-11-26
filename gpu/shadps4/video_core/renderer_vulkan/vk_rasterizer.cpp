@@ -1375,7 +1375,7 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& stage,
         }
         VideoCore::ImageId image_id = entry.found_id;
         auto* image = &texture_cache.GetImage(image_id);
-        if (const auto depth_image_id = LinkedDepth(*image)) {
+        if (const auto depth_image_id = LinkedDepth(*image, entry.found_desc.view_info.range)) {
             image_id = depth_image_id;
             image = &texture_cache.GetImage(image_id);
         }
@@ -1387,8 +1387,9 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& stage,
     return true;
 }
 
-VideoCore::ImageId Rasterizer::LinkedDepth(VideoCore::Image& image) {
-    return texture_cache.GetAssociatedDepth(image);
+VideoCore::ImageId Rasterizer::LinkedDepth(VideoCore::Image& image,
+                                           const VideoCore::SubresourceRange& view_range) {
+    return texture_cache.GetAssociatedDepth(image, view_range);
 }
 
 void Rasterizer::RunTextureTask(void* context) {
@@ -2180,7 +2181,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 binding_proxy_ok.push_back(proxy_candidate);
                 texture_cache.MarkFound(image_id);
                 auto* image = &texture_cache.GetImage(image_id);
-                if (auto depth_image_id = LinkedDepth(*image)) {
+                if (auto depth_image_id =
+                        LinkedDepth(*image, desc_entry.found_desc.view_info.range)) {
                     image_id = depth_image_id;
                     image = &texture_cache.GetImage(image_id);
                 }
@@ -2215,7 +2217,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 desc_entry.view_memo = {};
             }
             auto* image = &texture_cache.GetImage(image_id);
-            if (auto depth_image_id = LinkedDepth(*image)) {
+            if (auto depth_image_id = LinkedDepth(*image, desc.view_info.range)) {
                 // If this image has an associated depth image, it's a stencil attachment.
                 // Redirect the access to the actual depth-stencil buffer.
                 image_id = depth_image_id;

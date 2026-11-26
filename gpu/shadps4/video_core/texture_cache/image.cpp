@@ -260,7 +260,29 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
                           info.resources.layers, info.resources.levels, info.num_samples);
 }
 
+Image::Image(const ImageInfo& info_)
+    : guest_begin{info_.guest_address}, guest_end{info_.guest_address + info_.guest_size},
+      info{info_}, runtime{nullptr}, slot_image_views{nullptr} {
+    backing = &backing_images.emplace_back();
+    backing->num_samples = info.num_samples;
+}
+
 Image::~Image() = default;
+
+DepthLink ResolveDepthLink(const Image& image, const Image* depth,
+                           const SubresourceRange& view_range) {
+    if (!image.depth_id) {
+        return DepthLink::None;
+    }
+    if (!depth || depth->image_uid != image.depth_uid ||
+        False(depth->flags & ImageFlagBits::Registered)) {
+        return DepthLink::Stale;
+    }
+    // The link is made by address alone: an image there that is not the stencil plane (memory
+    // reused for other layers or levels) keeps its own subresources.
+    return RangeWithin(view_range, depth->info.resources) ? DepthLink::Redirect
+                                                          : DepthLink::OwnImage;
+}
 
 ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_samples) {
     if (ensure_guest_samples && backing->num_samples > 1 != info.num_samples > 1) {
@@ -282,6 +304,33 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
     return (*slot_image_views)[view_id];
 }
 
+/// Logs the first few transitions that name a subresource the image does not have (the barrier
+/// assertion may follow and end the process, which leaves no image metadata in the minidump).
+static void ReportRangeOutsideImage(const Image& image, const SubresourceRange& range,
+                                    size_t num_states, vk::ImageLayout dst_layout) {
+    static std::atomic<u32> reports{0};
+    if (reports.fetch_add(1, std::memory_order_relaxed) >= 4) {
+        return;
+    }
+    const auto& info = image.info;
+    const u64 last_level = u64{range.base.level} + std::max(range.extent.levels, 1u) - 1;
+    const u64 last_layer = u64{range.base.layer} + std::max(range.extent.layers, 1u) - 1;
+    const u64 last_index = last_level * info.resources.layers + last_layer;
+    LOG_CRITICAL(Render_Vulkan,
+                 "Image barrier outside the image: uid {} {} {}x{}x{} at {:#x}, {} levels x {} layers, "
+                 "aspect {}; range levels {}+{} layers {}+{} (last index {}, {} states); {} -> {}; "
+                 "usage texture {} storage {} target {} depth {}; {} backings, {} samples, depth "
+                 "link {}",
+                 image.image_uid, vk::to_string(info.pixel_format), info.size.width,
+                 info.size.height, info.size.depth, info.guest_address, info.resources.levels,
+                 info.resources.layers, vk::to_string(image.aspect_mask), range.base.level,
+                 range.extent.levels, range.base.layer, range.extent.layers, last_index, num_states,
+                 vk::to_string(image.backing->state.layout), vk::to_string(dst_layout),
+                 u32{image.usage.texture}, u32{image.usage.storage}, u32{image.usage.render_target},
+                 u32{image.usage.depth_target}, image.backing_images.size(),
+                 image.backing->num_samples, image.depth_uid);
+}
+
 void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
                         vk::PipelineStageFlags2 dst_stage,
                         std::optional<SubresourceRange> subres_range) {
@@ -295,6 +344,13 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
         subres_range &&
         (subres_range->base != SubresourceBase{} || subres_range->extent != info.resources);
     const bool partially_transited = !subresource_states.empty();
+    if (needs_partial_transition && !RangeWithin(*subres_range, info.resources)) {
+        ReportRangeOutsideImage(*this, *subres_range,
+                                partially_transited
+                                    ? subresource_states.size()
+                                    : size_t{info.resources.levels} * info.resources.layers,
+                                dst_layout);
+    }
 
     if (needs_partial_transition || partially_transited) {
         if (!partially_transited) {

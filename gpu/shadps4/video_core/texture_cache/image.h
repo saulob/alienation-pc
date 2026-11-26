@@ -111,6 +111,8 @@ public:
 struct Image {
     explicit Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime,
                    Common::SlotVector<ImageView>& slot_image_views, const ImageInfo& info);
+    /// Subresource state and links only: no Vulkan image, view or runtime.
+    explicit Image(const ImageInfo& info);
     ~Image();
 
     Image(const Image&) = delete;
@@ -249,5 +251,16 @@ public:
 private:
     static Common::IncrementalIdProvider<u64> global_image_uid;
 };
+
+enum class DepthLink : u8 {
+    None,
+    Stale,
+    Redirect,
+    OwnImage, ///< the link stays, but this view is not of the stencil plane
+};
+
+/// `depth`: the image in the linked slot, when that slot is allocated.
+DepthLink ResolveDepthLink(const Image& image, const Image* depth,
+                           const SubresourceRange& view_range);
 
 } // namespace VideoCore

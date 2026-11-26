@@ -279,7 +279,8 @@ private:
     /// redirecting anything that records commands or touches the buffer cache.
     bool TexturesBindableOnHelper(const Shader::Info& stage, const PreparedStage* prepared);
     /// The depth-stencil image a sampled stencil texture redirects to, if any.
-    VideoCore::ImageId LinkedDepth(VideoCore::Image& image);
+    VideoCore::ImageId LinkedDepth(VideoCore::Image& image,
+                                   const VideoCore::SubresourceRange& view_range);
     static void RunTextureTask(void* rasterizer);
     static void JoinBindHelper(void* rasterizer);
 
