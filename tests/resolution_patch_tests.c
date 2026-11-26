@@ -116,11 +116,43 @@ static void frame_rate_patch(void) {
     CHECK(!aln_apply_frame_rate(image, 10, &patch, error, sizeof(error)));
 }
 
+/* ALN-AWMHBY: Original (the default) leaves the binding as the game has it, so the scripts' 29.97 and 59.94 reach the
+ * engine; only Enhanced writes the no-op. Both refuse a binding that is not the build's. */
+static void gameplay_frame_rate(void) {
+    static const AlnFrameRatePatch patch = {8, {0x48, 0x8b, 0x47, 0x28}, {0x31, 0xc0, 0xc3, 0x90}};
+    unsigned char image[16], before[16];
+    char error[160];
+    memset(image, 0xcc, sizeof(image));
+    memcpy(image + 8, patch.original, 4);
+    memcpy(before, image, sizeof(image));
+
+    CHECK(aln_parse_gameplay_frame_rate("60") == ALN_GAMEPLAY_FPS_ENHANCED);
+    CHECK(aln_parse_gameplay_frame_rate("30") == ALN_GAMEPLAY_FPS_ORIGINAL);
+    const char *other[] = {NULL, "", "0", "59.94", "60 ", " 60", "120", "original"};
+    for (size_t i = 0; i < sizeof(other) / sizeof(*other); ++i)
+        CHECK(aln_parse_gameplay_frame_rate(other[i]) == ALN_GAMEPLAY_FPS_ORIGINAL);
+
+    CHECK(aln_apply_gameplay_frame_rate(image, sizeof(image), &patch, ALN_GAMEPLAY_FPS_ORIGINAL, error, sizeof(error)));
+    CHECK(!memcmp(image, before, sizeof(image)));
+    CHECK(aln_apply_gameplay_frame_rate(image, sizeof(image), &patch, ALN_GAMEPLAY_FPS_ENHANCED, error, sizeof(error)));
+    CHECK(!memcmp(image + 8, patch.replacement, 4) && image[7] == 0xcc && image[12] == 0xcc);
+
+    memcpy(image, before, sizeof(image));
+    image[9] ^= 1;
+    memcpy(before, image, sizeof(image));
+    CHECK(!aln_apply_gameplay_frame_rate(image, sizeof(image), &patch, ALN_GAMEPLAY_FPS_ORIGINAL, error, sizeof(error)));
+    CHECK(strstr(error, "0x8") != NULL);
+    CHECK(!aln_apply_gameplay_frame_rate(image, sizeof(image), &patch, ALN_GAMEPLAY_FPS_ENHANCED, error, sizeof(error)));
+    CHECK(!memcmp(image, before, sizeof(image)));
+    CHECK(!aln_apply_gameplay_frame_rate(image, 10, &patch, ALN_GAMEPLAY_FPS_ORIGINAL, error, sizeof(error)));
+}
+
 int main(void) {
     render_target();
     resolution_patch();
     heap_budget();
     frame_rate_patch();
+    gameplay_frame_rate();
     if (!failures) puts("resolution and frame rate patch tests passed");
     return failures ? 1 : 0;
 }

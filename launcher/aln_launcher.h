@@ -71,6 +71,8 @@ int aln_detailed_logging(const char *settings_file);
 
 /* 1 when the settings file skips the intro video (skip_intro; 0 by default). */
 int aln_skip_intro(const char *settings_file);
+/* ALN_GAMEPLAY_FPS_ORIGINAL or ALN_GAMEPLAY_FPS_ENHANCED (launcher/aln_frame_rate.h); Original by default. */
+int aln_gameplay_frame_rate(const char *settings_file);
 /* Asian Menu Buttons: 1 when Circle confirms in the menus. */
 int aln_asian_menu_buttons(const char *settings_file);
 

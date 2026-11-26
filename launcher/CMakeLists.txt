@@ -170,6 +170,15 @@ target_link_libraries(aln-cheats-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-cheats-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-cheats-tests PRIVATE -Wall -Wextra -Werror)
 
+# ALN-AWMHBY: the Gameplay frame rate the game start reads, the launcher row and the Options menu row; no window, no game.
+add_executable(aln-gameplay-frame-rate-tests EXCLUDE_FROM_ALL ../tests/gameplay_frame_rate_tests.cpp)
+target_include_directories(aln-gameplay-frame-rate-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/shim ${PROJECT_SOURCE_DIR}/tests)
+target_compile_definitions(aln-gameplay-frame-rate-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+    ALN_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}")
+target_link_libraries(aln-gameplay-frame-rate-tests PRIVATE aln_launcher_core)
+set_target_properties(aln-gameplay-frame-rate-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-gameplay-frame-rate-tests PRIVATE -Wall -Wextra -Werror)
+
 # Focused tests of the Bug Report page's logic, on synthetic logs in temporary folders: no window, no network. Both incident
 # suites also run the launcher's My reports code from before Awaiting player test (tests/legacy_report_history).
 add_executable(aln-incident-tests EXCLUDE_FROM_ALL ../tests/incident_tests.cpp ../tests/legacy_report_history/legacy_report_history.cpp)

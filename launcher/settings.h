@@ -39,9 +39,12 @@ inline constexpr char kGraphicsCardKey[] = "graphics_card";
 inline constexpr char kObsoleteRendererKey[] = "renderer";
 inline constexpr char kAntiAliasingKey[] = "smaa";
 inline constexpr char kAnisotropyKey[] = "anisotropy";
-// How often frames reach the window (30, 60, 90, 120, 144, 165, 240; 0 is Unlimited). Presentation only: the game keeps
-// its original timing (gpu/shim/aln_frame_pacing.h).
+// How often frames reach the window (30, 60, 90, 120, 144, 165, 240; 0 is Unlimited). Presentation only
+// (gpu/shim/aln_frame_pacing.h).
 inline constexpr char kFrameRateKey[] = "frame_rate";
+// The game's own frame rate in gameplay: 30 (original) or 60 (launcher/aln_frame_rate.h). Read when the game starts.
+inline constexpr char kGameplayFrameRateKey[] = "gameplay_frame_rate";
+inline constexpr char kDefaultGameplayFrameRate[] = "30";
 inline constexpr char kShowFpsTitleKey[] = "show_fps_title";
 inline constexpr char kShowResolutionTitleKey[] = "show_resolution_title";
 inline constexpr char kShowFrameCounterKey[] = "show_fps";
@@ -92,6 +95,7 @@ bool IsLauncherPlacementSetting(std::string_view key);
 bool IsValidSetting(std::string_view key, std::string_view value);
 
 std::string FrameRateLabel(int fps);
+std::string GameplayFrameRateLabel(int fps);
 
 // Pending launcher edits over the saved values. Nothing is written until Save() or SaveNow(); lines of the file
 // the launcher does not manage (other keys, comments) are kept as they are.

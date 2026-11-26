@@ -125,16 +125,20 @@ anything is written; a build whose code differs gets the feature reported unavai
 
 The simulation runs at the engine's frame rate in every build: the frame update multiplies the engine's delta by the same
 `an__delta_t_multiplier` tunable (1.00 `0x14035fc`, 1.06 `0x140a01c`) and the engine starts with `SetFps(59.94)` (1.00
-`0x1402f4f`, 1.06 `0x140996f`). With the binding a no-op the scripts' `engine_set_fps(29.97)` calls change nothing, so
-1.06 steps its game at 59.94 like 1.00, not only its presentation.
+`0x1402f4f`, 1.06 `0x140996f`). Every build's scripts make the same five rate changes (29.97 at mission start and an
+accepted invitation, 59.94 at startup, front end and loading) and pair them with `engine_set_max_frame_skip(0)`. With
+Gameplay frame rate 30 (Original, the default) the binding is untouched; with 60 it is a no-op, so gameplay steps at
+59.94 like the menus.
 
 ### Game timing (not changed)
 
 The frame update is hooked only to log stepper counters; no timing value is modified.
-The Frame rate setting relies on these being the same in every build: at least one fixed step per frame, frames paced
-by waiting for each flip ([FIRST_BOOT.md](FIRST_BOOT.md#the-games-timing)). `tests/patch_site_tests.py` checks their
-masked fingerprints (unique, at these offsets), the stepper call, the 8-step clamp, the fixed `1 / 30` render delta and
-that the startup `SetFps(59.94)` and `engine_set_fps` address the same engine object.
+The Frame rate setting relies on these being the same in every build: one fixed step per frame once the scripts set
+max frame skip 0, frames paced by waiting for each flip ([FIRST_BOOT.md](FIRST_BOOT.md#the-games-timing)).
+`tests/patch_site_tests.py` checks their masked fingerprints (unique, at these offsets), the stepper call, the 8-step
+clamp, the fixed `1 / 30` render delta, that the startup `SetFps(59.94)`, `engine_set_fps` and
+`engine_set_max_frame_skip` address the same timing object (default max frame skip 4, SetFps storing `1 / fps`), and the
+scripts' five rate changes in `stream.dat`.
 
 | Function | CUSA00062 1.00 | CUSA00062 1.06 | CUSA04430 1.00 |
 |---|---|---|---|

@@ -30,7 +30,7 @@ under SteamOS; it has not been tested on Steam Deck hardware.
 | Cross-platform play | SUPPORTED | SUPPORTED | SUPPORTED | all | Windows and Linux players of the same build meet in one room |
 | Online status box | SUPPORTED | SUPPORTED | SUPPORTED | all | Online Off, Connecting, Connected, Unavailable |
 | Local co-op | SUPPORTED | SUPPORTED | SUPPORTED | CUSA00062 1.06 · EUR | one to four controllers; only where the game has it |
-| Frame rate (30, 60, 90, 120, 144, 165, 240, Unlimited) | SUPPORTED | SUPPORTED | SUPPORTED | all | above 60 the latest game frame is shown again (the game still runs at 60); Gamescope paces presentation itself: rates above the display's refresh may not show |
+| Frame rate (30, 60, 90, 120, 144, 165, 240, Unlimited) | SUPPORTED | SUPPORTED | SUPPORTED | all | above the game's own rate (Gameplay frame rate: 30 or 60) the latest game frame is shown again; Gamescope paces presentation itself: rates above the display's refresh may not show |
 | Frame counter, frame rate and render resolution in the title | SUPPORTED | SUPPORTED | SUPPORTED | all | the same overlay code |
 | Vulkan renderer | SUPPORTED | SUPPORTED | SUPPORTED | all | the only released renderer: v0.1.0 requires Vulkan, with no renderer setting |
 | Render resolution | SUPPORTED | SUPPORTED | SUPPORTED | all | the same guest patch |
@@ -83,8 +83,10 @@ and Linux players of the same build play together.
 
 ## Frame rate, Gamescope and the Steam Deck
 
-The Frame rate setting is presentation only on both platforms: the game keeps running at its original 59.94/60 frames a
-second, so gameplay speed, online play and local co-op never change. 30 shows every second frame; 90 to 240 and
+The Frame rate setting is presentation only on both platforms: it never changes how many frames the game makes
+(Gameplay frame rate: 30 in gameplay and 60 in menus for the original, 60 throughout for 60) or its speed. A host that
+cannot keep the gameplay rate plays in slow motion, as the game never catches up; on a Steam Deck keep Gameplay frame
+rate at 30 (Original). 30 shows every second frame of a game making 60; 90 to 240 and
 Unlimited show the latest game frame again between new ones (repeated frames, no interpolation). The Vulkan
 presenter repeats frames, on Linux as on Windows.
 

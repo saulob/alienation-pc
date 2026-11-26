@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "aln_cheats.h"
+#include "aln_frame_rate.h"
 #include "aln_keys.h"
 #include "aln_launcher.h"
 #include "aln_resolution.h"
@@ -41,6 +42,7 @@ constexpr ManagedSetting kBaseSettings[] = {
     {kAntiAliasingKey, "0"},
     {kAnisotropyKey, "0"},
     {kFrameRateKey, "60"},
+    {kGameplayFrameRateKey, kDefaultGameplayFrameRate},
     {kShowFpsTitleKey, "0"},
     {kShowResolutionTitleKey, "0"},
     {kShowFrameCounterKey, "0"},
@@ -132,6 +134,9 @@ bool IsValidSetting(std::string_view key, std::string_view value) {
     }
     if (key == kFrameRateKey) {
         return one_of({"30", "60", "90", "120", "144", "165", "240", "0"});
+    }
+    if (key == kGameplayFrameRateKey) {
+        return one_of({"30", "60"});
     }
     if (key == kPresentationKey) {
         return std::any_of(std::begin(kPresentationChoices), std::end(kPresentationChoices),
@@ -265,10 +270,11 @@ std::string FrameRateLabel(int fps) {
     if (fps == 0) {
         return "Unlimited";
     }
-    if (fps == 60) {
-        return "60 FPS (Original)";
-    }
     return std::to_string(fps) + " FPS";
+}
+
+std::string GameplayFrameRateLabel(int fps) {
+    return fps == ALN_GAMEPLAY_FPS_ENHANCED ? "60 FPS" : "30 FPS (Original)";
 }
 
 bool LauncherWanted(bool game_ready, bool show_setting, bool shift_held, bool skip_once) {
@@ -316,6 +322,15 @@ extern "C" int aln_skip_intro(const char* settings_file) {
     }
     const LauncherSettings settings(PathFromUtf8(settings_file));
     return settings.GetBool(kSkipIntroKey, false) ? 1 : 0;
+}
+
+extern "C" int aln_gameplay_frame_rate(const char* settings_file) {
+    using namespace aln;
+    if (!settings_file || !*settings_file) {
+        return aln_parse_gameplay_frame_rate(kDefaultGameplayFrameRate);
+    }
+    const LauncherSettings settings(PathFromUtf8(settings_file));
+    return aln_parse_gameplay_frame_rate(settings.Get(kGameplayFrameRateKey, kDefaultGameplayFrameRate).c_str());
 }
 
 extern "C" int aln_asian_menu_buttons(const char* settings_file) {
@@ -375,6 +390,7 @@ std::string SettingsSummary(const LauncherSettings& settings, const GameBuild* b
     line(std::string("Controller prompts ") + AlnPromptStyleLabel(aln_controller_prompts_style(Utf8(settings.file()).c_str())));
 
     const std::string mode = settings.Get(kDisplayModeKey, "windowed");
+    line("Gameplay frame rate " + GameplayFrameRateLabel(aln_gameplay_frame_rate(Utf8(settings.file()).c_str())));
     line(std::string("Window ") + (mode == "borderless" ? "Borderless Fullscreen" : "Windowed") + ", frame rate " +
          FrameRateLabel(std::atoi(settings.Get(kFrameRateKey, "60").c_str())) + ", frame counter " +
          OnOff(settings.GetBool(kShowFrameCounterKey, false)) + ", frame rate in title " +

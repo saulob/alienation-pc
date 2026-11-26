@@ -18,10 +18,23 @@ typedef struct {
     uint8_t replacement[4];
 } AlnFrameRatePatch;
 
+/* Gameplay frame rate (gameplay_frame_rate). Original keeps the scripts' rates: 29.97 in gameplay, 59.94 in menus and
+ * loading. Enhanced keeps 59.94 everywhere. The scripts also set max frame skip 0, so the game never catches up and a
+ * frame slower than one step plays in slow motion at either rate. */
+enum { ALN_GAMEPLAY_FPS_ORIGINAL = 30, ALN_GAMEPLAY_FPS_ENHANCED = 60 };
+
+/* ALN_GAMEPLAY_FPS_ENHANCED for exactly "60", otherwise ALN_GAMEPLAY_FPS_ORIGINAL. */
+int aln_parse_gameplay_frame_rate(const char *value);
+
 /* Writes the replacement after checking the entry still holds the original code. Returns 0 and a message in `error`
  * when it does not; nothing is written then. */
 int aln_apply_frame_rate(unsigned char *image, uint64_t image_size, const AlnFrameRatePatch *patch, char *error,
                          size_t error_size);
+
+/* Checks the binding for either gameplay frame rate and writes the replacement only for Enhanced. Returns 0 and a
+ * message in `error` when the entry differs; nothing is written then. */
+int aln_apply_gameplay_frame_rate(unsigned char *image, uint64_t image_size, const AlnFrameRatePatch *patch,
+                                  int gameplay_fps, char *error, size_t error_size);
 
 #ifdef __cplusplus
 }

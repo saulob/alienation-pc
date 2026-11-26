@@ -95,21 +95,24 @@ both builds; the localization database is in the game data) matches each build.
 
 The engine starts at 59.94 FPS (`SetFps(59.94f)` at EUR `0x1402f4f`). The display turns the rate into a flip rate:
 `flip_rate = clamp(round(1 / (fps * vblank_period)) - 1, 0, 2)` (`0x1fbc20`), so 59.94 flips every vblank and 29.97
-every second one. The game's scripts (`stream.dat`) call `engine_set_fps` five times with a float constant (two with
-29.97, three with 59.94), so the 30 FPS the port showed comes from those script calls, not from the port's vblank.
+every second one. The game's scripts (`stream.dat`) call `engine_set_fps` five times with a float constant, the same in
+every build: 29.97 at mission start and when the main menu accepts an invitation, 59.94 at startup, in the front end
+and on the loading screen. Every call but the invitation one is followed by `engine_set_max_frame_skip(0)`. So the
+original game plays at 30 FPS and shows its menus at 60, and never catches up a slow frame (below).
 
-The port makes the binding return at once (EUR `0x2507b0`, EUR 1.06 `0x253f10`, Asia `0x2513c0`: `mov rax,[rdi+0x28]` becomes
-`xor eax,eax; ret`; `launcher/frame_rate.c`), so the startup 59.94 stays and the delta time stays `1 / fps`. Nothing
-else is touched. Static evidence only: whether Havok stepping, animation, scripted timers and cutscenes stay correct at
-59.94 in the campaign levels, which were tuned at 29.97, needs a gameplay test.
+The Gameplay frame rate setting (`gameplay_frame_rate`, read at game start) chooses between them. 30 (Original, the
+default) leaves the binding alone. 60 makes the binding return at once (EUR `0x2507b0`, EUR 1.06 `0x253f10`, Asia
+`0x2513c0`: `mov rax,[rdi+0x28]` becomes `xor eax,eax; ret`; `launcher/frame_rate.c`), so the startup 59.94 stays in
+gameplay with a delta of `1 / 59.94`; max frame skip 0 still applies, so a host that cannot keep 60 in gameplay plays
+in slow motion (ALN-AWMHBY: a Steam Deck at 20 to 31 game FPS ran at 35 to 52%).
 
 The community shadPS4 patch (halves the delta at EUR `0x14035FC` / `0x1403632` and needs a 120 Hz vblank) is not used.
 
 ### The game's timing
 
 The engine's frame update (EUR `0xf20e0`) measures the wall-clock time since the last frame with `sceKernelReadTsc`
-and hands it to the stepper (`0xf1b90`) with the step `1 / fps` (`1 / 59.94`), a clamp of 8 steps and the max frame
-skip (4). The stepper always runs one fixed step (input, game logic scaled by `an__delta_t_multiplier`, world), then
+and hands it to the stepper (`0xf1b90`) with the step `1 / fps`, a clamp of 8 steps and the max frame skip (4 by
+default, set to 0 by the scripts with every rate). The stepper always runs one fixed step (input, game logic scaled by `an__delta_t_multiplier`, world), then
 more while the wall-clock lag is a whole step or more: at most 5 a frame, none after a step that took longer than real
 time, and the lag it cannot catch up is dropped. Then one variable update gets the measured delta and the render update
 gets a fixed `1 / 30` (`sasquatch__fixed_render_frame_rate`, on by default). The frame ends by submitting the flip and
@@ -117,9 +120,9 @@ waiting for it on the flip event queue (`0x1fb700`); the flip completes on the g
 objects (`determinism_sync_*` script natives: per-frame data and a frame counter check), the NP callbacks (Matching2,
 sessions) and the local players' pads are all driven by the game's own frames and steps.
 
-So the game makes one frame per flip at 60 Hz and runs at least one step per frame: frames flipped faster than its step
-would make the whole game faster, and a slower host is caught up from the wall clock, as on the console. The same code
-is in every build (`tests/patch_site_tests.py` checks it on each executable; `docs/GAME_BUILDS.md` has the offsets).
+So the game makes one frame per flip and runs exactly one step per frame once the scripts set max frame skip 0: frames
+flipped faster than its step would make the whole game faster, and a frame slower than its step loses that time, on
+the console too. The same code is in every build (`tests/patch_site_tests.py` checks it on each executable; `docs/GAME_BUILDS.md` has the offsets).
 
 ### Frame rate setting
 
@@ -127,7 +130,7 @@ The Frame rate setting (`frame_rate`: 30, 60, 90, 120, 144, 165, 240, 0 for Unli
 only and changes nothing in the game: the guest vblank stays 60 Hz and every flip is taken and completed on time. 30
 shows every second flip (a game already flipping every second vblank is shown whole). Above 60 the present thread shows
 the last frame again on the slots of the target rate that fall before the next vblank (`gpu/shim/aln_frame_pacing.h`):
-the game still makes 60 new frames a second, so there is no interpolation and motion is as smooth as at 60. A repeat is
+the game still makes its own frames (30 a second in original gameplay, 60 otherwise), so there is no interpolation. A repeat is
 the same image again, so in any present mode no more than one a refresh can be seen: the display's refresh bounds the
 repeats with VSync on or off (a display at 60 Hz has nothing to repeat), and Unlimited repeats up to 480 a second only
 when the refresh is unknown. It applies at start and when changed in the Options menu. The log line is
@@ -140,7 +143,7 @@ presents (MangoHud, the Steam overlay) count repeats too. Once a minute while th
 waiting for the GPU ..%, ...` (`ALN_FRAME_STATS=1` replaces it with its 5 second detail). The next line reads the
 stepper itself (`src/stepper_diag.c`): `Issue5Diag: game steps 34.0/s, target 59.94/s, game speed 56.7%, dropped 1560
 steps in 1560 of 2040 frames, ...`. Game speed is the steps run of all the steps the engine's clock advanced by; a
-dropped step is lag the stepper discarded after a step slower than real time or its step limit.
+dropped step is lag the stepper discarded: with the scripts' max frame skip 0, every frame longer than one step.
 
 Known, not caused by the setting: the guest vblank is 60.000 Hz and the step `1 / 59.94`, so the stepper's clock runs
 0.1% ahead of the wall clock (about 3.6 s an hour). While that lead lasts, a stretch the host renders below 60 is not

@@ -92,6 +92,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.skip_intro = ParseBool(value, v.skip_intro);
     } else if (key == "frame_rate") {
         v.frame_rate = AlnFramePacing::ParseFrameRate(value);
+    } else if (key == "gameplay_frame_rate") {
+        v.gameplay_frame_rate = value == "60" ? 60 : 30;
     } else if (key == aln_key_actions[ALN_KEY_HOTKEY_WINDOW_MODE].ini_key) {
         if (const int scancode = aln_key_from_name(value.c_str()); scancode != 0) {
             v.window_mode_key = scancode;

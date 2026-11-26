@@ -147,10 +147,14 @@ constexpr char kAntiAliasingHelp[] =
 constexpr char kAnisotropyHelp[] =
     "Sharper textures on floors and walls seen at an angle. Game uses the game's own filtering.";
 constexpr char kFrameRateHelp[] =
-    "60 FPS is the original game rate. The game always makes 60 new frames a second at its original speed, so no "
-    "setting changes gameplay, online play or local co-op. 30 shows every second frame. Faster rates show the last "
-    "frame again until the next one (no interpolation), up to the display's refresh: a repeat beyond it is never seen. "
-    "Unlimited repeats up to the display's refresh (480 a second when it is unknown).";
+    "How often frames reach the window. It never changes how many frames the game makes (Gameplay frame rate) or its "
+    "speed. 30 shows every second frame. Faster rates show the last frame again until the next one (no interpolation), "
+    "up to the display's refresh: a repeat beyond it is never seen. Unlimited repeats up to the display's refresh "
+    "(480 a second when it is unknown).";
+constexpr char kGameplayFrameRateHelp[] =
+    "30 FPS is the original game: 30 frames a second in gameplay, 60 in menus. 60 FPS makes 60 frames a second in "
+    "gameplay too. The game never catches up frames it could not make in time, so a computer that cannot keep the "
+    "chosen rate during gameplay plays in slow motion. Applies at the next game start.";
 constexpr char kShowFpsTitleHelp[] =
     "Shows the game's frame rate in the window title: Alienation | FPS: 60.00. When the window shows a different "
     "number of frames (30, repeats) it follows in brackets: FPS: 60.00 (presented 144.00)";
@@ -1320,6 +1324,8 @@ private:
         for (const int fps : {30, 60, 90, 120, 144, 165, 240, 0}) {
             frame_rates.push_back({std::to_string(fps), FrameRateLabel(fps)});
         }
+        ui.Combo("Gameplay frame rate", kGameplayFrameRateHelp, kGameplayFrameRateKey, kDefaultGameplayFrameRate,
+                 {{"30", GameplayFrameRateLabel(30)}, {"60", GameplayFrameRateLabel(60)}});
         ui.Combo("Frame rate", kFrameRateHelp, kFrameRateKey, "60", frame_rates);
         ui.Toggle("Frame rate in title", kShowFpsTitleHelp, kShowFpsTitleKey, false, "Off", "On");
         ui.Toggle("Render resolution in title", kShowResolutionTitleHelp, kShowResolutionTitleKey, false, "Off", "On");

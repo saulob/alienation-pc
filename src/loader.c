@@ -965,12 +965,18 @@ int main(int argc, char **argv) {
     }
     if (known_build && game_build.frame_rate) {
         char error[320];
-        if (!aln_apply_frame_rate(image,size,game_build.frame_rate,error,sizeof(error))) {
+        const int gameplay_fps = aln_gameplay_frame_rate(settings_file);
+        if (!aln_apply_gameplay_frame_rate(image,size,game_build.frame_rate,gameplay_fps,error,sizeof(error))) {
             char message[400];
             snprintf(message,sizeof(message),"%s, game build %s",error,game_build.label);
             fail_running(message);
         }
-        printf("Frame rate: the game's engine_set_fps script calls are ignored; the engine's startup target stays 59.94\n");
+        if (gameplay_fps == ALN_GAMEPLAY_FPS_ENHANCED)
+            printf("Gameplay frame rate: 60 FPS; the game's engine_set_fps script calls are ignored, so gameplay stays "
+                   "at 59.94\n");
+        else
+            printf("Gameplay frame rate: 30 FPS (Original); the game's scripts set 29.97 in gameplay and 59.94 in "
+                   "menus\n");
     }
     if (known_build) {
         char message[160];

@@ -426,11 +426,13 @@ void TestTitle() {
 
 // The game's frame stepper (CUSA00062 1.00 0xf1b90, 1.06 0xf48f0, CUSA04430 0xf2750): one fixed step always, more while
 // the wall-clock lag is a step or more, at most 1 + max frame skip, none after a step slower than real time; the rest
-// of the lag is dropped. The step is 1 / 59.94 (SetFps at startup; engine_set_fps is a no-op in the port).
+// of the lag is dropped. Every script that sets the rate also sets max frame skip 0, so the game never catches up; 4 is
+// the engine's default before the first script call (tests/patch_site_tests.py checks both on every build).
 struct GameStepper {
     double step = 1.0 / 59.94;
-    int max_frame_skip = 4;
+    int max_frame_skip = 0;
     double sim_time = 0.0;
+    double game_time = 0.0; ///< simulated: the sum of the steps run
     long long steps = 0, dropped = 0;
 
     int Tick(double now, double step_cost) {
@@ -444,6 +446,7 @@ struct GameStepper {
                 t += step_cost;
                 stop = !(step_cost <= step && run < max_frame_skip);
                 ++run;
+                game_time += step;
             }
             if (first) {
                 lag = t - sim_time;
@@ -466,13 +469,25 @@ struct Scenario {
     std::function<double(long long frame)> work = [](long long) { return 0.008; }; // frame start to flip submit
     std::function<double(long long vblank)> jitter = [](long long) { return 0.0; };
     std::function<int(double now)> setting_at{};
+    double fps = 59.94;                        ///< the engine's rate (SetFps): its step and flip rate
+    std::function<double(double now)> fps_at{}; ///< script rate changes, read at each frame start
+    int max_frame_skip = 0;
+    std::function<double(double start)> work_at{}; ///< replaces `work` when set: the frame's work by its start time
 };
+
+// SetFps also sets the display's flip rate (0x1fbc20): clamp(round(1 / (fps * vblank period)) - 1, 0, 2).
+int FlipRate(double fps, double vblank_hz) {
+    return std::clamp(static_cast<int>(std::lround(vblank_hz / fps)) - 1, 0, 2);
+}
 
 struct Outcome {
     long long ticks = 0, steps = 0, dropped = 0, max_steps = 0, pump_calls = 0;
     long long flips = 0, shown = 0, repeats = 0, max_presents_per_vblank = 0;
-    double lead = 0.0; ///< game time minus the wall time of the game's last frame
+    double lead = 0.0;      ///< stepper clock minus the wall time of the game's last frame
+    double game_time = 0.0; ///< time the game simulated
     std::vector<int> steps_per_tick;
+    std::vector<double> flip_times;
+    std::vector<double> frame_starts, game_time_after; ///< per frame: its start and the game time once it stepped
     StepperWindow stepper{}; ///< every frame through the Issue5Diag accounting
 };
 
@@ -481,11 +496,21 @@ struct Outcome {
 Outcome Simulate(const Scenario& s) {
     Outcome out;
     GameStepper game;
+    game.max_frame_skip = s.max_frame_skip;
     const double period = 1.0 / s.vblank_hz;
+    int flip_rate = 0;
+    const auto set_fps = [&](double fps) {
+        game.step = 1.0 / fps;
+        flip_rate = FlipRate(fps, Pacing::kGameHz);
+    };
+    set_fps(s.fps);
     long long frame = 0;
     double last_frame = 0.0;
     const auto run_frame = [&](double start) {
         last_frame = start;
+        if (s.fps_at) {
+            set_fps(s.fps_at(start));
+        }
         const long long dropped_before = game.dropped;
         const int steps = game.Tick(start, s.step_cost);
         stepper_window_add(&out.stepper, steps, static_cast<int>(game.dropped - dropped_before),
@@ -494,7 +519,11 @@ Outcome Simulate(const Scenario& s) {
         ++out.pump_calls; // sceNpCheckCallback: once per game frame
         out.max_steps = std::max<long long>(out.max_steps, steps);
         out.steps_per_tick.push_back(steps);
-        return start + s.work(frame++);
+        out.frame_starts.push_back(start);
+        out.game_time_after.push_back(game.game_time);
+        const double work = s.work_at ? s.work_at(start) : s.work(frame);
+        ++frame;
+        return start + work;
     };
     double submit = run_frame(0.0);
     int setting = s.setting;
@@ -512,9 +541,10 @@ Outcome Simulate(const Scenario& s) {
         }
         long long presents = 0;
         bool new_frame = false;
-        if (submit <= vblank) {
+        if (submit <= vblank && k % (flip_rate + 1) == 0) {
             ++out.flips;
-            if (Pacing::PresentsFlip(setting, consumed++)) {
+            out.flip_times.push_back(vblank);
+            if (Pacing::PresentsFlip(setting, consumed++, flip_rate)) {
                 ++out.shown;
                 ++presents;
                 new_frame = true;
@@ -532,6 +562,7 @@ Outcome Simulate(const Scenario& s) {
     out.steps = game.steps;
     out.dropped = game.dropped;
     out.lead = game.sim_time - last_frame;
+    out.game_time = game.game_time;
     return out;
 }
 
@@ -585,31 +616,36 @@ void TestNetworkWorkFollowsGameFrames() {
     CHECK(base.steps >= 1798 && base.steps <= 1801);
 }
 
-// A host that cannot reach 60: the game's own catch-up keeps game time on wall time, at every setting.
-void TestSlowHostFollowsWallClock() {
+// A host that cannot reach 60: one step a frame and the rest of the wall time dropped, the same at every setting.
+void TestSlowHostDropsGameTime() {
     for (const double work : {0.020, 0.030, 0.045}) {
         const Outcome base = Simulate({.setting = 60, .work = [work](long long) { return work; }});
-        CHECK(base.ticks < 600);
+        CHECK(base.ticks < 600 && base.max_steps == 1 && base.dropped > 0);
+        CHECK(std::abs(base.game_time - base.flips / 59.94) < 2.0 / 59.94);
         CHECK(std::abs(base.lead) < 2.0 / 59.94);
-        CHECK(base.max_steps <= 5);
         for (const int setting : kSettings) {
             const Outcome run = Simulate({.setting = setting, .work = [work](long long) { return work; }});
             CHECK(run.steps == base.steps && std::abs(run.lead - base.lead) < 1e-9);
         }
     }
     const Outcome uneven = Simulate({.setting = 144, .work = [](long long f) { return f % 3 ? 0.010 : 0.020; }});
-    CHECK(std::abs(uneven.lead) < 2.0 / 59.94);
+    CHECK(std::abs(uneven.lead) < 2.0 / 59.94 && uneven.max_steps == 1);
 }
 
 void TestStallIsBounded() {
     const Outcome run = Simulate({.setting = 144, .work = [](long long f) { return f == 300 ? 0.5 : 0.008; }});
-    CHECK(run.max_steps == 5);
-    CHECK(run.dropped > 20);
-    for (std::size_t i = 302; i < run.steps_per_tick.size(); ++i) {
-        CHECK(run.steps_per_tick[i] == 1);
+    CHECK(run.max_steps == 1);
+    CHECK(run.dropped >= 26 && run.dropped <= 28);
+    // The engine's own default before the scripts run: at most 5 steps, and a step slower than real time stops the
+    // catch-up at once.
+    const Outcome engine = Simulate({.setting = 144, .work = [](long long f) { return f == 300 ? 0.5 : 0.008; },
+                                     .max_frame_skip = 4});
+    CHECK(engine.max_steps == 5 && engine.dropped > 20);
+    for (std::size_t i = 302; i < engine.steps_per_tick.size(); ++i) {
+        CHECK(engine.steps_per_tick[i] == 1);
     }
-    // A step slower than real time stops the catch-up at once: no spiral.
-    const Outcome slow_steps = Simulate({.setting = 60, .step_cost = 0.020, .work = [](long long) { return 0.025; }});
+    const Outcome slow_steps = Simulate({.setting = 60, .step_cost = 0.020, .work = [](long long) { return 0.025; },
+                                         .max_frame_skip = 4});
     CHECK(slow_steps.max_steps == 1);
 }
 
@@ -957,17 +993,21 @@ void TestIssue5UnlimitedLoad() {
     CHECK(unseen > 340.0);
 }
 
-// Slow motion is the game's own rule: it stops catching up after a fixed step slower than real time. A host that is
-// only slow to render keeps game time on wall time; a step slower than 1 / 59.94 makes game time one step a frame.
-void TestIssue5SlowMotionNeedsASlowStep() {
+// Slow motion is the scripts' rule: max frame skip 0, so a frame slower than one step loses game time whatever the step
+// costs. Only with the engine's default (4) would fast steps catch up.
+void TestIssue5SlowMotionFollowsTheFrameRate() {
     const double seconds = 20.0;
     for (const int fps : {30, 34}) {
         const auto work = WorkForFlipRate(fps);
         const Outcome fast_steps = Simulate({.setting = 60, .seconds = seconds, .step_cost = 0.005, .work = work});
         const Outcome slow_steps = Simulate({.setting = 60, .seconds = seconds, .step_cost = 0.017, .work = work});
+        const Outcome engine_default = Simulate({.setting = 60, .seconds = seconds, .step_cost = 0.005, .work = work,
+                                                 .max_frame_skip = 4});
         const double step = 1.0 / 59.94;
         const double fast_speed = fast_steps.steps * step / seconds, slow_speed = slow_steps.steps * step / seconds;
-        CHECK(std::abs(fast_steps.lead) < 2.0 * step && fast_speed > 0.99 && fast_steps.dropped == 0);
+        CHECK(fast_steps.steps == slow_steps.steps && fast_steps.max_steps == 1 && fast_steps.dropped > 0);
+        CHECK(std::abs(fast_speed - fps / 59.94) < 0.01);
+        CHECK(engine_default.steps * step / seconds > 0.99 && engine_default.dropped == 0);
         CHECK(slow_steps.steps == slow_steps.flips + 1 && slow_steps.max_steps == 1);
         CHECK(std::abs(slow_speed - fps / 59.94) < 0.01);
         for (const int setting : kSettings) {
@@ -975,8 +1015,9 @@ void TestIssue5SlowMotionNeedsASlowStep() {
                                           .step_cost = 0.017, .work = work});
             CHECK(run.steps == slow_steps.steps && run.flips == slow_steps.flips);
         }
-        std::printf("  Issue #5 game %d FPS: game speed %.0f%% with 5 ms steps, %.0f%% with 17 ms steps\n", fps,
-                    fast_speed * 100.0, slow_speed * 100.0);
+        std::printf("  Issue #5 game %d FPS: game speed %.0f%% with 5 ms steps, %.0f%% with 17 ms steps "
+                    "(%.0f%% only with the engine's unused frame skip 4)\n",
+                    fps, fast_speed * 100.0, slow_speed * 100.0, engine_default.steps * step / seconds * 100.0);
     }
 }
 
@@ -1066,11 +1107,9 @@ void TestIssue5StepperGameSpeed() {
     CHECK(std::abs(StepsPerSecond(thirty_four, seconds) - 34.0) < 0.1);
     CHECK(thirty_four.stepper.skipping_frames > 0 && thirty_four.stepper.steps == thirty_four.stepper.frames);
 
-    // Only a step slower than the step itself drops lag: the same 34 frames with fast steps catch up in full.
-    const Outcome caught_up = Simulate({.setting = 60, .seconds = seconds, .step_cost = 0.005, .work = WorkForFlipRate(34)});
-    CHECK(caught_up.stepper.skipped == 0 && caught_up.stepper.skipping_frames == 0);
-    CHECK(std::abs(stepper_window_game_speed(&caught_up.stepper) - 100.0) < 1e-9);
-    CHECK(caught_up.stepper.steps > thirty_four.stepper.steps && caught_up.stepper.frames == thirty_four.stepper.frames);
+    // Fast steps drop the same lag: the scripts' max frame skip 0 never lets a second step run.
+    const Outcome fast = Simulate({.setting = 60, .seconds = seconds, .step_cost = 0.005, .work = WorkForFlipRate(34)});
+    CHECK(SameStepper(fast.stepper, thirty_four.stepper) && fast.stepper.steps == fast.stepper.frames);
 
     // Presentation never enters the accounting: every setting and display, Unlimited's 480 repeats included.
     const Outcome unlimited60 = Simulate({.setting = 0, .seconds = seconds});
@@ -1156,6 +1195,170 @@ void TestBctmsrPresentationKeepsGameSpeed() {
         CHECK(switching.flips == at60.flips && switching.shown == at60.flips && SameStepper(switching.stepper, at60.stepper));
         CHECK(switching.repeats < at120.repeats && switching.repeats > at90.repeats / 3);
     }
+}
+
+// ALN-AWMHBY: the scripts' own rates, max frame skip 0 with both. A host frame takes `work` from its start to the flip
+// submit; Enhanced is the port's engine_set_fps no-op, which keeps 59.94 in gameplay.
+constexpr double kGameplayFps = 29.97, kMenuFps = 59.94;
+
+double GameSpeed(const Outcome& run, double seconds) {
+    return run.game_time / seconds;
+}
+
+std::function<double(long long)> HostFps(double fps) {
+    return [fps](long long) { return 1.0 / fps - 0.0005; };
+}
+
+double GameTimeBetween(const Outcome& run, double from, double to) {
+    const auto at = [&](double t) {
+        const auto it = std::upper_bound(run.frame_starts.begin(), run.frame_starts.end(), t);
+        return it == run.frame_starts.begin() ? 0.0 : run.game_time_after[std::size_t(it - run.frame_starts.begin()) - 1];
+    };
+    return at(to) - at(from);
+}
+
+long long FlipsBetween(const Outcome& run, double from, double to) {
+    return std::count_if(run.flip_times.begin(), run.flip_times.end(), [&](double t) { return t >= from && t < to; });
+}
+
+void TestAwmhbyOriginalRates() {
+    const double seconds = 10.0;
+    const Outcome menu = Simulate({.seconds = seconds, .fps = kMenuFps});
+    const Outcome gameplay = Simulate({.seconds = seconds, .fps = kGameplayFps});
+    CHECK(FlipRate(kMenuFps, 60.0) == 0 && FlipRate(kGameplayFps, 60.0) == 1);
+    CHECK(std::llabs(menu.flips - 600) <= 1 && std::llabs(gameplay.flips - 300) <= 1);
+    CHECK(menu.max_steps == 1 && gameplay.max_steps == 1 && menu.dropped == 0 && gameplay.dropped == 0);
+    CHECK(std::abs(GameSpeed(menu, seconds) - 60.0 / 59.94) < 0.002);
+    CHECK(std::abs(GameSpeed(gameplay, seconds) - 30.0 / 29.97) < 0.002);
+    for (std::size_t i = 1; i < gameplay.flip_times.size(); ++i) {
+        CHECK(std::abs(gameplay.flip_times[i] - gameplay.flip_times[i - 1] - 2.0 / 60.0) < 1e-9);
+    }
+    // Every fixed step advances the same delta: physics, animation, timers and cooldowns see 1 / fps per step.
+    CHECK(std::abs(gameplay.game_time - gameplay.steps / kGameplayFps) < 1e-9);
+    CHECK(std::abs(menu.game_time - menu.steps / kMenuFps) < 1e-9);
+}
+
+// Simulated host rates: game speed is the game's frames times its step, never above real time; at 29.97 a host that
+// keeps 30 plays at full speed.
+void TestAwmhbyHostRates() {
+    const double seconds = 20.0;
+    std::printf("  ALN-AWMHBY game speed by host frame rate (one step a frame, max frame skip 0):\n");
+    for (const double host : {20.0, 25.0, 30.0, 40.0, 60.0}) {
+        const Outcome enhanced = Simulate({.seconds = seconds, .work = HostFps(host), .fps = kMenuFps});
+        const Outcome original = Simulate({.seconds = seconds, .work = HostFps(host), .fps = kGameplayFps});
+        const double enhanced_speed = GameSpeed(enhanced, seconds), original_speed = GameSpeed(original, seconds);
+        const double enhanced_fps = enhanced.flips / seconds, original_fps = original.flips / seconds;
+        CHECK(enhanced.max_steps == 1 && original.max_steps == 1);
+        CHECK(std::abs(enhanced_speed - enhanced_fps / kMenuFps) < 0.01);
+        CHECK(std::abs(original_speed - original_fps / kGameplayFps) < 0.01);
+        CHECK(enhanced_speed < 1.002 && original_speed < 1.002);
+        CHECK(original_speed >= enhanced_speed - 0.002);
+        if (host >= 30.0) {
+            CHECK(original_speed > 0.99 && original.dropped == 0);
+        }
+        if (host < 60.0) {
+            CHECK(enhanced_speed < 0.51 && enhanced.dropped > 0);
+        } else {
+            CHECK(enhanced_speed > 0.99 && enhanced.dropped == 0);
+        }
+        std::printf("    host %2.0f FPS: Enhanced %4.1f FPS at %3.0f%%, Original %4.1f FPS at %3.0f%%\n", host,
+                    enhanced_fps, enhanced_speed * 100.0, original_fps, original_speed * 100.0);
+    }
+}
+
+// The report's windows: 20.8 to 31.2 game FPS with fast steps (stepper 4 to 9 ms) gave 34.7% to 52.1%, one step a
+// frame. The model reproduces them through the Issue5Diag accounting, and gives what the same frames make at 29.97.
+void TestAwmhbyReportNumbers() {
+    const double seconds = 60.0;
+    std::printf("  ALN-AWMHBY report frames at Enhanced (log) and Original:\n");
+    for (const int fps : {21, 24, 26, 31}) {
+        const auto work = WorkForFlipRate(fps);
+        const Outcome enhanced = Simulate({.seconds = seconds, .step_cost = 0.007, .work = work});
+        const Outcome original = Simulate({.seconds = seconds, .step_cost = 0.007, .work = work, .fps = kGameplayFps});
+        CHECK(std::abs(stepper_window_game_speed(&enhanced.stepper) - 100.0 * fps / 59.94) < 0.5);
+        CHECK(enhanced.stepper.steps == enhanced.stepper.frames && enhanced.stepper.skipping_frames > 0);
+        CHECK(GameSpeed(original, seconds) > GameSpeed(enhanced, seconds) + 0.15);
+        CHECK(original.max_steps == 1 && GameSpeed(original, seconds) < 1.002);
+        char line[320];
+        CHECK(stepper_window_format(&original.stepper, seconds, line, sizeof(line)));
+        CHECK(Contains(line, "target 29.97/s"));
+        std::printf("    game %d FPS at 59.94: %.1f%%; same frames at 29.97: %.1f FPS, %.1f%%\n", fps,
+                    stepper_window_game_speed(&enhanced.stepper), original.flips / seconds,
+                    GameSpeed(original, seconds) * 100.0);
+    }
+}
+
+// Menu to gameplay to menu, as the scripts switch: 60 flips a second, then 30, then 60; game time stays on wall time and
+// no step is dropped at a switch. A gameplay stretch the host cannot hold slows only that stretch.
+void TestAwmhbyTransitions() {
+    const double seconds = 30.0;
+    const auto script = [](double now) { return now < 10.0 ? kMenuFps : now < 20.0 ? kGameplayFps : kMenuFps; };
+    const Outcome run = Simulate({.seconds = seconds, .fps_at = script});
+    CHECK(std::llabs(FlipsBetween(run, 1.0, 9.0) - 480) <= 1);
+    CHECK(std::llabs(FlipsBetween(run, 11.0, 19.0) - 240) <= 1);
+    CHECK(std::llabs(FlipsBetween(run, 21.0, 29.0) - 480) <= 1);
+    CHECK(run.max_steps == 1 && run.dropped == 0);
+    CHECK(std::abs(run.game_time - seconds) < 0.05);
+    for (const auto& [from, to] : {std::pair{1.0, 9.0}, std::pair{11.0, 19.0}, std::pair{21.0, 29.0}}) {
+        CHECK(std::abs(GameTimeBetween(run, from, to) - (to - from)) < 0.05);
+    }
+
+    const auto heavy = [](double start) { return start >= 10.0 && start < 20.0 ? 0.040 : 0.008; };
+    const Outcome original = Simulate({.seconds = seconds, .fps_at = script, .work_at = heavy});
+    const Outcome enhanced = Simulate({.seconds = seconds, .work_at = heavy});
+    for (const Outcome* slow : {&original, &enhanced}) {
+        CHECK(std::abs(GameTimeBetween(*slow, 1.0, 9.0) - 8.0) < 0.05);
+        CHECK(std::abs(GameTimeBetween(*slow, 21.0, 29.0) - 8.0) < 0.05);
+        CHECK(slow->max_steps == 1);
+    }
+    const double original_gameplay = GameTimeBetween(original, 11.0, 19.0) / 8.0;
+    const double enhanced_gameplay = GameTimeBetween(enhanced, 11.0, 19.0) / 8.0;
+    CHECK(std::abs(original_gameplay - 0.5) < 0.02 && std::abs(enhanced_gameplay - 1.0 / 3.0) < 0.02);
+}
+
+// Presentation over the original 30: every flip is shown at every Frame rate (30 never halves it), repeats only fill
+// the cadence up to the display, and the game's flips and steps never change. The report's 89.89 Hz Steam Deck included.
+void TestAwmhbyPresentationAtTheOriginalRate() {
+    const double seconds = 10.0;
+    const Outcome base = Simulate({.setting = 60, .seconds = seconds, .fps = kGameplayFps});
+    for (const int setting : {30, 60, 90, 120}) {
+        for (const double display : {60.0, 89.89, 120.0}) {
+            const Outcome run = Simulate({.setting = setting, .display_hz = display, .seconds = seconds,
+                                          .fps = kGameplayFps});
+            CHECK(run.flips == base.flips && run.steps == base.steps && run.shown == run.flips);
+            CHECK(std::abs(run.game_time - base.game_time) < 1e-9);
+            const unsigned cadence = Pacing::RepeatCadenceHz(setting, display);
+            if (cadence == 0) {
+                CHECK(run.repeats == 0);
+            } else {
+                CHECK(std::abs(Presents(run) / seconds - cadence) <= 1.1);
+                CHECK(std::abs(run.repeats / seconds - (cadence - 30.0)) <= 1.1);
+            }
+        }
+    }
+}
+
+// Peers: whatever each one's gameplay frame rate, a host that keeps up simulates the same game time a second, each step
+// with its fixed delta; the NP callbacks are pumped once a frame (30 a second in original gameplay, as on the console).
+void TestAwmhbyPeersKeepTheSameGameTime() {
+    const double seconds = 30.0;
+    const Outcome original = Simulate({.seconds = seconds, .fps = kGameplayFps});
+    const Outcome enhanced = Simulate({.seconds = seconds});
+    CHECK(std::abs(original.game_time - enhanced.game_time) < 0.002 * seconds);
+    CHECK(std::llabs(original.pump_calls - 900) <= 2 && std::llabs(enhanced.pump_calls - 1800) <= 2);
+    const Outcome again = Simulate({.seconds = seconds, .fps = kGameplayFps});
+    CHECK(again.steps_per_tick == original.steps_per_tick && again.flip_times == original.flip_times);
+}
+
+void TestAwmhbyWiring() {
+    const std::string loader = ReadSource("src/loader.c");
+    CHECK(InOrder(loader, "const int gameplay_fps = aln_gameplay_frame_rate(settings_file);",
+                  "aln_apply_gameplay_frame_rate(image,size,game_build.frame_rate,gameplay_fps,error,sizeof(error))"));
+    CHECK(!Contains(loader, "aln_apply_frame_rate("));
+    const std::string menu = ReadSource("gpu/shim/aln_options_menu.h");
+    CHECK(InOrder(menu, "{Id::GameplayFrameRate, Page::Gameplay, \"gameplay_frame_rate\"", "Apply::Restart, kGameplayFrameRates}"));
+    CHECK(Contains(ReadSource("launcher/launcher.cpp"),
+                   "ui.Combo(\"Gameplay frame rate\", kGameplayFrameRateHelp, kGameplayFrameRateKey, kDefaultGameplayFrameRate,"));
 }
 
 using Waits = Vulkan::WaitDiagnostics;
@@ -1352,7 +1555,7 @@ int main() {
     TestPresentationRates();
     TestThirtyKeepsGameSpeed();
     TestNetworkWorkFollowsGameFrames();
-    TestSlowHostFollowsWallClock();
+    TestSlowHostDropsGameTime();
     TestStallIsBounded();
     TestJitteredVblank();
     TestRateChangesWhilePlaying();
@@ -1365,7 +1568,7 @@ int main() {
     TestIssue5CounterSemantics();
     TestIssue5DisplayCap();
     TestIssue5UnlimitedLoad();
-    TestIssue5SlowMotionNeedsASlowStep();
+    TestIssue5SlowMotionFollowsTheFrameRate();
     TestIssue5SummaryLine();
     TestIssue5CounterWiring();
     TestCountersAtNinety();
@@ -1379,6 +1582,13 @@ int main() {
     TestBctmsrWaitWiring();
     TestVecbnjStallProbe();
     TestVecbnjStallProbeWiring();
+    TestAwmhbyOriginalRates();
+    TestAwmhbyHostRates();
+    TestAwmhbyReportNumbers();
+    TestAwmhbyTransitions();
+    TestAwmhbyPresentationAtTheOriginalRate();
+    TestAwmhbyPeersKeepTheSameGameTime();
+    TestAwmhbyWiring();
     if (g_failures) {
         std::printf("%d check(s) failed\n", g_failures);
         return 1;

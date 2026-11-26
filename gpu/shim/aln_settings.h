@@ -49,6 +49,8 @@ struct Values {
     // cadence the present thread runs (0: none).
     std::atomic<int> frame_rate{60};
     std::atomic<double> display_refresh_hz{0.0};
+    // Read once at start by the loader (launcher/aln_frame_rate.h): 30 original, 60 enhanced. Shown by the Options menu.
+    std::atomic<int> gameplay_frame_rate{30};
     // The window mode switch and the Cheats menu as SDL scancodes (aln_keys.h).
     std::atomic<int> window_mode_key{SDL_SCANCODE_F11};
     std::atomic<int> cheat_menu_key{SDL_SCANCODE_F10};

@@ -61,9 +61,9 @@ Release notes, including known issues: [docs/releases](docs/releases).
 
 ### Frame rate
 
-The **Frame rate** option (Gameplay page) offers 30, 60 (Original, default), 90, 120, 144, 165, 240 or Unlimited frames per second reaching the window.
+The **Gameplay frame rate** option (Gameplay page, applies at the next start) is how many frames the game itself makes in gameplay: **30 (Original, default)**, as on the PlayStation 4, with menus at 60; or **60**, for gameplay at 60 as well. The game never catches up a frame it could not make in time, so a computer that cannot keep the chosen rate during gameplay plays in slow motion; choose 30 on a Steam Deck or when gameplay feels slow.
 
-60 is the original game rate and stays the simulation rate: the game makes 60 new frames a second at its original speed whatever the setting, so gameplay, online play and local co-op never change. 30 shows every second frame. Faster rates **repeat the latest game frame** until the next one: there is **no interpolation**, and the game does not simulate at 120 Hz or above. Repeats never go beyond the display's refresh, where a repeated image can no longer be seen (480 a second for Unlimited when the refresh is unknown). The window title and the frame counter show the game's own frame rate, with the presented rate in brackets when it differs: `FPS: 60.00 (presented 144.00)`. An overlay that counts presents (MangoHud, Steam) counts the repeats too, so its number is not the game's frame rate.
+The **Frame rate** option (Gameplay page) offers 30, 60 (default), 90, 120, 144, 165, 240 or Unlimited frames per second reaching the window. It never changes how many frames the game makes or its speed. 30 shows every second frame of a game making 60. Faster rates **repeat the latest game frame** until the next one: there is **no interpolation**, and the game does not simulate at 120 Hz or above. Repeats never go beyond the display's refresh, where a repeated image can no longer be seen (480 a second for Unlimited when the refresh is unknown). The window title and the frame counter show the game's own frame rate, with the presented rate in brackets when it differs: `FPS: 60.00 (presented 144.00)`. An overlay that counts presents (MangoHud, Steam) counts the repeats too, so its number is not the game's frame rate.
 
 ## Download and install
 

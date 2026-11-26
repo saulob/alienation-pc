@@ -154,6 +154,77 @@ def check_timing(label, image, build, set_fps_binding):
           f'{label}: startup SetFps and engine_set_fps use different engines')
 
 
+# ALN-AWMHBY: the frame update's timing object (its [rbx+8]) starts with max frame skip 4; SetFps stores 1 / fps and
+# tail-calls the display rate; the frame update reads max frame skip through slot 0x40, engine_set_max_frame_skip
+# writes it through slot 0x48 (negative values become 0).
+ENGINE_TIMING_CTOR = masked('488d15????????488d0d????????bf28000000' '4883c210' '488901' '488910'
+                            'c74008' '00008000' 'c7400c' '0000807e' 'c74010' '00008000' 'c74014' '0000807e'
+                            'c74018' '0000803f' 'c7401c' '????????' '48894308')
+ENGINE_SET_FPS = masked('c5fa100d????????c5fa114708c5f25ec8c5fa114f0c488b07488b4028ffe0')
+ENGINE_GET_MAX_SKIP = bytes.fromhex('8b471cc3')
+ENGINE_SET_MAX_SKIP = bytes.fromhex('31c085f60f49c689471cc3')
+MAX_SKIP_BINDING = masked('488b4728488b304889f048c1e8394883f8037513488d05????????488b38488b07488b4048ffe0')
+STARTUP_SET_FPS_CALL = bytes.fromhex('488b38488b07ff5018')
+
+
+def check_engine_timing(label, image, build, set_fps_binding):
+    code = bytes(image[:0x1e90000])
+    ctors = [m.start() for m in ENGINE_TIMING_CTOR.finditer(code)]
+    check(len(ctors) == 1, f'{label}: the timing object constructor is not unique ({[hex(c) for c in ctors]})')
+    if len(ctors) != 1:
+        return
+    ctor = ctors[0]
+    engine = rip(image, ctor + 10)
+    check(engine == rip(image, set_fps_binding + 0x3f), f'{label}: engine_set_fps addresses another timing object')
+    check(struct.unpack_from('<i', image, ctor + 0x43)[0] == 4, f'{label}: the default max frame skip is not 4')
+    vtable = rip(image, ctor + 3) + 0x10
+    slot = lambda n: struct.unpack_from('<Q', image, vtable + n)[0]
+    set_fps = slot(0x18)
+    check(ENGINE_SET_FPS.fullmatch(code[set_fps:set_fps + 31]) is not None and f32(image, rip(image, set_fps + 4)) == 1.0,
+          f'{label}: SetFps no longer stores 1 / fps and sets the display rate')
+    check(code[slot(0x40):slot(0x40) + 4] == ENGINE_GET_MAX_SKIP, f'{label}: slot 0x40 is not the max frame skip getter')
+    check(code[slot(0x48):slot(0x48) + 11] == ENGINE_SET_MAX_SKIP, f'{label}: slot 0x48 is not the max frame skip setter')
+    startup = TIMING[build][4]
+    check(code[startup + 15:startup + 24] == STARTUP_SET_FPS_CALL, f'{label}: the startup rate is not set through SetFps')
+    binding = [at for at, name in registered_natives(image).items() if name == 'engine_set_max_frame_skip']
+    check(len(binding) == 1 and MAX_SKIP_BINDING.fullmatch(code[binding[0]:binding[0] + 39]) is not None and
+          rip(image, binding[0] + 0x17) == engine, f'{label}: engine_set_max_frame_skip does not set this object\'s slot 0x48')
+
+
+# The scripts' rate changes, in code order: (rate, followed by engine_set_max_frame_skip(0)). Mission start and the main
+# menu's accepted invitation ask 29.97; startup, the front end and loading ask 59.94.
+SCRIPT_RATES = [(29.97, True), (29.97, False), (59.94, True), (59.94, True), (59.94, True)]
+
+
+def check_script_timing(label, code):
+    u32 = lambda at: struct.unpack_from('<I', code, at)[0]
+    strings_at, string_count = u32(0x20) + 4, u32(0x24)
+    text = lambda index: code[u32(strings_at + 8 * index):code.index(b'\0', u32(strings_at + 8 * index))]
+    imports_at = u32(0x0c)
+    names = {text(struct.unpack_from('<H', code, imports_at + 4 * i)[0]): i for i in range(u32(0x10))}
+    check(string_count > 0 and b'engine_set_fps' in names and b'engine_set_max_frame_skip' in names,
+          f'{label}: the scripts do not import the frame rate natives')
+    fps_native, skip_native = names.get(b'engine_set_fps'), names.get(b'engine_set_max_frame_skip')
+    base, size = u32(0x14), u32(0x18)
+    body, lengths = code[base:base + size], script_lengths()
+    pcs, pc = [], 0
+    while pc < size and lengths[body[pc]]:
+        pcs.append(pc)
+        pc += lengths[body[pc]]
+    calls = lambda native: [k for k, at in enumerate(pcs) if body[at] == 0x1f and
+                            struct.unpack_from('<H', body, at + 1)[0] == native]
+    rates = []
+    for k in calls(fps_native):
+        before, after = pcs[k - 1], pcs[k + 1:k + 3]
+        rate = struct.unpack_from('<f', body, before + 1)[0] if body[before] == 0x05 else None
+        skip = (len(after) == 2 and body[after[0]:after[0] + 2] == b'\x06\x00' and body[after[1]] == 0x1f and
+                struct.unpack_from('<H', body, after[1] + 1)[0] == skip_native)
+        rates.append((round(rate, 2) if rate is not None else None, skip))
+    check(rates == SCRIPT_RATES, f'{label}: the scripts\' rate changes are {rates}')
+    check(len(calls(skip_native)) == sum(skip for _, skip in SCRIPT_RATES),
+          f'{label}: engine_set_max_frame_skip is called outside a rate change')
+
+
 # Issue #5 Issue5Diag (src/stepper_diag.c): the stepper's per-frame steps (+4) and skips (+8), read where the frame
 # update stores the stepper's milliseconds; the game's own debug text names them "upd" and "skip".
 STEPPER_DIAG = (ROOT / 'src' / 'stepper_diag.c').read_text(encoding='utf-8')
@@ -534,6 +605,7 @@ def check_build(label, folder, source, skip_source, build, resolution_name, fram
     spans.append((offset, offset + 4))
     check(registered_natives(image).get(offset) == 'engine_set_fps', f'{label}: {offset:#x} is not engine_set_fps')
     check_timing(label, image, build, offset)
+    check_engine_timing(label, image, build, offset)
     check_display_defaults(label, image, resolution)
     check_skip_intro(label, image, relocs, skip_source, build, spans)
     check_exit_game(label, image, build, spans)
@@ -566,6 +638,7 @@ def check_local_coop(label, build, stream, offset, zsize, dsize):
     code = payload if zsize == dsize else zlib.decompress(payload)
     check_status_script(label, code)
     check_script_sites(label, build, code)
+    check_script_timing(label, code)
     offered = b'menu__missions__squad_join_local' in code and b'local_user_join' in code
     check(offered == (feature_parity.PARITY[build]['Local co-op'][0] == feature_parity.SUPPORTED),
           f'{label}: the menus {"offer" if offered else "do not offer"} local co-op, unlike the parity table')
