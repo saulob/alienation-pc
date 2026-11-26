@@ -275,7 +275,7 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
     if (eventflag) return eventflag;
     uintptr_t title = runtime_aln_resolve(name);
     if (title) return title;
-    return alngpu_resolve(name);
+    return runtime_thread_track_import(name, alngpu_resolve(name));
 }
 static const struct { const char *nid, *symbol; } import_names[]={
 #include "import_names.inc"

@@ -58,6 +58,42 @@ void aln_boot_diag_event(const char *format, ...) {
 
 static uint64_t counter(int which) { return __atomic_load_n(&counters[which], __ATOMIC_RELAXED); }
 
+static void (*gpu_probe)(AlnDiagGpu *out);
+void aln_boot_diag_set_gpu_probe(void (*probe)(AlnDiagGpu *out)) { __atomic_store_n(&gpu_probe, probe, __ATOMIC_RELEASE); }
+static int sample_gpu(AlnDiagGpu *out) {
+    void (*probe)(AlnDiagGpu *) = __atomic_load_n(&gpu_probe, __ATOMIC_ACQUIRE);
+    if (!probe) return 0;
+    probe(out);
+    return 1;
+}
+
+static struct {
+    uint64_t flips, progress_ms;
+    unsigned taken;
+    int armed, have_gpu;
+    AlnDiagGpu gpu;
+} watch;
+
+static void gpu_progress(uint64_t stalled_ms) {
+    AlnDiagGpu now;
+    if (!watch.have_gpu || !sample_gpu(&now)) {
+        puts("BootDiag: GPU progress not available");
+        return;
+    }
+    char thread[64], pipeline[64];
+    if (now.gpu_idle_ms >= 0) snprintf(thread, sizeof(thread), "idle for %lld ms", (long long)now.gpu_idle_ms);
+    else snprintf(thread, sizeof(thread), "busy");
+    if (now.pipeline_build_ms >= 0)
+        snprintf(pipeline, sizeof(pipeline), "a pipeline build running for %lld ms", (long long)now.pipeline_build_ms);
+    else snprintf(pipeline, sizeof(pipeline), "no pipeline build running");
+    printf("BootDiag: in the last %llu ms: %llu flip requests, %llu draws, %llu pipelines built, GPU tick waits %llu ms; "
+           "GPU command thread %s; %s\n",
+           (unsigned long long)stalled_ms, (unsigned long long)(now.flip_requests - watch.gpu.flip_requests),
+           (unsigned long long)(now.draws - watch.gpu.draws),
+           (unsigned long long)(now.pipelines_built - watch.gpu.pipelines_built),
+           (unsigned long long)(now.tick_wait_ms - watch.gpu.tick_wait_ms), thread, pipeline);
+}
+
 static void snapshot(unsigned number, uint64_t stalled_ms) {
     const uint64_t closes_begun = counter(ALN_DIAG_AVPLAYER_CLOSE_BEGIN), closes_done = counter(ALN_DIAG_AVPLAYER_CLOSE_END);
     printf("BootDiag: snapshot %u at +%.3f s: no guest flip for %llu ms (flips=%llu, presents=%llu), phase '%s'\n", number,
@@ -66,6 +102,7 @@ static void snapshot(unsigned number, uint64_t stalled_ms) {
     printf("BootDiag: AvPlayer %llu open, %llu closing\n",
            (unsigned long long)(counter(ALN_DIAG_AVPLAYER_OPEN) - closes_done),
            (unsigned long long)(closes_begun - closes_done));
+    gpu_progress(stalled_ms);
     runtime_thread_diag_dump();
     runtime_sema_diag_dump();
     runtime_savedata_report();
@@ -73,30 +110,45 @@ static void snapshot(unsigned number, uint64_t stalled_ms) {
     printf("BootDiag: end of snapshot %u\n", number);
 }
 
+static void watch_from(uint64_t now) {
+    watch.flips = counter(ALN_DIAG_FLIP);
+    watch.progress_ms = now;
+    watch.armed = 1;
+    watch.have_gpu = sample_gpu(&watch.gpu);
+}
+
+void aln_boot_diag_watch_reset(uint64_t now) {
+    watch_from(now);
+    watch.taken = 0;
+}
+
+int aln_boot_diag_poll(uint64_t now) {
+    const uint64_t flips = counter(ALN_DIAG_FLIP);
+    if (flips != watch.flips) {
+        if (!watch.armed)
+            printf("BootDiag: guest flips resumed %llu ms after the last one (snapshot %u; checked once a second)\n",
+                   (unsigned long long)(now - watch.progress_ms), watch.taken);
+        watch_from(now);
+    } else if (watch.armed && now - watch.progress_ms >= STALL_MS && watch.taken < MAX_SNAPSHOTS) {
+        watch.armed = 0;
+        snapshot(++watch.taken, now - watch.progress_ms);
+    }
+    return watch.taken < MAX_SNAPSHOTS || !watch.armed;
+}
+
 static void *watchdog(void *unused) {
     (void)unused;
-    uint64_t last_flips = counter(ALN_DIAG_FLIP), last_progress = now_ms();
-    unsigned taken = 0;
-    int armed = 1;
-    while (taken < MAX_SNAPSHOTS) {
+    do {
         const struct timespec second = {1, 0};
         nanosleep(&second, NULL);
-        const uint64_t flips = counter(ALN_DIAG_FLIP), now = now_ms();
-        if (flips != last_flips) {
-            last_flips = flips;
-            last_progress = now;
-            armed = 1;
-        } else if (armed && now - last_progress >= STALL_MS) {
-            armed = 0;
-            snapshot(++taken, now - last_progress);
-        }
-    }
+    } while (aln_boot_diag_poll(now_ms()));
     return NULL;
 }
 
 void aln_boot_diag_start(void) {
     if (!aln_boot_diag_enabled()) return;
     runtime_thread_track_waits(1);
+    aln_boot_diag_watch_reset(now_ms());
     pthread_t thread;
     if (pthread_create(&thread, NULL, watchdog, NULL)) {
         puts("BootDiag: watchdog thread not started");

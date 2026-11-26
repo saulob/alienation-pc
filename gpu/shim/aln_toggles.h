@@ -127,4 +127,28 @@ inline std::atomic<std::uint64_t> gpu_signal_faults{0};
 /// Protection changes: calls and pages, those removing write access (TLB shootdowns) apart.
 inline std::atomic<std::uint64_t> protect_calls{0}, protect_pages{0}, protect_revoke_calls{0},
     protect_revoke_pages{0};
+/// Stall snapshot: flip requests, pipelines built and running, and since when (steady_clock ns, 0: not known) the
+/// current run of pipeline builds goes on and the GPU command thread is idle (0 while it processes).
+inline std::atomic<std::uint64_t> guest_flip_requests{0}, pipelines_built{0}, pipeline_builds_running{0},
+    pipeline_builds_since_ns{0}, gpu_idle_since_ns{0};
+inline std::uint64_t SteadyNs() {
+    return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count());
+}
+struct PipelineBuild {
+    PipelineBuild() {
+        if (pipeline_builds_running.fetch_add(1, std::memory_order_relaxed) == 0) {
+            pipeline_builds_since_ns.store(SteadyNs(), std::memory_order_relaxed);
+        }
+    }
+    ~PipelineBuild() {
+        pipelines_built.fetch_add(1, std::memory_order_relaxed);
+        if (pipeline_builds_running.fetch_sub(1, std::memory_order_relaxed) == 1) {
+            pipeline_builds_since_ns.store(0, std::memory_order_relaxed);
+        }
+    }
+    PipelineBuild(const PipelineBuild&) = delete;
+    PipelineBuild& operator=(const PipelineBuild&) = delete;
+};
 } // namespace AlnStats

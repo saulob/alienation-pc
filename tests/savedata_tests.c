@@ -1,11 +1,15 @@
 /* Save data on host folders: a writable mount is committed only at unmount, interrupted commits recover, and two
  * profiles (user folders) never see each other's saves. */
 #include "runtime.h"
+#include "test_root_guard.h"
 #include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef _WIN32
 #include <direct.h>
@@ -18,6 +22,8 @@
 static int checks, failures;
 #define CHECK(condition) do { ++checks; if (!(condition)) { ++failures; printf("FAIL line %d: %s\n", __LINE__, #condition); } } while (0)
 
+static _Thread_local const char *wait_point;
+void runtime_thread_note_wait(const char *point, uintptr_t object) { (void)object; wait_point = point; }
 static int32_t error_slot;
 int32_t *runtime_errno(void) { return &error_slot; }
 int32_t runtime_guest_errno(int host_errno) { return host_errno; }
@@ -116,16 +122,17 @@ static void guest_read(const char *point, char *out, size_t size) {
     out[n > 0 ? n : 0] = 0;
     runtime_file_close((int)fd);
 }
-static int no_leftovers(const char *user) {
+static int no_leftovers_of(const char *user, const char *name) {
     char path[700];
     const char *suffixes[] = {".aln-work", ".aln-old", ".aln-commit"};
     for (int i = 0; i < 3; ++i) {
-        char leaf[64]; snprintf(leaf, sizeof(leaf), "savedata%s", suffixes[i]);
+        char leaf[64]; snprintf(leaf, sizeof(leaf), "%s%s", name, suffixes[i]);
         save_path(user, leaf, path, sizeof(path));
         if (exists(path)) return 0;
     }
     return 1;
 }
+static int no_leftovers(const char *user) { return no_leftovers_of(user, "savedata"); }
 
 static void test_create_commit_overwrite(void) {
     char data[700], text[64];
@@ -339,6 +346,10 @@ static void capture_end(char *out, size_t size) {
     dup2(saved_stdout, fileno(stdout));
     close(saved_stdout);
     read_text(log_path, out, size);
+    char *to = out;
+    for (const char *from = out; *from; ++from)
+        if (*from != '\r') *to++ = *from;
+    *to = 0;
 }
 static int count_lines_with(const char *text, const char *needle) {
     int count = 0;
@@ -456,8 +467,372 @@ static void test_mount_failures_are_logged(void) {
     remove(log_path);
 }
 
+/* ALN-VECBNJ: save phases on a controlled clock. A phase hook charges each phase its simulated cost (a 5 s fsync takes
+ * no real time) and can stand in for the watchdog, block, or break the file system mid-commit. */
+static atomic_ullong fake_ms;
+static uint64_t fake_clock(void) { return (uint64_t)atomic_load(&fake_ms); }
+typedef struct { const char *phase; uint64_t ms; } PhaseCost;
+static const PhaseCost *costs;
+static void (*on_phase)(const char *phase);
+static void phase_hook(const char *phase) {
+    for (const PhaseCost *c = costs; c && c->phase; ++c)
+        if (!strcmp(c->phase, phase)) atomic_fetch_add(&fake_ms, c->ms);
+    if (on_phase) on_phase(phase);
+}
+static void use_fake_clock(const PhaseCost *table, void (*hook)(const char *)) {
+    costs = table;
+    on_phase = hook;
+    runtime_savedata_set_test_hooks(fake_clock, phase_hook);
+}
+static int line_count(const char *text) {
+    int lines = 0;
+    for (; *text; ++text) lines += *text == '\n';
+    return lines;
+}
+static void report_text(char *out, size_t size) {
+    capture_begin();
+    runtime_savedata_report();
+    capture_end(out, size);
+}
+static size_t commits_in(const char *report) {
+    const char *at = strstr(report, "commits=");
+    return at ? (size_t)strtoull(at + 8, NULL, 10) : 0;
+}
+static void pause_ms(int ms) {
+    struct timespec t = {0, (long)ms * 1000000L};
+    nanosleep(&t, NULL);
+}
+static int wait_flag(atomic_int *flag, int ms) {
+    for (int i = 0; i < ms && !atomic_load(flag); ++i) pause_ms(1);
+    return atomic_load(flag);
+}
+
+static const char *seen_mount_wait, *seen_unmount_wait;
+static void slow_commit_phase(const char *phase) {
+    if (!strcmp(phase, "work copy")) seen_mount_wait = wait_point;
+    if (!strcmp(phase, "file sync")) {
+        seen_unmount_wait = wait_point;
+        runtime_savedata_report();   /* the stall watchdog's view, 5 s into the fsync */
+    }
+}
+/* A 5 s fsync during a commit: one summary line with every phase, the watchdog sees the phase it is stuck in, the save
+ * is complete afterwards and the guest thread is marked as waiting in the save API only while inside it. */
+static void test_slow_commit_summary(void) {
+    static const PhaseCost slow_sync[] = {{"work copy", 20}, {"file sync", 5000}, {"commit mark", 3}, {"swap", 2},
+                                          {"cleanup", 1}, {NULL, 0}};
+    char log[4096], text[64], file[700];
+    MountResult r;
+    use_profile(user_a);
+    snprintf(log_path, sizeof(log_path), "%s/timing-log.txt", root);
+    atomic_store(&fake_ms, 100000);
+    use_fake_clock(slow_sync, slow_commit_phase);
+    CHECK(mount_save("EXPLOSION", MODE_RDWR | MODE_CREATE, &r) == 0);
+    CHECK(seen_mount_wait && !strcmp(seen_mount_wait, "save data mount"));
+    CHECK(wait_point == NULL);
+    guest_write(r.point.data, "explosion");
+    atomic_fetch_add(&fake_ms, 1500);
+    capture_begin();
+    const int32_t unmounted = save_umount(&r.point);
+    capture_end(log, sizeof(log));
+    CHECK(unmounted == 0);
+    CHECK(seen_unmount_wait && !strcmp(seen_unmount_wait, "save data unmount"));
+    CHECK(wait_point == NULL);
+    CHECK(strstr(log, ": unmount, file sync for 5000 ms (operation 5000 ms)") != NULL);
+    CHECK(strstr(log, "Save: 'EXPLOSION' written (save data operation ") != NULL);
+    CHECK(strstr(log, ": 5026 ms, slowest file sync 5000 ms; mount 20 ms, game 1500 ms, commit 5006 ms, lock wait 0 ms; "
+                      "1 files, 9 bytes)\n") != NULL);
+    CHECK(line_count(log) == 3 && count_lines_with(log, "Save:") == 1);
+    CHECK(strstr(log, "explosion") == NULL && strstr(log, root) == NULL);
+    save_path(user_a, "EXPLOSION/savedata.dat", file, sizeof(file));
+    read_text(file, text, sizeof(text));
+    CHECK(!strcmp(text, "explosion") && no_leftovers_of(user_a, "EXPLOSION"));
+    report_text(log, sizeof(log));
+    CHECK(strstr(log, "; no save data operation in progress; last save ") != NULL);
+    CHECK(strstr(log, " ended 0 ms ago after 5026 ms (slowest file sync 5000 ms)\n") != NULL);
+    on_phase = NULL;
+}
+
+/* Twenty autosaves in a row: one summary line each with a new operation number, one commit each, the last content kept. */
+static void test_repeated_saves(void) {
+    static const PhaseCost quick[] = {{"work copy", 1}, {"file sync", 4}, {NULL, 0}};
+    char log[2048], report[1024], text[64], expected[64];
+    MountResult r;
+    use_profile(user_a);
+    use_fake_clock(quick, NULL);
+    report_text(report, sizeof(report));
+    const size_t commits_before = commits_in(report);
+    unsigned long long previous = 0;
+    for (int i = 0; i < 20; ++i) {
+        snprintf(expected, sizeof(expected), "autosave %d", i);
+        CHECK(mount_save("EXPLOSION", MODE_RDWR, &r) == 0);
+        guest_write(r.point.data, expected);
+        capture_begin();
+        CHECK(save_umount(&r.point) == 0);
+        capture_end(log, sizeof(log));
+        CHECK(count_lines_with(log, "Save: 'EXPLOSION' written (save data operation ") == 1 && line_count(log) == 2);
+        const char *at = strstr(log, "save data operation ");
+        const unsigned long long operation = at ? strtoull(at + 20, NULL, 10) : 0;
+        CHECK(operation > previous);
+        previous = operation;
+        CHECK(strstr(log, ": 5 ms, slowest file sync 4 ms; mount 1 ms, game 0 ms, commit 4 ms") != NULL);
+    }
+    report_text(report, sizeof(report));
+    CHECK(commits_in(report) == commits_before + 20);
+    char file[700];
+    save_path(user_a, "EXPLOSION/savedata.dat", file, sizeof(file));
+    read_text(file, text, sizeof(text));
+    CHECK(!strcmp(text, "autosave 19") && no_leftovers_of(user_a, "EXPLOSION"));
+}
+
+/* A mount line names its time only when it reaches 250 ms; a read-only mount never writes a save line. */
+static void test_slow_mount_line(void) {
+    static const PhaseCost slow_recovery[] = {{"recovery", 300}, {NULL, 0}};
+    static const PhaseCost fast[] = {{"recovery", 249}, {NULL, 0}};
+    char log[1024];
+    MountResult r;
+    use_profile(user_a);
+    use_fake_clock(slow_recovery, NULL);
+    capture_begin();
+    int32_t mounted = mount_save("EXPLOSION", MODE_RDONLY, &r);
+    capture_end(log, sizeof(log));
+    CHECK(mounted == 0 && strstr(log, "(existing, read-only, 300 ms, slowest recovery 300 ms)\n") != NULL);
+    capture_begin();
+    CHECK(save_umount(&r.point) == 0);
+    capture_end(log, sizeof(log));
+    CHECK(strstr(log, "Save:") == NULL && line_count(log) == 1);
+    use_fake_clock(fast, NULL);
+    capture_begin();
+    mounted = mount_save("EXPLOSION", MODE_RDONLY, &r);
+    capture_end(log, sizeof(log));
+    CHECK(mounted == 0 && strstr(log, "(existing, read-only)\n") != NULL);
+    CHECK(save_umount(&r.point) == 0);
+}
+
+static char sabotage_path[700];
+static void break_sync(const char *phase) {
+    if (strcmp(phase, "file sync")) return;
+    char inner[760];
+    snprintf(inner, sizeof(inner), "%s/savedata.dat", sabotage_path);
+    remove(inner);
+    rmdir(sabotage_path);
+}
+static void block_swap(const char *phase) {
+    if (!strcmp(phase, "swap")) write_text(sabotage_path, "in the way");
+}
+/* The file sync fails: the game gets the error, the previous save stays, nothing is left behind, the report says so.
+ * The swap fails: the complete save waits for the next mount, which refuses until the obstacle is gone, then finishes
+ * the swap; the previous save is readable until then. */
+static void test_commit_failures(void) {
+    char log[2048], text[64], file[700];
+    MountResult r;
+    use_profile(user_a);
+    save_path(user_a, "EXPLOSION/savedata.dat", file, sizeof(file));
+    save_path(user_a, "EXPLOSION.aln-work", sabotage_path, sizeof(sabotage_path));
+    use_fake_clock(NULL, break_sync);
+    CHECK(mount_save("EXPLOSION", MODE_RDWR, &r) == 0);
+    guest_write(r.point.data, "lost");
+    capture_begin();
+    const int32_t failed = save_umount(&r.point);
+    capture_end(log, sizeof(log));
+    CHECK(failed == ERR_INTERNAL);
+    CHECK(strstr(log, "Save: 'EXPLOSION' could not be written; the previous save is kept (save data operation ") != NULL);
+    read_text(file, text, sizeof(text));
+    CHECK(!strcmp(text, "autosave 19") && no_leftovers_of(user_a, "EXPLOSION"));
+    report_text(log, sizeof(log));
+    CHECK(strstr(log, "(slowest ") != NULL && strstr(log, ", not written\n") != NULL);
+
+    save_path(user_a, "EXPLOSION.aln-old", sabotage_path, sizeof(sabotage_path));
+    use_fake_clock(NULL, block_swap);
+    CHECK(mount_save("EXPLOSION", MODE_RDWR, &r) == 0);
+    guest_write(r.point.data, "after the explosion");
+    capture_begin();
+    const int32_t deferred = save_umount(&r.point);
+    capture_end(log, sizeof(log));
+    CHECK(deferred == 0);
+    CHECK(strstr(log, "Save: 'EXPLOSION' written; its folder is swapped in at the next mount (save data operation ") != NULL);
+    read_text(file, text, sizeof(text));
+    CHECK(!strcmp(text, "autosave 19"));
+    use_fake_clock(NULL, NULL);
+    CHECK(mount_save("EXPLOSION", MODE_RDONLY, &r) == ERR_INTERNAL);
+    remove(sabotage_path);
+    CHECK(mount_save("EXPLOSION", MODE_RDONLY, &r) == 0);
+    guest_read(r.point.data, text, sizeof(text));
+    CHECK(!strcmp(text, "after the explosion"));
+    CHECK(save_umount(&r.point) == 0 && no_leftovers_of(user_a, "EXPLOSION"));
+}
+
+/* Two threads: one commit stuck in a slow fsync holds the save lock while another save waits for it. The watchdog's
+ * report never waits for that lock and shows both; the waiter's lock wait is measured; both finish (no deadlock). */
+static _Thread_local int contention_role;
+static atomic_int holder_in_sync, release_holder, waiter_at_lock, holder_done, waiter_done, report_done;
+static const char *holder_wait, *waiter_wait;
+static MountResult holder_mount, waiter_mount;
+static int32_t holder_result = -1, waiter_result = -1;
+static char contention_report[1024];
+static void contention_phase(const char *phase) {
+    if (contention_role == 1 && !strcmp(phase, "file sync")) {
+        holder_wait = wait_point;
+        atomic_store(&holder_in_sync, 1);
+        wait_flag(&release_holder, 5000);
+    }
+    if (contention_role == 2 && !strcmp(phase, "lock wait")) {
+        waiter_wait = wait_point;
+        atomic_store(&waiter_at_lock, 1);
+    }
+}
+static void *holder_thread(void *unused) {
+    (void)unused;
+    contention_role = 1;
+    holder_result = save_umount(&holder_mount.point);
+    atomic_store(&holder_done, 1);
+    return NULL;
+}
+static void *waiter_thread(void *unused) {
+    (void)unused;
+    contention_role = 2;
+    waiter_result = mount_save("WAITER", MODE_RDWR | MODE_CREATE, &waiter_mount);
+    atomic_store(&waiter_done, 1);
+    return NULL;
+}
+static void *report_thread(void *unused) {
+    (void)unused;
+    report_text(contention_report, sizeof(contention_report));
+    atomic_store(&report_done, 1);
+    return NULL;
+}
+static void test_lock_contention(void) {
+    char log[4096];
+    use_profile(user_a);
+    use_fake_clock(NULL, contention_phase);
+    CHECK(mount_save("HOLDER", MODE_RDWR | MODE_CREATE, &holder_mount) == 0);
+    guest_write(holder_mount.point.data, "holder");
+    pthread_t holder, waiter, reporter;
+    snprintf(log_path, sizeof(log_path), "%s/contention-log.txt", root);
+    CHECK(pthread_create(&holder, NULL, holder_thread, NULL) == 0);
+    CHECK(wait_flag(&holder_in_sync, 5000));
+    CHECK(pthread_create(&waiter, NULL, waiter_thread, NULL) == 0);
+    CHECK(wait_flag(&waiter_at_lock, 5000));
+    pause_ms(20);
+    CHECK(!atomic_load(&waiter_done));
+    char report_path[600];
+    snprintf(report_path, sizeof(report_path), "%s", log_path);
+    snprintf(log_path, sizeof(log_path), "%s/contention-report.txt", root);
+    CHECK(pthread_create(&reporter, NULL, report_thread, NULL) == 0);
+    const int reported = wait_flag(&report_done, 2000);
+    CHECK(reported);
+    if (!reported) { printf("FAIL: the save report waited for the save lock\n"); fflush(stdout); _exit(1); }
+    pthread_join(reporter, NULL);
+    CHECK(strstr(contention_report, ": unmount, file sync for ") != NULL);
+    CHECK(strstr(contention_report, ": mount, lock wait for ") != NULL);
+    snprintf(log_path, sizeof(log_path), "%s", report_path);
+    capture_begin();
+    atomic_fetch_add(&fake_ms, 2000);
+    atomic_store(&release_holder, 1);
+    const int finished = wait_flag(&holder_done, 5000) && wait_flag(&waiter_done, 5000);
+    if (finished) { pthread_join(holder, NULL); pthread_join(waiter, NULL); }
+    capture_end(log, sizeof(log));
+    CHECK(finished);
+    if (!finished) { printf("FAIL: the contended saves did not finish\n"); fflush(stdout); _exit(1); }
+    CHECK(holder_result == 0 && waiter_result == 0);
+    CHECK(holder_wait && !strcmp(holder_wait, "save data unmount"));
+    CHECK(waiter_wait && !strcmp(waiter_wait, "save data mount"));
+    CHECK(strstr(log, "Save: 'HOLDER' written (save data operation ") != NULL);
+    CHECK(strstr(log, "'WAITER' mounted at /savedata") != NULL && strstr(log, "(created, 2000 ms, slowest lock wait 2000 ms)") != NULL);
+    use_fake_clock(NULL, NULL);
+    capture_begin();
+    CHECK(save_umount(&waiter_mount.point) == 0);
+    capture_end(log, sizeof(log));
+    CHECK(strstr(log, "lock wait 2000 ms; 0 files, 0 bytes)") != NULL);
+    CHECK(no_leftovers_of(user_a, "HOLDER") && no_leftovers_of(user_a, "WAITER"));
+    remove(log_path);
+}
+
+#ifdef _WIN32
+#include <winioctl.h>
+#include <wchar.h>
+/* A directory junction needs no privilege, unlike a symbolic link. */
+static int make_junction(const char *link, const char *target) {
+    char full[MAX_PATH];
+    if (!GetFullPathNameA(target, MAX_PATH, full, NULL) || !CreateDirectoryA(link, NULL)) return 0;
+    for (char *p = full; *p; ++p) if (*p == '/') *p = '\\';
+    WCHAR name[MAX_PATH + 8];
+    const int length = swprintf(name, MAX_PATH + 8, L"\\??\\%hs", full);
+    union { REPARSE_GUID_DATA_BUFFER align; BYTE bytes[4096]; } buffer;
+    memset(&buffer, 0, sizeof(buffer));
+    struct { DWORD tag; WORD data_length, reserved, sub_offset, sub_length, print_offset, print_length; WCHAR path[1]; }
+        *point = (void *)buffer.bytes;
+    point->tag = IO_REPARSE_TAG_MOUNT_POINT;
+    point->sub_length = (WORD)(length * sizeof(WCHAR));
+    point->print_offset = (WORD)(point->sub_length + sizeof(WCHAR));
+    memcpy(point->path, name, (size_t)length * sizeof(WCHAR));
+    point->data_length = (WORD)(8 + point->print_offset + sizeof(WCHAR));
+    HANDLE h = CreateFileA(link, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    DWORD returned = 0;
+    const int made = h != INVALID_HANDLE_VALUE &&
+                     DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, point, 8u + point->data_length, NULL, 0, &returned, NULL);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    if (!made) RemoveDirectoryA(link);
+    return made;
+}
+#endif
+
+/* The guard every destructive test step goes through: isolated fixtures for empty, relative, '.', '..', .git, .claude,
+ * the repository, its parent, the build folder itself, a foreign leaf and a link pointing at the repository. */
+static void test_root_guard(void) {
+    char path[1200];
+    CHECK(aln_test_root_safe(root, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe("", "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe(NULL, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe(".", ".", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe("..", "..", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe("savedata-tests", "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe(ALN_SOURCE_DIR, "alienation-pc", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    snprintf(path, sizeof(path), "%s/..", ALN_SOURCE_DIR);
+    CHECK(!aln_test_root_safe(path, "..", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    snprintf(path, sizeof(path), "%s/.git", ALN_SOURCE_DIR);
+    CHECK(!aln_test_root_safe(path, ".git", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    snprintf(path, sizeof(path), "%s/.claude", ALN_SOURCE_DIR);
+    CHECK(!aln_test_root_safe(path, ".claude", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    snprintf(path, sizeof(path), "%s/.git/savedata-tests", ALN_TEST_BUILD_DIR);
+    CHECK(!aln_test_root_safe(path, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    snprintf(path, sizeof(path), "%s/x/../savedata-tests", ALN_TEST_BUILD_DIR);
+    CHECK(!aln_test_root_safe(path, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    snprintf(path, sizeof(path), "%s//savedata-tests", ALN_TEST_BUILD_DIR);
+    CHECK(!aln_test_root_safe(path, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe(ALN_TEST_BUILD_DIR, "clang64", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    snprintf(path, sizeof(path), "%s/other-tests", ALN_TEST_BUILD_DIR);
+    CHECK(!aln_test_root_safe(path, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    snprintf(path, sizeof(path), "%s/src/savedata-tests", ALN_SOURCE_DIR);
+    CHECK(!aln_test_root_safe(path, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    char link[700];
+    snprintf(link, sizeof(link), "%s/link-to-repository", root);
+#ifdef _WIN32
+    const int linked = CreateSymbolicLinkA(link, ALN_SOURCE_DIR, SYMBOLIC_LINK_FLAG_DIRECTORY |
+                                           SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != 0 ||
+                       make_junction(link, ALN_SOURCE_DIR);
+#else
+    const int linked = symlink(ALN_SOURCE_DIR, link) == 0;
+#endif
+    if (linked) {
+        CHECK(!aln_test_root_safe(link, "link-to-repository", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+#ifdef _WIN32
+        RemoveDirectoryA(link);
+#else
+        remove(link);
+#endif
+        CHECK(!exists(link) && exists(ALN_SOURCE_DIR "/CMakeLists.txt"));
+    } else {
+        printf("root guard: link fixture skipped (creating a symbolic link needs Developer Mode or a privilege here)\n");
+    }
+}
+
 int main(void) {
     snprintf(root, sizeof(root), "%s", ALN_SAVEDATA_TEST_ROOT);
+    if (!aln_test_root_safe(root, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR)) {
+        printf("FAIL: unsafe test root, nothing deleted\n");
+        return 2;
+    }
 #ifdef _WIN32
     compat_remove_tree(root);
 #else
@@ -485,6 +860,13 @@ int main(void) {
     test_profiles_and_names();
     test_local_players();
     test_mount_failures_are_logged();
+    test_slow_commit_summary();
+    test_repeated_saves();
+    test_slow_mount_line();
+    test_commit_failures();
+    test_lock_contention();
+    runtime_savedata_set_test_hooks(NULL, NULL);
+    test_root_guard();
     printf("savedata tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

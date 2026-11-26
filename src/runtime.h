@@ -67,6 +67,8 @@ void runtime_thread_wake_condition(void *cond, void *mutex);
 void runtime_thread_track_waits(int enabled);
 int runtime_thread_tracking_waits(void);
 void runtime_thread_note_wait(const char *point, uintptr_t object);
+/* `target`, or a wrapper that records the wait for a blocking import the GPU library serves. */
+uintptr_t runtime_thread_track_import(const char *name, uintptr_t target);
 void runtime_thread_diag_dump(void);
 void runtime_sema_diag_dump(void);
 uintptr_t runtime_sema_resolve(const char *name);
@@ -202,6 +204,8 @@ const char *runtime_file_user_dir(void);
 void runtime_savedata_configure(const char *title);
 uintptr_t runtime_savedata_resolve(const char *name);
 void runtime_savedata_report(void);
+/* Tests only: a controlled clock (NULL restores the host clock) and a callback as each save phase begins. */
+void runtime_savedata_set_test_hooks(uint64_t (*clock)(void), void (*phase)(const char *));
 /* OrbisSaveDataParam (1328 bytes) of a save directory of the current title. */
 #define RUNTIME_SAVE_PARAM_SIZE 1328
 int runtime_savedata_param(int32_t user, const char *dir, void *param);

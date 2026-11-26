@@ -366,6 +366,21 @@ void runtime_thread_note_wait(const char *point,uintptr_t object) {
     }
     __atomic_store_n(&t->wait_point,point,__ATOMIC_RELEASE);
 }
+/* sceKernelWaitEqueue is served by the GPU library, which cannot record waits itself: the stall snapshot names a guest
+ * thread blocked in it (flip, vblank and GPU end-of-pipe events). */
+typedef int32_t (ABI *WaitEqueueFn)(void *queue, void *events, int32_t count, int32_t *out, const uint32_t *timeout);
+static WaitEqueueFn wait_equeue;
+static ABI int32_t wait_equeue_tracked(void *queue, void *events, int32_t count, int32_t *out, const uint32_t *timeout) {
+    runtime_thread_note_wait("event queue wait",(uintptr_t)queue);
+    const int32_t r=__atomic_load_n(&wait_equeue,__ATOMIC_ACQUIRE)(queue,events,count,out,timeout);
+    runtime_thread_note_wait(NULL,0);
+    return r;
+}
+uintptr_t runtime_thread_track_import(const char *name, uintptr_t target) {
+    if (!target || strncmp(name,"fzyMKs9kim0#",12)) return target;
+    __atomic_store_n(&wait_equeue,(WaitEqueueFn)target,__ATOMIC_RELEASE);
+    return (uintptr_t)wait_equeue_tracked;
+}
 /* The wake callback must make the blocked wait return. It runs with the thread's wait lock held, so the waiter's
  * storage outlives it, and it must not block. Returns nonzero when a cancellation is already pending. */
 int runtime_thread_wait_enter(void (*wake)(void *,void *),void *first,void *second) {

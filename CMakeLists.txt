@@ -329,6 +329,7 @@ add_executable(aln-thread-cancel-tests EXCLUDE_FROM_ALL tests/thread_cancel_test
 target_include_directories(aln-thread-cancel-tests PRIVATE src launcher ${CMAKE_BINARY_DIR}/generated)
 set_target_properties(aln-thread-cancel-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-thread-cancel-tests PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror -fno-omit-frame-pointer>)
+target_compile_definitions(aln-thread-cancel-tests PRIVATE ALN_THREAD_DIAG_LOG="${CMAKE_BINARY_DIR}/thread-cancel-diag.txt")
 if (WIN32)
     target_compile_definitions(aln-thread-cancel-tests PRIVATE _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000007)
     target_link_libraries(aln-thread-cancel-tests PRIVATE aln_launcher alngpu SDL3::SDL3 Freetype::Freetype ZLIB::ZLIB onecore bcrypt ws2_32 -pthread)
@@ -575,8 +576,18 @@ endif()
 add_executable(aln-savedata-tests EXCLUDE_FROM_ALL tests/savedata_tests.c src/runtime_savedata.c src/runtime_file.c
     $<$<BOOL:${WIN32}>:src/compat_win.c>)
 target_include_directories(aln-savedata-tests PRIVATE src)
-target_compile_definitions(aln-savedata-tests PRIVATE ALN_SAVEDATA_TEST_ROOT="${CMAKE_BINARY_DIR}/savedata-tests")
+target_compile_definitions(aln-savedata-tests PRIVATE ALN_SAVEDATA_TEST_ROOT="${CMAKE_BINARY_DIR}/savedata-tests"
+    ALN_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}" ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_compile_options(aln-savedata-tests PRIVATE -Wall -Wextra -Werror)
+# ALN-VECBNJ: the stall watchdog over the real save data layer on a controlled clock (tools/test.ps1).
+add_executable(aln-stall-diag-tests EXCLUDE_FROM_ALL tests/stall_diag_tests.c src/boot_diagnostic.c
+    src/runtime_savedata.c src/runtime_file.c $<$<BOOL:${WIN32}>:src/compat_win.c>)
+target_include_directories(aln-stall-diag-tests PRIVATE src)
+target_compile_definitions(aln-stall-diag-tests PRIVATE ALN_STALL_TEST_ROOT="${CMAKE_BINARY_DIR}/stall-diag-tests"
+    ALN_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}" ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_options(aln-stall-diag-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-stall-diag-tests PRIVATE aln_startup_phase
+    $<IF:$<BOOL:${WIN32}>,bcrypt;-pthread,Threads::Threads;${CMAKE_DL_LIBS}>)
 add_executable(aln-np-tests EXCLUDE_FROM_ALL tests/np_tests.c src/runtime_np.c)
 target_include_directories(aln-np-tests PRIVATE src)
 target_compile_options(aln-np-tests PRIVATE -Wall -Wextra -Werror)

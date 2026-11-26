@@ -22,6 +22,7 @@
 #include "aln_latency_trace.h"
 #include "aln_present.h"
 #include "aln_settings.h"
+#include "aln_stall_probe.h"
 #include "aln_toggles.h"
 #include "boot_diagnostic.h"
 #include "log_line.h"
@@ -140,6 +141,7 @@ VideoOutDriver::VideoOutDriver(u32 width, u32 height) {
     }
     swap_thread = std::jthread([&](std::stop_token token) { SwapThread(token); });
     present_thread = std::jthread([&](std::stop_token token) { PresentThread(token); });
+    aln_boot_diag_set_gpu_probe(&AlnStallProbe::Probe);
 }
 
 void VideoOutDriver::RunPresenter(std::function<void()> work, bool if_idle) {
@@ -804,6 +806,7 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
         ++port->flip_status.flip_pending_num; // integral GPU and CPU pending flips counter
         port->flip_status.submit_tsc = Libraries::Kernel::sceKernelReadTsc();
     }
+    AlnStats::guest_flip_requests.fetch_add(1, std::memory_order_relaxed);
 
     if (!is_eop) {
         // Non EOP flips can arrive from any thread so ask GPU thread to perform them

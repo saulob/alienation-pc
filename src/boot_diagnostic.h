@@ -2,6 +2,8 @@
 #ifndef ALN_BOOT_DIAGNOSTIC_H
 #define ALN_BOOT_DIAGNOSTIC_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -15,9 +17,20 @@ enum {
     ALN_DIAG_COUNTERS
 };
 
+/* Cumulative GPU-side progress; the snapshot prints what changed while no flip arrived. */
+typedef struct {
+    uint64_t flip_requests, draws, pipelines_built, tick_wait_ms;
+    int64_t gpu_idle_ms;       /* -1 while the GPU command thread processes commands */
+    int64_t pipeline_build_ms; /* -1 when no pipeline is being built */
+} AlnDiagGpu;
+
 int aln_boot_diag_enabled(void);
 /* Starts the stall watchdog; does nothing unless enabled. */
 void aln_boot_diag_start(void);
+void aln_boot_diag_set_gpu_probe(void (*probe)(AlnDiagGpu *out));
+/* One watchdog step at monotonic `now` (ms); 0 once it has nothing left to report. */
+void aln_boot_diag_watch_reset(uint64_t now);
+int aln_boot_diag_poll(uint64_t now);
 void aln_boot_diag_count(int counter);
 void aln_boot_diag_event(const char *format, ...) __attribute__((format(printf, 1, 2)));
 

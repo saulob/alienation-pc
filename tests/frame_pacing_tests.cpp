@@ -18,6 +18,7 @@
 
 #include "aln_frame_pacing.h"
 #include "aln_frame_report.h"
+#include "aln_stall_probe.h"
 #include "aln_title.h"
 #include "common/thread.h"
 #include "log_line.h"
@@ -1276,6 +1277,60 @@ void TestBctmsrWaitWiring() {
     CHECK(InOrder(render_frame, "WaitFrameFence(frame, \"prsfence\");", "AlnStats::present_frame_wait_ns.fetch_add("));
 }
 
+// ALN-VECBNJ: the GPU side of the stall snapshot. A GPU command thread idle for 5 s means the game stopped submitting;
+// a busy one with a pipeline build running points at the GPU side.
+void TestVecbnjStallProbe() {
+    constexpr std::uint64_t kNow = 100'000'000'000ULL;
+    AlnStats::guest_flip_requests = 40;
+    AlnStats::draws = 9000;
+    AlnStats::pipelines_built = 5;
+    AlnStats::tick_wait_ns = 3'500'000'000ULL;
+    AlnStats::gpu_idle_since_ns = 0;
+    AlnStats::pipeline_builds_running = 0;
+    AlnStats::pipeline_builds_since_ns = 0;
+    AlnDiagGpu sample = AlnStallProbe::Sample(kNow);
+    CHECK(sample.flip_requests == 40 && sample.draws == 9000 && sample.pipelines_built == 5 && sample.tick_wait_ms == 3500);
+    CHECK(sample.gpu_idle_ms == -1 && sample.pipeline_build_ms == -1);
+    AlnStats::gpu_idle_since_ns = kNow - 5'000'000'000ULL;
+    CHECK(AlnStallProbe::Sample(kNow).gpu_idle_ms == 5000);
+    AlnStats::gpu_idle_since_ns = kNow + 1'000'000ULL; // stamped after the watchdog read its clock
+    CHECK(AlnStallProbe::Sample(kNow).gpu_idle_ms == 0);
+    AlnStats::gpu_idle_since_ns = 0;
+    {
+        const AlnStats::PipelineBuild build;
+        CHECK(AlnStats::pipeline_builds_running == 1 && AlnStats::pipeline_builds_since_ns != 0);
+        AlnStats::pipeline_builds_since_ns = kNow - 4'800'000'000ULL;
+        CHECK(AlnStallProbe::Sample(kNow).pipeline_build_ms == 4800);
+        {
+            const AlnStats::PipelineBuild overlapping;
+            CHECK(AlnStats::pipeline_builds_running == 2);
+            CHECK(AlnStats::pipeline_builds_since_ns == kNow - 4'800'000'000ULL);
+        }
+        CHECK(AlnStats::pipeline_builds_running == 1 && AlnStats::pipelines_built == 6);
+    }
+    CHECK(AlnStats::pipeline_builds_running == 0 && AlnStats::pipeline_builds_since_ns == 0 && AlnStats::pipelines_built == 7);
+    CHECK(AlnStallProbe::Sample(kNow).pipeline_build_ms == -1);
+    AlnStats::pipeline_builds_running = 1; // counted, start not stored yet: never a stale age
+    CHECK(AlnStallProbe::Sample(kNow).pipeline_build_ms == 0);
+    AlnStats::pipeline_builds_running = 0;
+    AlnDiagGpu probed{};
+    AlnStallProbe::Probe(&probed);
+    CHECK(probed.pipelines_built == 7 && probed.flip_requests == 40);
+}
+
+void TestVecbnjStallProbeWiring() {
+    const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
+    CHECK(Contains(driver, "aln_boot_diag_set_gpu_probe(&AlnStallProbe::Probe);"));
+    CHECK(InOrder(driver, "bool VideoOutDriver::SubmitFlip(", "AlnStats::guest_flip_requests.fetch_add(1"));
+    const std::string liverpool = ReadSource("gpu/shadps4/video_core/amdgpu/liverpool.cpp");
+    CHECK(InOrder(liverpool, "AlnStats::gpu_idle_since_ns.store(AlnStats::SteadyNs()", "Common::CondvarWait(submit_cv, lk, stoken,"));
+    CHECK(InOrder(liverpool, "Common::CondvarWait(submit_cv, lk, stoken,", "AlnStats::gpu_idle_since_ns.store(0"));
+    const std::string serialization = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp");
+    CHECK(InOrder(serialization, "const AlnStats::PipelineBuild build;", "return create_raw(used_cache, used_info);"));
+    const std::string runtime = ReadSource("src/runtime.c");
+    CHECK(Contains(runtime, "return runtime_thread_track_import(name, alngpu_resolve(name));"));
+}
+
 } // namespace
 
 int main() {
@@ -1322,6 +1377,8 @@ int main() {
     TestBctmsrWaitSummaryConcurrent();
     TestBctmsrWaitSummaryReportMinute();
     TestBctmsrWaitWiring();
+    TestVecbnjStallProbe();
+    TestVecbnjStallProbeWiring();
     if (g_failures) {
         std::printf("%d check(s) failed\n", g_failures);
         return 1;

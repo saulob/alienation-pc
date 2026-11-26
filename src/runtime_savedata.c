@@ -10,6 +10,8 @@
  * mount, and a work copy without it (the game stopped before unmounting) is dropped. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,13 +75,83 @@ _Static_assert(sizeof(Mount1)==80 && sizeof(Mount2)==64,"OrbisSaveDataMount layo
 _Static_assert(sizeof(MountResult)==64,"OrbisSaveDataMountResult layout");
 _Static_assert(sizeof(SearchCond)==64 && sizeof(SearchResult)==56,"dir name search layouts");
 
+enum { PH_LOCK, PH_RECOVER, PH_COPY, PH_SYNC, PH_MARK, PH_SWAP, PH_CLEANUP, PHASES };
+static const char *const phase_names[PHASES]={"lock wait","recovery","work copy","file sync","commit mark","swap","cleanup"};
+#define SLOW_MOUNT_MS 250
+typedef struct { uint64_t ms[PHASES], files, bytes; } SaveTiming;
+
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static int initialized;
 static char title_id[16]="UNKNOWN";
-static struct { int used, writable; char host[700], work[720], meta[700], name[33]; uint64_t blocks; } slots[SLOTS];
+/* Save operations in progress, read by the stall watchdog without the save lock (a slow commit holds it). A record is
+ * claimed by a compare-and-swap of `seq`; its other fields are atomic on their own. */
+#define TRACKED_OPS 4
+#define SEQ_UNKNOWN UINT64_MAX
+typedef struct { uint64_t seq, since, phase_since; const char *op, *phase; } Activity;
+static Activity activity[TRACKED_OPS];
+static uint64_t operations, last_seq, last_end, last_total, last_slowest_ms;
+static const char *last_slowest;
+static int last_failed;
+
+static struct { int used, writable; char host[700], work[720], meta[700], name[33]; uint64_t blocks, seq, mounted_at;
+                SaveTiming timing; Activity *activity; } slots[SLOTS];
 static char memory_path[720];
 static uint64_t memory_size;
 static size_t mounts_done, commits_done, memory_writes;
+
+static uint64_t host_clock_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    return (uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000;
+}
+static uint64_t (*clock_ms)(void)=host_clock_ms;
+static void (*phase_entered)(const char *phase);
+void runtime_savedata_set_test_hooks(uint64_t (*clock)(void), void (*phase)(const char *)) {
+    clock_ms=clock ? clock : host_clock_ms;
+    phase_entered=phase;
+}
+static void relabel(Activity *a, const char *op) {
+    if (!a) return;
+    __atomic_store_n(&a->since,clock_ms(),__ATOMIC_RELAXED);
+    __atomic_store_n(&a->phase,(const char *)NULL,__ATOMIC_RELAXED);
+    __atomic_store_n(&a->op,op,__ATOMIC_RELEASE);
+}
+static Activity *claim(uint64_t seq, const char *op) {
+    for (int i=0;i<TRACKED_OPS;++i) {
+        uint64_t unused=0;
+        if (__atomic_compare_exchange_n(&activity[i].seq,&unused,seq,0,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+            relabel(&activity[i],op);
+            return &activity[i];
+        }
+    }
+    return NULL;
+}
+static void release(Activity *a) {
+    if (!a) return;
+    __atomic_store_n(&a->op,(const char *)NULL,__ATOMIC_RELAXED);
+    __atomic_store_n(&a->seq,0,__ATOMIC_RELEASE);
+}
+typedef struct { SaveTiming *timing; int phase; uint64_t since; Activity *a; } Stopwatch;
+static void enter(Stopwatch *w, int phase) {
+    const uint64_t now=clock_ms();
+    if (w->phase>=0) w->timing->ms[w->phase]+=now-w->since;
+    w->phase=phase; w->since=now;
+    if (w->a) {
+        __atomic_store_n(&w->a->phase_since,now,__ATOMIC_RELAXED);
+        __atomic_store_n(&w->a->phase,phase>=0 ? phase_names[phase] : NULL,__ATOMIC_RELEASE);
+    }
+    if (phase>=0 && phase_entered) phase_entered(phase_names[phase]);
+}
+static int slowest_phase(const SaveTiming *t) {
+    int slowest=0;
+    for (int i=1;i<PHASES;++i) if (t->ms[i]>t->ms[slowest]) slowest=i;
+    return slowest;
+}
+static uint64_t phases_ms(const SaveTiming *t, int from, int to) {
+    uint64_t sum=0;
+    for (int i=from;i<=to;++i) sum+=t->ms[i];
+    return sum;
+}
 
 void runtime_savedata_configure(const char *title) {
     if (title && *title) snprintf(title_id,sizeof(title_id),"%s",title);
@@ -135,9 +207,11 @@ static void parent_of(const char *path, char *out, size_t size) {
     char *slash=strrchr(out,'/');
     if (slash && slash!=out) *slash=0;
 }
-static int sync_file(const char *path) {
+static int sync_file(const char *path, SaveTiming *t) {
     int fd=open(path,O_RDWR);
     if (fd<0) return errno==EACCES ? 0 : -1; /* a read-only file was copied, not written */
+    struct stat st;
+    if (!fstat(fd,&st)) { ++t->files; t->bytes+=(uint64_t)st.st_size; }
     int r=fsync(fd);
     close(fd);
     return r;
@@ -185,7 +259,7 @@ static int copy_tree(const char *from, const char *to) {
     closedir(d);
     return r;
 }
-static int sync_tree(const char *path) {
+static int sync_tree(const char *path, SaveTiming *t) {
     DIR *d=opendir(path);
     if (!d) return -1;
     int r=0;
@@ -193,7 +267,7 @@ static int sync_tree(const char *path) {
         if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..")) continue;
         char child[1100];
         snprintf(child,sizeof(child),"%s/%s",path,e->d_name);
-        r=is_dir(child) ? sync_tree(child) : sync_file(child);
+        r=is_dir(child) ? sync_tree(child,t) : sync_file(child,t);
     }
     closedir(d);
     sync_dir(path);
@@ -231,16 +305,21 @@ static int recover(const char *host) {
 }
 /* The work copy is flushed, marked complete, then renamed in place of the save. 0: done; 1: complete but not swapped
  * in yet (the next mount finishes it); -1: nothing saved, the previous save stays. */
-static int commit(const char *host, const char *work) {
+static int commit(const char *host, const char *work, Stopwatch *w) {
     char old[720], marker[720], dir[720];
     sibling(host,OLD_SUFFIX,old,sizeof(old));
     sibling(host,COMMIT_SUFFIX,marker,sizeof(marker));
     parent_of(host,dir,sizeof(dir));
-    if (sync_tree(work) || write_file_atomic(marker,"",0)) { remove(marker); remove_tree(work); return -1; }
+    enter(w,PH_SYNC);
+    int failed=sync_tree(work,w->timing);
+    if (!failed) { enter(w,PH_MARK); failed=write_file_atomic(marker,"",0); }
+    if (failed) { enter(w,PH_CLEANUP); remove(marker); remove_tree(work); return -1; }
+    enter(w,PH_SWAP);
     if (is_dir(old)) remove_tree(old);
     if (is_dir(host) && rename(host,old)) return 1;
     if (rename(work,host)) { rename(old,host); return 1; }
     sync_dir(dir);
+    enter(w,PH_CLEANUP);
     remove(marker);
     remove_tree(old);
     return 0;
@@ -289,7 +368,7 @@ static int32_t mount_failed(MountFailure *why, int32_t error, const char *reason
     return error;
 }
 static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64_t blocks, uint32_t mode, MountResult *result,
-                     MountFailure *why) {
+                     MountFailure *why, Stopwatch *w, uint64_t seq) {
     if (!initialized) return mount_failed(why,ERR_NOT_INITIALIZED,"save data is not initialized",0);
     if (user<0) return mount_failed(why,ERR_INVALID_USER,"invalid user",0);
     if (!dir || !result || !valid_name(dir->data,sizeof(dir->data)) || internal_name(dir->data))
@@ -300,7 +379,9 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,dir->data);
     sibling(host,WORK_SUFFIX,work,sizeof(work));
     const int writable=!(mode & MODE_RDONLY);
+    enter(w,PH_LOCK);
     pthread_mutex_lock(&lock);
+    enter(w,PH_RECOVER);
     int slot=-1;
     for (int i=0;i<SLOTS;++i) {
         if (slots[i].used && !strcmp(slots[i].host,host)) {
@@ -327,15 +408,21 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64
         return mount_failed(why,ERR_INTERNAL,"cannot create its folder",e);
     }
     if (!exists) { Param empty={0}; write_param(meta,&empty); }
+    if (writable) enter(w,PH_COPY);
     if (writable && copy_tree(host,work)) {
         const int e=errno;
         remove_tree(work);
         pthread_mutex_unlock(&lock);
         return mount_failed(why,ERR_INTERNAL,"cannot prepare it for writing",e);
     }
+    enter(w,-1);
     slots[slot].used=1;
     slots[slot].writable=writable;
     slots[slot].blocks=blocks;
+    slots[slot].seq=seq;
+    slots[slot].timing=*w->timing;
+    slots[slot].mounted_at=clock_ms();
+    slots[slot].activity=writable ? w->a : NULL;
     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
     snprintf(slots[slot].work,sizeof(slots[slot].work),"%s",writable ? work : host);
     snprintf(slots[slot].meta,sizeof(slots[slot].meta),"%s",meta);
@@ -347,14 +434,22 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64
     result->status=exists ? 0 : 1; /* CREATED */
     if (runtime_file_mount(result->point.data,slots[slot].work)) {
         slots[slot].used=0;
+        slots[slot].activity=NULL;
         if (writable) remove_tree(work);
         pthread_mutex_unlock(&lock);
         return mount_failed(why,ERR_INTERNAL,"cannot map it (path too long or too many mounts)",0);
     }
     ++mounts_done;
     pthread_mutex_unlock(&lock);
-    printf("Runtime: save data '%s' mounted at %s (%s%s)\n",dir->data,result->point.data,
-           exists ? "existing" : "created",writable ? "" : ", read-only");
+    char slow[96]="";
+    const uint64_t took=phases_ms(w->timing,0,PHASES-1);
+    if (took>=SLOW_MOUNT_MS) {
+        const int slowest=slowest_phase(w->timing);
+        snprintf(slow,sizeof(slow),", %llu ms, slowest %s %llu ms",(unsigned long long)took,phase_names[slowest],
+                 (unsigned long long)w->timing->ms[slowest]);
+    }
+    printf("Runtime: save data '%s' mounted at %s (%s%s%s)\n",dir->data,result->point.data,
+           exists ? "existing" : "created",writable ? "" : ", read-only",slow);
     return 0;
 }
 /* The guest's name goes into the log only when it is a terminated save name, and only as printable ASCII. */
@@ -367,7 +462,15 @@ static void loggable_name(const DirName *dir, char out[33]) {
 static int32_t mount_logged(const char *api, int32_t user, const char *title, const DirName *dir, uint64_t blocks,
                             uint32_t mode, MountResult *result) {
     MountFailure why={0};
-    const int32_t r=mount(user,title,dir,blocks,mode,result,&why);
+    SaveTiming timing={0};
+    const uint64_t seq=__atomic_add_fetch(&operations,1,__ATOMIC_RELAXED);
+    runtime_thread_note_wait("save data mount",(uintptr_t)seq);
+    Stopwatch w={&timing,-1,0,claim(seq,"mount")};
+    const int32_t r=mount(user,title,dir,blocks,mode,result,&why,&w,seq);
+    enter(&w,-1);
+    if (!r && !(mode & MODE_RDONLY)) relabel(w.a,"mounted by the game");
+    else release(w.a);
+    runtime_thread_note_wait(NULL,0);
     if (!r) return 0;
     char name[33], host[128]="";
     loggable_name(dir,name);
@@ -388,27 +491,69 @@ static int slot_of(const MountPoint *point) {
     int slot=atoi(point->data+9);
     return slot>=0 && slot<SLOTS && slots[slot].used ? slot : -1;
 }
+static void finish_save(uint64_t seq, const SaveTiming *t, int failed) {
+    const int slowest=slowest_phase(t);
+    __atomic_store_n(&last_total,phases_ms(t,0,PHASES-1),__ATOMIC_RELAXED);
+    __atomic_store_n(&last_slowest,phase_names[slowest],__ATOMIC_RELAXED);
+    __atomic_store_n(&last_slowest_ms,t->ms[slowest],__ATOMIC_RELAXED);
+    __atomic_store_n(&last_failed,failed,__ATOMIC_RELAXED);
+    __atomic_store_n(&last_end,clock_ms(),__ATOMIC_RELAXED);
+    __atomic_store_n(&last_seq,seq,__ATOMIC_RELEASE);
+}
+static void print_save(const char *name, int committed, uint64_t seq, const SaveTiming *t, uint64_t mount_ms, uint64_t game_ms) {
+    const int slowest=slowest_phase(t);
+    const uint64_t total=phases_ms(t,0,PHASES-1);
+    char detail[300];
+    snprintf(detail,sizeof(detail),
+             " (save data operation %llu: %llu ms, slowest %s %llu ms; mount %llu ms, game %llu ms, commit %llu ms, "
+             "lock wait %llu ms; %llu files, %llu bytes)",
+             (unsigned long long)seq,(unsigned long long)total,phase_names[slowest],(unsigned long long)t->ms[slowest],
+             (unsigned long long)mount_ms,(unsigned long long)game_ms,(unsigned long long)(total-mount_ms),
+             (unsigned long long)t->ms[PH_LOCK],(unsigned long long)t->files,(unsigned long long)t->bytes);
+    if (committed==0) printf("Save: '%s' written%s\n",name,detail);
+    else if (committed>0) printf("Save: '%s' written; its folder is swapped in at the next mount%s\n",name,detail);
+    else printf("Save: '%s' could not be written; the previous save is kept%s\n",name,detail);
+}
 static ABI int32_t save_umount(const MountPoint *point) {
     if (!initialized) return ERR_NOT_INITIALIZED;
+    runtime_thread_note_wait("save data unmount",0);
+    SaveTiming timing={0};
+    Stopwatch w={&timing,-1,0,claim(SEQ_UNKNOWN,"unmount")};
+    const uint64_t asked=clock_ms();
+    enter(&w,PH_LOCK);
     pthread_mutex_lock(&lock);
+    enter(&w,-1);
     const int slot=slot_of(point);
     int writable=0, committed=0;
+    uint64_t seq=0, mount_ms=0, game_ms=0;
+    SaveTiming total={0};
     char name[33]="";
     if (slot>=0) {
+        seq=slots[slot].seq;
+        if (w.a) __atomic_store_n(&w.a->seq,seq,__ATOMIC_RELEASE);
+        release(slots[slot].activity);
+        slots[slot].activity=NULL;
+        total=slots[slot].timing;
+        mount_ms=phases_ms(&total,0,PHASES-1);
+        game_ms=asked>=slots[slot].mounted_at ? asked-slots[slot].mounted_at : 0;
         runtime_file_unmount(point->data);
         writable=slots[slot].writable;
-        if (writable) committed=commit(slots[slot].host,slots[slot].work);
+        if (writable) committed=commit(slots[slot].host,slots[slot].work,&w);
+        enter(&w,-1);
         if (writable && committed>=0) ++commits_done;
         snprintf(name,sizeof(name),"%s",slots[slot].name);
         slots[slot].used=0;
     }
     pthread_mutex_unlock(&lock);
+    for (int i=0;i<PHASES;++i) total.ms[i]+=timing.ms[i];
+    total.files+=timing.files; total.bytes+=timing.bytes;
+    if (writable) finish_save(seq,&total,committed<0);
+    release(w.a);
+    runtime_thread_note_wait(NULL,0);
     if (slot<0) return ERR_NOT_FOUND;
     printf("Runtime: save data unmounted from %s\n",point->data);
     if (!writable) return 0;
-    if (committed==0) printf("Save: '%s' written\n",name);
-    else if (committed>0) printf("Save: '%s' written; its folder is swapped in at the next mount\n",name);
-    else printf("Save: '%s' could not be written; the previous save is kept\n",name);
+    print_save(name,committed,seq,&total,mount_ms,game_ms);
     return committed<0 ? ERR_INTERNAL : 0;
 }
 #define BLOCK_SIZE 32768
@@ -580,16 +725,72 @@ static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write)
 static ABI int32_t memory_get(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,0); }
 static ABI int32_t memory_set(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,1); }
 
+/* These hold the save lock across disk work: a guest thread blocked in one shows in the stall snapshot. */
+#define TRACKED(name,params,args) \
+    static ABI int32_t tracked_##name params { \
+        runtime_thread_note_wait("save data call",0); \
+        const int32_t r=name args; \
+        runtime_thread_note_wait(NULL,0); \
+        return r; \
+    }
+TRACKED(save_get_mount_info,(const MountPoint *p, SearchInfo *i),(p,i))
+TRACKED(save_set_param,(const MountPoint *p, uint32_t t, const void *b, uint64_t s),(p,t,b,s))
+TRACKED(save_icon,(const MountPoint *p, const Icon *i),(p,i))
+TRACKED(save_delete,(const Delete *d),(d))
+TRACKED(memory_setup,(int32_t u, uint64_t s, const Param *p),(u,s,p))
+TRACKED(memory_get,(int32_t u, void *b, uint64_t s, int64_t o),(u,b,s,o))
+TRACKED(memory_set,(int32_t u, void *b, uint64_t s, int64_t o),(u,b,s,o))
+
 static const RuntimeExport exports[]={
     {"sceSaveDataInitialize",save_initialize}, {"sceSaveDataInitialize2",save_initialize},
     {"sceSaveDataInitialize3",save_initialize}, {"sceSaveDataTerminate",save_terminate},
-    {"sceSaveDataMount",save_mount}, {"sceSaveDataMount2",save_mount2}, {"sceSaveDataUmount",save_umount}, {"sceSaveDataGetMountInfo",save_get_mount_info},
-    {"sceSaveDataSetParam",save_set_param}, {"sceSaveDataSaveIcon",save_icon}, {"sceSaveDataDelete",save_delete},
+    {"sceSaveDataMount",save_mount}, {"sceSaveDataMount2",save_mount2}, {"sceSaveDataUmount",save_umount},
+    {"sceSaveDataGetMountInfo",tracked_save_get_mount_info}, {"sceSaveDataSetParam",tracked_save_set_param},
+    {"sceSaveDataSaveIcon",tracked_save_icon}, {"sceSaveDataDelete",tracked_save_delete},
     {"sceSaveDataDirNameSearch",save_search},
-    {"sceSaveDataSetupSaveDataMemory",memory_setup}, {"sceSaveDataGetSaveDataMemory",memory_get},
-    {"sceSaveDataSetSaveDataMemory",memory_set},
+    {"sceSaveDataSetupSaveDataMemory",tracked_memory_setup}, {"sceSaveDataGetSaveDataMemory",tracked_memory_get},
+    {"sceSaveDataSetSaveDataMemory",tracked_memory_set},
 };
 uintptr_t runtime_savedata_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
+static void append(char *out, size_t size, size_t *n, const char *format, ...) __attribute__((format(printf,4,5)));
+static void append(char *out, size_t size, size_t *n, const char *format, ...) {
+    if (*n>=size) return;
+    va_list args;
+    va_start(args,format);
+    const int written=vsnprintf(out+*n,size-*n,format,args);
+    va_end(args);
+    if (written>0) *n+=(size_t)written;
+}
+static unsigned long long age(uint64_t now, uint64_t since) { return now>since ? (unsigned long long)(now-since) : 0; }
+/* The save operations in progress, then the last finished save: read lock-free for the stall snapshot. */
+static void activity_text(char *out, size_t size) {
+    const uint64_t now=clock_ms();
+    size_t n=0;
+    out[0]=0;
+    for (int i=0;i<TRACKED_OPS;++i) {
+        const Activity *a=&activity[i];
+        const uint64_t seq=__atomic_load_n(&a->seq,__ATOMIC_ACQUIRE);
+        const char *op=__atomic_load_n(&a->op,__ATOMIC_ACQUIRE), *phase=__atomic_load_n(&a->phase,__ATOMIC_ACQUIRE);
+        if (!seq || !op) continue;
+        char number[24]="?";
+        if (seq!=SEQ_UNKNOWN) snprintf(number,sizeof(number),"%llu",(unsigned long long)seq);
+        const uint64_t since=__atomic_load_n(&a->since,__ATOMIC_RELAXED);
+        append(out,size,&n,"%ssave data operation %s: %s",n ? "; " : "",number,op);
+        if (phase) append(out,size,&n,", %s for %llu ms (operation %llu ms)",phase,
+                          age(now,__atomic_load_n(&a->phase_since,__ATOMIC_RELAXED)),age(now,since));
+        else append(out,size,&n," for %llu ms",age(now,since));
+    }
+    if (!n) append(out,size,&n,"no save data operation in progress");
+    const uint64_t last=__atomic_load_n(&last_seq,__ATOMIC_ACQUIRE);
+    if (!last) return;
+    append(out,size,&n,"; last save %llu ended %llu ms ago after %llu ms (slowest %s %llu ms)%s",(unsigned long long)last,
+           age(now,__atomic_load_n(&last_end,__ATOMIC_RELAXED)),
+           (unsigned long long)__atomic_load_n(&last_total,__ATOMIC_RELAXED),__atomic_load_n(&last_slowest,__ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&last_slowest_ms,__ATOMIC_RELAXED),
+           __atomic_load_n(&last_failed,__ATOMIC_RELAXED) ? ", not written" : "");
+}
 void runtime_savedata_report(void) {
-    printf("Runtime: save data mounts=%zu, commits=%zu, memory writes=%zu\n",mounts_done,commits_done,memory_writes);
+    char activity[640];
+    activity_text(activity,sizeof(activity));
+    printf("Runtime: save data mounts=%zu, commits=%zu, memory writes=%zu; %s\n",mounts_done,commits_done,memory_writes,activity);
 }

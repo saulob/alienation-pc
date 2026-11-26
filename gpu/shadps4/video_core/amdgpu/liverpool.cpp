@@ -125,9 +125,11 @@ void Liverpool::Process(std::stop_token stoken) {
     while (!Common::DeviceLost::ShouldStop(device_lost, stoken)) {
         {
             const auto idle_start = std::chrono::steady_clock::now();
+            AlnStats::gpu_idle_since_ns.store(AlnStats::SteadyNs(), std::memory_order_relaxed);
             std::unique_lock lk{submit_mutex};
             Common::CondvarWait(submit_cv, lk, stoken,
                                 [this] { return num_commands || num_submits || submit_done; });
+            AlnStats::gpu_idle_since_ns.store(0, std::memory_order_relaxed);
             AlnStats::gpu_idle_ns.fetch_add(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - idle_start).count(),

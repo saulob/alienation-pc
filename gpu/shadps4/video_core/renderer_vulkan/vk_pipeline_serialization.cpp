@@ -20,6 +20,7 @@
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "common/thread.h"
 #include "aln_overlay.h"
+#include "aln_toggles.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
@@ -239,7 +240,10 @@ vk::ResultValue<vk::UniquePipeline> CreateCachedPipeline(
     const auto create = [&](vk::PipelineCache used_cache, const CreateInfo& used_info,
                             bool restored) {
         const auto started = std::chrono::steady_clock::now();
-        auto result = create_raw(used_cache, used_info);
+        auto result = [&] {
+            const AlnStats::PipelineBuild build;
+            return create_raw(used_cache, used_info);
+        }();
         const auto ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now() - started)
                                 .count());

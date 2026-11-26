@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
@@ -259,6 +260,57 @@ static int shutdown_child(void) {
     runtime_exit(failures ? 1 : SHUTDOWN_STATUS);
 }
 
+/* ALN-VECBNJ: a guest thread blocked in sceKernelWaitEqueue (served by the GPU library) is named in the stall
+ * snapshot's thread list, only while it waits; other imports pass through unchanged. */
+typedef int32_t (ABI *WaitEqueueFn)(void *queue, void *events, int32_t count, int32_t *out, const uint32_t *timeout);
+static atomic_int equeue_entered, equeue_release;
+static WaitEqueueFn tracked_wait;
+static int32_t ABI fake_wait_equeue(void *queue, void *events, int32_t count, int32_t *out, const uint32_t *timeout) {
+    (void)events; (void)timeout;
+    atomic_store(&equeue_entered, 1);
+    wait_for(&equeue_release, 1);
+    *out = count;
+    return queue ? 0 : -1;
+}
+static void *ABI equeue_waiter(void *queue) {
+    int32_t out = 0;
+    const int32_t r = tracked_wait(queue, NULL, 1, &out, NULL);
+    return r == 0 && out == 1 ? NORMAL_RESULT : NULL;
+}
+static void thread_list(char *out, size_t size) {
+    fflush(stdout);
+    const int saved = dup(fileno(stdout));
+    if (!freopen(ALN_THREAD_DIAG_LOG, "w", stdout)) { out[0] = 0; return; }
+    runtime_thread_diag_dump();
+    fflush(stdout);
+    dup2(saved, fileno(stdout));
+    close(saved);
+    out[0] = 0;
+    FILE *f = fopen(ALN_THREAD_DIAG_LOG, "rb");
+    if (!f) return;
+    out[fread(out, 1, size - 1, f)] = 0;
+    fclose(f);
+    remove(ALN_THREAD_DIAG_LOG);
+}
+static void test_event_queue_wait_named(void) {
+    CHECK(runtime_thread_track_import("1jfXLRVzisc#libkernel", 7) == 7);
+    CHECK(runtime_thread_track_import("fzyMKs9kim0#libkernel", 0) == 0);
+    tracked_wait = (WaitEqueueFn)runtime_thread_track_import("fzyMKs9kim0#libkernel", (uintptr_t)fake_wait_equeue);
+    CHECK(tracked_wait != NULL && (uintptr_t)tracked_wait != (uintptr_t)fake_wait_equeue);
+    runtime_thread_track_waits(1);
+    void *thread = start(equeue_waiter, (void *)0x5eed, "EqueueWaiter");
+    wait_for(&equeue_entered, 1);
+    char list[16384];
+    thread_list(list, sizeof(list));
+    CHECK(strstr(list, "'EqueueWaiter' in event queue wait (0x5eed) for ") != NULL);
+    atomic_store(&equeue_release, 1);
+    void *result = NULL;
+    CHECK(join_thread(thread, &result) == 0 && result == NORMAL_RESULT);
+    thread_list(list, sizeof(list));
+    CHECK(strstr(list, "'EqueueWaiter' in event queue wait") == NULL);
+    runtime_thread_track_waits(0);
+}
+
 static void test_cancel_during_shutdown(const char *self) {
     char command[1200];
 #ifdef _WIN32
@@ -355,6 +407,7 @@ int main(int argc, char **argv) {
     test_detach_while_joining();
     test_detach_after_cancel_runs_key_destructors();
     test_concurrent_cancel();
+    test_event_queue_wait_named();
     test_cancel_during_shutdown(argv[0]);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
