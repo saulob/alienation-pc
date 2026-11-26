@@ -27,6 +27,8 @@ typedef struct {
     AlnGraphicsCheck check_graphics; /* NULL: Play does not check; see aln_check_vulkan */
     int game_process;          /* Windows: with Allow overlay programs on, Play starts the game as a process of its own */
     const char *log_file;      /* this run's log, continued by the game process; NULL when there is none */
+    const char *launcher_renderer; /* --launcher-renderer; NULL: ALN_LAUNCHER_RENDERER or auto. Only the launcher's own
+                                    * window; never saved and never passed to the game */
 } AlnLauncherConfig;
 
 /* NULL asks for the default, which is relative to the executable (launcher/paths.h). */
@@ -95,10 +97,6 @@ void aln_log_settings_summary(const char *settings_file, const char *image_dir, 
  * it runs. A process that could not be started is ended. */
 int aln_resume_game_process(void);
 
-/* Fills `names` with the distinct names of the Vulkan devices the renderer can use and returns how many (none without a
- * usable Vulkan on Linux); enumerates only, no device is created. */
-int aln_gpu_names(char (*names)[256], int max);
-
 /* A AlnGraphicsCheck: 1 when Vulkan can run the renderer. Otherwise logs why and returns 0. It asks again on every call
  * until it succeeds, so a driver installed meanwhile is found. */
 int aln_check_vulkan(char *cause, size_t cause_size, char *advice, size_t advice_size);
@@ -128,7 +126,9 @@ typedef enum {
 } AlnLauncherResult;
 
 /* Shows the launcher when its rules say so (game files not ready, "Show this launcher" on, or Shift held) and returns
- * once the player pressed Play or quit. Returns ALN_LAUNCHER_PLAY at once when it is not shown.
+ * once the player pressed Play or quit. Returns ALN_LAUNCHER_PLAY at once when it is not shown. A launcher that cannot
+ * draw with any renderer says so in a message box of the system and returns ALN_LAUNCHER_BLOCKED: the game is not
+ * started.
  * While check_graphics fails, Play is refused: the launcher says why and stays open. A launcher that is not shown
  * explains in a window of its own and returns ALN_LAUNCHER_BLOCKED.
  * With game_process and Allow overlay programs on, Play creates the game process instead and returns

@@ -1,11 +1,16 @@
 // The launcher window's placement, sizes per display scale, startup order, Escape handling and the Bug Report text field.
 // ImGui runs without a window or renderer; no SDL window is created.
+#include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <map>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -13,12 +18,16 @@
 #include <vector>
 
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include "aln_displays.h"
 #include "launcher_quit.h"
+#include "options.h"
 #include "placement.h"
 #include "settings.h"
 #include "text_field.h"
+#include "trg/launcher.h"
+#include "trg/layout.h"
 
 namespace fs = std::filesystem;
 using namespace aln;
@@ -340,6 +349,23 @@ void TestScaledSizes() {
         CHECK(ScaledMinimum(900, display.scale, width) == c.min_width && ScaledMinimum(560, display.scale, height) == c.min_height);
         CHECK(width <= display.usable.w && height <= display.usable.h);
     }
+    // Moved to a display of another scale, the window gets the minimum it would open with there.
+    const Display wide = MakeDisplay(1920, 1080, 40, 1.0f), dense = MakeDisplay(1920, 1080, 40, 2.25f);
+    for (const Display* display : {&wide, &dense}) {
+        int moved_width = 0, moved_height = 0;
+        ScaledWindowSize(1280, 720, *display, moved_width, moved_height);
+        const int min_width = ScaledMinimum(900, display->scale, moved_width);
+        const int min_height = ScaledMinimum(560, display->scale, moved_height);
+        CHECK(min_width <= display->usable.w && min_height <= display->usable.h);
+        CHECK(display == &wide ? (min_width == 900 && min_height == 560) : (min_width == 1728 && min_height == 936));
+    }
+    const std::string host = ReadAll(fs::path(ALN_SOURCE_DIR) / "launcher" / "host.cpp");
+    CHECK(InOrder(Between(host, "bool LauncherHost::PumpEvents() {", "bool LauncherHost::Minimized()"),
+                  {"case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:", "UpdateMinimumSize();"}));
+    CHECK(InOrder(Between(host, "void LauncherHost::UpdateMinimumSize() {", "bool LauncherHost::Minimized()"),
+                  {"SDL_GetDisplayForWindow(window_)", "ScaledWindowSize(logical_size_.width, logical_size_.height,",
+                   "ScaledMinimum(logical_size_.min_width, display.scale, width)",
+                   "ScaledMinimum(logical_size_.min_height, display.scale, height)"}));
     // The explanation window: 640x300, minimum 360x220.
     int width = 0, height = 0;
     ScaledWindowSize(640, 300, MakeDisplay(3840, 2160, 90, 2.25f), width, height);
@@ -569,12 +595,18 @@ void TestStartupOrder(const fs::path& source) {
     const std::string open = Between(host, "bool LauncherHost::Open(", "void LauncherHost::LogPlacement(");
     CHECK(InOrder(open, {"aln_startup_phase(\"launcher SDL video\");", "SDL_InitSubSystem(SDL_INIT_VIDEO)",
                          "aln_startup_phase(\"launcher listing displays\");", "ListDisplays()", "DisplayLine(",
-                         "ChooseOpenPlacement(options.restore, usable)", "aln_startup_phase(\"launcher creating window\");",
-                         "SDL_CreateWindowWithProperties(props)", "aln_startup_phase(\"launcher creating renderer\");",
-                         "CreateLauncherRenderer(", "aln_startup_phase(\"launcher starting ImGui\");",
-                         "ImGui::CreateContext()", "Launcher: window %dx%d", "PlacementLine(OpenPlacementStage("}));
+                         "ChooseOpenPlacement(options.restore, usable)", "RendererRequestLine(request_, order)",
+                         "SelectLauncherRenderer(", "RunRendererAttempt(steps, name)", "Launcher: window %dx%d",
+                         "PlacementLine(OpenPlacementStage("}));
+    // Each renderer attempt: a hidden window, the renderer, its first frame, then Dear ImGui.
+    const std::string steps = Between(host, "class LauncherHost::AttemptSteps final", "bool LauncherHost::Fail(");
+    CHECK(InOrder(steps, {"aln_startup_phase(\"launcher creating window\");", "SDL_CreateWindowWithProperties(props)",
+                          "aln_startup_phase(\"launcher creating renderer\");", "SDL_CreateRenderer(",
+                          "SDL_RenderPresent(host_.renderer_)", "aln_startup_phase(\"launcher starting ImGui\");",
+                          "ImGui::CreateContext()"}));
     // Created hidden; only Show makes it visible, and never a window opened hidden.
-    CHECK(open.find("SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);") != std::string::npos);
+    CHECK(steps.find("SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);") != std::string::npos);
+    CHECK(steps.find("SDL_ShowWindow") == std::string::npos && steps.find("SDL_RaiseWindow") == std::string::npos);
     CHECK(open.find("SDL_ShowWindow") == std::string::npos && open.find("SDL_RaiseWindow") == std::string::npos);
     CHECK(Count(host, "SDL_ShowWindow(") == 1);
     const std::string show = Between(host, "void LauncherHost::Show() {", "ImTextureID LauncherHost::CreateTexture(");
@@ -596,7 +628,8 @@ void TestStartupOrder(const fs::path& source) {
                         "aln_startup_phase(\"launcher first frame\");", "host_.BeginFrame();", "outcome = Frame();",
                         "host_.EndFrame(LauncherTheme().bg);", "aln_startup_phase(\"launcher showing\");", "host_.Show();",
                         "Log(\"shown, first frame in %llu ms\"", "aln_startup_phase(\"launcher running\");",
-                        "while (outcome == Outcome::kRunning) {", "aln_startup_phase(\"launcher loop ended\");",
+                        "while (outcome == Outcome::kRunning) {", "host_.EndFrame(LauncherTheme().bg);",
+                        "GraphicsProbeDue(", "aln_startup_phase(\"launcher loop ended\");",
                         "SavePlacement(placement_.Flush());", "host_.LogPlacement(\"close\", *placement_.Current());",
                         "host_.Close();"}));
     CHECK(Count(run, "host_.Show();") == 1);
@@ -613,13 +646,438 @@ void TestStartupOrder(const fs::path& source) {
                               "launcher creating renderer", "launcher starting ImGui", "launcher opening",
                               "launcher loading pages", "launcher first frame", "launcher showing", "launcher running",
                               "launcher loop ended", "launcher host closing", "launcher destroying renderer",
-                              "launcher destroying window", "launcher SDL shutdown", "launcher host closed"}) {
+                              "launcher destroying window", "launcher SDL shutdown", "launcher host closed",
+                              "launcher graphics card detection"}) {
         CHECK(Count(all, std::string("aln_startup_phase(\"") + phase + "\");") == 1);
     }
     // Placement lines: displays and the opening once per Open, the closing once; none from the frame loop.
     CHECK(Count(host, "PlacementLine(") == 3 && Count(app, "LogPlacement(") == 1);
     const std::string frame = Between(app, "Outcome Frame() {", "std::filesystem::path InstallDir() const {");
     CHECK(frame.find("LogPlacement") == std::string::npos && frame.find("Log(") == std::string::npos);
+}
+
+// ---- Sidebar scrolling, with TRG's real launcher frame (no window, no renderer) ----
+
+struct LogicalWindow {
+    float width, height;
+};
+
+constexpr float kDisplayScales[] = {1.0f, 1.5f, 2.25f};
+// The default size and the minimum, where every page fits.
+constexpr LogicalWindow kRoomyWindows[] = {{900, 560}, {1280, 720}};
+// 1080p at 225% and 768p at 150% with a taskbar, where the minimum is capped by the display, then shorter.
+constexpr LogicalWindow kShortWindows[] = {{853, 458}, {910, 490}, {900, 420}, {900, 300}};
+
+int SidebarIndex(PageId page) {
+    return int(std::find(std::begin(kPageOrder), std::end(kPageOrder), page) - std::begin(kPageOrder));
+}
+
+float SidebarBody(const LogicalWindow& window) {
+    using namespace trg::layout;
+    return std::max(100.0f, window.height - HeaderHeight(window.height, 1.0f) - kBodyGap - kFooterHeight);
+}
+
+void TestSidebarScrollRange() {
+    using namespace trg::layout;
+    const int pages = int(std::size(kPageOrder));
+    CHECK(pages == 11 && kPageOrder[0] == PageId::kPlay && kPageOrder[pages - 1] == PageId::kAbout);
+
+    for (const LogicalWindow& window : kRoomyWindows) {
+        const float body = SidebarBody(window), row = SidebarRowFor(pages, body);
+        CHECK(SidebarScrollMax(pages, row, body) == 0.0f);
+        for (int page = 0; page < pages; ++page) {
+            CHECK(SidebarScrollToShow(page, pages, row, body, 0.0f) == 0.0f);
+        }
+    }
+
+    for (const LogicalWindow& window : kShortWindows) {
+        const float body = SidebarBody(window), row = SidebarRowFor(pages, body);
+        const float max = SidebarScrollMax(pages, row, body);
+        CHECK(row == kSidebarRowMin);
+        CHECK(SidebarHeight(pages, row) > body && max == SidebarHeight(pages, row) - body);
+        CHECK(SidebarScrollToShow(0, pages, row, body, -50.0f) == 0.0f);
+        CHECK(SidebarScrollToShow(pages - 1, pages, row, body, max + 50.0f) == max);
+
+        // Moving down reveals each next row at the bottom edge, moving up at the top edge.
+        float scroll = 0.0f;
+        for (int page = 0; page < pages; ++page) {
+            const float next = SidebarScrollToShow(page, pages, row, body, scroll);
+            const float top = SidebarRowTop(page, row);
+            CHECK(next >= scroll && top - next >= 0.0f && top + row - next <= body);
+            scroll = next;
+        }
+        CHECK(scroll == max);
+        CHECK(SidebarRowTop(pages - 1, row) + row + kSidebarPadding - scroll == body);
+        for (int page = pages - 1; page >= 0; --page) {
+            const float next = SidebarScrollToShow(page, pages, row, body, scroll);
+            const float top = SidebarRowTop(page, row);
+            CHECK(next <= scroll && top - next >= 0.0f && top + row - next <= body);
+            scroll = next;
+        }
+        CHECK(scroll == 0.0f);
+
+        // A row already in view leaves the scroll where it is.
+        const float middle = max * 0.5f;
+        for (int page = 0; page < pages; ++page) {
+            const float top = SidebarRowTop(page, row) - kSidebarPadding;
+            if (top >= middle && top + row + kSidebarPadding * 2.0f <= middle + body) {
+                CHECK(SidebarScrollToShow(page, pages, row, body, middle) == middle);
+            }
+        }
+    }
+
+    // A scrollbar takes the right padding's place and never more.
+    for (const float scale : kDisplayScales) {
+        const float narrow = SidebarWidth(900.0f * scale, scale) / scale;
+        CHECK(SidebarRowWidth(narrow, 0.0f) == narrow - kSidebarPadding * 2.0f);
+        CHECK(SidebarRowWidth(narrow, 10.0f) == narrow - kSidebarPadding - 10.0f);
+        CHECK(SidebarRowWidth(narrow, 3.0f) == narrow - kSidebarPadding * 2.0f);
+    }
+
+    const fs::path source(ALN_SOURCE_DIR);
+    const std::string trg = ReadAll(source / "third_party" / "trg-launcher" / "src" / "launcher.cpp");
+    const std::string sidebar = Between(trg, "void Launcher::DrawSidebar(", "void Launcher::DrawContent(");
+    CHECK(!sidebar.empty() && sidebar.find("ImGuiWindowFlags_NoScrollbar") == std::string::npos);
+    CHECK(sidebar.find("NoScrollWithMouse") == std::string::npos && sidebar.find("NavFlattened") == std::string::npos);
+    const size_t content_size = sidebar.find("ImGui::SetNextWindowContentSize(ImVec2(0.0f, layout::SidebarHeight(pages, row) * s_));");
+    CHECK(content_size != std::string::npos && content_size < sidebar.find("ImGui::BeginChild(\"##sidebar\""));
+    CHECK(sidebar.find("SetScrollY") == std::string::npos && sidebar.find("SetNextWindowScroll") != std::string::npos);
+    CHECK(sidebar.find("ImGuiButtonFlags_EnableNav") != std::string::npos);
+    CHECK(Between(trg, "void Launcher::DrawContent(", "void Launcher::OutlinePanel(").find("sidebar_") == std::string::npos);
+    const std::string patch = ReadAll(source / "gpu" / "patches" / "trg-launcher" / "0019-sidebar-scroll.patch");
+    CHECK(patch.find("SidebarScrollToShow") != std::string::npos && patch.find('\r') == std::string::npos);
+}
+
+class MemorySettings final : public trg::SettingsStore {
+public:
+    std::string Get(std::string_view key, std::string_view def) const override {
+        const auto found = values_.find(std::string(key));
+        return found == values_.end() || found->second.empty() ? std::string(def) : found->second;
+    }
+    void Set(std::string_view key, std::string value) override { values_[std::string(key)] = std::move(value); }
+    bool Save() override { return true; }
+
+private:
+    std::map<std::string, std::string> values_;
+};
+
+// Launcher::Frame() with the launcher's sidebar pages, no window and no renderer. Positions are physical pixels.
+class HeadlessLauncher {
+public:
+    HeadlessLauncher(const LogicalWindow& window, float scale, int start_page = 0) : scale_(scale) {
+        context_ = ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.LogFilename = nullptr;
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_HasGamepad;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+        io.Fonts->AddFontDefault();
+        ImGui::GetStyle().FontScaleDpi = scale;
+        Resize(window);
+
+        trg::LauncherConfig config;
+        config.settings = &settings_;
+        config.start_page = start_page;
+        config.fonts.size = trg::layout::kTextBody;
+        accent_ = trg::Col(config.theme.accent);
+        for (const PageId id : kPageOrder) {
+            trg::Page page;
+            page.name = PageName(id);
+            if (id == PageId::kOnline) {
+                page.badge = [] { return 3; };
+            }
+            page.draw = [](trg::Ui&) {
+                for (int line = 0; line < 120; ++line) {
+                    ImGui::TextUnformatted("A page taller than the window");
+                }
+            };
+            config.pages.push_back(std::move(page));
+        }
+        launcher_ = std::make_unique<trg::Launcher>(std::move(config));
+    }
+    ~HeadlessLauncher() {
+        launcher_.reset();
+        ImGui::DestroyContext(context_);
+    }
+    HeadlessLauncher(const HeadlessLauncher&) = delete;
+    HeadlessLauncher& operator=(const HeadlessLauncher&) = delete;
+
+    void Resize(const LogicalWindow& window) {
+        ImGui::GetIO().DisplaySize = ImVec2(window.width * scale_, window.height * scale_);
+    }
+
+    void Frames(int count = 1) {
+        for (int i = 0; i < count; ++i) {
+            ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            launcher_->Frame();
+            ImGui::Render();
+        }
+    }
+
+    void Key(ImGuiKey key, int times = 1) {
+        for (int i = 0; i < times; ++i) {
+            ImGui::GetIO().AddKeyEvent(key, true);
+            Frames();
+            ImGui::GetIO().AddKeyEvent(key, false);
+            Frames(2);
+        }
+    }
+
+    void KeyWith(ImGuiKey modifier, ImGuiKey key) {
+        Frames();
+        ImGui::GetIO().AddKeyEvent(modifier, true);
+        Key(key);
+        ImGui::GetIO().AddKeyEvent(modifier, false);
+        Frames(2);
+    }
+
+    void MoveMouse(ImVec2 at) {
+        ImGui::GetIO().AddMousePosEvent(at.x, at.y);
+        Frames(2);
+    }
+
+    void Click(ImVec2 at) {
+        MoveMouse(at);
+        ImGui::GetIO().AddMouseButtonEvent(0, true);
+        Frames();
+        ImGui::GetIO().AddMouseButtonEvent(0, false);
+        Frames(2);
+    }
+
+    void Wheel(ImVec2 at, float steps) {
+        MoveMouse(at);
+        ImGui::GetIO().AddMouseWheelEvent(0.0f, steps);
+        Frames(2);
+    }
+
+    ImGuiWindow* Find(std::string_view name) const {
+        for (ImGuiWindow* window : GImGui->Windows) {
+            if (window->Active && std::string_view(window->Name).find(name) != std::string_view::npos) {
+                return window;
+            }
+        }
+        return nullptr;
+    }
+    ImGuiWindow* Sidebar() const { return Find("/##sidebar_"); }
+    ImGuiWindow* PageBody() const { return Find("/##page_body_"); }
+
+    float Scroll() const { return Sidebar()->Scroll.y; }
+    float ScrollMax() const { return Sidebar()->ScrollMax.y; }
+    float Row() const { return trg::layout::SidebarRowFor(int(std::size(kPageOrder)), Sidebar()->Size.y / scale_); }
+    float RowTop(int page) const { return Sidebar()->Pos.y + trg::layout::SidebarRowTop(page, Row()) * scale_ - Scroll(); }
+    ImVec2 RowCenter(int page) const {
+        return ImVec2(Sidebar()->Pos.x + Sidebar()->Size.x * 0.4f, RowTop(page) + Row() * scale_ * 0.5f);
+    }
+    bool RowVisible(int page) const {
+        const float top = RowTop(page), bottom = top + Row() * scale_, tolerance = 0.5f;
+        return top >= Sidebar()->Pos.y - tolerance && bottom <= Sidebar()->Pos.y + Sidebar()->Size.y + tolerance;
+    }
+    ImVec2 SidebarPoint() const { return ImVec2(Sidebar()->Pos.x + 20.0f, Sidebar()->Pos.y + Sidebar()->Size.y * 0.5f); }
+
+    // Every draw command of the sidebar stays inside the sidebar.
+    bool Clipped() const {
+        const ImGuiWindow* sidebar = Sidebar();
+        const ImVec2 min = sidebar->Pos, max(sidebar->Pos.x + sidebar->Size.x, sidebar->Pos.y + sidebar->Size.y);
+        for (const ImDrawCmd& cmd : sidebar->DrawList->CmdBuffer) {
+            if (cmd.ElemCount == 0) {
+                continue;
+            }
+            if (cmd.ClipRect.x < min.x - 0.5f || cmd.ClipRect.y < min.y - 0.5f || cmd.ClipRect.z > max.x + 0.5f ||
+                cmd.ClipRect.w > max.y + 0.5f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The middle of the accent-coloured shapes in view: the badge while the selected row is scrolled away.
+    std::optional<float> AccentCenter() const {
+        const ImGuiWindow* sidebar = Sidebar();
+        float top = FLT_MAX, bottom = -FLT_MAX;
+        for (const ImDrawVert& vertex : sidebar->DrawList->VtxBuffer) {
+            if (vertex.col != accent_ || vertex.pos.y < sidebar->Pos.y || vertex.pos.y > sidebar->Pos.y + sidebar->Size.y) {
+                continue;
+            }
+            top = std::min(top, vertex.pos.y);
+            bottom = std::max(bottom, vertex.pos.y);
+        }
+        if (top > bottom) {
+            return std::nullopt;
+        }
+        return (top + bottom) * 0.5f;
+    }
+
+    int page() const { return launcher_->page(); }
+    bool SidebarBoxFocused() const { return GImGui->NavId == Sidebar()->ChildId && GImGui->NavCursorVisible; }
+
+private:
+    float scale_;
+    ImGuiContext* context_ = nullptr;
+    MemorySettings settings_;
+    std::unique_ptr<trg::Launcher> launcher_;
+    ImU32 accent_ = 0;
+};
+
+void TestSidebarScrollFrames() {
+    const int pages = int(std::size(kPageOrder));
+    const int first = 0, about = SidebarIndex(PageId::kAbout), bug_report = SidebarIndex(PageId::kBugReport);
+    const int online = SidebarIndex(PageId::kOnline);
+    constexpr float kHalfPixel = 0.5f;
+    const float padding = trg::layout::kSidebarPadding;
+
+    for (const float scale : kDisplayScales) {
+        // Every page fits: no scroll range, no scrollbar, the wheel does nothing.
+        for (const LogicalWindow& window : kRoomyWindows) {
+            HeadlessLauncher launcher(window, scale, about);
+            launcher.Frames(3);
+            CHECK(launcher.Sidebar() != nullptr);
+            if (!launcher.Sidebar()) {
+                return;
+            }
+            CHECK(launcher.ScrollMax() <= kHalfPixel && !launcher.Sidebar()->ScrollbarY && launcher.Scroll() == 0.0f);
+            for (int page = 0; page < pages; ++page) {
+                CHECK(launcher.RowVisible(page));
+            }
+            launcher.Wheel(launcher.SidebarPoint(), -3.0f);
+            CHECK(launcher.Scroll() == 0.0f);
+        }
+
+        for (const LogicalWindow& window : kShortWindows) {
+            HeadlessLauncher launcher(window, scale);
+            launcher.Frames(3);
+            CHECK(launcher.page() == first && launcher.Scroll() == 0.0f);
+            const float body = launcher.Sidebar()->Size.y / scale;
+            const float max = trg::layout::SidebarScrollMax(pages, launcher.Row(), body) * scale;
+            CHECK(std::abs(launcher.ScrollMax() - max) <= kHalfPixel && max > 0.0f && launcher.Sidebar()->ScrollbarY);
+            CHECK(!launcher.RowVisible(about) && launcher.Clipped());
+
+            // Mouse wheel over the sidebar: to the bottom clamp and back, the page body untouched.
+            const float body_scroll = launcher.PageBody()->Scroll.y;
+            launcher.Wheel(launcher.SidebarPoint(), -1.0f);
+            CHECK(launcher.Scroll() > 0.0f && launcher.Scroll() <= launcher.ScrollMax());
+            launcher.Wheel(launcher.SidebarPoint(), -100.0f);
+            CHECK(launcher.Scroll() == launcher.ScrollMax() && launcher.RowVisible(about) && launcher.RowVisible(bug_report));
+            CHECK(launcher.PageBody()->Scroll.y == body_scroll && launcher.Clipped());
+            if (launcher.RowVisible(online)) {
+                const std::optional<float> badge = launcher.AccentCenter();
+                CHECK(badge && std::abs(*badge - launcher.RowCenter(online).y) <= 1.0f);
+            }
+
+            // Clicks hit the rows where they are drawn now, and choosing a page keeps the scroll.
+            launcher.Click(launcher.RowCenter(bug_report));
+            CHECK(launcher.page() == bug_report);
+            const float kept = launcher.Scroll();
+            launcher.Click(launcher.RowCenter(about));
+            CHECK(launcher.page() == about && launcher.Scroll() == kept);
+            launcher.Frames(10);
+            CHECK(launcher.Scroll() == kept);
+
+            launcher.Wheel(launcher.SidebarPoint(), 100.0f);
+            CHECK(launcher.Scroll() == 0.0f && launcher.RowVisible(first));
+
+            // Wheel over the page scrolls the page, not the sidebar.
+            const ImGuiWindow* page_body = launcher.PageBody();
+            launcher.Wheel(ImVec2(page_body->Pos.x + page_body->Size.x * 0.5f, page_body->Pos.y + page_body->Size.y * 0.5f), -2.0f);
+            CHECK(launcher.PageBody()->Scroll.y > 0.0f && launcher.Scroll() == 0.0f);
+
+            // Keyboard: focus follows the arrows and the sidebar keeps it in view.
+            launcher.Click(launcher.RowCenter(first));
+            CHECK(launcher.page() == first);
+            for (int page = 1; page < pages; ++page) {
+                launcher.Key(ImGuiKey_DownArrow);
+                CHECK(launcher.RowVisible(page));
+            }
+            CHECK(launcher.Scroll() >= launcher.ScrollMax() - padding * scale && launcher.Scroll() <= launcher.ScrollMax());
+            launcher.Key(ImGuiKey_Space);
+            CHECK(launcher.page() == about);
+            for (int page = pages - 2; page >= 0; --page) {
+                launcher.Key(ImGuiKey_UpArrow);
+                CHECK(launcher.RowVisible(page));
+            }
+            CHECK(launcher.Scroll() <= padding * scale);
+            launcher.Key(ImGuiKey_Space);
+            CHECK(launcher.page() == first);
+
+            // Tab walks the rows down, Shift+Tab back up.
+            launcher.Key(ImGuiKey_Tab, pages - 1);
+            CHECK(launcher.RowVisible(about));
+            launcher.Key(ImGuiKey_Space);
+            CHECK(launcher.page() == about);
+            launcher.KeyWith(ImGuiMod_Shift, ImGuiKey_Tab);
+            CHECK(launcher.RowVisible(bug_report));
+            launcher.Key(ImGuiKey_Space);
+            CHECK(launcher.page() == bug_report && launcher.Clipped());
+        }
+
+        // Controller only: the D-pad reaches the sidebar, A enters it, then every row is reachable.
+        HeadlessLauncher pad(kShortWindows[0], scale);
+        pad.Frames(3);
+        pad.Key(ImGuiKey_GamepadDpadDown);
+        pad.Key(ImGuiKey_GamepadDpadUp);
+        CHECK(pad.SidebarBoxFocused());
+        pad.Key(ImGuiKey_GamepadFaceDown);
+        for (int page = 1; page < pages; ++page) {
+            pad.Key(ImGuiKey_GamepadDpadDown);
+            CHECK(pad.RowVisible(page));
+        }
+        CHECK(pad.Scroll() >= pad.ScrollMax() - padding * scale);
+        pad.Key(ImGuiKey_GamepadFaceDown);
+        CHECK(pad.page() == about);
+        pad.Key(ImGuiKey_GamepadDpadUp, pages - 2);
+        CHECK(pad.RowVisible(1));
+        pad.Key(ImGuiKey_GamepadDpadUp);
+        CHECK(pad.RowVisible(first) && pad.Scroll() <= padding * scale);
+        pad.Key(ImGuiKey_GamepadFaceDown);
+        CHECK(pad.page() == first && pad.Clipped());
+
+        // Opening on the last page shows it; maximize and restore keep the scroll valid and the page in view.
+        HeadlessLauncher opened(kShortWindows[0], scale, about);
+        opened.Frames(3);
+        CHECK(opened.page() == about && opened.RowVisible(about) && std::abs(opened.Scroll() - opened.ScrollMax()) <= kHalfPixel);
+        opened.Resize({1920, 1080});
+        opened.Frames(3);
+        CHECK(opened.ScrollMax() <= kHalfPixel && opened.Scroll() == 0.0f && !opened.Sidebar()->ScrollbarY);
+        opened.Resize(kShortWindows[0]);
+        opened.Frames(3);
+        CHECK(opened.RowVisible(about) && opened.Scroll() <= opened.ScrollMax() + kHalfPixel);
+        // Continuous resizing keeps the current page in view at every height.
+        for (float height = 560.0f; height >= 300.0f; height -= 7.0f) {
+            opened.Resize({900.0f, height});
+            opened.Frames();
+            CHECK(opened.RowVisible(about) && opened.Scroll() <= opened.ScrollMax() + kHalfPixel);
+        }
+    }
+}
+
+// The labels fit beside the scrollbar in the system font the launcher really uses, at every scale.
+void TestSidebarLabelsFit() {
+    using namespace trg::layout;
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+    io.DisplaySize = ImVec2(1280, 720);
+    const trg::Fonts fonts = trg::LoadSystemFonts(kTextBody);
+    if (!fonts.semibold && !fonts.bold) {
+        std::printf("  note: no system font, sidebar label widths not measured\n");
+        ImGui::DestroyContext();
+        return;
+    }
+    ImGui::NewFrame();
+    ImGui::PushFont(fonts.semibold ? fonts.semibold : fonts.bold, kTextSidebar);
+    float widest = 0.0f;
+    for (const PageId id : kPageOrder) {
+        widest = std::max(widest, ImGui::CalcTextSize(PageName(id)).x);
+    }
+    ImGui::PopFont();
+    ImGui::EndFrame();
+    ImGui::DestroyContext();
+    CHECK(widest > 20.0f);
+    for (const float scale : kDisplayScales) {
+        const float narrow = SidebarWidth(900.0f * scale, scale) / scale;
+        CHECK(SidebarLabelX() + widest + kSidebarPadding <= SidebarRowWidth(narrow, 10.0f));
+    }
 }
 
 } // namespace
@@ -636,6 +1094,9 @@ int main() {
     TestEscapeClosesOnlyThePopup();
     TestQuitPolicy(source);
     TestStartupOrder(source);
+    TestSidebarScrollRange();
+    TestSidebarScrollFrames();
+    TestSidebarLabelsFit();
     std::printf("%d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

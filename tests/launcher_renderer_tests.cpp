@@ -55,22 +55,38 @@ size_t Count(const std::string& text, const std::string& needle) {
     return count;
 }
 
-// Windows uses software unless Direct3D 11 is asked for explicitly; Linux keeps SDL's choice with software after it.
+bool Contains(const std::string& text, const std::string& part) {
+    return text.find(part) != std::string::npos;
+}
+
+std::string Join(const std::vector<std::string>& events) {
+    std::string text;
+    for (const std::string& event : events) {
+        text += event + " ";
+    }
+    return text;
+}
+
+// Windows: Direct3D 11, then software. Linux: SDL's choice, then software. Software recovery: software only.
 void TestRendererPolicy() {
     const std::vector<std::string_view> windows = LauncherRendererOrder(true);
-    CHECK(windows.size() == 1 && windows[0] == "software");
+    CHECK(windows.size() == 2 && windows[0] == "direct3d11" && windows[1] == "software");
     CHECK(LauncherRendererOrder(true, kLauncherRendererAuto) == windows);
-    const std::vector<std::string_view> opted = LauncherRendererOrder(true, kLauncherRendererDirect3D11);
-    CHECK(opted.size() == 2 && opted[0] == "direct3d11" && opted[1] == "software");
+    CHECK(LauncherRendererOrder(true, kLauncherRendererDirect3D11) == windows);
     const std::vector<std::string_view> other = LauncherRendererOrder(false);
     CHECK(other.size() == 2 && other[0].empty() && other[1] == "software");
     CHECK(LauncherRendererOrder(false, kLauncherRendererDirect3D11) == other);
     for (const bool on_windows : {true, false}) {
         const std::vector<std::string_view> software = LauncherRendererOrder(on_windows, kLauncherRendererSoftware);
         CHECK(software.size() == 1 && software[0] == "software");
-    }
-    for (const std::string_view name : windows) {
-        CHECK(RendererModulesToPin(name).empty());
+        // The launcher never draws through Vulkan or OpenGL, by default or by request, and always ends on software.
+        for (const char* request : {"auto", "software", "direct3d11", "vulkan", "opengl", ""}) {
+            const std::vector<std::string_view> order = LauncherRendererOrder(on_windows, request);
+            CHECK(!order.empty() && order.back() == "software");
+            for (const std::string_view name : order) {
+                CHECK(name.empty() || name == "software" || name == "direct3d11");
+            }
+        }
     }
     const std::vector<std::string_view> pins = RendererModulesToPin("direct3d11");
     CHECK(pins.size() == 2 && pins[0] == "d3d11.dll" && pins[1] == "dxgi.dll");
@@ -78,7 +94,7 @@ void TestRendererPolicy() {
           RendererModulesToPin("opengl").empty() && RendererModulesToPin("vulkan").empty() &&
           RendererModulesToPin("direct3d12").empty());
 
-    // ALN_LAUNCHER_RENDERER: only exact names, case aside; Direct3D 11 is the experimental one and Windows only.
+    // ALN_LAUNCHER_RENDERER and --launcher-renderer: only exact names, case aside; Direct3D 11 is Windows only.
     struct Case {
         const char* value;
         bool windows;
@@ -91,113 +107,424 @@ void TestRendererPolicy() {
                           Case{"Direct3D11", true, "direct3d11", true}, Case{"direct3d11", false, "auto", false},
                           Case{"direct3d", true, "auto", false}, Case{"opengl", true, "auto", false},
                           Case{"vulkan", false, "auto", false}, Case{" direct3d11", true, "auto", false},
-                          Case{"1", true, "auto", false}}) {
+                          Case{"1", true, "auto", false}, Case{"--launcher", true, "auto", false}}) {
         const RendererRequest request = ParseLauncherRendererRequest(c.value, c.windows);
         CHECK(request.name == c.name && request.valid == c.valid);
-        CHECK(request.experimental() == (c.name == "direct3d11"));
+        CHECK(request.software_recovery() == (c.name == "software"));
         CHECK(request.label() == (c.valid ? c.name : std::string_view("invalid")));
     }
     CHECK(std::string_view(kLauncherRendererVariable) == "ALN_LAUNCHER_RENDERER");
+    CHECK(std::string_view(kLauncherRendererOption) == "--launcher-renderer");
+
+    // The option wins over the variable; an empty variable is no request.
+    const RendererRequest neither = ChooseLauncherRendererRequest(nullptr, nullptr, true);
+    CHECK(neither.name == "auto" && neither.valid && neither.source == "default");
+    const RendererRequest empty = ChooseLauncherRendererRequest(nullptr, "", true);
+    CHECK(empty.name == "auto" && empty.source == "default");
+    const RendererRequest variable = ChooseLauncherRendererRequest(nullptr, "software", false);
+    CHECK(variable.software_recovery() && variable.source == "environment");
+    const RendererRequest option = ChooseLauncherRendererRequest("software", "direct3d11", true);
+    CHECK(option.software_recovery() && option.source == "option");
+    const RendererRequest over = ChooseLauncherRendererRequest("auto", "software", true);
+    CHECK(over.name == "auto" && !over.software_recovery() && over.source == "option");
+    const RendererRequest bad = ChooseLauncherRendererRequest("gdi", "software", true);
+    CHECK(!bad.valid && bad.name == "auto" && bad.label() == "invalid" && bad.source == "option");
 }
 
-struct FakeRenderer {
-    std::string name;
-};
+// A scripted system: every SDL and Dear ImGui object an attempt creates is counted while it lives. Textures remember the
+// renderer that made them, so a texture of an earlier renderer, or an object used after its release, is counted too.
+class FakeSystem final : public RendererSteps {
+public:
+    std::vector<std::string> broken_pins;
+    std::vector<std::pair<std::string, RendererStage>> failing;  // renderer, the stage where it fails
+    std::vector<std::string> events, pinned, teardown;
+    int windows = 0, renderers = 0, textures = 0, images = 0, contexts = 0, platforms = 0, backends = 0;
+    int double_frees = 0, leaks_at_attempt = 0, stale_uses = 0, uses_after_release = 0, order_errors = 0;
 
-struct Attempts {
-    std::vector<std::string> pinned, created;
-};
-
-// The production selection with fake pin and create steps: which renderers are tried, in which order, and the fallback.
-FakeRenderer* Select(const std::vector<std::string_view>& order, const std::vector<std::string>& broken_pins,
-                     const std::vector<std::string>& broken_creates, Attempts& attempts, bool& fallback) {
-    static FakeRenderer made;
-    const auto pin = [&](std::string_view name) {
-        for (const std::string_view module : RendererModulesToPin(name)) {
+    std::string PinModules(std::string_view renderer) override {
+        if (Live() != 0) {
+            ++leaks_at_attempt;
+        }
+        current_ = std::string(renderer);
+        events.push_back("pin:" + current_);
+        for (const std::string_view module : RendererModulesToPin(renderer)) {
             if (std::find(broken_pins.begin(), broken_pins.end(), std::string(module)) != broken_pins.end()) {
-                return false;
+                return std::string(module);
             }
-            attempts.pinned.emplace_back(module);
+            pinned.emplace_back(module);
         }
+        return {};
+    }
+    bool OpenWindow() override { return Make(RendererStage::kWindow, "window", windows); }
+    bool OpenRenderer(std::string_view) override {
+        Use(windows);
+        if (!Make(RendererStage::kRenderer, "renderer", renderers)) {
+            return false;
+        }
+        renderer_id_ = ++next_id_;
         return true;
-    };
-    const auto create = [&](std::string_view name) -> FakeRenderer* {
-        attempts.created.emplace_back(name);
-        if (std::find(broken_creates.begin(), broken_creates.end(), std::string(name)) != broken_creates.end()) {
-            return nullptr;
+    }
+    bool CreateProbeTexture() override {
+        Use(renderers);
+        if (!Make(RendererStage::kTexture, "texture", textures)) {
+            return false;
         }
-        made.name = std::string(name);
-        return &made;
-    };
-    fallback = false;
-    return CreateFirstRenderer<FakeRenderer>(order, pin, create, fallback);
-}
+        probe_owner_ = renderer_id_;
+        return true;
+    }
+    bool UploadProbeTexture() override { return UseProbe() && Step(RendererStage::kUpload, "upload"); }
+    bool ClearProbe() override { return Use(renderers) && Step(RendererStage::kClear, "clear"); }
+    bool DrawProbe() override { return UseProbe() && Step(RendererStage::kDraw, "draw"); }
+    bool PresentProbe() override { return Use(renderers) && Step(RendererStage::kPresent, "present"); }
+    void DestroyProbeTexture() override {
+        events.push_back("destroy_texture");
+        Free(textures);
+        probe_owner_ = 0;
+    }
+    void ConfigureVsync() override {
+        Use(renderers);
+        events.push_back("vsync");
+    }
+    bool CreateImGui() override { return Make(RendererStage::kImGuiContext, "imgui", contexts); }
+    bool InitImGuiPlatform() override {
+        Use(windows);
+        Use(contexts);
+        return Make(RendererStage::kImGuiPlatform, "platform", platforms);
+    }
+    bool InitImGuiRenderer() override {
+        Use(renderers);
+        Use(contexts);
+        return Make(RendererStage::kImGuiRenderer, "backend", backends);
+    }
+    std::string LastError() override { return "scripted " + std::string(RendererStageName(last_)); }
+
+    // The launcher's own pictures and frames once a renderer opened: LauncherHost::CreateTexture, DestroyTexture, EndFrame.
+    int CreateImage() {
+        if (!Use(renderers)) {
+            return 0;
+        }
+        ++images;
+        image_owners_.push_back({++next_id_, renderer_id_});
+        return next_id_;
+    }
+    void DestroyImage(int image) {
+        const auto found = std::find_if(image_owners_.begin(), image_owners_.end(), [image](const auto& i) { return i.first == image; });
+        if (found == image_owners_.end()) {
+            ++double_frees;
+            return;
+        }
+        image_owners_.erase(found);
+        Free(images);
+    }
+    void DrawFrame() {
+        Use(windows);
+        Use(renderers);
+        Use(contexts);
+        Use(platforms);
+        Use(backends);
+        for (const auto& [image, owner] : image_owners_) {
+            stale_uses += owner != renderer_id_;
+        }
+    }
+
+    // The host's ReleaseWindow: pictures, probe texture, ImGui renderer then platform backend, context, renderer, window;
+    // only what exists. The pinned modules stay.
+    void Release() {
+        events.push_back("release");
+        Drop("images", images, textures + images > 0 && renderers == 0);
+        image_owners_.clear();
+        Drop("probe", textures, false);
+        probe_owner_ = 0;
+        Drop("imgui_renderer", backends, contexts == 0);
+        Drop("imgui_platform", platforms, contexts == 0);
+        Drop("imgui_context", contexts, backends + platforms > 0);
+        Drop("renderer", renderers, textures + images + backends > 0);
+        renderer_id_ = 0;
+        Drop("window", windows, renderers + platforms > 0);
+    }
+
+    int Live() const { return windows + renderers + textures + images + contexts + platforms + backends; }
+
+    RendererSelection Select(bool on_windows, std::string_view request = kLauncherRendererAuto) {
+        return SelectLauncherRenderer(
+            LauncherRendererOrder(on_windows, request), [this](std::string_view name) { return RunRendererAttempt(*this, name); },
+            [this] { Release(); });
+    }
+
+private:
+    bool Fails(RendererStage stage) {
+        for (const auto& [name, at] : failing) {
+            if (name == current_ && at == stage) {
+                last_ = stage;
+                return true;
+            }
+        }
+        return false;
+    }
+    bool Make(RendererStage stage, const char* what, int& count) {
+        events.push_back(what);
+        if (Fails(stage)) {
+            return false;
+        }
+        ++count;
+        return true;
+    }
+    bool Step(RendererStage stage, const char* what) {
+        events.push_back(what);
+        return !Fails(stage);
+    }
+    bool Use(int count) {
+        uses_after_release += count == 0;
+        return count != 0;
+    }
+    bool UseProbe() {
+        stale_uses += probe_owner_ != renderer_id_;
+        return Use(textures) && Use(renderers);
+    }
+    void Free(int& count) {
+        if (count <= 0) {
+            ++double_frees;
+            return;
+        }
+        --count;
+    }
+    void Drop(const char* what, int& count, bool too_early) {
+        if (count > 0) {
+            order_errors += too_early;
+            teardown.emplace_back(what);
+        }
+        while (count > 0) {
+            Free(count);
+        }
+    }
+
+    std::string current_;
+    RendererStage last_ = RendererStage::kRenderer;
+    int next_id_ = 0, renderer_id_ = 0, probe_owner_ = 0;
+    std::vector<std::pair<int, int>> image_owners_;  // picture, renderer
+};
 
 void TestRendererSelection() {
     using V = std::vector<std::string>;
-    const std::vector<std::string_view> windows = LauncherRendererOrder(true);
-    const std::vector<std::string_view> opted = LauncherRendererOrder(true, kLauncherRendererDirect3D11);
-    const std::vector<std::string_view> linux_order = LauncherRendererOrder(false);
-    bool fallback = true;
+    const V full = {"pin:direct3d11", "window", "renderer", "texture", "upload", "clear", "draw", "present",
+                    "destroy_texture", "vsync", "imgui", "platform", "backend"};
 
-    // The Windows default creates software only and pins nothing.
-    Attempts plain;
-    FakeRenderer* renderer = Select(windows, {}, {}, plain, fallback);
-    CHECK(renderer && renderer->name == "software" && !fallback);
-    CHECK(plain.created == V{"software"} && plain.pinned.empty());
+    // The Windows default: Direct3D 11 with both modules pinned before anything is created, validated to the backends.
+    FakeSystem plain;
+    RendererSelection selection = plain.Select(true);
+    CHECK(selection.opened && selection.effective == "direct3d11" && !selection.fallback);
+    CHECK(plain.events == full && plain.pinned == (V{"d3d11.dll", "dxgi.dll"}));
+    CHECK(plain.windows == 1 && plain.renderers == 1 && plain.textures == 0 && plain.contexts == 1 && plain.platforms == 1 &&
+          plain.backends == 1 && plain.double_frees == 0);
+    CHECK(RendererResultLine(selection) == "Launcher: startup: renderer effective=direct3d11 fallback=0");
+    CHECK(RendererAttemptLine(selection.attempts[0]) == "Launcher: startup: renderer attempt=direct3d11 result=ok");
 
-    // Opted in: Direct3D 11 with both modules pinned first, software when it cannot be created.
-    Attempts d3d;
-    renderer = Select(opted, {}, {}, d3d, fallback);
-    CHECK(renderer && renderer->name == "direct3d11" && !fallback);
-    CHECK(d3d.created == V{"direct3d11"} && d3d.pinned == (V{"d3d11.dll", "dxgi.dll"}));
-    Attempts failed_create;
-    renderer = Select(opted, {}, {"direct3d11"}, failed_create, fallback);
-    CHECK(renderer && renderer->name == "software" && fallback);
-    CHECK(failed_create.created == (V{"direct3d11", "software"}));
+    // A failure at any stage releases that attempt, then software opens on a clean slate.
+    for (const RendererStage stage :
+         {RendererStage::kWindow, RendererStage::kRenderer, RendererStage::kTexture, RendererStage::kUpload,
+          RendererStage::kClear, RendererStage::kDraw, RendererStage::kPresent, RendererStage::kImGuiContext,
+          RendererStage::kImGuiPlatform, RendererStage::kImGuiRenderer}) {
+        FakeSystem system;
+        system.failing = {{"direct3d11", stage}};
+        selection = system.Select(true);
+        CHECK(selection.opened && selection.effective == "software" && selection.fallback);
+        CHECK(selection.attempts.size() == 2 && selection.attempts[0].failure && !selection.attempts[1].failure);
+        CHECK(selection.attempts[0].failure->stage == stage);
+        CHECK(selection.attempts[0].failure->reason == std::string("scripted ") + RendererStageName(stage));
+        CHECK(system.leaks_at_attempt == 0 && system.double_frees == 0);
+        CHECK(Count(Join(system.events), "release") == 1);
+        CHECK(system.windows == 1 && system.renderers == 1 && system.textures == 0 && system.contexts == 1 &&
+              system.backends == 1);
+        const size_t release = Join(system.events).find("release");
+        CHECK(Join(system.events).find("pin:software") > release);
+        const std::string first = Join(system.events).substr(0, release);
+        // The probe texture is destroyed whatever step of the frame failed, and nothing after a failed step runs.
+        CHECK(Count(first, "texture") == Count(first, "destroy_texture") * 2 ||
+              (stage == RendererStage::kTexture && Count(first, "destroy_texture") == 0));
+        CHECK((first.find("imgui") == std::string::npos) == (stage <= RendererStage::kPresent));
+        CHECK((first.find("vsync") == std::string::npos) == (stage <= RendererStage::kPresent));
+        CHECK(Contains(RendererResultLine(selection),
+                       std::string("effective=software fallback=1 fallback_reason=direct3d11_") + RendererStageName(stage)));
+        CHECK(Contains(RendererAttemptLine(selection.attempts[0]),
+                       std::string("attempt=direct3d11 result=failed stage=") + RendererStageName(stage)));
+    }
 
-    // A module that cannot be pinned skips Direct3D 11 without creating it.
-    Attempts failed_pin;
-    renderer = Select(opted, {"dxgi.dll"}, {}, failed_pin, fallback);
-    CHECK(renderer && renderer->name == "software" && fallback);
-    CHECK(failed_pin.created == V{"software"} && failed_pin.pinned == V{"d3d11.dll"});
+    // A module that cannot be pinned skips Direct3D 11 before any window or device exists.
+    FakeSystem failed_pin;
+    failed_pin.broken_pins = {"dxgi.dll"};
+    selection = failed_pin.Select(true);
+    CHECK(selection.opened && selection.effective == "software" && selection.fallback);
+    CHECK(selection.attempts[0].failure->stage == RendererStage::kPin &&
+          selection.attempts[0].failure->reason == "cannot keep dxgi.dll loaded");
+    CHECK((V(failed_pin.events.begin(), failed_pin.events.begin() + 3) == V{"pin:direct3d11", "release", "pin:software"}));
+    CHECK(failed_pin.pinned == V{"d3d11.dll"});
 
-    // No renderer at all: nothing returned, every renderer tried once.
-    Attempts none;
-    CHECK(!Select(windows, {}, {"software"}, none, fallback) && none.created == V{"software"});
-    Attempts none_opted;
-    CHECK(!Select(opted, {}, {"direct3d11", "software"}, none_opted, fallback) &&
-          none_opted.created == (V{"direct3d11", "software"}));
+    // Nothing opens: every attempt released, nothing alive, and the player is told what failed where.
+    FakeSystem none;
+    none.failing = {{"direct3d11", RendererStage::kRenderer}, {"software", RendererStage::kPresent}};
+    selection = none.Select(true);
+    CHECK(!selection.opened && selection.effective.empty() && selection.attempts.size() == 2);
+    CHECK(none.Live() == 0 && none.double_frees == 0 && Count(Join(none.events), "release") == 2);
+    CHECK(RendererResultLine(selection) == "Launcher: startup: renderer effective=none");
+    const std::string text = RendererFailureText(selection);
+    CHECK(Contains(text, "direct3d11 (renderer): scripted renderer") && Contains(text, "software (present): scripted present"));
+
+    // Software recovery: one attempt, no module pinned, no Direct3D 11.
+    FakeSystem recovery;
+    selection = recovery.Select(true, kLauncherRendererSoftware);
+    CHECK(selection.opened && selection.effective == "software" && !selection.fallback && recovery.pinned.empty());
+    CHECK(Join(recovery.events).find("direct3d11") == std::string::npos);
+    FakeSystem recovery_failed;
+    recovery_failed.failing = {{"software", RendererStage::kDraw}};
+    selection = recovery_failed.Select(false, kLauncherRendererSoftware);
+    CHECK(!selection.opened && selection.attempts.size() == 1 && recovery_failed.Live() == 0);
 
     // Linux: SDL's own choice, then software.
-    Attempts first_linux;
-    renderer = Select(linux_order, {}, {}, first_linux, fallback);
-    CHECK(renderer && renderer->name.empty() && !fallback && first_linux.pinned.empty());
-    Attempts software_linux;
-    renderer = Select(linux_order, {}, {""}, software_linux, fallback);
-    CHECK(renderer && renderer->name == "software" && fallback && software_linux.created == (V{"", "software"}));
+    FakeSystem first_linux;
+    selection = first_linux.Select(false);
+    CHECK(selection.opened && selection.effective == "accelerated" && !selection.fallback && first_linux.pinned.empty());
+    FakeSystem software_linux;
+    software_linux.failing = {{"", RendererStage::kImGuiRenderer}};
+    selection = software_linux.Select(false);
+    CHECK(selection.opened && selection.effective == "software" && selection.fallback && software_linux.Live() == 5);
+    CHECK(Contains(RendererResultLine(selection), "fallback_reason=accelerated_imgui_renderer"));
+
+    CHECK(RendererRequestLine({}, LauncherRendererOrder(true)) ==
+          "Launcher: startup: renderer requested=auto source=default order=direct3d11,software");
+    CHECK(RendererRequestLine(ChooseLauncherRendererRequest("software", nullptr, false), LauncherRendererOrder(false, "software")) ==
+          "Launcher: startup: renderer requested=software source=option order=software");
+    CHECK(RendererRequestLine({}, LauncherRendererOrder(false)) ==
+          "Launcher: startup: renderer requested=auto source=default order=accelerated,software");
+    CHECK(StartupFailureLine(StartupFailure::kSdlVideo, "x") == "Launcher: startup: failed kind=sdl_video detail=x");
+    CHECK(Contains(StartupFailureLine(StartupFailure::kNoDisplay, "x"), "kind=no_display"));
+    CHECK(Contains(StartupFailureLine(StartupFailure::kRenderer, "x"), "kind=renderer"));
+}
+
+constexpr int kCycles = 20;
+int g_cycles = 0;
+
+// One launcher session on an opened renderer: pictures made, frames drawn, one picture dropped, then the host's release.
+void RunSession(FakeSystem& system) {
+    const int header = system.CreateImage();
+    const int prompt = system.CreateImage();
+    CHECK(header != 0 && prompt != 0 && header != prompt);
+    for (int frame = 0; frame < 3; ++frame) {
+        system.DrawFrame();
+    }
+    system.DestroyImage(prompt);
+    system.DrawFrame();
+    system.Release();
+}
+
+bool Clean(const FakeSystem& system) {
+    return system.Live() == 0 && system.double_frees == 0 && system.leaks_at_attempt == 0 && system.stale_uses == 0 &&
+           system.uses_after_release == 0 && system.order_errors == 0;
+}
+
+// Opening and closing the launcher again and again in one process, with the production selection and attempt on fakes:
+// Direct3D 11 each time, Direct3D 11 failing at a different stage each time, and software recovery with Direct3D 11 broken.
+void TestRendererCycles() {
+    using V = std::vector<std::string>;
+    const V teardown = {"images", "imgui_renderer", "imgui_platform", "imgui_context", "renderer", "window"};
+
+    FakeSystem d3d;
+    for (int cycle = 0; cycle < kCycles; ++cycle, ++g_cycles) {
+        d3d.events.clear();
+        d3d.teardown.clear();
+        const RendererSelection selection = d3d.Select(true);
+        CHECK(selection.opened && selection.effective == "direct3d11" && !selection.fallback);
+        CHECK(d3d.events.size() > 2 && d3d.events[0] == "pin:direct3d11" && d3d.events[1] == "window");
+        RunSession(d3d);
+        CHECK(d3d.teardown == teardown);
+        CHECK(Clean(d3d));
+    }
+    CHECK(d3d.pinned.size() == 2 * kCycles);
+    for (size_t i = 0; i < d3d.pinned.size(); ++i) {
+        CHECK(d3d.pinned[i] == (i % 2 ? "dxgi.dll" : "d3d11.dll"));
+    }
+
+    const std::vector<RendererStage> stages = {RendererStage::kPin,          RendererStage::kWindow,
+                                               RendererStage::kRenderer,     RendererStage::kTexture,
+                                               RendererStage::kUpload,       RendererStage::kClear,
+                                               RendererStage::kDraw,         RendererStage::kPresent,
+                                               RendererStage::kImGuiContext, RendererStage::kImGuiPlatform,
+                                               RendererStage::kImGuiRenderer};
+    FakeSystem fallback;
+    for (int cycle = 0; cycle < kCycles; ++cycle, ++g_cycles) {
+        const RendererStage stage = stages[cycle % stages.size()];
+        fallback.events.clear();
+        fallback.teardown.clear();
+        fallback.broken_pins.clear();
+        fallback.failing.clear();
+        if (stage == RendererStage::kPin) {
+            fallback.broken_pins = {"d3d11.dll"};
+        } else {
+            fallback.failing = {{"direct3d11", stage}};
+        }
+        const RendererSelection selection = fallback.Select(true);
+        CHECK(selection.opened && selection.effective == "software" && selection.fallback);
+        CHECK(selection.attempts.size() == 2 && selection.attempts[0].failure && selection.attempts[0].failure->stage == stage);
+        const std::string events = Join(fallback.events);
+        const size_t released = events.find("release");
+        CHECK(released != std::string::npos && released < events.find("pin:software") && Count(events, "release") == 1);
+        CHECK(fallback.teardown.empty() == (stage <= RendererStage::kWindow));
+        RunSession(fallback);
+        CHECK(Clean(fallback));
+    }
+
+    // A launcher that opens nothing leaves nothing behind, and the next start is a whole one.
+    FakeSystem restart;
+    restart.failing = {{"direct3d11", RendererStage::kPresent}, {"software", RendererStage::kImGuiRenderer}};
+    const RendererSelection none = restart.Select(true);
+    CHECK(!none.opened && Clean(restart) && !RendererFailureText(none).empty());
+    restart.failing.clear();
+    const RendererSelection again = restart.Select(true);
+    CHECK(again.opened && again.effective == "direct3d11" && !again.fallback);
+    RunSession(restart);
+    CHECK(Clean(restart));
+
+    // Software recovery never touches Direct3D 11, even when nothing of it would work.
+    FakeSystem recovery;
+    recovery.broken_pins = {"d3d11.dll", "dxgi.dll"};
+    for (const RendererStage stage : stages) {
+        recovery.failing.push_back({"direct3d11", stage});
+    }
+    for (int cycle = 0; cycle < kCycles; ++cycle, ++g_cycles) {
+        const RendererSelection selection = recovery.Select(true, kLauncherRendererSoftware);
+        CHECK(selection.opened && selection.effective == "software" && !selection.fallback && selection.attempts.size() == 1);
+        RunSession(recovery);
+        CHECK(Clean(recovery));
+    }
+    CHECK(recovery.pinned.empty() && Join(recovery.events).find("direct3d11") == std::string::npos);
 }
 
 void TestHostSource(const fs::path& source) {
     const std::string host = ReadAll(source / "launcher" / "host.cpp");
-    const std::string create = Between(host, "SDL_Renderer* CreateLauncherRenderer(", "} // namespace");
-    CHECK(!create.empty());
-    CHECK(create.find("LauncherRendererOrder(kWindows, request.name)") != std::string::npos);
-    CHECK(create.find("CreateFirstRenderer<SDL_Renderer>(") != std::string::npos);
-    CHECK(create.find("PinRendererModules(name, pinned)") != std::string::npos);
-    CHECK(create.find("SDL_CreateRenderer(window, nullptr)") == std::string::npos);
     CHECK(Count(host, "SDL_CreateRenderer(") == 1);
     CHECK(host.find("SDL_HINT_RENDER_DRIVER") == std::string::npos);
-    // The Windows software renderer stays on GDI, set before the renderer creates the window surface.
-    const size_t gdi = create.find("SDL_SetHintWithPriority(SDL_HINT_FRAMEBUFFER_ACCELERATION, \"0\", SDL_HINT_OVERRIDE);");
-    const size_t gdi_guard = create.find("if (kWindows && name == kLauncherRendererSoftware) {");
-    CHECK(gdi_guard != std::string::npos && gdi != std::string::npos && gdi_guard < gdi &&
-          gdi < create.find("SDL_CreateRenderer(window,"));
-    CHECK(Count(host, "SDL_HINT_FRAMEBUFFER_ACCELERATION") == 1);
-    // The opt-in is read once, from the environment, and logged as experimental.
     CHECK(Count(host, "std::getenv(kLauncherRendererVariable)") == 1);
-    CHECK(host.find("Launcher: experimental %s renderer requested by %s") != std::string::npos);
+    CHECK(host.find("ChooseLauncherRendererRequest(options.renderer_option, std::getenv(kLauncherRendererVariable), kWindows)") !=
+          std::string::npos);
     CHECK(host.find("has an unknown value, using the default renderer") != std::string::npos);
+
+    // Each step does what its name says, on the host's own objects.
+    const std::string steps = Between(host, "class LauncherHost::AttemptSteps final : public RendererSteps {", "bool LauncherHost::Fail(");
+    CHECK(!steps.empty());
+    for (const char* call : {"PinRendererModules(renderer, host_.pinned_modules_)", "SDL_CreateWindowWithProperties(props)",
+                             "SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true", "SDL_CreateRenderer(host_.window_,",
+                             "SDL_CreateTexture(host_.renderer_,", "SDL_UpdateTexture(host_.probe_texture_,",
+                             "SDL_RenderClear(host_.renderer_)", "SDL_RenderTexture(host_.renderer_, host_.probe_texture_,",
+                             "SDL_RenderPresent(host_.renderer_)", "SDL_DestroyTexture(host_.probe_texture_);",
+                             "ImGui::CreateContext()", "ImGui_ImplSDL3_InitForSDLRenderer(host_.window_, host_.renderer_)",
+                             "ImGui_ImplSDLRenderer3_Init(host_.renderer_)"}) {
+        CHECK(steps.find(call) != std::string::npos);
+    }
+    // The Windows software renderer stays on GDI, set before the renderer creates the window surface.
+    const std::string open_renderer = Between(steps, "bool OpenRenderer(", "bool CreateProbeTexture()");
+    const size_t gdi_guard = open_renderer.find("if (kWindows && renderer == kLauncherRendererSoftware) {");
+    const size_t gdi = open_renderer.find("SDL_SetHintWithPriority(SDL_HINT_FRAMEBUFFER_ACCELERATION, \"0\", SDL_HINT_OVERRIDE);");
+    CHECK(gdi_guard != std::string::npos && gdi_guard < gdi && gdi < open_renderer.find("SDL_CreateRenderer("));
+    CHECK(Count(host, "SDL_HINT_FRAMEBUFFER_ACCELERATION") == 1);
 
     const std::string pin_module = Between(host, "bool PinModule(std::string_view name) {", "int64_t ThreadCpuNs()");
     CHECK(pin_module.find("LoadLibraryExW(") != std::string::npos);
@@ -205,40 +532,54 @@ void TestHostSource(const fs::path& source) {
     CHECK(pin_module.find("GET_MODULE_HANDLE_EX_FLAG_PIN") != std::string::npos);
     CHECK(host.find("FreeLibrary") == std::string::npos && host.find("SDL_UnloadObject") == std::string::npos);
     CHECK(host.find("Sleep(") == std::string::npos);
-    const std::string pin_all = Between(host, "bool PinRendererModules(", "SDL_Renderer* CreateLauncherRenderer(");
-    CHECK(pin_all.find("RendererModulesToPin(renderer)") != std::string::npos && pin_all.find("return false;") != std::string::npos);
+    const std::string pin_all = Between(host, "std::string PinRendererModules(", "#ifdef _WIN32");
+    CHECK(pin_all.find("RendererModulesToPin(renderer)") != std::string::npos &&
+          pin_all.find("return std::string(module);") != std::string::npos);
 
-    CHECK(host.find("RendererSelectedLine(renderer_name_, fallback, pinned, request.label(), request.experimental())") !=
-          std::string::npos);
+    // Open: the production selection and attempt, the host's release between attempts, a controlled failure.
+    const std::string open = Between(host, "bool LauncherHost::Open(", "void LauncherHost::LogPlacement(");
+    const size_t requested = open.find("RendererRequestLine(request_, order)");
+    const size_t selected = open.find("SelectLauncherRenderer(");
+    const size_t attempt = open.find("RunRendererAttempt(steps, name)");
+    const size_t release = open.find("[this] { ReleaseWindow(); }");
+    const size_t failed = open.find("return Fail(StartupFailure::kRenderer, failure_text_);");
+    const size_t telemetry = open.find("RendererSelectedLine(renderer_name_, selection.fallback, pinned_modules_");
+    CHECK(requested != std::string::npos && requested < selected && selected < attempt && attempt < release &&
+          release < failed && failed < telemetry && telemetry != std::string::npos);
+    CHECK(Count(open, "return Fail(") == 3 && open.find("Close();") == std::string::npos);
     CHECK(host.find("Launcher: window %dx%d at %.2fx display scale, %s renderer") != std::string::npos);
-    const std::string open = Between(host, "bool LauncherHost::Open(", "void LauncherHost::ConfigureVsync()");
-    const size_t requested = open.find("ParseLauncherRendererRequest(");
-    const size_t made = open.find("CreateLauncherRenderer(window_, request, fallback, pinned)");
-    const size_t selected = open.find("RendererSelectedLine(");
-    const size_t vsync = open.find("ConfigureVsync();");
-    const size_t imgui = open.find("ImGui_ImplSDLRenderer3_Init(renderer_);");
-    CHECK(requested != std::string::npos && made != std::string::npos && requested < made && made < selected);
-    CHECK(selected != std::string::npos && selected < vsync && vsync < imgui);
-    // Every failure after SDL video started tears down what was made so far.
-    CHECK(Count(open, "Close();\n        return false;") == 3);
+    const std::string log_line = Between(host, "void LogLine(const std::string& line) {", "}");
+    CHECK(log_line.find("std::fflush(stdout);") != std::string::npos);
 
-    // Textures, ImGui, renderer, window, SDL: the pinned modules are never part of the teardown. A second Close does
-    // nothing, so the startup phase is not rewritten after the launcher closed.
+    // Release: textures, ImGui renderer then platform backend, context, renderer, window; the pinned modules stay.
+    const std::string released = Between(host, "void LauncherHost::ReleaseWindow() {", "void LauncherHost::Close() {");
+    const size_t textures = released.find("SDL_DestroyTexture(texture);");
+    const size_t probe = released.find("SDL_DestroyTexture(probe_texture_);");
+    const size_t backend = released.find("ImGui_ImplSDLRenderer3_Shutdown();");
+    const size_t platform = released.find("ImGui_ImplSDL3_Shutdown();");
+    const size_t context = released.find("ImGui::DestroyContext(imgui_);");
+    const size_t renderer = released.find("SDL_DestroyRenderer(renderer_);");
+    const size_t window = released.find("SDL_DestroyWindow(window_);");
+    CHECK(textures != std::string::npos && textures < probe && probe < backend && backend < platform && platform < context &&
+          context < renderer && renderer < window && window != std::string::npos);
+    for (const char* guard : {"if (imgui_renderer_) {", "if (imgui_platform_) {", "if (imgui_) {", "if (renderer_) {",
+                              "if (window_) {", "if (probe_texture_) {"}) {
+        CHECK(released.find(guard) != std::string::npos);
+    }
+    CHECK(Count(released, "= nullptr;") == 4 && Count(released, "= false;") == 2);
+
+    // Close releases the window, then SDL. A second Close does nothing.
     const std::string close = Between(host, "void LauncherHost::Close() {", "bool LauncherHost::PumpEvents()");
     const size_t done = close.find("if (!video_) {\n        return;\n    }");
     const size_t closing = close.find("aln_startup_phase(\"launcher host closing\");");
-    const size_t textures = close.find("SDL_DestroyTexture(texture);");
-    const size_t shutdown = close.find("ImGui::DestroyContext(imgui_);");
-    const size_t renderer = close.find("SDL_DestroyRenderer(renderer_);");
-    const size_t window = close.find("SDL_DestroyWindow(window_);");
+    const size_t window_released = close.find("ReleaseWindow();");
     const size_t quit = close.find("SDL_Quit();");
-    CHECK(done != std::string::npos && done < closing && closing < textures);
-    CHECK(textures != std::string::npos && textures < shutdown && shutdown < renderer && renderer < window && window < quit &&
+    CHECK(done != std::string::npos && done < closing && closing < window_released && window_released < quit &&
           quit != std::string::npos);
     CHECK(close.find("video_ = gamepad_ = false;", quit) != std::string::npos);
     const std::string gamepad = Between(host, "video_ = true;", "const std::vector<Display> displays");
     CHECK(gamepad.find("gamepad_ = SDL_InitSubSystem(SDL_INIT_GAMEPAD);") != std::string::npos);
-    const std::string destroy = Between(host, "void LauncherHost::DestroyTexture(", "void LauncherHost::Close()");
+    const std::string destroy = Between(host, "void LauncherHost::DestroyTexture(", "void LauncherHost::ReleaseWindow()");
     CHECK(destroy.find("if (found != textures_.end()) {") != std::string::npos);
 }
 
@@ -258,6 +599,12 @@ void TestLifecycle(const fs::path& source) {
     CHECK(ran != std::string::npos && started != std::string::npos && ran < started);
     const size_t result = entry.find("ALN_LAUNCHER_PLAY : ALN_LAUNCHER_QUIT");
     CHECK(result != std::string::npos && started < result);
+    // A launcher that cannot draw says so in a system message box and starts nothing.
+    const std::string failed = Between(entry, "if (!app.Run(outcome)) {", "}");
+    CHECK(failed.find("return ReportLauncherFailure(app.failure_text());") != std::string::npos &&
+          failed.find("PlayOrExplain") == std::string::npos && failed.find("ALN_LAUNCHER_PLAY") == std::string::npos);
+    const std::string report = Between(app, "AlnLauncherResult ReportLauncherFailure(", "AlnLauncherResult ExplainInWindow(");
+    CHECK(report.find("ShowNativeError(") != std::string::npos && report.find("return ALN_LAUNCHER_BLOCKED;") != std::string::npos);
     CHECK(Count(app, "host_.Close()") == 1);
     CHECK(Count(app, "StartGameProcess(config_, error)") == 1 && Count(app, "StartGameProcess(config, error)") == 1);
 
@@ -265,6 +612,10 @@ void TestLifecycle(const fs::path& source) {
     CHECK(explain.find("LauncherHost host;") != std::string::npos && explain.find("host.Open(options)") != std::string::npos);
     CHECK(explain.find("SDL_CreateRenderer") == std::string::npos && explain.find("host.WaitForFrame()") != std::string::npos);
     CHECK(explain.find("PumpEvents") == std::string::npos && explain.find("SDL_Delay(") == std::string::npos);
+    CHECK(explain.find("options.renderer_option = config.launcher_renderer;") != std::string::npos &&
+          explain.find("ShowNativeError(") != std::string::npos);
+    CHECK(Between(app, "bool Run(Outcome& outcome) {", "host_.Open(options)").find(
+              "options.renderer_option = config_.launcher_renderer;") != std::string::npos);
     const std::string play = Between(app, "AlnLauncherResult PlayOrExplain(", "} // namespace\n} // namespace aln");
     CHECK(play.find("LauncherHost") == std::string::npos && play.find("StartGameProcess(config, error)") != std::string::npos);
 
@@ -521,23 +872,24 @@ void TestTelemetryLines() {
           "Launcher telemetry: frame_pacing renderer=direct3d11 requested_vsync=1 effective_vsync=1 pacing=vsync target_hz=60");
     CHECK(PacingModeLine("software", {true, false}) ==
           "Launcher telemetry: frame_pacing renderer=software requested_vsync=1 effective_vsync=0 pacing=fallback target_hz=60");
-    CHECK(RendererSelectedLine("software", false, 0, "auto", false) ==
-          "Launcher telemetry: renderer_selected renderer=software fallback=0 pinned_modules=0 requested=auto experimental=0");
-    CHECK(RendererSelectedLine("direct3d11", false, 2, "direct3d11", true) ==
-          "Launcher telemetry: renderer_selected renderer=direct3d11 fallback=0 pinned_modules=2 requested=direct3d11 "
-          "experimental=1");
-    CHECK(RendererSelectedLine("software", true, 2, "direct3d11", true) ==
+    CHECK(RendererSelectedLine("software", false, 0, "auto", "default") ==
+          "Launcher telemetry: renderer_selected renderer=software fallback=0 pinned_modules=0 requested=auto source=default");
+    CHECK(RendererSelectedLine("direct3d11", false, 2, "auto", "default") ==
+          "Launcher telemetry: renderer_selected renderer=direct3d11 fallback=0 pinned_modules=2 requested=auto source=default");
+    CHECK(RendererSelectedLine("software", true, 2, "direct3d11", "environment") ==
           "Launcher telemetry: renderer_selected renderer=software fallback=1 pinned_modules=2 requested=direct3d11 "
-          "experimental=1");
-    CHECK(RendererSelectedLine("opengl", false, 0, ParseLauncherRendererRequest("C:\\x", false).label(), false) ==
-          "Launcher telemetry: renderer_selected renderer=opengl fallback=0 pinned_modules=0 requested=invalid experimental=0");
+          "source=environment");
+    CHECK(RendererSelectedLine("software", false, 0, "software", "option") ==
+          "Launcher telemetry: renderer_selected renderer=software fallback=0 pinned_modules=0 requested=software source=option");
+    CHECK(RendererSelectedLine("opengl", false, 0, ParseLauncherRendererRequest("C:\\x", false).label(), "option") ==
+          "Launcher telemetry: renderer_selected renderer=opengl fallback=0 pinned_modules=0 requested=invalid source=option");
 
     // Only tokens: no user input, path or free text reaches a telemetry line.
     const std::string hostile = "Direct3D C:\\Users\\someone\\game /home/x";
     CHECK(RendererLabel(hostile).find_first_of("\\/: ") == std::string::npos && RendererLabel("") == "unknown");
     for (const std::string& line : {sample_line, stall_line, ExcessiveRateLine(hostile, sample),
                                     PacingModeLine(hostile, {true, false}),
-                                    RendererSelectedLine(hostile, true, 0, hostile, false), LoopSampleLine(hostile, sample)}) {
+                                    RendererSelectedLine(hostile, true, 0, hostile, hostile), LoopSampleLine(hostile, sample)}) {
         CHECK(TelemetryTokensOnly(line));
     }
 }
@@ -603,6 +955,7 @@ int main() {
     const fs::path source(ALN_SOURCE_DIR);
     TestRendererPolicy();
     TestRendererSelection();
+    TestRendererCycles();
     TestHostSource(source);
     TestLifecycle(source);
     TestFrameCap();
@@ -610,6 +963,7 @@ int main() {
     TestTelemetryLines();
     TestLoopSource(source);
     TestPortableHeaders(source);
+    std::printf("%d renderer open/close cycles\n", g_cycles);
     std::printf("%d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

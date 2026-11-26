@@ -39,6 +39,7 @@
 #include "game_files.h"
 #include "game_install.h"
 #include "game_process.h"
+#include "graphics_cards.h"
 #include "header_art.h"
 #include "host.h"
 #include "incident_page.h"
@@ -164,12 +165,6 @@ constexpr char kAsianMenuButtonsHelp[] =
 constexpr char kAllowOverlayProgramsHelp[] =
     "For programs that draw over games (recording, chat, store and performance overlays). On, PLAY starts the game as a "
     "separate program from this launcher, so they can attach to it cleanly. Off starts the game the usual way.";
-
-std::vector<std::string> ListGpuNames() {
-    char names[16][256] = {};
-    const int count = aln_gpu_names(names, 16);
-    return {names, names + count};
-}
 
 trg::Theme LauncherTheme() {
     trg::Theme theme = trg::Theme::Midnight().WithAccent(kAccent).WithAction(kAccent, kActionEdge, kActionLink);
@@ -307,12 +302,14 @@ public:
           alias_(check.state == GameFileState::kValid ? check.alias : nullptr), eboot_sha256_(check.eboot_sha256) {}
 
     bool game_process_started() const { return game_process_started_; }
+    const std::string& failure_text() const { return host_.FailureText(); }
 
-    // Runs the launcher window until Play or Quit. False when no window could be opened.
+    // Runs the launcher window until Play or Quit. False when no window could be opened; failure_text says why.
     bool Run(Outcome& outcome) {
         HostOptions options;
         options.title = kGameTitle;
         options.restore = ReadPlacement(settings_);
+        options.renderer_option = config_.launcher_renderer;
         aln_startup_phase("launcher opening");
         if (!host_.Open(options)) {
             return false;
@@ -320,7 +317,6 @@ public:
         const uint64_t opened_ms = SDL_GetTicks();
         aln_startup_phase("launcher loading pages");
         displays_ = ListDisplays();
-        gpu_names_ = AlnGraphics::GpuChoices(ListGpuNames());
         if (!FinishInterruptedRemovals(RootsOf(paths_))) {
             Log("an interrupted update removal could not be finished yet");
         }
@@ -356,7 +352,14 @@ public:
         host_.Show();
         Log("shown, first frame in %llu ms", static_cast<unsigned long long>(SDL_GetTicks() - loaded_ms));
         aln_startup_phase("launcher running");
+        if (host_.Request().software_recovery()) {
+            DetectGraphics(false);
+        } else {
+            Log("startup: vulkan probe pending");
+        }
 
+        const double shown_at = ImGui::GetTime();
+        int frames_shown = 0;
         while (outcome == Outcome::kRunning) {
             if (!host_.WaitForFrame()) {
                 outcome = Outcome::kQuit;
@@ -365,6 +368,13 @@ public:
             host_.BeginFrame();
             outcome = Frame();
             host_.EndFrame(LauncherTheme().bg);
+            if (cards_.state == GraphicsCards::State::kNotAsked &&
+                GraphicsProbeDue(++frames_shown, ImGui::GetTime() - shown_at)) {
+                DetectGraphics(false);
+            } else if (graphics_retry_) {
+                graphics_retry_ = false;
+                DetectGraphics(true);
+            }
         }
         aln_startup_phase("launcher loop ended");
         if (!skip_finish_save_) {
@@ -577,6 +587,32 @@ private:
         if (settings_.Get(kAspectRatioKey, kDefaultAspectRatio) != kDefaultAspectRatio) {
             settings_.Set(kAspectRatioKey, kDefaultAspectRatio);
         }
+    }
+
+    // On the UI thread, between frames: the Vulkan loader and its dispatcher are not shared with another thread.
+    void DetectGraphics(bool retry) {
+        const char* phase = aln_startup_phase_current();
+        aln_startup_phase("launcher graphics card detection");
+        cards_ = DetectGraphicsCards(host_.Request().software_recovery(), retry, UserDir() / kGpuProbeMarker,
+                                     [] { Log("startup: vulkan probe starting"); std::fflush(stdout); },
+                                     [] {
+                                         AlnGpuProbe probe;
+                                         aln_gpu_probe(&probe);
+                                         return probe;
+                                     });
+        gpu_names_ = cards_.names;
+        switch (cards_.state) {
+        case GraphicsCards::State::kSkipped: Log("startup: vulkan probe skipped, software recovery mode"); break;
+        case GraphicsCards::State::kInterrupted:
+            Log("startup: vulkan probe skipped, the last one did not finish (%s)", kGpuProbeMarker);
+            break;
+        case GraphicsCards::State::kProbed:
+            Log("startup: vulkan probe %s, %zu usable card(s)", cards_.names.empty() ? "failed" : "completed",
+                cards_.names.size());
+            break;
+        case GraphicsCards::State::kNotAsked: break;
+        }
+        aln_startup_phase(phase);
     }
 
     void NormalizeGraphicsCard() {
@@ -1224,11 +1260,25 @@ private:
     }
 
     void GraphicsCardCombo() {
-        if (gpu_names_.empty()) {
-            ImGui::TextUnformatted(Tr("No graphics card found"));
+        const std::string current = settings_.Get(kGraphicsCardKey);
+        if (gpu_names_.empty() && cards_.state == GraphicsCards::State::kNotAsked && !current.empty()) {
+            ImGui::BeginDisabled();
+            if (ImGui::BeginCombo("##graphics_card", current.c_str())) {
+                ImGui::EndCombo();
+            }
+            ImGui::EndDisabled();
             return;
         }
-        const std::string current = settings_.Get(kGraphicsCardKey);
+        if (gpu_names_.empty()) {
+            ImGui::TextUnformatted(Tr(GraphicsCardsProblem(cards_)));
+            if (cards_.state == GraphicsCards::State::kInterrupted) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton(Tr("Detect again"))) {
+                    graphics_retry_ = true;
+                }
+            }
+            return;
+        }
         if (ImGui::BeginCombo("##graphics_card", current.c_str())) {
             for (const std::string& name : gpu_names_) {
                 if (ImGui::Selectable(name.c_str(), name == current) && name != current) {
@@ -1508,6 +1558,8 @@ private:
     std::map<std::pair<PageId, int>, ImTextureID> page_icons_;
     std::vector<Display> displays_;
     std::vector<std::string> gpu_names_;
+    GraphicsCards cards_;
+    bool graphics_retry_ = false;
     trg::Fonts fonts_;
     std::unique_ptr<trg::Launcher> launcher_;
     std::unique_ptr<trg::update::UpdateController> updater_;
@@ -1536,16 +1588,26 @@ private:
     bool game_process_started_ = false;
 };
 
-AlnLauncherResult ExplainInWindow(const char* topic, const char* cause, const char* advice) {
+// The launcher window could not open: the player is told through the system's own message box, and no game starts.
+AlnLauncherResult ReportLauncherFailure(const std::string& detail) {
+    std::fprintf(stderr, "Launcher: could not open its window; the game was not started\n");
+    ShowNativeError(kGameTitle, detail + "\n\nThe game was not started.");
+    return ALN_LAUNCHER_BLOCKED;
+}
+
+AlnLauncherResult ExplainInWindow(const AlnLauncherConfig& config, const char* topic, const char* cause, const char* advice) {
     LauncherHost host;
     HostOptions options;
     options.title = kGameTitle;
+    options.renderer_option = config.launcher_renderer;
     options.width = 640;
     options.height = 300;
     options.min_width = 360;
     options.min_height = 220;
     if (!host.Open(options)) {
-        std::fprintf(stderr, "%s: %s %s\n", topic, cause, advice);
+        const std::string text = std::string(topic) + ": " + cause + " " + advice;
+        std::fprintf(stderr, "%s\n", text.c_str());
+        ShowNativeError(kGameTitle, text);
         return ALN_LAUNCHER_BLOCKED;
     }
     const trg::Fonts fonts = trg::LoadSystemFonts(18.0f);
@@ -1568,7 +1630,7 @@ AlnLauncherResult ExplainInWindow(const char* topic, const char* cause, const ch
 AlnLauncherResult PlayOrExplain(const AlnLauncherConfig& config, const LauncherSettings& settings) {
     char cause[320] = "", advice[320] = "";
     if (config.check_graphics && !config.check_graphics(cause, sizeof(cause), advice, sizeof(advice))) {
-        return ExplainInWindow("Graphics", cause, advice);
+        return ExplainInWindow(config, "Graphics", cause, advice);
     }
     if (!SeparateGameProcess(config, settings)) {
         return ALN_LAUNCHER_PLAY;
@@ -1577,7 +1639,7 @@ AlnLauncherResult PlayOrExplain(const AlnLauncherConfig& config, const LauncherS
     if (StartGameProcess(config, error)) {
         return ALN_LAUNCHER_GAME_STARTED;
     }
-    return ExplainInWindow("Launcher", "Could not start the game.", TrValue(error).c_str());
+    return ExplainInWindow(config, "Launcher", "Could not start the game.", TrValue(error).c_str());
 }
 
 } // namespace
@@ -1602,8 +1664,7 @@ extern "C" AlnLauncherResult aln_launcher_run(const AlnLauncherConfig* config) {
     LauncherApp app(*config, settings, paths, check);
     Outcome outcome = Outcome::kRunning;
     if (!app.Run(outcome)) {
-        std::fprintf(stderr, "Launcher: could not open its window; %s\n", ready ? "starting the game" : "game files are not ready");
-        return ready ? PlayOrExplain(*config, settings) : ALN_LAUNCHER_QUIT;
+        return ReportLauncherFailure(app.failure_text());
     }
     if (app.game_process_started()) {
         return ALN_LAUNCHER_GAME_STARTED;

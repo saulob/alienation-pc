@@ -71,16 +71,15 @@ int64_t NowNs() {
     return static_cast<int64_t>(SDL_GetTicksNS());
 }
 
-bool PinRendererModules(std::string_view renderer, int& pinned) {
+// The first module that could not be kept loaded; empty when all were.
+std::string PinRendererModules(std::string_view renderer, int& pinned) {
     for (const std::string_view module : RendererModulesToPin(renderer)) {
         if (!PinModule(module)) {
-            std::printf("Launcher: cannot keep %.*s loaded, skipping the %.*s renderer\n", int(module.size()), module.data(),
-                        int(renderer.size()), renderer.data());
-            return false;
+            return std::string(module);
         }
         ++pinned;
     }
-    return true;
+    return {};
 }
 
 #ifdef _WIN32
@@ -89,30 +88,173 @@ constexpr bool kWindows = true;
 constexpr bool kWindows = false;
 #endif
 
-SDL_Renderer* CreateLauncherRenderer(SDL_Window* window, const RendererRequest& request, bool& fallback, int& pinned) {
-    const auto pin = [&pinned](std::string_view name) { return PinRendererModules(name, pinned); };
-    const auto create = [window](std::string_view name) -> SDL_Renderer* {
-        const std::string driver(name);
-        if (kWindows && name == kLauncherRendererSoftware) {
-            // Keeps the window surface on GDI: an environment hint could otherwise put a Direct3D device behind it.
-            SDL_SetHintWithPriority(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0", SDL_HINT_OVERRIDE);
-        }
-        SDL_Renderer* renderer = SDL_CreateRenderer(window, driver.empty() ? nullptr : driver.c_str());
-        if (!renderer) {
-            std::printf("Launcher: no %s renderer (%s)\n", driver.empty() ? "accelerated" : driver.c_str(), SDL_GetError());
-        }
-        return renderer;
-    };
-    return CreateFirstRenderer<SDL_Renderer>(LauncherRendererOrder(kWindows, request.name), pin, create, fallback);
+std::string SdlError() {
+    const char* error = SDL_GetError();
+    return error && *error ? error : "unknown error";
+}
+
+// Flushed at once: the next step may be a driver call that ends the process.
+void LogLine(const std::string& line) {
+    std::printf("%s\n", line.c_str());
+    std::fflush(stdout);
 }
 
 } // namespace
 
+#ifdef _WIN32
+void ShowNativeError(const std::string& title, const std::string& text) {
+    const auto wide = [](const std::string& utf8) {
+        const int length = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+        std::wstring result(static_cast<size_t>(length > 0 ? length : 1), L'\0');
+        if (length > 0) {
+            MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, result.data(), length);
+        }
+        return result;
+    };
+    MessageBoxW(nullptr, wide(text).c_str(), wide(title).c_str(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+}
+#else
+void ShowNativeError(const std::string& title, const std::string& text) {
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.c_str(), text.c_str(), nullptr);
+}
+#endif
+
+struct LauncherHost::Geometry {
+    float scale = 1.0f;
+    int x = SDL_WINDOWPOS_CENTERED, y = SDL_WINDOWPOS_CENTERED;
+    int width = 0, height = 0;
+};
+
+// One renderer attempt on SDL. Everything it creates is owned by the host, which releases it after a failure.
+class LauncherHost::AttemptSteps final : public RendererSteps {
+public:
+    AttemptSteps(LauncherHost& host, const HostOptions& options, const Geometry& geometry)
+        : host_(host), options_(options), geometry_(geometry) {}
+
+    std::string PinModules(std::string_view renderer) override {
+        return PinRendererModules(renderer, host_.pinned_modules_);
+    }
+
+    bool OpenWindow() override {
+        aln_startup_phase("launcher creating window");
+        SDL_ClearError();
+        SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, options_.title.c_str());
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, geometry_.x);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, geometry_.y);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, geometry_.width);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, geometry_.height);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
+        host_.window_ = SDL_CreateWindowWithProperties(props);
+        SDL_DestroyProperties(props);
+        if (!host_.window_) {
+            return false;
+        }
+        SDL_SetWindowMinimumSize(host_.window_, ScaledMinimum(options_.min_width, geometry_.scale, geometry_.width),
+                                 ScaledMinimum(options_.min_height, geometry_.scale, geometry_.height));
+        return true;
+    }
+
+    bool OpenRenderer(std::string_view renderer) override {
+        aln_startup_phase("launcher creating renderer");
+        const std::string driver(renderer);
+        if (kWindows && renderer == kLauncherRendererSoftware) {
+            // Keeps the window surface on GDI: an environment hint could otherwise put a Direct3D device behind it.
+            SDL_SetHintWithPriority(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0", SDL_HINT_OVERRIDE);
+        }
+        host_.renderer_ = SDL_CreateRenderer(host_.window_, driver.empty() ? nullptr : driver.c_str());
+        if (!host_.renderer_) {
+            return false;
+        }
+        const char* name = SDL_GetRendererName(host_.renderer_);
+        host_.renderer_name_ = name ? name : "";
+        return true;
+    }
+
+    bool CreateProbeTexture() override {
+        host_.probe_texture_ =
+            SDL_CreateTexture(host_.renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, kProbeSize, kProbeSize);
+        return host_.probe_texture_ != nullptr;
+    }
+
+    bool UploadProbeTexture() override {
+        std::vector<uint8_t> pixels(static_cast<size_t>(kProbeSize) * kProbeSize * 4, 0);
+        for (size_t i = 3; i < pixels.size(); i += 4) {
+            pixels[i] = 255;
+        }
+        return SDL_UpdateTexture(host_.probe_texture_, nullptr, pixels.data(), kProbeSize * 4) &&
+               SDL_SetTextureBlendMode(host_.probe_texture_, SDL_BLENDMODE_BLEND);
+    }
+
+    bool ClearProbe() override {
+        return SDL_SetRenderDrawColor(host_.renderer_, 0, 0, 0, 255) && SDL_RenderClear(host_.renderer_);
+    }
+
+    bool DrawProbe() override { return SDL_RenderTexture(host_.renderer_, host_.probe_texture_, nullptr, nullptr); }
+
+    // SDL batches draw commands: a texture the device cannot use fails here at the latest.
+    bool PresentProbe() override { return SDL_RenderPresent(host_.renderer_); }
+
+    void DestroyProbeTexture() override {
+        if (host_.probe_texture_) {
+            SDL_DestroyTexture(host_.probe_texture_);
+            host_.probe_texture_ = nullptr;
+        }
+    }
+
+    void ConfigureVsync() override { host_.ConfigureVsync(); }
+
+    bool CreateImGui() override {
+        aln_startup_phase("launcher starting ImGui");
+        IMGUI_CHECKVERSION();
+        host_.imgui_ = ImGui::CreateContext();
+        if (!host_.imgui_) {
+            return false;
+        }
+        ImGui::SetCurrentContext(host_.imgui_);
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.LogFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+        return true;
+    }
+
+    bool InitImGuiPlatform() override {
+        host_.imgui_platform_ = ImGui_ImplSDL3_InitForSDLRenderer(host_.window_, host_.renderer_);
+        return host_.imgui_platform_;
+    }
+
+    bool InitImGuiRenderer() override {
+        host_.imgui_renderer_ = ImGui_ImplSDLRenderer3_Init(host_.renderer_);
+        return host_.imgui_renderer_;
+    }
+
+    std::string LastError() override { return SdlError(); }
+
+private:
+    static constexpr int kProbeSize = 256;
+    LauncherHost& host_;
+    const HostOptions& options_;
+    const Geometry& geometry_;
+};
+
+bool LauncherHost::Fail(StartupFailure failure, const std::string& detail) {
+    if (failure_text_.empty()) {
+        failure_text_ = detail;
+    }
+    LogLine(StartupFailureLine(failure, failure == StartupFailure::kRenderer ? "no renderer drew a first frame" : detail));
+    Close();
+    return false;
+}
+
 bool LauncherHost::Open(const HostOptions& options) {
+    failure_text_.clear();
+    pinned_modules_ = 0;
+    logical_size_ = {options.width, options.height, options.min_width, options.min_height};
     aln_startup_phase("launcher SDL video");
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
-        std::printf("Launcher: SDL video failed: %s\n", SDL_GetError());
-        return false;
+        return Fail(StartupFailure::kSdlVideo, "SDL video: " + SdlError());
     }
     video_ = true;
     gamepad_ = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
@@ -120,9 +262,7 @@ bool LauncherHost::Open(const HostOptions& options) {
     aln_startup_phase("launcher listing displays");
     const std::vector<Display> displays = ListDisplays();
     if (displays.empty()) {
-        std::printf("Launcher: no display found\n");
-        Close();
-        return false;
+        return Fail(StartupFailure::kNoDisplay, "no display found");
     }
     const int count = static_cast<int>(displays.size());
     std::vector<Rect> usable;
@@ -140,8 +280,7 @@ bool LauncherHost::Open(const HostOptions& options) {
                                           options.restore->fullscreen).c_str());
     }
     const Display* target = &displays.front();
-    int x = SDL_WINDOWPOS_CENTERED, y = SDL_WINDOWPOS_CENTERED;
-    int width = 0, height = 0;
+    Geometry geometry;
     if (restore) {
         const Rect& normal = restored_->normal;
         const SDL_Point center{(normal.left + normal.right) / 2, (normal.top + normal.bottom) / 2};
@@ -151,66 +290,41 @@ bool LauncherHost::Open(const HostOptions& options) {
                 target = &display;
             }
         }
-        x = normal.left;
-        y = normal.top;
-        width = normal.width();
-        height = normal.height();
+        geometry.x = normal.left;
+        geometry.y = normal.top;
+        geometry.width = normal.width();
+        geometry.height = normal.height();
     } else {
-        x = SDL_WINDOWPOS_CENTERED_DISPLAY(target->id);
-        y = SDL_WINDOWPOS_CENTERED_DISPLAY(target->id);
-        ScaledWindowSize(options.width, options.height, *target, width, height);
+        geometry.x = SDL_WINDOWPOS_CENTERED_DISPLAY(target->id);
+        geometry.y = SDL_WINDOWPOS_CENTERED_DISPLAY(target->id);
+        ScaledWindowSize(options.width, options.height, *target, geometry.width, geometry.height);
     }
+    geometry.scale = target->scale;
 
-    aln_startup_phase("launcher creating window");
-    SDL_PropertiesID props = SDL_CreateProperties();
-    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, options.title.c_str());
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, x);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, y);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
-    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
-    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
-    window_ = SDL_CreateWindowWithProperties(props);
-    SDL_DestroyProperties(props);
-    if (!window_) {
-        std::printf("Launcher: cannot create the window: %s\n", SDL_GetError());
-        Close();
-        return false;
+    request_ = ChooseLauncherRendererRequest(options.renderer_option, std::getenv(kLauncherRendererVariable), kWindows);
+    if (!request_.valid) {
+        std::printf("Launcher: %s has an unknown value, using the default renderer\n",
+                    request_.source == "option" ? kLauncherRendererOption : kLauncherRendererVariable);
     }
-    SDL_SetWindowMinimumSize(window_, ScaledMinimum(options.min_width, target->scale, width),
-                             ScaledMinimum(options.min_height, target->scale, height));
-
-    aln_startup_phase("launcher creating renderer");
-    const RendererRequest request = ParseLauncherRendererRequest(std::getenv(kLauncherRendererVariable), kWindows);
-    if (!request.valid) {
-        std::printf("Launcher: %s has an unknown value, using the default renderer\n", kLauncherRendererVariable);
-    } else if (request.experimental()) {
-        std::printf("Launcher: experimental %s renderer requested by %s\n", std::string(request.name).c_str(),
-                    kLauncherRendererVariable);
+    const std::vector<std::string_view> order = LauncherRendererOrder(kWindows, request_.name);
+    LogLine(RendererRequestLine(request_, order));
+    AttemptSteps steps(*this, options, geometry);
+    const RendererSelection selection = SelectLauncherRenderer(
+        order,
+        [&](std::string_view name) {
+            LogLine("Launcher: startup: renderer trying=" + AttemptLabel(name));
+            std::optional<RendererFailure> failure = RunRendererAttempt(steps, name);
+            LogLine(RendererAttemptLine({std::string(name), failure}));
+            return failure;
+        },
+        [this] { ReleaseWindow(); });
+    LogLine(RendererResultLine(selection));
+    if (!selection.opened) {
+        failure_text_ = RendererFailureText(selection);
+        return Fail(StartupFailure::kRenderer, failure_text_);
     }
-    bool fallback = false;
-    int pinned = 0;
-    renderer_ = CreateLauncherRenderer(window_, request, fallback, pinned);
-    if (!renderer_) {
-        std::printf("Launcher: cannot create a renderer: %s\n", SDL_GetError());
-        Close();
-        return false;
-    }
-    renderer_name_ = SDL_GetRendererName(renderer_);
-    std::printf("%s\n",
-                RendererSelectedLine(renderer_name_, fallback, pinned, request.label(), request.experimental()).c_str());
-    ConfigureVsync();
-
-    aln_startup_phase("launcher starting ImGui");
-    IMGUI_CHECKVERSION();
-    imgui_ = ImGui::CreateContext();
-    ImGui::SetCurrentContext(imgui_);
-    ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = nullptr;
-    io.LogFilename = nullptr;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_);
-    ImGui_ImplSDLRenderer3_Init(renderer_);
+    std::printf("%s\n", RendererSelectedLine(renderer_name_, selection.fallback, pinned_modules_, request_.label(),
+                                             request_.source).c_str());
 
     hidden_ = options.hidden;
     pacer_ = FramePacer(hidden_ ? 0 : kLauncherFrameNs);
@@ -222,11 +336,13 @@ bool LauncherHost::Open(const HostOptions& options) {
     if (fullscreen) {
         SDL_SetWindowFullscreen(window_, true);
     }
-    std::printf("Launcher: window %dx%d at %.2fx display scale, %s renderer\n", width, height, target->scale,
-                SDL_GetRendererName(renderer_));
+    std::printf("Launcher: window %dx%d at %.2fx display scale, %s renderer\n", geometry.width, geometry.height,
+                target->scale, SDL_GetRendererName(renderer_));
+    int x = 0, y = 0;
     SDL_GetWindowPosition(window_, &x, &y);
     std::printf("%s\n", PlacementLine(OpenPlacementStage(placement.source), static_cast<int>(target - displays.data()) + 1,
-                                      count, target->scale, {x, y, x + width, y + height}, maximized, fullscreen).c_str());
+                                      count, target->scale, {x, y, x + geometry.width, y + geometry.height}, maximized,
+                                      fullscreen).c_str());
     return true;
 }
 
@@ -302,18 +418,26 @@ void LauncherHost::DestroyTexture(ImTextureID texture) {
     }
 }
 
-void LauncherHost::Close() {
-    if (!video_) {
-        return;
-    }
-    aln_startup_phase("launcher host closing");
+// Whatever a renderer attempt opened, newest first. Safe after a partial attempt and after Close.
+void LauncherHost::ReleaseWindow() {
     for (SDL_Texture* texture : textures_) {
         SDL_DestroyTexture(texture);
     }
     textures_.clear();
+    if (probe_texture_) {
+        SDL_DestroyTexture(probe_texture_);
+        probe_texture_ = nullptr;
+    }
     if (imgui_) {
-        ImGui_ImplSDLRenderer3_Shutdown();
-        ImGui_ImplSDL3_Shutdown();
+        ImGui::SetCurrentContext(imgui_);
+        if (imgui_renderer_) {
+            ImGui_ImplSDLRenderer3_Shutdown();
+            imgui_renderer_ = false;
+        }
+        if (imgui_platform_) {
+            ImGui_ImplSDL3_Shutdown();
+            imgui_platform_ = false;
+        }
         ImGui::DestroyContext(imgui_);
         imgui_ = nullptr;
     }
@@ -327,6 +451,15 @@ void LauncherHost::Close() {
         SDL_DestroyWindow(window_);
         window_ = nullptr;
     }
+    renderer_name_.clear();
+}
+
+void LauncherHost::Close() {
+    if (!video_) {
+        return;
+    }
+    aln_startup_phase("launcher host closing");
+    ReleaseWindow();
     aln_startup_phase("launcher SDL shutdown");
     if (video_ || gamepad_) {
         // Nothing else uses SDL yet: the game window thread starts it again from scratch.
@@ -349,6 +482,11 @@ bool LauncherHost::PumpEvents() {
                 quit_ = true;
             }
             break;
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+            if (event.window.windowID == SDL_GetWindowID(window_)) {
+                UpdateMinimumSize();
+            }
+            break;
         case SDL_EVENT_KEY_DOWN:
             if (event.key.key == SDLK_F11 && !event.key.repeat) {
                 SetFullscreen(!Fullscreen());
@@ -359,6 +497,19 @@ bool LauncherHost::PumpEvents() {
         }
     }
     return !quit_;
+}
+
+// A window moved to a display of another scale gets the minimum it would have been opened with there.
+void LauncherHost::UpdateMinimumSize() {
+    const SDL_DisplayID id = SDL_GetDisplayForWindow(window_);
+    for (const Display& display : ListDisplays()) {
+        if (display.id == id) {
+            int width = 0, height = 0;
+            ScaledWindowSize(logical_size_.width, logical_size_.height, display, width, height);
+            SDL_SetWindowMinimumSize(window_, ScaledMinimum(logical_size_.min_width, display.scale, width),
+                                     ScaledMinimum(logical_size_.min_height, display.scale, height));
+        }
+    }
 }
 
 bool LauncherHost::Minimized() const {

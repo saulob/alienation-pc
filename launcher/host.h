@@ -11,6 +11,7 @@
 #include <imgui.h>
 
 #include "frame_pacer.h"
+#include "launcher_renderer.h"
 #include "placement.h"
 
 struct SDL_Renderer;
@@ -27,7 +28,11 @@ struct HostOptions {
     int min_height = 560;
     std::optional<WindowPlacement> restore;  // its rectangle is used when it lies on a display
     bool hidden = false;                     // page screenshots without showing the window
+    const char* renderer_option = nullptr;   // --launcher-renderer; never saved
 };
+
+// A message box of the system itself, for when no launcher window can be drawn.
+void ShowNativeError(const std::string& title, const std::string& text);
 
 class LauncherHost {
 public:
@@ -36,8 +41,10 @@ public:
     LauncherHost(const LauncherHost&) = delete;
     LauncherHost& operator=(const LauncherHost&) = delete;
 
-    // False when no window or renderer could be created; nothing is left open then.
+    // False when no renderer could draw a first frame; nothing is left open then and FailureText says why.
     bool Open(const HostOptions& options);
+    const std::string& FailureText() const { return failure_text_; }
+    const RendererRequest& Request() const { return request_; }
     // Shows the window once its first frame has been drawn. Does nothing when it was opened hidden.
     void Show();
     void Close();
@@ -64,7 +71,14 @@ public:
     void LogPlacement(std::string_view stage, const WindowPlacement& placement) const;
 
 private:
+    struct Geometry;
+    class AttemptSteps;
+    friend class AttemptSteps;
+
+    bool Fail(StartupFailure failure, const std::string& detail);
+    void ReleaseWindow();
     bool PumpEvents();
+    void UpdateMinimumSize();
     bool Minimized() const;
     void ConfigureVsync();
     void NoteFrameDrawn(int64_t now_ns, const FrameTimes& times);
@@ -72,8 +86,17 @@ private:
     std::optional<WindowPlacement> restored_;
     SDL_Window* window_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
+    SDL_Texture* probe_texture_ = nullptr;
     ImGuiContext* imgui_ = nullptr;
+    bool imgui_platform_ = false;
+    bool imgui_renderer_ = false;
     std::vector<SDL_Texture*> textures_;
+    RendererRequest request_;
+    int pinned_modules_ = 0;
+    std::string failure_text_;
+    struct LogicalSize {
+        int width = 0, height = 0, min_width = 0, min_height = 0;
+    } logical_size_;
     bool video_ = false;
     bool gamepad_ = false;
     bool hidden_ = false;

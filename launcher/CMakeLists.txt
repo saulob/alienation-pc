@@ -171,10 +171,15 @@ target_compile_options(aln-incident-tests PRIVATE -Wall -Wextra)
 set(ALN_TEST_IMGUI_SOURCES ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp
     ${IMGUI_DIR}/imgui_widgets.cpp)
 set_source_files_properties(${ALN_TEST_IMGUI_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
-add_executable(aln-launcher-ui-tests EXCLUDE_FROM_ALL ../tests/launcher_ui_tests.cpp text_field.cpp ${ALN_TEST_IMGUI_SOURCES})
-target_include_directories(aln-launcher-ui-tests PRIVATE ${IMGUI_DIR})
+# TRG's launcher on Dear ImGui alone, so the tests draw its real frames (sidebar scrolling, navigation, DPI).
+add_library(trg_launcher_headless STATIC EXCLUDE_FROM_ALL ${TRG_DIR}/src/launcher.cpp ${ALN_TEST_IMGUI_SOURCES})
+target_include_directories(trg_launcher_headless PUBLIC ${IMGUI_DIR})
+target_compile_definitions(trg_launcher_headless PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(trg_launcher_headless PUBLIC trg_core)
+set_target_properties(trg_launcher_headless PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+add_executable(aln-launcher-ui-tests EXCLUDE_FROM_ALL ../tests/launcher_ui_tests.cpp text_field.cpp)
 target_compile_definitions(aln-launcher-ui-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-target_link_libraries(aln-launcher-ui-tests PRIVATE aln_launcher_core)
+target_link_libraries(aln-launcher-ui-tests PRIVATE aln_launcher_core trg_launcher_headless)
 set_target_properties(aln-launcher-ui-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-launcher-ui-tests PRIVATE -Wall -Wextra)
 

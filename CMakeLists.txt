@@ -486,6 +486,14 @@ target_include_directories(aln-launcher-renderer-tests PRIVATE launcher)
 target_compile_definitions(aln-launcher-renderer-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_compile_options(aln-launcher-renderer-tests PRIVATE -Wall -Wextra -Werror)
 
+# The launcher without Vulkan: the Vulkan probe on scripted systems, the graphics card list and its crash marker, the
+# probe's delay and --launcher-renderer's arguments; no window, no SDL, no Vulkan.
+add_executable(aln-launcher-startup-tests EXCLUDE_FROM_ALL tests/launcher_startup_tests.cpp launcher/game_process.cpp)
+set_target_properties(aln-launcher-startup-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-launcher-startup-tests PRIVATE launcher src gpu/shim)
+target_compile_definitions(aln-launcher-startup-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_options(aln-launcher-startup-tests PRIVATE -Wall -Wextra -Werror)
+
 # Focused tests of the swapchain image count, present mode, Gamescope detection and the Gamescope-only flip pacing;
 # not part of the default build.
 add_executable(aln-present-tests EXCLUDE_FROM_ALL tests/present_tests.cpp)

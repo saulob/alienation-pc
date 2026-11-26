@@ -78,6 +78,7 @@ and Linux players of the same build play together.
 | File chooser | `zenity` or `kdialog` when installed, otherwise the launcher's own chooser (mouse, keyboard and controller). `ALN_FILE_CHOOSER=builtin` or `native` forces one. |
 | Open folder | `xdg-open`. |
 | Show the launcher | `--launcher` (or the desktop entry's **Show launcher** action). Holding Shift at start works only on an X11 desktop: Wayland and Gamescope do not report keys to a program without focus. |
+| Launcher drawing | SDL's first working renderer, then SDL's software renderer; each must draw a first frame before the window is shown. `--launcher-renderer software` (or `ALN_LAUNCHER_RENDERER=software`) uses software only for that start and skips the graphics card detection. The launcher does not need Vulkan; the graphics card list is read after the window is shown. |
 | Windowing | SDL3 on X11 or Wayland, Vulkan surface; F11, resize and VSync are the same code. |
 
 ## Frame rate, Gamescope and the Steam Deck
