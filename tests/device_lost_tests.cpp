@@ -765,6 +765,27 @@ void CallSitesGoThroughTheMonitor() {
     }
 }
 
+// ALN-S396F4: lines printed while a device loss is reported, and the periodic lines written beside them, reach the
+// shared unbuffered log with one write each, so other threads cannot tear them.
+void DiagnosticLinesAreSingleWrites() {
+    const std::string shim = ALN_SOURCE_DIR "/gpu/shim/common/";
+    const std::string device_lost = ReadFile(shim + "device_lost.cpp");
+    const size_t print = device_lost.find("void PrintToStderr(const char* line) {");
+    CHECK(print != std::string::npos &&
+          device_lost.find("aln_log_line(stderr, line);", print) < device_lost.find("\n}\n", print));
+    CHECK(!Has(device_lost, "std::fputs(") && !Has(device_lost, "std::fprintf("));
+    const std::string trace = ReadFile(shim + "gpu_trace.cpp");
+    CHECK(!Has(trace, "fprintf(") && !Has(trace, "fputs(") && Count(trace, "aln_log_line") > 30);
+    const std::string log = ReadFile(shim + "logging/log.cpp");
+    CHECK(Has(log, "aln_log_write(stderr, text.data(), text.size());") && !Has(log, "fprintf("));
+    const std::string driver = ReadFile(ALN_SOURCE_DIR "/gpu/shadps4/core/libraries/videoout/driver.cpp");
+    CHECK(Has(driver, "aln_log_line(stdout, stepper);"));
+    CHECK(Has(driver, "aln_log_line(stdout, AlnFrameReport::SummaryLine(rates, load).c_str());"));
+    const std::string audio = ReadFile(ALN_SOURCE_DIR "/src/runtime_audio.c");
+    CHECK(Has(audio, "aln_log_linef(stdout,\"Audio stats port %d:"));
+    CHECK(Has(audio, "aln_log_linef(stdout,\"Runtime: audio port %d dropped %.0f ms of backlog"));
+}
+
 // Closing the window while the crash report is being written must not end the run as a clean exit.
 void WindowCloseLeavesTheReportToTheOwner() {
     const std::string gpu = ReadFile(ALN_SOURCE_DIR "/gpu/shim/alngpu.cpp");
@@ -919,6 +940,7 @@ int main(int argc, char** argv) {
     RetirementWaitsForRealCompletion();
     DriverTextIsBounded();
     CallSitesGoThroughTheMonitor();
+    DiagnosticLinesAreSingleWrites();
     WindowCloseLeavesTheReportToTheOwner();
     StartupCheckpointsAreOneShot();
     NoTemporaryDiagnostics();

@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "audio_backlog.h"
+#include "log_line.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -207,7 +208,7 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
                 if (queued==0) ++p->stat_starved;
             }
             if (now-p->stat_start_ns>=5000000000u) {
-                printf("Audio stats port %d: %u buffers/5s (expected %u), max gap %.2f ms, min queued %d bytes, starved %u\n",
+                aln_log_linef(stdout,"Audio stats port %d: %u buffers/5s (expected %u), max gap %.2f ms, min queued %d bytes, starved %u",
                        (int)(p-ports),p->stat_buffers,(unsigned)(5u*48000u/(unsigned)p->frames),p->stat_max_gap_ns/1e6,
                        p->stat_min_queued,p->stat_starved);
                 p->stat_start_ns=now; p->stat_max_gap_ns=0; p->stat_starved=0; p->stat_buffers=0; p->stat_min_queued=1<<30;
@@ -226,7 +227,7 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
             /* A queue far above the target means the device stopped pulling (sleep, endpoint reset). */
             int dropped=audio_backlog_drop(&queued,low,bytes,p->frames,&p->window_count,&p->adjust_ns);
             if (dropped) {
-                printf("Runtime: audio port %d dropped %.0f ms of backlog (device stalled)\n",(int)(p-ports),
+                aln_log_linef(stdout,"Runtime: audio port %d dropped %.0f ms of backlog (device stalled)",(int)(p-ports),
                        audio_backlog_ms(dropped,period,bytes));
                 SDL_ClearAudioStream(p->stream);
             }

@@ -67,7 +67,8 @@ public:
         return is_compute;
     }
 
-    void TraceUse(u32 groups_x = 0, u32 groups_y = 0, u32 groups_z = 0) const;
+    // `groups`: Common::GpuTrace::PackGroups of a dispatch, or IndirectGroups.
+    void TraceUse(u64 groups = 0) const;
 
     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
     void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data) const;

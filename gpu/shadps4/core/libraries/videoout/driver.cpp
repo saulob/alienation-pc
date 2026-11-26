@@ -24,6 +24,7 @@
 #include "aln_settings.h"
 #include "aln_toggles.h"
 #include "boot_diagnostic.h"
+#include "log_line.h"
 #include "startup_phase.h"
 #include "stepper_diag.h"
 #include "aln_overlay.h"
@@ -735,7 +736,7 @@ public:
         }
         char stepper[320];
         if (stepper_diag_report(seconds, stepper, sizeof(stepper))) {
-            std::printf("%s\n", stepper);
+            aln_log_line(stdout, stepper);
         }
         Restart(now);
     }
@@ -756,7 +757,7 @@ private:
                 .host_copies = share(copies_ns_, AlnStats::host_copies_wait_ns.load()),
                 .draws_per_frame = flips ? double(draws - draws_) / double(flips) : 0.0,
             };
-            std::printf("%s\n", AlnFrameReport::SummaryLine(rates, load).c_str());
+            aln_log_line(stdout, AlnFrameReport::SummaryLine(rates, load).c_str());
         }
     }
 

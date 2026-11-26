@@ -14,6 +14,7 @@
 #endif
 
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 #include <fmt/ranges.h>
 
@@ -442,11 +443,13 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
                vk::to_string(instance_result));
     if (window_type != Frontend::WindowSystemType::Headless) {
         const std::string implicit = AlnVkLayers::DescribeImplicitLayers();
+        const std::string environment = AlnVkLayers::DescribeEnvironmentLayers(std::getenv);
         std::printf("Vulkan layers: implicit (enabled by the loader, not requested): %s\n",
                     implicit.c_str());
+        std::printf("Vulkan layers: from the environment: %s\n", environment.c_str());
         Common::GpuTrace::SetLayerSummary(
-            fmt::format("requested {}; implicit {}", layers.empty() ? "none" : layers_string,
-                        implicit)
+            fmt::format("requested {}; environment {}; implicit {}",
+                        layers.empty() ? "none" : layers_string, environment, implicit)
                 .c_str());
     }
 

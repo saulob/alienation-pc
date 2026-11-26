@@ -6,6 +6,7 @@
 #include <cstring>
 #include "aln_win_compat.h"
 #include "common/gpu_trace.h"
+#include "log_line.h"
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -57,7 +58,7 @@ std::atomic<void (*)()> fault_reporter{};
 std::atomic<bool> fault_reported{};
 
 char device_identity[256];
-char layer_summary[512];
+char layer_summary[1024];
 char dispatch_summary[384];
 
 constexpr u32 ComputePerSet = 256;
@@ -125,6 +126,10 @@ void KeepRecordedShaders(u64 tick) noexcept {
 }
 
 void PrintGroups(char* out, size_t size, u64 groups) noexcept {
+    if (groups & IndirectGroups) {
+        std::snprintf(out, size, "indirect");
+        return;
+    }
     std::snprintf(out, size, "%llux%llux%llu", (unsigned long long)(groups & 0x1FFFFF),
                   (unsigned long long)((groups >> 21) & 0x1FFFFF),
                   (unsigned long long)((groups >> 42) & 0x1FFFFF));
@@ -140,31 +145,31 @@ void PrintShaderSet(const ShaderSet& set) noexcept {
             used += std::snprintf(line + used, sizeof(line) - size_t(used), " %#010llx",
                                   (unsigned long long)set.compute[j].load(std::memory_order_relaxed));
         }
-        std::fprintf(stderr, "%s\n", line);
+        aln_log_line(stderr, line);
     }
     if (compute > compute_kept) {
-        std::fprintf(stderr, "GPU trace:   and %u more compute pipelines\n", compute - compute_kept);
+        aln_log_linef(stderr, "GPU trace:   and %u more compute pipelines", compute - compute_kept);
     }
     const u32 graphics = set.graphics_count.load(std::memory_order_relaxed);
     const u32 graphics_shown = std::min(graphics, GraphicsPrinted);
     for (u32 i = 0; i < graphics_shown; ++i) {
         const GraphicsUse& use = set.graphics[i];
-        std::fprintf(stderr, "GPU trace:   vs %#010llx gs %#010llx ps %#010llx\n",
-                     (unsigned long long)use.vs.load(std::memory_order_relaxed),
-                     (unsigned long long)use.gs.load(std::memory_order_relaxed),
-                     (unsigned long long)use.ps.load(std::memory_order_relaxed));
+        aln_log_linef(stderr, "GPU trace:   vs %#010llx gs %#010llx ps %#010llx",
+                      (unsigned long long)use.vs.load(std::memory_order_relaxed),
+                      (unsigned long long)use.gs.load(std::memory_order_relaxed),
+                      (unsigned long long)use.ps.load(std::memory_order_relaxed));
     }
     if (graphics > graphics_shown) {
-        std::fprintf(stderr, "GPU trace:   and %u more graphics pipelines\n", graphics - graphics_shown);
+        aln_log_linef(stderr, "GPU trace:   and %u more graphics pipelines", graphics - graphics_shown);
     }
     const u64 dispatches = set.dispatch_count.load(std::memory_order_relaxed);
     if (dispatches == 0) {
         return;
     }
     const u64 first = dispatches > DispatchesPerSet ? dispatches - DispatchesPerSet : 0;
-    std::fprintf(stderr, "GPU trace:   dispatches %llu..%llu of %llu (oldest first):\n",
-                 (unsigned long long)first + 1, (unsigned long long)dispatches,
-                 (unsigned long long)dispatches);
+    aln_log_linef(stderr, "GPU trace:   dispatches %llu..%llu of %llu (oldest first):",
+                  (unsigned long long)first + 1, (unsigned long long)dispatches,
+                  (unsigned long long)dispatches);
     for (u64 i = first; i < dispatches; i += 4) {
         char line[192];
         int used = std::snprintf(line, sizeof(line), "GPU trace:    ");
@@ -175,7 +180,7 @@ void PrintShaderSet(const ShaderSet& set) noexcept {
             used += std::snprintf(line + used, sizeof(line) - size_t(used), " cs %#010llx %s",
                                   (unsigned long long)use.cs.load(std::memory_order_relaxed), groups);
         }
-        std::fprintf(stderr, "%s\n", line);
+        aln_log_line(stderr, line);
     }
 }
 
@@ -196,17 +201,17 @@ void PrintUnfinishedShaders(u64 submitted, u64 completed) noexcept {
     std::sort(ticks.begin(), ticks.begin() + found);
     for (u32 i = 0; i < found; ++i) {
         const ShaderSet& set = submitted_sets[ticks[i] % KeptSets];
-        std::fprintf(stderr,
-                     "GPU trace: tick %llu was not completed; it recorded %u pipelines (%u compute, %u "
-                     "graphics), %llu dispatches\n",
-                     (unsigned long long)ticks[i], PipelineCount(set),
-                     set.compute_count.load(std::memory_order_relaxed),
-                     set.graphics_count.load(std::memory_order_relaxed),
-                     (unsigned long long)set.dispatch_count.load(std::memory_order_relaxed));
+        aln_log_linef(stderr,
+                      "GPU trace: tick %llu was not completed; it recorded %u pipelines (%u compute, %u "
+                      "graphics), %llu dispatches",
+                      (unsigned long long)ticks[i], PipelineCount(set),
+                      set.compute_count.load(std::memory_order_relaxed),
+                      set.graphics_count.load(std::memory_order_relaxed),
+                      (unsigned long long)set.dispatch_count.load(std::memory_order_relaxed));
         PrintShaderSet(set);
     }
-    std::fprintf(stderr, "GPU trace: %u pipelines recorded since the last submission\n",
-                 PipelineCount(recording_set));
+    aln_log_linef(stderr, "GPU trace: %u pipelines recorded since the last submission",
+                  PipelineCount(recording_set));
     PrintShaderSet(recording_set);
 }
 
@@ -232,7 +237,7 @@ void PrintThreadNames(u64 first, u64 last) noexcept {
     for (u32 i = 0; i < count; ++i) {
         char name[64];
         ThreadName(seen[i], name, sizeof(name));
-        std::fprintf(stderr, "GPU trace: thread %u is %s\n", seen[i], name);
+        aln_log_linef(stderr, "GPU trace: thread %u is %s", seen[i], name);
     }
 }
 
@@ -250,106 +255,104 @@ void PrintEntry(u64 seq, Event event, u32 thread, const u64 (&a)[4]) noexcept {
     char tag[9];
     switch (event) {
     case Event::Submit:
-        std::fprintf(stderr,
-                     "  #%llu tid %u %s submit tick %llu, %llu waits (first %llu), result %lld\n",
-                     (unsigned long long)seq, thread, TimelineName(a[3] >> 32), (unsigned long long)a[0],
-                     (unsigned long long)a[1], (unsigned long long)a[2], (long long)(s32)a[3]);
+        aln_log_linef(stderr,
+                      "  #%llu tid %u %s submit tick %llu, %llu waits (first %llu), result %lld",
+                      (unsigned long long)seq, thread, TimelineName(a[3] >> 32), (unsigned long long)a[0],
+                      (unsigned long long)a[1], (unsigned long long)a[2], (long long)(s32)a[3]);
         break;
     case Event::SparseBind:
-        std::fprintf(stderr, "  #%llu tid %u sparse bind memory tick %llu, %llu buffers, result %lld\n",
-                     (unsigned long long)seq, thread, (unsigned long long)a[0],
-                     (unsigned long long)a[1], (long long)(s32)a[2]);
+        aln_log_linef(stderr, "  #%llu tid %u sparse bind memory tick %llu, %llu buffers, result %lld",
+                      (unsigned long long)seq, thread, (unsigned long long)a[0],
+                      (unsigned long long)a[1], (long long)(s32)a[2]);
         break;
     case Event::BlockingWait:
-        std::fprintf(stderr, "  #%llu tid %u blocking wait for %s tick %llu (completed %llu)\n",
-                     (unsigned long long)seq, thread, TimelineName(a[2]), (unsigned long long)a[0],
-                     (unsigned long long)a[1]);
+        aln_log_linef(stderr, "  #%llu tid %u blocking wait for %s tick %llu (completed %llu)",
+                      (unsigned long long)seq, thread, TimelineName(a[2]), (unsigned long long)a[0],
+                      (unsigned long long)a[1]);
         break;
     case Event::ShaderCompile:
         PrintTag(tag, a[1]);
-        std::fprintf(stderr, "  #%llu tid %u compile %s shader %#018llx, permutation %#llx\n",
-                     (unsigned long long)seq, thread, tag, (unsigned long long)a[0],
-                     (unsigned long long)a[2]);
+        aln_log_linef(stderr, "  #%llu tid %u compile %s shader %#018llx, permutation %#llx",
+                      (unsigned long long)seq, thread, tag, (unsigned long long)a[0],
+                      (unsigned long long)a[2]);
         break;
     case Event::PipelineFirstUse: {
         const char* what = "first use of";
         if (a[0] == u64(PipelineKind::Compute)) {
-            std::fprintf(stderr,
-                         "  #%llu tid %u %s compute pipeline cs %#010llx, groups %llux%llux%llu\n",
-                         (unsigned long long)seq, thread, what, (unsigned long long)a[1],
-                         (unsigned long long)(a[2] & 0x1FFFFF),
-                         (unsigned long long)((a[2] >> 21) & 0x1FFFFF),
-                         (unsigned long long)((a[2] >> 42) & 0x1FFFFF));
+            char groups[48];
+            PrintGroups(groups, sizeof(groups), a[2]);
+            aln_log_linef(stderr, "  #%llu tid %u %s compute pipeline cs %#010llx, groups %s",
+                          (unsigned long long)seq, thread, what, (unsigned long long)a[1], groups);
         } else {
-            std::fprintf(stderr,
-                         "  #%llu tid %u %s graphics pipeline vs %#010llx gs %#010llx ps %#010llx\n",
-                         (unsigned long long)seq, thread, what, (unsigned long long)a[1],
-                         (unsigned long long)a[2], (unsigned long long)a[3]);
+            aln_log_linef(stderr,
+                          "  #%llu tid %u %s graphics pipeline vs %#010llx gs %#010llx ps %#010llx",
+                          (unsigned long long)seq, thread, what, (unsigned long long)a[1],
+                          (unsigned long long)a[2], (unsigned long long)a[3]);
         }
         break;
     }
     case Event::ArenaCreated:
-        std::fprintf(stderr,
-                     "  #%llu tid %u buffer arena at %#llx, %llu bytes, aliasing %llu resident ranges\n",
-                     (unsigned long long)seq, thread, (unsigned long long)a[0],
-                     (unsigned long long)a[1], (unsigned long long)a[2]);
+        aln_log_linef(stderr,
+                      "  #%llu tid %u buffer arena at %#llx, %llu bytes, aliasing %llu resident ranges",
+                      (unsigned long long)seq, thread, (unsigned long long)a[0],
+                      (unsigned long long)a[1], (unsigned long long)a[2]);
         break;
     case Event::CopyLayersCoerced:
-        std::fprintf(stderr,
-                     "  #%llu tid %u image copy layers coerced: source %llu, destination %llu\n",
-                     (unsigned long long)seq, thread, (unsigned long long)a[0],
-                     (unsigned long long)a[1]);
+        aln_log_linef(stderr,
+                      "  #%llu tid %u image copy layers coerced: source %llu, destination %llu",
+                      (unsigned long long)seq, thread, (unsigned long long)a[0],
+                      (unsigned long long)a[1]);
         break;
     case Event::GeometryOutputClamp:
-        std::fprintf(stderr,
-                     "  #%llu tid %u gs %#010llx output vertices %llu -> %llu (%llu components each)\n",
-                     (unsigned long long)seq, thread, (unsigned long long)a[0],
-                     (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
+        aln_log_linef(stderr,
+                      "  #%llu tid %u gs %#010llx output vertices %llu -> %llu (%llu components each)",
+                      (unsigned long long)seq, thread, (unsigned long long)a[0],
+                      (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
         break;
     case Event::RenderingMismatch:
-        std::fprintf(stderr, "  #%llu tid %u unpaired dynamic rendering (kind %llu), corrected\n",
-                     (unsigned long long)seq, thread, (unsigned long long)a[0]);
+        aln_log_linef(stderr, "  #%llu tid %u unpaired dynamic rendering (kind %llu), corrected",
+                      (unsigned long long)seq, thread, (unsigned long long)a[0]);
         break;
     case Event::NonUniformSubgroupOp:
         PrintTag(tag, a[1]);
-        std::fprintf(stderr, "  #%llu tid %u shader %#018llx: %s in non-uniform control flow\n",
-                     (unsigned long long)seq, thread, (unsigned long long)a[0], tag);
+        aln_log_linef(stderr, "  #%llu tid %u shader %#018llx: %s in non-uniform control flow",
+                      (unsigned long long)seq, thread, (unsigned long long)a[0], tag);
         break;
     case Event::AllocationFallback:
         if (a[2] == u64(Fallback::BufferOverBudget)) {
             PrintTag(tag, a[1]);
-            std::fprintf(stderr, "  #%llu tid %u %s buffer of %llu MiB allocated over the memory budget\n",
-                         (unsigned long long)seq, thread, tag, (unsigned long long)(a[0] >> 20));
+            aln_log_linef(stderr, "  #%llu tid %u %s buffer of %llu MiB allocated over the memory budget",
+                          (unsigned long long)seq, thread, tag, (unsigned long long)(a[0] >> 20));
             break;
         }
         if (a[2] == u64(Fallback::SparseBackingInSystemMemory)) {
-            std::fprintf(stderr, "  #%llu tid %u buffer arena backing of %llu KiB in memory type %llu\n",
-                         (unsigned long long)seq, thread, (unsigned long long)(a[0] >> 10),
-                         (unsigned long long)a[1]);
+            aln_log_linef(stderr, "  #%llu tid %u buffer arena backing of %llu KiB in memory type %llu",
+                          (unsigned long long)seq, thread, (unsigned long long)(a[0] >> 10),
+                          (unsigned long long)a[1]);
             break;
         }
-        std::fprintf(stderr, "  #%llu tid %u image %llux%llu allocated %s\n", (unsigned long long)seq,
-                     thread, (unsigned long long)a[0], (unsigned long long)a[1],
-                     a[2] == u64(Fallback::ImageOverBudget) ? "over the memory budget"
+        aln_log_linef(stderr, "  #%llu tid %u image %llux%llu allocated %s", (unsigned long long)seq,
+                      thread, (unsigned long long)a[0], (unsigned long long)a[1],
+                      a[2] == u64(Fallback::ImageOverBudget) ? "over the memory budget"
                                                             : "in system memory");
         break;
     case Event::HeapBudget:
-        std::fprintf(stderr, "  #%llu tid %u heap %llu %s: %llu MiB used of %llu MiB budget\n",
-                     (unsigned long long)seq, thread, (unsigned long long)a[0],
-                     a[3] ? "went over its budget" : "is back within its budget",
-                     (unsigned long long)(a[1] >> 20), (unsigned long long)(a[2] >> 20));
+        aln_log_linef(stderr, "  #%llu tid %u heap %llu %s: %llu MiB used of %llu MiB budget",
+                      (unsigned long long)seq, thread, (unsigned long long)a[0],
+                      a[3] ? "went over its budget" : "is back within its budget",
+                      (unsigned long long)(a[1] >> 20), (unsigned long long)(a[2] >> 20));
         break;
     case Event::ForeignRecording:
-        std::fprintf(stderr, "  #%llu tid %u recorded while thread %llu owns recording, at %s:%llu\n",
-                     (unsigned long long)seq, thread, (unsigned long long)a[1],
-                     a[2] ? reinterpret_cast<const char*>(a[2]) : "?", (unsigned long long)a[3]);
+        aln_log_linef(stderr, "  #%llu tid %u recorded while thread %llu owns recording, at %s:%llu",
+                      (unsigned long long)seq, thread, (unsigned long long)a[1],
+                      a[2] ? reinterpret_cast<const char*>(a[2]) : "?", (unsigned long long)a[3]);
         break;
     case Event::VulkanFailure:
         PrintTag(tag, a[0]);
-        std::fprintf(stderr, "  #%llu tid %u %s at %s, result %lld, %s tick %llu\n",
-                     (unsigned long long)seq, thread,
-                     s32(a[1]) == DeviceLostResult ? "DEVICE LOST" : "Vulkan failure", tag,
-                     (long long)(s32)a[1], TimelineName(a[3]), (unsigned long long)a[2]);
+        aln_log_linef(stderr, "  #%llu tid %u %s at %s, result %lld, %s tick %llu",
+                      (unsigned long long)seq, thread,
+                      s32(a[1]) == DeviceLostResult ? "DEVICE LOST" : "Vulkan failure", tag,
+                      (long long)(s32)a[1], TimelineName(a[3]), (unsigned long long)a[2]);
         break;
     }
 }
@@ -463,13 +466,13 @@ void SetLastGraphics(u64 vs, u64 gs, u64 ps) noexcept {
     last_ps.store(ps, std::memory_order_relaxed);
 }
 
-void SetLastDispatch(u64 cs, u32 x, u32 y, u32 z) noexcept {
+void SetLastDispatch(u64 cs, u64 groups) noexcept {
     last_cs.store(cs, std::memory_order_relaxed);
-    last_dispatch.store(PackGroups(x, y, z), std::memory_order_relaxed);
+    last_dispatch.store(groups, std::memory_order_relaxed);
     const u64 index = recording_set.dispatch_count.fetch_add(1, std::memory_order_relaxed);
     DispatchUse& use = recording_set.dispatches[index % DispatchesPerSet];
     use.cs.store(cs, std::memory_order_relaxed);
-    use.groups.store(PackGroups(x, y, z), std::memory_order_relaxed);
+    use.groups.store(groups, std::memory_order_relaxed);
 }
 
 void SetDispatchSummary(const char* summary) noexcept {
@@ -515,61 +518,60 @@ void Dump(const char* reason) noexcept {
         return;
     }
     const u64 last = next_seq.load(std::memory_order_acquire) - 1;
-    const u64 dims = last_dispatch.load(std::memory_order_relaxed);
+    char dims[48];
+    PrintGroups(dims, sizeof(dims), last_dispatch.load(std::memory_order_relaxed));
     char detecting[64];
     ThreadName(ThreadId(), detecting, sizeof(detecting));
-    std::fprintf(stderr, "GPU trace: %s, detected on thread %u (%s)\n", reason, ThreadId(),
-                 detecting);
-    std::fprintf(stderr, "GPU trace: device %s\n", device_identity[0] ? device_identity : "unknown");
-    std::fprintf(stderr, "GPU trace: Vulkan layers %s\n",
-                 layer_summary[0] ? layer_summary : "unknown");
-    std::fprintf(stderr, "GPU trace: Vulkan dispatch %s\n",
-                 dispatch_summary[0] ? dispatch_summary : "unknown");
+    aln_log_linef(stderr, "GPU trace: %s, detected on thread %u (%s)", reason, ThreadId(),
+                  detecting);
+    aln_log_linef(stderr, "GPU trace: device %s", device_identity[0] ? device_identity : "unknown");
+    aln_log_linef(stderr, "GPU trace: Vulkan layers %s",
+                  layer_summary[0] ? layer_summary : "unknown");
+    aln_log_linef(stderr, "GPU trace: Vulkan dispatch %s",
+                  dispatch_summary[0] ? dispatch_summary : "unknown");
     for (u32 timeline = 0; timeline < NumTimelines; ++timeline) {
         const u64 submitted = submitted_ticks[timeline].load(std::memory_order_relaxed);
         if (submitted == 0 && timeline != u32(Timeline::Draw)) {
             continue;
         }
-        std::fprintf(stderr,
-                     "GPU trace: %s timeline: last submitted tick %llu, last completed tick %llu\n",
-                     TimelineName(timeline), (unsigned long long)submitted,
-                     (unsigned long long)completed_ticks[timeline].load(std::memory_order_relaxed));
+        aln_log_linef(stderr,
+                      "GPU trace: %s timeline: last submitted tick %llu, last completed tick %llu",
+                      TimelineName(timeline), (unsigned long long)submitted,
+                      (unsigned long long)completed_ticks[timeline].load(std::memory_order_relaxed));
     }
-    std::fprintf(stderr, "GPU trace: at the last submission %llu operations waited for GPU ticks, "
-                         "%llu recorded chunks were queued\n",
-                 (unsigned long long)pending_operations.load(std::memory_order_relaxed),
-                 (unsigned long long)queued_record_chunks.load(std::memory_order_relaxed));
-    std::fprintf(stderr,
-                 "GPU trace: last recorded draw vs %#010llx gs %#010llx ps %#010llx; dispatch cs "
-                 "%#010llx groups %llux%llux%llu\n",
-                 (unsigned long long)last_vs.load(std::memory_order_relaxed),
-                 (unsigned long long)last_gs.load(std::memory_order_relaxed),
-                 (unsigned long long)last_ps.load(std::memory_order_relaxed),
-                 (unsigned long long)last_cs.load(std::memory_order_relaxed),
-                 (unsigned long long)(dims & 0x1FFFFF), (unsigned long long)((dims >> 21) & 0x1FFFFF),
-                 (unsigned long long)((dims >> 42) & 0x1FFFFF));
+    aln_log_linef(stderr, "GPU trace: at the last submission %llu operations waited for GPU ticks, "
+                          "%llu recorded chunks were queued",
+                  (unsigned long long)pending_operations.load(std::memory_order_relaxed),
+                  (unsigned long long)queued_record_chunks.load(std::memory_order_relaxed));
+    aln_log_linef(stderr,
+                  "GPU trace: last recorded draw vs %#010llx gs %#010llx ps %#010llx; dispatch cs "
+                  "%#010llx groups %s",
+                  (unsigned long long)last_vs.load(std::memory_order_relaxed),
+                  (unsigned long long)last_gs.load(std::memory_order_relaxed),
+                  (unsigned long long)last_ps.load(std::memory_order_relaxed),
+                  (unsigned long long)last_cs.load(std::memory_order_relaxed), dims);
     PrintUnfinishedShaders(submitted_ticks[u32(Timeline::Draw)].load(std::memory_order_relaxed),
                            completed_ticks[u32(Timeline::Draw)].load(std::memory_order_relaxed));
     if (const char* file = replay_file.load(std::memory_order_relaxed)) {
-        std::fprintf(stderr, "GPU trace: command buffer replay was inside a command recorded at %s:%u\n",
-                     file, replay_line.load(std::memory_order_relaxed));
+        aln_log_linef(stderr, "GPU trace: command buffer replay was inside a command recorded at %s:%u",
+                      file, replay_line.load(std::memory_order_relaxed));
     } else {
-        std::fprintf(stderr, "GPU trace: no recorded command was being replayed\n");
+        aln_log_linef(stderr, "GPU trace: no recorded command was being replayed");
     }
     const u64 first = last >= Capacity ? last - Capacity + 1 : 1;
     {
         char owner[64];
         const u32 owner_tid = recording_owner.load(std::memory_order_relaxed);
         ThreadName(owner_tid, owner, sizeof(owner));
-        std::fprintf(stderr,
-                     "GPU trace: recording owner at the last submission thread %u (%s), %llu ownership "
-                     "changes, %llu takeovers\n",
-                     owner_tid, owner, (unsigned long long)ownership_changes.load(std::memory_order_relaxed),
-                     (unsigned long long)ownership_takeovers.load(std::memory_order_relaxed));
+        aln_log_linef(stderr,
+                      "GPU trace: recording owner at the last submission thread %u (%s), %llu ownership "
+                      "changes, %llu takeovers",
+                      owner_tid, owner, (unsigned long long)ownership_changes.load(std::memory_order_relaxed),
+                      (unsigned long long)ownership_takeovers.load(std::memory_order_relaxed));
     }
     PrintThreadNames(first, last);
-    std::fprintf(stderr, "GPU trace: events %llu..%llu (oldest first)\n", (unsigned long long)first,
-                 (unsigned long long)last);
+    aln_log_linef(stderr, "GPU trace: events %llu..%llu (oldest first)", (unsigned long long)first,
+                  (unsigned long long)last);
     for (u64 seq = first; seq <= last; ++seq) {
         const Entry& entry = ring[seq % Capacity];
         if (entry.seq.load(std::memory_order_acquire) != seq) {

@@ -134,7 +134,9 @@ std::string ModuleOf(const void* address) {
         !GetModuleFileNameW(module, path, MAX_PATH)) {
         return "unknown";
     }
-    return std::filesystem::path{path}.filename().string();
+    wchar_t executable[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
+    return ModuleLabel(path, length && length < MAX_PATH ? std::filesystem::path{executable} : std::filesystem::path{});
 }
 
 } // namespace AlnVkLayers

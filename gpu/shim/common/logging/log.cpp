@@ -4,6 +4,7 @@
 #include <cstring>
 #include <mutex>
 #include "common/logging/log.h"
+#include "log_line.h"
 
 namespace Common::Log {
 static Level threshold() {
@@ -23,8 +24,9 @@ void Write(std::string_view log_class, Level level, const char* file, int line, 
     static std::mutex mutex;
     static const char* names[] = {"Trace", "Debug", "Info", "Warning", "Error", "Critical"};
     const char* base = std::strrchr(file, '/');
+    const std::string text = fmt::format("GPU [{}] <{}> {}:{} {}: {}\n", log_class, names[int(level)],
+                                         base ? base + 1 : file, line, function, message);
     std::scoped_lock lock{mutex};
-    std::fprintf(stderr, "GPU [%.*s] <%s> %s:%d %s: %s\n", int(log_class.size()), log_class.data(),
-                 names[int(level)], base ? base + 1 : file, line, function, message.c_str());
+    aln_log_write(stderr, text.data(), text.size());
 }
 } // namespace Common::Log

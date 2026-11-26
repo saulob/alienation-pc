@@ -23,7 +23,7 @@ Pipeline::Pipeline(const Instance& instance_, Scheduler& scheduler_, DescriptorH
 
 Pipeline::~Pipeline() = default;
 
-void Pipeline::TraceUse(u32 groups_x, u32 groups_y, u32 groups_z) const {
+void Pipeline::TraceUse(u64 groups) const {
     using namespace Common::GpuTrace;
     const auto hash = [&](Shader::SwStage stage) -> u64 {
         const auto* info = stages[u32(stage)];
@@ -34,13 +34,12 @@ void Pipeline::TraceUse(u32 groups_x, u32 groups_y, u32 groups_z) const {
     const bool note = noted_generation.exchange(generation, std::memory_order_relaxed) != generation;
     if (is_compute) {
         const u64 cs = hash(Shader::SwStage::Compute);
-        SetLastDispatch(cs, groups_x, groups_y, groups_z);
+        SetLastDispatch(cs, groups);
         if (note) {
             NoteShaders(PipelineKind::Compute, cs);
         }
         if (first) {
-            Record(Event::PipelineFirstUse, u64(PipelineKind::Compute), cs,
-                   PackGroups(groups_x, groups_y, groups_z));
+            Record(Event::PipelineFirstUse, u64(PipelineKind::Compute), cs, groups);
         }
         return;
     }

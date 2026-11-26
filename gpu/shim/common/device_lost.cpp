@@ -8,6 +8,7 @@
 #include <ctime>
 #include <thread>
 #include "common/device_lost.h"
+#include "log_line.h"
 
 namespace Common::DeviceLost {
 namespace {
@@ -35,9 +36,7 @@ struct Appender {
 };
 
 void PrintToStderr(const char* line) {
-    std::fputs(line, stderr);
-    std::fputc('\n', stderr);
-    std::fflush(stderr);
+    aln_log_line(stderr, line);
 }
 
 void CaptureGpuTrace(const RootCause& root) {
@@ -363,14 +362,14 @@ void ArmSimulationFromEnvironment() {
     Operation operation{};
     u64 calls = 0;
     if (!ParseSimulation(value, operation, calls)) {
-        std::fprintf(stderr, "Diagnostics: ALN_SIMULATE_DEVICE_LOST=%s not understood; nothing simulated\n", value);
+        aln_log_linef(stderr, "Diagnostics: ALN_SIMULATE_DEVICE_LOST=%s not understood; nothing simulated", value);
         return;
     }
     Global().ArmSimulation(operation, calls);
-    std::fprintf(stderr,
-                 "Diagnostics: ALN_SIMULATE_DEVICE_LOST armed: call %llu of %s reports a device loss without "
-                 "reaching the driver (diagnostic only, no real device loss)\n",
-                 (unsigned long long)calls, OperationName(operation));
+    aln_log_linef(stderr,
+                  "Diagnostics: ALN_SIMULATE_DEVICE_LOST armed: call %llu of %s reports a device loss without "
+                  "reaching the driver (diagnostic only, no real device loss)",
+                  (unsigned long long)calls, OperationName(operation));
 }
 
 } // namespace Common::DeviceLost

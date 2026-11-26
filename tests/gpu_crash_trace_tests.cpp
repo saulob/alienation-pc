@@ -1,14 +1,22 @@
 // GPU crash trace and geometry output tests: the OutputVertices bound of a translated geometry shader, and the
 // bounded GPU operation trace printed on device loss. No Vulkan device, window or game files.
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-#ifndef _WIN32
+#include <thread>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
 #include <sys/wait.h>
+#include <unistd.h>
 #endif
 
+#include "aln_vk_layers.h"
 #include "common/assert.h"
 #include "common/gpu_trace.h"
+#include "log_line.h"
 #include "shader_recompiler/backend/spirv/geometry_output.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/texture_cache/image.h"
@@ -154,7 +162,7 @@ void TraceIsBoundedAndPrintedOnce(const char* path) {
         NoteShaders(PipelineKind::Graphics, 0x2000 + i, 0, 0x5000);
     }
     for (u32 i = 0; i < 40; ++i) {
-        SetLastDispatch(0x3000 + i, i + 1, 2, 1);
+        SetLastDispatch(0x3000 + i, PackGroups(i + 1, 2, 1));
     }
     SetSubmittedTick(Timeline::Draw, 34967);
     CHECK(ShaderGeneration() == generation + 1);
@@ -167,7 +175,7 @@ void TraceIsBoundedAndPrintedOnce(const char* path) {
     SetCompletedTick(Timeline::SparseBind, 212);
     SetCompletedTick(Timeline::Present, 9090);
     Record(Event::BlockingWait, 34967, 34966, u64(Timeline::Draw));
-    SetLastDispatch(0xabcd, 8, 4, 1);
+    SetLastDispatch(0xabcd, PackGroups(8, 4, 1));
     SetPendingWork(3, 2);
     SetDispatchSummary("vkQueueSubmit test.dll, vkCmdDraw driver.dll");
     SetReplaySite("vk_rasterizer.cpp", 1234);
@@ -383,6 +391,158 @@ void TimelinesStaySeparate(const char* self, const std::string& path) {
     CHECK(text.find("fault report 1") > text.find("DEVICE LOST at present"));
 }
 
+constexpr const char* NoiseLine = "Audio stats port 0: a whole line from another thread";
+
+// stdout and stderr on one file, unbuffered, as runtime_log.c redirects them for the run log.
+bool RedirectLikeTheRunLog(const std::string& path) {
+    if (!std::freopen(path.c_str(), "w", stdout) || !std::freopen(path.c_str(), "a", stderr)) {
+        return false;
+    }
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+    _dup2(_fileno(stdout), _fileno(stderr));
+#else
+    dup2(fileno(stdout), fileno(stderr));
+#endif
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    return true;
+}
+
+// ALN-S396F4: the trace is printed while other threads keep logging; an indirect dispatch's groups are unknown.
+int LinesChild(const std::string& path) {
+    using namespace Common::GpuTrace;
+    if (!RedirectLikeTheRunLog(path)) {
+        return 2;
+    }
+    std::atomic<bool> done{false};
+    std::atomic<u32> written{0};
+    std::thread other([&] {
+        while (!done.load(std::memory_order_relaxed)) {
+            aln_log_line(stdout, NoiseLine);
+            written.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    for (u64 tick = 1; tick <= 600; ++tick) {
+        Record(Event::Submit, tick, 1, tick - 1, 0);
+    }
+    Record(Event::PipelineFirstUse, u64(PipelineKind::Compute), 0x31f41dfe, IndirectGroups);
+    SetSubmittedTick(Timeline::Draw, 6285055);
+    SetLastDispatch(0x00000002, PackGroups(0, 0, 0));
+    SetLastDispatch(0xf05de2d5, PackGroups(64, 1, 1));
+    SetLastDispatch(0x31f41dfe, IndirectGroups);
+    SetSubmittedTick(Timeline::Draw, 6285056);
+    SetCompletedTick(Timeline::Draw, 6285055);
+    while (written.load(std::memory_order_relaxed) < 200) {
+        std::this_thread::yield();
+    }
+    Dump("Vulkan device lost");
+    done.store(true, std::memory_order_relaxed);
+    other.join();
+    return 0;
+}
+
+void TraceLinesStayWhole(const char* self, const std::string& path) {
+    const std::string command = std::string{"\""} + self + "\" --lines-child";
+    int status = std::system(command.c_str());
+#ifndef _WIN32
+    status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+    CHECK(status == 0);
+    const std::string text = ReadFile(path.c_str());
+    size_t torn = 0, noise = 0, start = 0;
+    while (start < text.size()) {
+        size_t end = text.find('\n', start);
+        end = end == std::string::npos ? text.size() : end;
+        const std::string line = text.substr(start, end - start);
+        if (line == NoiseLine) {
+            ++noise;
+        } else if (line.find("whole line from another") != std::string::npos ||
+                   line.find("Audio stats") != std::string::npos) {
+            ++torn;
+        }
+        start = end + 1;
+    }
+    CHECK(torn == 0);
+    CHECK(noise >= 200);
+    CHECK(Count(text, "GPU trace: Vulkan device lost") == 1);
+    CHECK(Count(text, " submit tick ") == 511);
+    CHECK(text.find("\n  #600 tid ") != std::string::npos);
+    CHECK(text.find("tick 6285056 was not completed; it recorded 0 pipelines (0 compute, 0 graphics), 3 dispatches\n") !=
+          std::string::npos);
+    CHECK(text.find("\nGPU trace:     cs 0x00000002 0x0x0 cs 0xf05de2d5 64x1x1 cs 0x31f41dfe indirect\n") !=
+          std::string::npos);
+    CHECK(text.find("dispatch cs 0x31f41dfe groups indirect\n") != std::string::npos);
+    CHECK(text.find("first use of compute pipeline cs 0x31f41dfe, groups indirect\n") != std::string::npos);
+}
+
+// The line writer appends one newline, cuts what does not fit and formats like printf.
+void LogLineFormatting(const std::string& path) {
+    std::FILE* file = std::fopen(path.c_str(), "wb");
+    CHECK(file != nullptr);
+    if (!file) {
+        return;
+    }
+    aln_log_line(file, "plain");
+    aln_log_linef(file, "cs %#010llx groups %s", 0x31f41dfeull, "indirect");
+    aln_log_line(file, "");
+    const std::string longest(ALN_LOG_LINE_MAX + 100, 'x');
+    aln_log_line(file, longest.c_str());
+    aln_log_linef(file, "%s", longest.c_str());
+    std::fclose(file);
+    const std::string text = ReadFile(path.c_str());
+    const std::string cut(ALN_LOG_LINE_MAX - 2, 'x');
+    CHECK(text == "plain\ncs 0x31f41dfe groups indirect\n\n" + cut + "\n" + cut + "\n");
+}
+
+const char* FakeEnvironment(const char* name) {
+    const std::string key = name;
+    if (key == "VK_INSTANCE_LAYERS" || key == "VK_LOADER_LAYERS_ENABLE") {
+        return "VK_LAYER_recomplauncher_reshade";
+    }
+    if (key == "VK_LAYER_PATH") {
+        return "C:\\Users\\Someone\\AppData\\Roaming\\launcher\\looks\\alienation-pc\\vk";
+    }
+    if (key == "VK_LOADER_DRIVERS_SELECT") {
+        return "*nvidia*";
+    }
+    if (key == "VK_LOADER_LAYERS_DISABLE") {
+        return "";
+    }
+    return nullptr;
+}
+
+// ALN-S396F4: a launcher enabled a ReShade build as an explicit layer through the environment; the log listed only
+// registered implicit layers and named the proxy dxgi.dll in the game folder like the system library.
+void LayersFromTheEnvironment() {
+    using AlnVkLayers::DescribeEnvironmentLayers;
+    CHECK(DescribeEnvironmentLayers(FakeEnvironment) ==
+          "VK_INSTANCE_LAYERS=VK_LAYER_recomplauncher_reshade, VK_LOADER_LAYERS_ENABLE=VK_LAYER_recomplauncher_reshade, "
+          "VK_LAYER_PATH=(set), VK_LOADER_DRIVERS_SELECT=*nvidia*");
+    CHECK(DescribeEnvironmentLayers([](const char*) -> const char* { return nullptr; }) == "none");
+    const std::string many(200, 'L');
+    CHECK(DescribeEnvironmentLayers([&](const char* name) -> const char* {
+              return std::string{name} == "VK_INSTANCE_LAYERS" ? many.c_str() : nullptr;
+          }) == "VK_INSTANCE_LAYERS=(set)");
+}
+
+void ModuleLabels() {
+    using AlnVkLayers::ModuleLabel;
+    const std::filesystem::path game = "E:/Games/AlienationPC/alienation.exe";
+    CHECK(ModuleLabel("E:/Games/AlienationPC/dxgi.dll", game) == "dxgi.dll (game folder)");
+    CHECK(ModuleLabel("e:/games/alienationpc/DXGI.DLL", game) == "DXGI.DLL (game folder)");
+    CHECK(ModuleLabel("C:/Windows/System32/dxgi.dll", game) == "dxgi.dll");
+    CHECK(ModuleLabel("E:/Games/AlienationPC/sub/dxgi.dll", game) == "dxgi.dll");
+    CHECK(ModuleLabel("E:/Games/AlienationPC/alienation.exe", game) == "alienation.exe");
+    CHECK(ModuleLabel("E:/Games/AlienationPC/dxgi.dll", {}) == "dxgi.dll");
+    CHECK(AlnVkLayers::ModuleOf(nullptr) == "unknown");
+#ifdef _WIN32
+    const std::string self = AlnVkLayers::ModuleOf(reinterpret_cast<const void*>(&ModuleLabels));
+    CHECK(self.find("aln-gpu-crash-trace-tests") == 0 && self.find("(game folder)") == std::string::npos);
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -394,6 +554,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string{argv[1]} == "--timeline-child") {
         return TimelineChild(timeline_path);
+    }
+    const std::string lines_path = self + ".lines.txt";
+    if (argc == 2 && std::string{argv[1]} == "--lines-child") {
+        return LinesChild(lines_path);
     }
     RingBoundsMaxVertOut();
     MaxVertOutWhenRingIsLarger();
@@ -407,6 +571,13 @@ int main(int argc, char** argv) {
     std::remove(assert_path.c_str());
     TimelinesStaySeparate(self.c_str(), timeline_path);
     std::remove(timeline_path.c_str());
+    TraceLinesStayWhole(self.c_str(), lines_path);
+    std::remove(lines_path.c_str());
+    const std::string format_path = self + ".format.txt";
+    LogLineFormatting(format_path);
+    std::remove(format_path.c_str());
+    LayersFromTheEnvironment();
+    ModuleLabels();
     const std::string trace_path = self + ".trace.txt";
     TraceIsBoundedAndPrintedOnce(trace_path.c_str());
     std::remove(trace_path.c_str());

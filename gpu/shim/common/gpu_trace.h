@@ -58,7 +58,8 @@ void SetPendingWork(u64 pending_operations, u64 queued_record_chunks) noexcept;
 void SetRecordingOwner(u32 owner, u64 changes, u64 takeovers) noexcept;
 void SetLastGraphics(u64 vs, u64 gs, u64 ps) noexcept;
 // Also kept in order with the submission being built: its newest 32 dispatches are traced.
-void SetLastDispatch(u64 cs, u32 x, u32 y, u32 z) noexcept;
+// `groups` is PackGroups(x, y, z), or IndirectGroups.
+void SetLastDispatch(u64 cs, u64 groups) noexcept;
 // Where the command being replayed into the command buffer was recorded; null when idle.
 void SetReplaySite(const char* file, u32 line) noexcept;
 
@@ -79,6 +80,9 @@ void Dump(const char* reason) noexcept;
 constexpr u64 PackGroups(u32 x, u32 y, u32 z) noexcept {
     return u64(x & 0x1FFFFF) | (u64(y & 0x1FFFFF) << 21) | (u64(z & 0x1FFFFF) << 42);
 }
+
+// An indirect dispatch: its group counts live in a GPU buffer, unknown when it is recorded.
+constexpr u64 IndirectGroups = 1ull << 63;
 
 // First eight bytes of a short name, for stage and site tags in event payloads.
 constexpr u64 Tag(const char* text) noexcept {
