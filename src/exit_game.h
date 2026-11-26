@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "guest_hook.h"
+#include "site_locate.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +41,11 @@ size_t exit_game_stub_bytes(void);
 
 /* Checks every hooked byte. 0 with *why naming the failed check. */
 int exit_game_verify(const uint8_t *image, uint64_t size, const ExitGameSite *site, const char **why);
+/* Finds the hooked code by the fingerprints exit_game_verify checks. `exit_app` is the function registered as the
+ * exit_game_application native, or 0 when its fingerprint alone must be unique. 1 with the candidate in *site; 0 with
+ * *why otherwise. Reads only. */
+int exit_game_locate(const uint8_t *image, uint64_t size, uint32_t exit_app, ExitGameSite *site, AlnSiteScan *scan,
+                     const char **why);
 
 /* Installs the hooks after exit_game_verify; 0, saying why, with nothing written otherwise. */
 int exit_game_install(uint8_t *image, uint64_t size, const ExitGameSite *site, uint8_t *stubs, size_t stubs_size);

@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "guest_hook.h"
+#include "site_locate.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,6 +61,11 @@ typedef struct {
 
 const OnlineStatusSite *online_status_site(const char *build);
 int online_status_verify(const uint8_t *image, uint64_t size, const OnlineStatusSite *site, const char **why);
+/* Finds server_request_auth_code and the localize helper by the fingerprints online_status_verify checks. `auth_code`
+ * is the function registered as that native, or 0 when its fingerprint alone must be unique. 1 with the candidate in
+ * *site; 0 with *why otherwise. Reads only. */
+int online_status_locate(const uint8_t *image, uint64_t size, uint32_t auth_code, OnlineStatusSite *site, AlnSiteScan *scan,
+                         const char **why);
 size_t online_status_stub_bytes(void);
 /* The text hooks and the auth native's answers to the script; `state` is the current ONLINE_STATUS_*. */
 int online_status_install(uint8_t *image, uint64_t size, const char *build, int (*state)(void), uint8_t *stubs,

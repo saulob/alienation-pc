@@ -33,20 +33,31 @@ target_link_libraries(aln_imgui_sdl PUBLIC SDL3::SDL3)
 # needed (tests link only this).
 find_package(ZLIB REQUIRED)
 find_package(PNG REQUIRED)
-add_library(aln_launcher_core STATIC addon_install.cpp boot_image.cpp dlc_catalog.cpp dlc_diagnostics.cpp dlc_view.cpp
+# The loader's site verifiers and locators, for the unsupported-build diagnostics; the game executable builds the same
+# sources itself, so it never links these copies.
+add_library(aln_site_checks STATIC ${PROJECT_SOURCE_DIR}/src/exit_game.c ${PROJECT_SOURCE_DIR}/src/guest_hook.c
+    ${PROJECT_SOURCE_DIR}/src/online_status.c ${PROJECT_SOURCE_DIR}/src/runtime_cheats.cpp ${PROJECT_SOURCE_DIR}/src/script_hook.cpp
+    ${PROJECT_SOURCE_DIR}/src/skip_intro.c ${PROJECT_SOURCE_DIR}/src/stepper_diag.c ${PROJECT_SOURCE_DIR}/src/ultrawide_camera.c)
+target_include_directories(aln_site_checks PUBLIC ${PROJECT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(aln_site_checks PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln_site_checks PRIVATE -Wall -Wextra)
+
+add_library(aln_launcher_core STATIC addon_install.cpp boot_image.cpp build_diagnostics.cpp build_features.cpp build_scan.cpp
+    dlc_catalog.cpp dlc_diagnostics.cpp dlc_view.cpp
     file_browser.cpp game_files.cpp game_install.cpp game_process.cpp
     game_profile.cpp header_art.cpp incident_report.cpp log_scrubber.cpp report_history.cpp online_client.cpp online_settings.cpp
     online_view.cpp options.cpp page_icons.cpp paths.cpp frame_rate.c menu_buttons.c pkg_extract.cpp resolution.c settings.cpp
     controller_prompts.cpp controller_prompts_style.c controller_prompts_data.c
     controller_prompts_glyphs_data.c exit_game_script.c exit_game_stream.cpp online_status_script.c text_fix.c text_fix_stream.cpp
-    ultrawide_layout.cpp ultrawide_screen.cpp ultrawide_script.c store_shortcut_script.c
+    ultrawide_layout.cpp ultrawide_screen.cpp ultrawide_screen_pieces.c ultrawide_script.c store_shortcut_script.c
     trophy_content.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trophy_data.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_key.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_pack.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trophy_runtime.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_service.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trophy_store.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_view.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trp_archive.cpp)
 target_include_directories(aln_launcher_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(aln_launcher_core PUBLIC trg_core SDL3::SDL3 aln_ui_text aln_keys aln_net aln_startup_phase PRIVATE ZLIB::ZLIB)
+target_link_libraries(aln_launcher_core PUBLIC trg_core SDL3::SDL3 aln_ui_text aln_keys aln_net aln_startup_phase aln_site_checks
+    PRIVATE ZLIB::ZLIB)
 # Hashes and ciphers: CNG on Windows, OpenSSL's libcrypto elsewhere.
 if (WIN32)
     target_sources(aln_launcher_core PRIVATE crypto_win.cpp)
@@ -195,6 +206,14 @@ target_compile_definitions(aln-game-install-tests PRIVATE ALN_SOURCE_DIR="${PROJ
 target_link_libraries(aln-game-install-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-game-install-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-game-install-tests PRIVATE -Wall -Wextra)
+
+# Unsupported-build diagnostics on synthetic SELF images, folders and stream blocks; the prepared builds as positive
+# controls when game\prepared holds them. Read-only: no game file is written, nothing is installed.
+add_executable(aln-build-diagnostics-tests EXCLUDE_FROM_ALL ../tests/build_diagnostics_tests.cpp)
+target_compile_definitions(aln-build-diagnostics-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(aln-build-diagnostics-tests PRIVATE aln_launcher_core ZLIB::ZLIB)
+set_target_properties(aln-build-diagnostics-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-build-diagnostics-tests PRIVATE -Wall -Wextra)
 
 add_executable(aln-addon-install-tests EXCLUDE_FROM_ALL ../tests/addon_install_tests.cpp ../src/runtime_addons.cpp)
 target_compile_definitions(aln-addon-install-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

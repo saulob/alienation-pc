@@ -134,6 +134,88 @@ int exit_game_verify(const uint8_t *image, uint64_t size, const ExitGameSite *si
     return !reason;
 }
 
+static uint32_t count_code(const uint8_t *image, uint64_t size, const uint8_t *pattern, size_t count, uint64_t *first) {
+    uint32_t found = 0;
+    for (uint64_t at = 0; count <= size && at <= size - count && found < ALN_SITE_COUNT_LIMIT; ++at) {
+        if (image[at] != pattern[0] || !code_matches(image, size, at, pattern, count)) continue;
+        if (!found++ && first) *first = at;
+    }
+    return found;
+}
+
+static void scan_anchor(AlnSiteAnchor *anchor, const uint8_t *image, uint64_t size, const uint8_t *pattern, size_t count) {
+    anchor->matches = count_code(image, size, pattern, count, &anchor->first);
+    if (!anchor->matches)
+        anchor->partial = count_code(image, size, pattern, count < ALN_SITE_PARTIAL_BYTES ? count : ALN_SITE_PARTIAL_BYTES, NULL);
+}
+
+/* The rip-relative operand at `operand` resolves inside the image. */
+static int target_in(const uint8_t *image, uint64_t size, uint64_t operand, uint32_t *target) {
+    if (operand > size || size - operand < 4) return 0;
+    const int64_t value = (int64_t)operand + 4 + read_i32(image + operand);
+    if (value < 0 || (uint64_t)value >= size) return 0;
+    *target = (uint32_t)value;
+    return 1;
+}
+
+/* The layout box call whose function also stores the box offset, within a page before it. */
+enum { BOX_STORE_WINDOW = 0x1000 };
+static int box_call(const uint8_t *image, uint64_t size, uint64_t *call, uint64_t *store) {
+    int found = 0;
+    for (uint64_t at = 0; sizeof(kBoxNewText) <= size && at <= size - sizeof(kBoxNewText); ++at) {
+        if (image[at] != kBoxNewText[0] || !code_matches(image, size, at, kBoxNewText, sizeof(kBoxNewText))) continue;
+        const uint64_t from = at > BOX_STORE_WINDOW ? at - BOX_STORE_WINDOW : 0;
+        uint64_t last = 0;
+        int stores = 0;
+        for (uint64_t back = from; back < at; ++back)
+            if (code_matches(image, size, back, kBoxOffsetStore, sizeof(kBoxOffsetStore))) last = back, ++stores;
+        if (!stores) continue;
+        if (found++) return found;
+        *call = at;
+        *store = last;
+    }
+    return found;
+}
+
+int exit_game_locate(const uint8_t *image, uint64_t size, uint32_t exit_app, ExitGameSite *site, AlnSiteScan *scan,
+                     const char **why) {
+    memset(site, 0, sizeof(*site));
+    site->build = "located";
+    scan->count = 0;
+    AlnSiteAnchor *native = aln_site_anchor(scan, "exit_game_application"), *text = aln_site_anchor(scan, "hud text copy");
+    AlnSiteAnchor *box = aln_site_anchor(scan, "layout box text"), *language = aln_site_anchor(scan, "language getter");
+    scan_anchor(native, image, size, kExitApp, sizeof(kExitApp));
+    scan_anchor(text, image, size, kTextCopy, sizeof(kTextCopy));
+    scan_anchor(box, image, size, kBoxNewText, sizeof(kBoxNewText));
+    scan_anchor(language, image, size, kLanguageName, sizeof(kLanguageName));
+    if (size > UINT32_MAX) return *why = "the image is too large", 0;
+    if (exit_app) {
+        if (!code_matches(image, size, exit_app, kExitApp, sizeof(kExitApp))) return *why = "the registered native differs", 0;
+    } else if (native->matches != 1) {
+        return *why = native->matches ? "exit_game_application is not unique and not registered" : "exit_game_application not found", 0;
+    } else {
+        exit_app = (uint32_t)native->first;
+    }
+    if (text->matches != 1) return *why = text->matches ? "the hud text copy is not unique" : "the hud text copy not found", 0;
+    if (language->matches != 1)
+        return *why = language->matches ? "the language getter is not unique" : "the language getter not found", 0;
+    uint64_t call = 0, store = 0;
+    const int calls = box_call(image, size, &call, &store);
+    if (calls != 1) return *why = calls ? "several layout box text calls store a box offset" : "the layout box text call not found", 0;
+    site->exit_app = exit_app;
+    site->text_copy = (uint32_t)text->first + TEXT_COPY_LEAD;
+    site->box_new_text = (uint32_t)call + BOX_NEW_TEXT_LEAD;
+    site->box_offset_store = (uint32_t)store;
+    site->language_name = (uint32_t)language->first;
+    if (!target_in(image, size, exit_app + 3ull, &site->application) ||
+        !target_in(image, size, site->text_copy + 1ull, &site->text_copy_target) ||
+        !target_in(image, size, site->box_new_text + 1ull, &site->box_new_text_copy) ||
+        !target_in(image, size, site->language_name + 3ull, &site->language_index) ||
+        !target_in(image, size, site->language_name + 10ull, &site->language_table))
+        return *why = "a call or global leaves the image", 0;
+    return 1;
+}
+
 /* The game's current language name, from the table its language getter reads; "" when unset. */
 static void current_language(char *out, size_t size) {
     out[0] = 0;

@@ -121,6 +121,58 @@ int skip_intro_verify(const uint8_t *image, uint64_t size, const SkipIntroSite *
     return 0;
 }
 
+static uint32_t count_matches(const uint8_t *image, uint64_t size, const short *pattern, size_t count, uint64_t *first) {
+    uint32_t found = 0;
+    for (uint64_t at = 0; count <= size && at <= size - count && found < ALN_SITE_COUNT_LIMIT; ++at) {
+        if (image[at] != (uint8_t)pattern[0] || !matches(image, size, at, pattern, count)) continue;
+        if (!found++ && first) *first = at;
+    }
+    return found;
+}
+
+static void scan_anchor(AlnSiteAnchor *anchor, const uint8_t *image, uint64_t size, const short *pattern, size_t count) {
+    anchor->matches = count_matches(image, size, pattern, count, &anchor->first);
+    if (!anchor->matches)
+        anchor->partial = count_matches(image, size, pattern, count < ALN_SITE_PARTIAL_BYTES ? count : ALN_SITE_PARTIAL_BYTES, NULL);
+}
+
+int skip_intro_locate(const uint8_t *image, uint64_t size, SkipIntroSite *site, AlnSiteScan *scan, const char **why) {
+    memset(site, 0, sizeof(*site));
+    site->build = "located";
+    scan->count = 0;
+    AlnSiteAnchor *was = aln_site_anchor(scan, "wasPressed"), *update = aln_site_anchor(scan, "update");
+    scan_anchor(was, image, size, kWasPressed, kWasPressedCount);
+    scan_anchor(update, image, size, kUpdate, kUpdateCount);
+    if (was->matches != 1 || update->matches != 1) {
+        *why = was->matches != 1 ? (was->matches ? "wasPressed is not unique" : "wasPressed not found")
+                                 : (update->matches ? "update is not unique" : "update not found");
+        return 0;
+    }
+    AlnSiteAnchor *slot = aln_site_anchor(scan, "isDown vtable slot");
+    const uint64_t wanted = (uint64_t)(uintptr_t)image + was->first;
+    for (uint64_t at = 0x10; size >= 8 && at <= size - 8 && slot->matches < ALN_SITE_COUNT_LIMIT; at += 8) {
+        uint64_t value;
+        memcpy(&value, image + at, sizeof(value));
+        if (value == wanted && !slot->matches++) slot->first = at - 0x10;
+    }
+    if (slot->matches != 1) {
+        *why = slot->matches ? "wasPressed is in several vtable slots" : "no vtable slot holds wasPressed";
+        return 0;
+    }
+    uint64_t is_down;
+    memcpy(&is_down, image + slot->first, sizeof(is_down));
+    is_down -= (uint64_t)(uintptr_t)image;
+    if (is_down >= size || size > UINT32_MAX) {
+        *why = "isDown is outside the image";
+        return 0;
+    }
+    site->is_down = (uint32_t)is_down;
+    site->was_pressed = (uint32_t)was->first;
+    site->update = (uint32_t)update->first;
+    site->is_down_slot = (uint32_t)slot->first;
+    return 1;
+}
+
 size_t skip_intro_stub_bytes(void) {
     return 2 * guest_hook_stub_size();
 }

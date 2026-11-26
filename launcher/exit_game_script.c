@@ -240,3 +240,27 @@ size_t exit_game_script_patch(uint8_t *sdat, size_t capacity, const ExitGameScri
     put32(sdat + site->campaign_guard, OP_JUMP, campaign_guard_code - site->code);
     return (size_t)(at - sdat);
 }
+
+int64_t exit_game_script_string_index(const uint8_t *sdat, size_t size, const char *text, uint32_t *count) {
+    if (count) *count = 0;
+    if (!sdat || !text || size < STRING_TABLE + 8u) return -1;
+    const uint32_t table = read_u32(sdat + STRING_TABLE) + 4u, entries = read_u32(sdat + STRING_TABLE + 4);
+    if ((uint64_t)table + (uint64_t)entries * 8u > size) return -1;
+    int64_t first = -1;
+    for (uint32_t i = 0; i < entries; ++i) {
+        const char *found = string_at(sdat, size, i);
+        if (!found || strcmp(found, text)) continue;
+        if (first < 0) first = i;
+        if (count) ++*count;
+    }
+    return first;
+}
+
+int64_t exit_game_script_import_index(const uint8_t *sdat, size_t size, const char *name) {
+    if (!sdat || !name || size < STRING_TABLE + 8u) return -1;
+    const uint32_t table = read_u32(sdat + IMPORT_TABLE), count = read_u32(sdat + IMPORT_TABLE + 4);
+    if ((uint64_t)table + (uint64_t)count * 4u > size) return -1;
+    for (uint32_t i = 0; i < count && i <= 0xffffu; ++i)
+        if (import_is(sdat, size, (uint16_t)i, name)) return i;
+    return -1;
+}

@@ -11,7 +11,6 @@
 #endif
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <fstream>
 #include <iterator>
@@ -24,6 +23,7 @@
 #endif
 
 #include "boot_image.h"
+#include "build_diagnostics.h"
 #include "crypto.h"
 #include "localization/ui_text.h"
 #include "pkg_extract.h"
@@ -235,37 +235,69 @@ std::string PackageEbootSha256(Package& package) {
     return HexDigest(digest);
 }
 
-bool IsAlienation(const std::string& sfo) {
-    std::string title = SfoString(sfo, "TITLE");
-    for (char& c : title) {
-        c = char(std::toupper(static_cast<unsigned char>(c)));
-    }
-    return title.find("ALIENATION") != std::string::npos;
+PackageFacts FactsOf(const fs::path& file, const Package& package, const PackageResult& loaded) {
+    PackageFacts facts;
+    facts.file_name = Utf8(file.filename());
+    std::error_code ec;
+    facts.file_size = fs::file_size(file, ec);
+    facts.content_id = package.content_id();
+    facts.entries = package.entry_count();
+    facts.files = package.file_count();
+    facts.declared_bytes = package.total_bytes();
+    facts.inner_readable = loaded.ok();
+    facts.inner_problem = loaded.detail;
+    return facts;
 }
 
-// An Alienation build the port does not support is refused with its identity in the log; never run as a known build.
-InstallResult UnsupportedOrFailure(const GameCheck& check, const std::string& sfo, const std::string& eboot_sha256) {
+// An Alienation build the port does not support is refused with its diagnostics in the log; anything else keeps its
+// failure. The selection is only read, and no diagnosis lets an installation go on.
+InstallResult UnsupportedOrFailure(const GameCheck& check, DiagnosisRequest request, std::span<const GameBuild> builds,
+                                   const InstallHooks& hooks) {
     if (check.state != GameFileState::kDifferentVersion) {
         return Failure(FromCheck(check), check.detail);
     }
-    if (!IsAlienation(sfo)) {
-        return Failure(InstallStatus::kWrongGame, check.detail);
+    if (hooks.phase) {
+        hooks.phase("Analyzing this version of the game...");
     }
-    const std::string sha = eboot_sha256.empty() ? "unreadable" : eboot_sha256;
-    InstallResult result = Failure(InstallStatus::kUnsupportedBuild, check.detail);
-    result.diagnostics = {
-        "Unsupported Alienation build: TITLE_ID " + SfoString(sfo, "TITLE_ID") + ", APP_VER " + SfoString(sfo, "APP_VER") +
-            ", VERSION " + SfoString(sfo, "VERSION") + ", CATEGORY " + SfoString(sfo, "CATEGORY") + ", eboot.bin sha256 " +
-            sha,
-        "Supported builds: " + SupportedBuildsText(),
-    };
+    request.refusal = check.detail;
+    request.builds = builds;
+    request.cancelled = [&hooks] { return hooks.progress && !hooks.progress(0, 0); };
+    BuildDiagnosis diagnosis = DiagnoseUnsupportedBuild(request);
+    if (diagnosis.cancelled) {
+        return Failure(InstallStatus::kCancelled);
+    }
+    InstallResult result = Failure(diagnosis.classification == SourceClass::kAlienation ? InstallStatus::kUnsupportedBuild
+                                                                                        : FromCheck(check),
+                                   check.detail);
+    result.diagnostics = std::move(diagnosis.lines);
     return result;
 }
 
-InstallResult UnsupportedOrFailure(const GameCheck& check, const fs::path& folder) {
-    std::ifstream in(folder / "sce_sys" / "param.sfo", std::ios::binary);
-    const std::string sfo((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    return UnsupportedOrFailure(check, sfo, check.eboot_sha256.empty() ? Sha256Hex(folder / "eboot.bin") : check.eboot_sha256);
+InstallResult UnsupportedOrFailure(const GameCheck& check, const fs::path& folder, std::span<const GameBuild> builds,
+                                   const InstallHooks& hooks) {
+    if (check.state != GameFileState::kDifferentVersion) {
+        return Failure(FromCheck(check), check.detail);
+    }
+    const std::unique_ptr<GameSource> source = OpenFolderSource(folder);
+    DiagnosisRequest request;
+    request.source = source.get();
+    std::vector<uint8_t> sfo;
+    if (std::unique_ptr<SourceReader> file = source->Open("sce_sys/param.sfo"); file && file->Size() <= (1u << 20)) {
+        file->Read(0, size_t(file->Size()), sfo);
+    }
+    request.sfo.assign(sfo.begin(), sfo.end());
+    return UnsupportedOrFailure(check, std::move(request), builds, hooks);
+}
+
+InstallResult UnsupportedOrFailure(const GameCheck& check, const fs::path& file, Package& package, const PackageResult& loaded,
+                                   std::span<const GameBuild> builds, const InstallHooks& hooks, std::string context = {}) {
+    const std::unique_ptr<GameSource> source = loaded.ok() ? OpenPackageSource(package) : nullptr;
+    DiagnosisRequest request;
+    request.source = source.get();
+    request.sfo = package.sfo();
+    request.package = FactsOf(file, package, loaded);
+    request.context = std::move(context);
+    return UnsupportedOrFailure(check, std::move(request), builds, hooks);
 }
 
 // The folders the installer writes: the prepared game and the boot image, each with a staging and a backup folder.
@@ -606,22 +638,23 @@ bool RepairActive(const InstallHooks& hooks) {
     return hooks.replace_active && hooks.expected != PackageKind::kUpdate;
 }
 
-// A base package that names a supported build but carries another executable is refused before anything is unpacked;
-// nothing is returned when the installation should go on. An update's executable is checked once it is laid over its base.
-std::optional<InstallResult> RejectForeignExecutable(Package& package, const GameCheck& identity) {
-    if (identity.layer > 0) {
-        return std::nullopt;
-    }
+// A package that names a supported build but carries another executable is refused and diagnosed before anything is
+// unpacked; nothing is returned when the installation should go on. An update without an executable is checked once it
+// is laid over its base.
+std::optional<InstallResult> RejectForeignExecutable(const fs::path& file, Package& package, const PackageResult& loaded,
+                                                     const GameCheck& identity, std::span<const GameBuild> builds,
+                                                     const InstallHooks& hooks) {
     const std::string sha = PackageEbootSha256(package);
     if (sha == identity.build->eboot_sha256 || (sha.empty() && !identity.alias)) {
         return std::nullopt;
     }
     GameCheck check;
     check.state = GameFileState::kDifferentVersion;
-    check.detail =
-        identity.alias ? "the complete package's eboot.bin is not the supported build's" : "eboot.bin is not the supported build";
+    check.detail = identity.alias      ? "the complete package's eboot.bin is not the supported build's"
+                   : identity.layer > 0 ? "the update's eboot.bin is not the supported build's"
+                                        : "eboot.bin is not the supported build";
     check.build = identity.build;
-    return UnsupportedOrFailure(check, package.sfo(), sha);
+    return UnsupportedOrFailure(check, file, package, loaded, builds, hooks);
 }
 
 // A package that finishes its build by itself: the base package of a build without updates.
@@ -654,7 +687,7 @@ InstallResult InstallBasePackage(const fs::path& source, Package& package, const
     phase("Checking the game files...");
     const GameCheck unpacked = CheckGameTree(layout.app0_stage, builds);
     if (unpacked.state != GameFileState::kValid || unpacked.build != &build) {
-        return UnsupportedOrFailure(unpacked, layout.app0_stage);
+        return UnsupportedOrFailure(unpacked, source, package, loaded, builds, hooks);
     }
     if (InstallResult activated = BuildAndActivate(layout, app0_guard, image_guard, hooks, builds, build, total);
         !activated.ok()) {
@@ -719,7 +752,10 @@ InstallResult InstallUpdatePackage(const fs::path& source, Package& package, con
     phase("Checking the game files...");
     const GameCheck merged = CheckGameTree(layout.app0_stage, builds);
     if (merged.state != GameFileState::kValid || merged.build != &build) {
-        return UnsupportedOrFailure(merged, layout.app0_stage);
+        return UnsupportedOrFailure(merged, source, package, loaded, builds, hooks,
+                                    "laid over the installed " + std::string(base_build->label) + " (its eboot.bin " +
+                                        base_build->eboot_sha256 + "), the staged game's eboot.bin hashes to " +
+                                        (merged.eboot_sha256.empty() ? std::string("nothing readable") : merged.eboot_sha256));
     }
     if (InstallResult activated = BuildAndActivate(layout, app0_guard, image_guard, hooks, builds, build, total);
         !activated.ok()) {
@@ -946,8 +982,9 @@ InstallResult InstallFromPackage(const fs::path& package_file, const GameRoots& 
     }
     const GameCheck identity = CheckPackageIdentity(package.sfo(), builds);
     if (identity.state != GameFileState::kValid) {
-        if (identity.state == GameFileState::kDifferentVersion && package.LoadFiles().ok()) {
-            return UnsupportedOrFailure(identity, package.sfo(), PackageEbootSha256(package));
+        if (identity.state == GameFileState::kDifferentVersion) {
+            const PackageResult loaded = package.LoadFiles();
+            return UnsupportedOrFailure(identity, source, package, loaded, builds, hooks);
         }
         return Failure(FromCheck(identity), identity.detail);
     }
@@ -966,7 +1003,7 @@ InstallResult InstallFromPackage(const fs::path& package_file, const GameRoots& 
     }
     const PackageResult loaded = package.LoadFiles();
     if (loaded.ok()) {
-        if (std::optional<InstallResult> foreign = RejectForeignExecutable(package, identity)) {
+        if (std::optional<InstallResult> foreign = RejectForeignExecutable(source, package, loaded, identity, builds, hooks)) {
             return recognized(*foreign);
         }
     }
@@ -996,7 +1033,7 @@ InstallResult InstallFromFolder(const fs::path& source_dir, const GameRoots& roo
     }
     const GameCheck check = CheckGameTree(source, builds);
     if (check.state != GameFileState::kValid) {
-        return UnsupportedOrFailure(check, source);
+        return UnsupportedOrFailure(check, source, builds, hooks);
     }
     const GameBuild& build = *check.build;
     if (std::optional<InstallResult> refused =
@@ -1125,8 +1162,9 @@ InstallMessage DescribeInstall(InstallStatus status) {
         return {Tr("Already up to date"), Tr("This version is already the active game.")};
     case InstallStatus::kUnsupportedBuild:
         return {Tr("Alienation version not supported yet"),
-                Tr("This port supports ") + SupportedBuildsText() +
-                    Tr(". The package's identity was written to the latest log; share it when reporting this version.")};
+                Tr("This is Alienation, but not a version this port supports (") + SupportedBuildsText() +
+                    Tr("). Nothing was installed or changed. A diagnostic report was written to the log: send it with "
+                       "Bug Report to help support this version.")};
     case InstallStatus::kUnsupportedDlc:
         return {Tr("DLC not supported yet"),
                 Tr("This DLC package is not supported yet. Details were written to the session log.")};

@@ -657,8 +657,15 @@ void TestCompletePackageInstall(const fs::path& scratch) {
     CHECK(CheckGameTree(source, builds).state == GameFileState::kDifferentVersion);
     result = InstallFromFolder(source, roots, hooks, builds);
     CHECK(result.status == InstallStatus::kUnsupportedBuild);
-    CHECK(!result.diagnostics.empty() && result.diagnostics[0].find("APP_VER 01.00, VERSION 01.06, CATEGORY gd") !=
-                                             std::string::npos);
+    const auto logged = [&](const std::string& text) {
+        return std::any_of(result.diagnostics.begin(), result.diagnostics.end(),
+                           [&](const std::string& line) { return line.find(text) != std::string::npos; });
+    };
+    CHECK(!result.diagnostics.empty() && result.diagnostics.front() == "UNSUPPORTED ALIENATION BUILD DIAGNOSTICS BEGIN" &&
+          result.diagnostics.back() == "UNSUPPORTED ALIENATION BUILD DIAGNOSTICS END");
+    CHECK(logged("APP_VER: 01.00 | VERSION: 01.06 | CATEGORY: gd"));
+    CHECK(logged("received eboot.bin SHA-256: " + Sha256(TestBuilds::Eboot("1.00"))));
+    CHECK(logged("verdict: same metadata as CUSA99999 1.06"));
     CHECK(!fs::exists(BuildPaths(roots, update).app0));
 
     // Installed from the complete package: valid as the build, with the complete package's own metadata in its boot image report.

@@ -66,6 +66,47 @@ int ultrawide_camera_verify(const uint8_t *image, uint64_t size, const Ultrawide
     return 1;
 }
 
+static int prefix_matches(const uint8_t *image, uint64_t size, uint64_t start, const char *pattern, size_t length) {
+    if (start > size || size - start < length) return 0;
+    for (size_t i = 0; i < length; ++i) {
+        if (pattern[2 * i] == '?') continue;
+        if (image[start + i] != (hex_digit(pattern[2 * i]) << 4 | hex_digit(pattern[2 * i + 1]))) return 0;
+    }
+    return 1;
+}
+
+static uint32_t count_matches(const uint8_t *image, uint64_t size, const char *pattern, size_t length, uint64_t *first) {
+    uint32_t found = 0;
+    for (uint64_t at = 0; length <= size && at <= size - length && found < ALN_SITE_COUNT_LIMIT; ++at)
+        if (prefix_matches(image, size, at, pattern, length) && !found++ && first) *first = at;
+    return found;
+}
+
+static void scan_anchor(AlnSiteAnchor *anchor, const uint8_t *image, uint64_t size, const char *pattern) {
+    const size_t length = strlen(pattern) / 2;
+    anchor->matches = count_matches(image, size, pattern, length, &anchor->first);
+    if (!anchor->matches)
+        anchor->partial = count_matches(image, size, pattern, length < ALN_SITE_PARTIAL_BYTES ? length : ALN_SITE_PARTIAL_BYTES, NULL);
+}
+
+int ultrawide_camera_locate(const uint8_t *image, uint64_t size, UltrawideCameraSite *site, AlnSiteScan *scan, const char **why) {
+    memset(site, 0, sizeof(*site));
+    site->build = "located";
+    scan->count = 0;
+    AlnSiteAnchor *camera = aln_site_anchor(scan, "camera constructor call"), *fov = aln_site_anchor(scan, "camera_set_fov");
+    scan_anchor(camera, image, size, kCameraNew);
+    scan_anchor(fov, image, size, kCameraSetFov);
+    if (camera->matches != 1 || fov->matches != 1 || size > UINT32_MAX) {
+        *why = camera->matches != 1 ? (camera->matches ? "the camera constructor call is not unique" : "the camera constructor call not found")
+                                    : (fov->matches ? "camera_set_fov is not unique" : "camera_set_fov not found");
+        return 0;
+    }
+    site->camera_new = (uint32_t)camera->first + CAMERA_NEW_BEFORE;
+    site->fov_float_store = (uint32_t)fov->first + FOV_BEFORE;
+    site->fov_int_store = site->fov_float_store + 14;
+    return 1;
+}
+
 size_t ultrawide_camera_stub_bytes(void) {
     return 3 * guest_hook_stub_size();
 }

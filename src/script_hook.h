@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "guest_hook.h"
+#include "site_locate.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -96,6 +97,10 @@ void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs);
 /* Checks the game's machine reference resolver and the interpreter context it reads; the cheats that follow
  * `owner` need it. */
 int script_resolver_verify(const uint8_t *image, uint64_t size, const ScriptBuild *build, const char **why);
+
+/* Finds the interpreter's dispatch, the machine resolver and the interpreter context by the fingerprints the two verify
+ * functions check; only the eboot fields of *build are set. 1 with the candidate; 0 with *why otherwise. Reads only. */
+int script_interpreter_locate(const uint8_t *image, uint64_t size, ScriptBuild *build, AlnSiteScan *scan, const char **why);
 
 /* The game's resolver, read-only: the self table (as a VM value) of the machine a table or machine-handle value names,
  * from the interpreter context at rbp - 0xf0; 0 for anything it would refuse. */

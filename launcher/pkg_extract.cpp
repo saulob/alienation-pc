@@ -479,9 +479,14 @@ PackageResult Package::ReadFileRange(const std::string& path, uint64_t offset, s
     out.reserve(length);
     Bytes chunk;
     uint64_t at = offset;
+    const uint64_t last = length ? (offset + length - 1) / kBlockSize : 0;
     while (out.size() < length) {
         const uint64_t block = at / kBlockSize;
-        const uint64_t count = std::min<uint64_t>(kChunkBlocks, node.blocks - block);
+        if (block >= node.blocks) {
+            out.clear();
+            return Fail(PackageResult::kReadFailed, "cannot read " + path);
+        }
+        const uint64_t count = std::min<uint64_t>({kChunkBlocks, last - block + 1, node.blocks - block});
         if (!p.ReadBlocks(node.loc + block, count, chunk)) {
             out.clear();
             return Fail(PackageResult::kReadFailed, "cannot read " + path);

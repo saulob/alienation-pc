@@ -72,6 +72,8 @@ struct GameLog {
     std::optional<CrashDump> crash;
     DumpProblem crash_problem = DumpProblem::kMissing;
     LogEnding ending = LogEnding::kNone;
+    // The end a report sends holds an unsupported-build diagnostic block (build_diagnostics.h).
+    bool build_diagnostics = false;
 
     bool Crashed() const { return crash.has_value(); }
     bool CanAttachCrash() const { return crash.has_value() && crash_problem == DumpProblem::kNone; }
@@ -101,7 +103,8 @@ const char* LogEndingText(LogEnding ending);
 // The default of the "Attach crash report" box for a selected log.
 bool DefaultAttachCrashReport(const GameLog& log);
 
-// The log a report is most likely about: the newest that started the game, not this launcher's own session.
+// The log a report is most likely about: the newest that started the game, not this launcher's own session, unless a
+// newer one holds an unsupported-build diagnostic block.
 size_t DefaultGameLog(const std::vector<GameLog>& logs);
 
 // English, for Tr; nullptr for kNone.

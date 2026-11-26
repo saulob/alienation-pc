@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include "guest_hook.h"
+#include "site_locate.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,6 +32,10 @@ int skip_intro_verify(const uint8_t *image, uint64_t size, const SkipIntroSite *
 
 /* The verified site of a build key; NULL for any other build. */
 const SkipIntroSite *skip_intro_site(const char *build);
+
+/* Finds the controller class by the fingerprints skip_intro_verify checks, in an image whose relocations are applied
+ * with the image as its base. 1 with the candidate in *site; 0 with *why otherwise. Reads only. */
+int skip_intro_locate(const uint8_t *image, uint64_t size, SkipIntroSite *site, AlnSiteScan *scan, const char **why);
 
 size_t skip_intro_stub_bytes(void);
 

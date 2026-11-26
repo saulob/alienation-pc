@@ -50,6 +50,11 @@ size_t exit_game_script_extra(const ExitGameScriptSite *site);
  * byte, string or import differs. */
 size_t exit_game_script_patch(uint8_t *sdat, size_t capacity, const ExitGameScriptSite *site, const char **why);
 
+/* The first string-table index holding `text`, -1 when none does; `count` gets how many do. Reads only. */
+int64_t exit_game_script_string_index(const uint8_t *sdat, size_t size, const char *text, uint32_t *count);
+/* The first import whose name is `name`, -1 when none is. Reads only. */
+int64_t exit_game_script_import_index(const uint8_t *sdat, size_t size, const char *name);
+
 #ifdef __cplusplus
 }
 #endif

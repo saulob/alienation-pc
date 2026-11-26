@@ -1195,6 +1195,8 @@ private:
             std::printf("%s\n", line.c_str());
         }
         Log("game install failed: %s (%s)", message.title.c_str(), outcome->detail.c_str());
+        // Bug Report reads this session's log from disk: the block must be there, whole, before the page opens.
+        std::fflush(stdout);
         install_failure_ = message.title;
         install_failure_text_ = message.text;
         launcher_->SetStatus(Tr("Install failed: ") + install_failure_, 8.0);

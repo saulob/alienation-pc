@@ -5,8 +5,11 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
+#include <new>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -26,7 +29,7 @@ using Bytes = std::vector<uint8_t>;
 constexpr uint32_t PT_LOAD = 1, PT_DYNAMIC = 2, PT_TLS = 7;
 constexpr uint32_t PT_SCE_DYNLIBDATA = 0x61000000, PT_SCE_PROCPARAM = 0x61000001, PT_SCE_RELRO = 0x61000010;
 constexpr uint64_t DT_NEEDED = 1, DT_INIT = 12;
-constexpr uint64_t kMaxImage = 512ull << 20;
+constexpr uint64_t kMaxImage = kBootImageLimit;
 constexpr uint64_t kKindCode = 1, kKindData = 2;
 constexpr uint8_t kSelfMagic[] = {'O', 0x15, '=', 0x1d};
 // mov rax, fs:[0]: initial-exec TLS loads are rewritten to GS because the host owns FS.
@@ -52,16 +55,28 @@ void CheckSpan(size_t size, uint64_t offset, uint64_t length) {
     }
 }
 
-template <typename T> T Read(const Bytes& data, uint64_t offset) {
+using View = std::span<const uint8_t>;
+
+template <typename T> T Read(View data, uint64_t offset) {
     CheckSpan(data.size(), offset, sizeof(T));
     T value;
     std::memcpy(&value, data.data() + offset, sizeof(T));
     return value;
 }
 
-Bytes Span(const Bytes& data, uint64_t offset, uint64_t length) {
+Bytes Span(View data, uint64_t offset, uint64_t length) {
     CheckSpan(data.size(), offset, length);
     return Bytes(data.begin() + offset, data.begin() + offset + length);
+}
+
+std::string HexDigest(const uint8_t (&digest)[32]) {
+    static const char digits[] = "0123456789abcdef";
+    std::string hex;
+    for (const uint8_t byte : digest) {
+        hex += digits[byte >> 4];
+        hex += digits[byte & 15];
+    }
+    return hex;
 }
 
 void Put64(Bytes& image, uint64_t offset, uint64_t value) {
@@ -115,10 +130,7 @@ std::string EncodeId(uint64_t value) {
     return result;
 }
 
-struct ProgramHeader {
-    uint32_t type, flags;
-    uint64_t offset, vaddr, paddr, filesz, memsz, align;
-};
+using ProgramHeader = ElfProgramHeader;
 
 struct LibraryId {
     std::string name;
@@ -181,14 +193,44 @@ const ProgramHeader& RequireHeader(const Module& module, uint32_t type) {
 
 bool IsLoadable(const ProgramHeader& p) { return p.type == PT_LOAD || p.type == PT_SCE_RELRO; }
 
-// A plaintext PS4 SELF (fake-signed or decrypted dump) back to its ELF image.
-void ParseSelf(const Bytes& data, Module& module) {
+std::string LimitText(uint64_t limit) {
+    return std::to_string(limit >> 20) + " MiB";
+}
+
+// A plaintext PS4 SELF (fake-signed or decrypted dump) back to its ELF image. `layout`, when given, keeps what was read.
+void ParseSelf(View data, Module& module, uint64_t limit, ExecutableLayout* layout) {
     if (data.size() < 4 || std::memcmp(data.data(), kSelfMagic, 4) != 0) {
         Fail("expected PS4 SELF");
     }
     const uint16_t count = Read<uint16_t>(data, 24);
+    if (layout) {
+        CheckSpan(data.size(), 0, 32);
+        layout->self_version = data[4];
+        layout->mode = data[5];
+        layout->endian = data[6];
+        layout->attributes = data[7];
+        layout->category = data[8];
+        layout->program_type = data[9];
+        layout->header_size = Read<uint16_t>(data, 12);
+        layout->meta_size = Read<uint16_t>(data, 14);
+        layout->declared_size = Read<uint32_t>(data, 16);
+        layout->segment_count = count;
+    }
     const uint64_t base = 32 + uint64_t(count) * 32;
     CheckSpan(data.size(), base, 64);
+    if (layout) {
+        for (uint16_t i = 0; i < count; ++i) {
+            const uint64_t at = 32 + uint64_t(i) * 32;
+            layout->segments.push_back({Read<uint64_t>(data, at), Read<uint64_t>(data, at + 8), Read<uint64_t>(data, at + 16),
+                                        Read<uint64_t>(data, at + 24)});
+        }
+        layout->self_valid = true;
+        layout->elf_class = data[base + 4];
+        layout->elf_data = data[base + 5];
+        layout->elf_version = data[base + 6];
+        layout->elf_type = Read<uint16_t>(data, base + 16);
+        layout->machine = Read<uint16_t>(data, base + 18);
+    }
     static const uint8_t elf_ident[] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
     if (std::memcmp(data.data() + base, elf_ident, sizeof(elf_ident)) != 0 || Read<uint16_t>(data, base + 18) != 62) {
         Fail("expected little-endian x86-64 ELF");
@@ -196,6 +238,12 @@ void ParseSelf(const Bytes& data, Module& module) {
     module.entry = Read<uint64_t>(data, base + 24);
     const uint64_t phoff = Read<uint64_t>(data, base + 32);
     const uint16_t phentsize = Read<uint16_t>(data, base + 54), phnum = Read<uint16_t>(data, base + 56);
+    if (layout) {
+        layout->entry = module.entry;
+        layout->phoff = phoff;
+        layout->phentsize = phentsize;
+        layout->phnum = phnum;
+    }
     if (phentsize != 56 || phnum == 0 || phnum >= 256) {
         Fail("unsupported program headers");
     }
@@ -204,16 +252,26 @@ void ParseSelf(const Bytes& data, Module& module) {
         module.ph.push_back({Read<uint32_t>(data, at), Read<uint32_t>(data, at + 4), Read<uint64_t>(data, at + 8),
                              Read<uint64_t>(data, at + 16), Read<uint64_t>(data, at + 24), Read<uint64_t>(data, at + 32),
                              Read<uint64_t>(data, at + 40), Read<uint64_t>(data, at + 48)});
+        if (layout) {
+            layout->headers.push_back(module.ph.back());
+        }
     }
     uint64_t end = 0;
     for (const ProgramHeader& p : module.ph) {
+        if (p.filesz > ~uint64_t(0) - p.offset) {
+            Fail("program header range overflows");
+        }
         end = std::max(end, p.offset + p.filesz);
     }
-    if (end > kMaxImage) {
-        Fail("image exceeds 512 MiB limit");
+    if (end > limit) {
+        Fail("image exceeds " + LimitText(limit) + " limit");
     }
     const uint64_t header_end = phoff + uint64_t(phnum) * 56;
     CheckSpan(data.size(), base, header_end);
+    if (layout) {
+        layout->elf_valid = true;
+        layout->elf_size = std::max(end, header_end);
+    }
     module.elf.assign(std::max(end, header_end), 0);
     std::memcpy(module.elf.data(), data.data() + base, header_end);
     std::vector<std::pair<uint64_t, uint64_t>> covered{{0, header_end}};
@@ -260,10 +318,9 @@ uint64_t Tag(const Module& module, uint64_t tag) {
 }
 
 // The module's dynamic data: imports, exports, relocations and library identities.
-Module ReadModule(const std::filesystem::path& path) {
-    const Bytes source = ReadFile(path);
+Module ParseModule(View source, uint64_t limit, ExecutableLayout* layout) {
     Module m;
-    ParseSelf(source, m);
+    ParseSelf(source, m, limit, layout);
     const ProgramHeader& dp = RequireHeader(m, PT_DYNAMIC);
     std::vector<std::pair<uint64_t, uint64_t>> dynamic;
     for (uint64_t at = dp.offset; at < dp.offset + dp.filesz; at += 16) {
@@ -348,7 +405,16 @@ Module ReadModule(const std::filesystem::path& path) {
             m.needed.push_back(string(value));
         }
     }
-    m.sha256 = Sha256Hex(path);
+    uint8_t digest[32];
+    if (crypto::Sha256(source.data(), source.size(), digest)) {
+        m.sha256 = HexDigest(digest);
+    }
+    return m;
+}
+
+Module ReadModule(const std::filesystem::path& path) {
+    const Bytes source = ReadFile(path);
+    Module m = ParseModule(source, kMaxImage, nullptr);
     if (m.sha256.empty()) {
         Fail("cannot read " + path.filename().string());
     }
@@ -407,7 +473,7 @@ struct ModuleEntry {
 
 class ImageBuilder {
 public:
-    void MapEboot(const Module& main) {
+    void MapEboot(const Module& main, uint64_t limit) {
         std::vector<const ProgramHeader*> loads;
         uint64_t size = 0;
         for (const ProgramHeader& p : main.ph) {
@@ -421,7 +487,7 @@ public:
                 return p->vaddr <= address && address + length <= p->vaddr + p->memsz;
             });
         };
-        if (size > kMaxImage || !mapped(main.entry, 1)) {
+        if (size > limit || !mapped(main.entry, 1)) {
             Fail("invalid memory image");
         }
         image.assign(size, 0);
@@ -459,13 +525,13 @@ public:
         }
     }
 
-    void LinkModules(const std::filesystem::path& game, const Module& main) {
+    void LinkModules(std::span<const std::string> files, const std::function<Module(const std::string&)>& load,
+                     const Module& main, uint64_t limit) {
         uint64_t base = (image.size() + 65535) & ~uint64_t(65535);
         fs_patched = PatchFsLoads(image, main.ph, 0);
         uint64_t tls_module = 2;
-        for (const char* filename : kBundledModules) {
-            const std::string file = filename;
-            const Module m = ReadModule(game / "sce_module" / file);
+        for (const std::string& file : files) {
+            const Module m = load(file);
             std::vector<const ProgramHeader*> loads;
             uint64_t modsize = 0;
             for (const ProgramHeader& p : m.ph) {
@@ -474,8 +540,8 @@ public:
                     modsize = std::max(modsize, p.vaddr + p.memsz);
                 }
             }
-            if (base + modsize > kMaxImage) {
-                Fail("linked image exceeds the 512 MiB limit");
+            if (modsize > limit || base > limit - modsize) {
+                Fail("linked image exceeds the " + LimitText(limit) + " limit");
             }
             if (base + modsize < image.size()) {
                 Fail(file + ": overlapping module layout");
@@ -693,20 +759,26 @@ void WriteFile(const std::filesystem::path& path, const void* data, size_t size)
     }
 }
 
-void Build(const std::filesystem::path& game, const std::filesystem::path& out) {
-    const Module main = ReadModule(game / "eboot.bin");
-    const bool init_env_ret = LibcInitEnvIsRet(ReadModule(game / "sce_module" / "libc.prx"));
+struct Linked {
     ImageBuilder builder;
-    builder.MapEboot(main);
-    const uint64_t eboot_size = builder.image.size();
-    builder.LinkModules(game, main);
-
+    uint64_t eboot_size = 0;
     std::vector<std::string> names;
-    for (const Identity& identity : builder.imported) {
-        names.push_back(identity.Canonical());
-    }
     std::vector<std::array<uint64_t, 3>> bindings;
     std::vector<std::string> unresolved;
+};
+
+// The eboot mapped, the modules linked after it, and each import bound to a module's export or left to the runtime.
+Linked Link(const Module& main, std::span<const std::string> files, const std::function<Module(const std::string&)>& load,
+            uint64_t limit) {
+    Linked linked;
+    ImageBuilder& builder = linked.builder;
+    builder.MapEboot(main, limit);
+    linked.eboot_size = builder.image.size();
+    builder.LinkModules(files, load, main, limit);
+
+    for (const Identity& identity : builder.imported) {
+        linked.names.push_back(identity.Canonical());
+    }
     for (size_t index = 0; index < builder.imported.size(); ++index) {
         const Identity& identity = builder.imported[index];
         std::optional<Export> found;
@@ -719,11 +791,25 @@ void Build(const std::filesystem::path& game, const std::filesystem::path& out) 
             }
         }
         if (found) {
-            bindings.push_back({index, found->address, found->kind});
+            linked.bindings.push_back({index, found->address, found->kind});
         } else {
-            unresolved.push_back(names[index]);
+            linked.unresolved.push_back(linked.names[index]);
         }
     }
+    return linked;
+}
+
+void Build(const std::filesystem::path& game, const std::filesystem::path& out) {
+    const Module main = ReadModule(game / "eboot.bin");
+    const bool init_env_ret = LibcInitEnvIsRet(ReadModule(game / "sce_module" / "libc.prx"));
+    const std::vector<std::string> files(std::begin(kBundledModules), std::end(kBundledModules));
+    Linked linked = Link(main, files, [&](const std::string& file) { return ReadModule(game / "sce_module" / file); },
+                         kMaxImage);
+    ImageBuilder& builder = linked.builder;
+    const uint64_t eboot_size = linked.eboot_size;
+    const std::vector<std::string>& names = linked.names;
+    const std::vector<std::array<uint64_t, 3>>& bindings = linked.bindings;
+    const std::vector<std::string>& unresolved = linked.unresolved;
 
     const ProgramHeader* main_tls = FindHeader(main, PT_TLS);
     const std::array<uint64_t, 4> tls_values =
@@ -850,6 +936,135 @@ std::string BuildBootImage(const std::filesystem::path& game, const std::filesys
     } catch (const Failure& failure) {
         return failure.what();
     } catch (const std::exception& error) {
+        return std::string("unexpected error: ") + error.what();
+    }
+}
+
+ExecutableLayout InspectExecutable(std::span<const uint8_t> file, uint64_t image_limit) {
+    ExecutableLayout layout;
+    layout.file_size = file.size();
+    try {
+        const Module m = ParseModule(file, image_limit, &layout);
+        layout.dynamic_valid = true;
+        layout.relocations = m.relocs.size();
+        layout.symbols = m.symbols.size();
+        for (const Symbol& s : m.symbols) {
+            if (s.identity && s.section) {
+                ++layout.exports;
+            } else if (s.identity) {
+                ++layout.imports;
+            }
+        }
+        layout.needed = m.needed;
+        if (const ProgramHeader* p = FindHeader(m, PT_SCE_PROCPARAM); p && p->filesz >= 24) {
+            layout.sdk_version = Read<uint64_t>(m.elf, p->offset + 16);
+        }
+        std::vector<const ProgramHeader*> loads;
+        for (const ProgramHeader& p : m.ph) {
+            if (!IsLoadable(p)) {
+                continue;
+            }
+            if (p.memsz > ~uint64_t(0) - p.vaddr) {
+                Fail("load segment range overflows");
+            }
+            for (const ProgramHeader* other : loads) {
+                if (p.vaddr < other->vaddr + other->memsz && other->vaddr < p.vaddr + p.memsz) {
+                    layout.overlaps.push_back(Hex(other->vaddr) + "+" + Hex(other->memsz) + " and " + Hex(p.vaddr) + "+" +
+                                              Hex(p.memsz));
+                }
+            }
+            loads.push_back(&p);
+            layout.mapped_size = std::max(layout.mapped_size, p.vaddr + p.memsz);
+        }
+        const bool entry_mapped = std::any_of(loads.begin(), loads.end(), [&](const ProgramHeader* p) {
+            return p->vaddr <= m.entry && m.entry < p->vaddr + p->memsz;
+        });
+        const bool sizes_fit = std::all_of(loads.begin(), loads.end(), [](const ProgramHeader* p) { return p->filesz <= p->memsz; });
+        if (layout.mapped_size > image_limit) {
+            layout.error = "image exceeds " + LimitText(image_limit) + " limit";
+        } else if (!entry_mapped) {
+            layout.error = "entry outside the load segments";
+        } else if (!sizes_fit) {
+            layout.error = "segment file size exceeds memory size";
+        } else {
+            layout.mappable = true;
+        }
+    } catch (const Failure& failure) {
+        layout.error = failure.what();
+    } catch (const std::bad_alloc&) {
+        layout.error = "out of memory";
+    } catch (const std::exception& error) {
+        layout.error = std::string("unexpected error: ") + error.what();
+    }
+    return layout;
+}
+
+bool SelfFileOffset(const ExecutableLayout& layout, uint64_t vaddr, uint64_t& file_offset) {
+    for (size_t i = 0; i < layout.headers.size(); ++i) {
+        const ElfProgramHeader& p = layout.headers[i];
+        if (!IsLoadable(p) || vaddr < p.vaddr || vaddr - p.vaddr >= p.filesz) {
+            continue;
+        }
+        for (const SelfSegmentEntry& segment : layout.segments) {
+            if ((segment.flags & 0x800) && ((segment.flags >> 20) & 4095) == i && vaddr - p.vaddr < segment.size) {
+                file_offset = segment.offset + (vaddr - p.vaddr);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::string LinkBootImage(std::span<const uint8_t> eboot, std::span<const BootModuleFile> modules, uint64_t image_limit,
+                          LinkedBootImage& out) {
+    out = {};
+    try {
+        const Module main = ParseModule(eboot, image_limit, nullptr);
+        std::vector<std::string> files;
+        bool init_env_ret = false;
+        for (const BootModuleFile& module : modules) {
+            files.push_back(module.name);
+            if (module.name == "libc.prx") {
+                init_env_ret = LibcInitEnvIsRet(ParseModule(module.bytes, image_limit, nullptr));
+            }
+        }
+        const auto load = [&](const std::string& file) -> Module {
+            for (const BootModuleFile& module : modules) {
+                if (module.name == file) {
+                    return ParseModule(module.bytes, image_limit, nullptr);
+                }
+            }
+            Fail("missing " + file);
+        };
+        Linked linked = Link(main, files, load, image_limit);
+        ImageBuilder& builder = linked.builder;
+        out.entry = main.entry;
+        out.eboot_size = linked.eboot_size;
+        for (const auto& segment : builder.segments) {
+            out.segments.push_back({segment[0], segment[1], segment[2]});
+        }
+        out.relocations.reserve(builder.relocs.size());
+        for (const OutRelocation& r : builder.relocs) {
+            out.relocations.push_back({r.target, r.kind, r.value, r.addend});
+        }
+        for (const ModuleEntry& t : builder.table) {
+            out.modules.push_back({t.file, t.sha256, t.base, t.size, t.init, size_t(t.exports)});
+        }
+        out.imports = linked.names.size();
+        out.native_bindings = linked.bindings.size();
+        out.unresolved = linked.unresolved.size();
+        out.fs_loads_patched = builder.fs_patched;
+        out.init_env_is_ret = init_env_ret;
+        out.image = std::move(builder.image);
+        return {};
+    } catch (const Failure& failure) {
+        out = {};
+        return failure.what();
+    } catch (const std::bad_alloc&) {
+        out = {};
+        return "out of memory";
+    } catch (const std::exception& error) {
+        out = {};
         return std::string("unexpected error: ") + error.what();
     }
 }

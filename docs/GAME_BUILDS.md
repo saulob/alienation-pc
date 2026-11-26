@@ -219,7 +219,7 @@ style changes nothing in any language.
 | CUSA00062 1.06 update | Install update, with 1.00 installed | CUSA00062 1.06 · EUR, laid over 1.00 |
 | CUSA00062 1.06 complete package | Install game | CUSA00062 1.06 · EUR (executable checked) |
 | CUSA04430 1.00 base | Install game | CUSA04430 1.00 · ASIA/KR |
-| any other Alienation package | either | refused as unsupported, identity in the log |
+| any other Alienation package or folder | either | refused as unsupported, [diagnostic report](#unsupported-builds) in the log |
 
 1. Install the base game with **Install game...** (Play page).
 2. Once it is ready, the Play page shows **Install update...**. Select the update `.pkg` (any file name).
@@ -230,8 +230,10 @@ style changes nothing in any language.
    - an update older than the active update of the same title (`A newer update is installed`);
    - an update that an installed complete package of the title already contains (`This game already contains version
      1.06`): a complete package is 1.06 already and has no base to lay the update over;
-   - another game, an unknown version (logged with its TITLE_ID, APP_VER, VERSION, CATEGORY and executable hash), a
-     package encrypted for a console, an incomplete download, a package inside the port's own game folders.
+   - another game, an unknown version of Alienation (with a [diagnostic report](#unsupported-builds) in the log), a
+     package encrypted for a console, an incomplete download, a package inside the port's own game folders;
+   - a package with a supported build's metadata whose `eboot.bin` is not that build's: base, complete package or update,
+     read in place before anything is unpacked, and reported as a different revision.
 4. The update's base build must be installed and valid (`Base game required` otherwise).
 5. The update is unpacked to `<build>.install-update`, the base's files are hard-linked into `<build>.install-temp` (the
    base is never written: replaced files are unlinked, not written through), the update's files are moved over them, the
@@ -249,6 +251,83 @@ makes the base active again. A complete package is never offered for removal. A 
 finished at the next start. Install game with the base package of an installed build also makes that build active again
 without copying. The space check counts the update's full size (about 1.6 GB for 1.06); the base's files are links and
 cost nothing on the same drive.
+
+## Unsupported builds
+
+When **Install game** or **Install update** is given a package or an extracted folder of an Alienation version the
+table above does not have, the launcher refuses it with "Alienation version not supported yet" and writes a diagnostic
+report to the session log. Nothing is installed, unpacked, activated, patched or run, the selected files are only read,
+and the installed game, its boot image, saves and settings are unchanged. Supporting a new build still means adding it
+to the build table and testing every feature in the game: the report is where that work starts, never a substitute.
+
+### What the launcher reads
+
+- **Identity.** The selection counts as Alienation from its `param.sfo` (TITLE, TITLE_ID, CONTENT_ID) together with the
+  game's own files: `stream.dat` walked as a chain of Housemarque blocks with a Stated bytecode (DATS) block, the Havok
+  player rigs, the `Navmeshes/an.levels.*` files, or an update carrying `eboot.bin`. A file or folder name never counts,
+  nor does the word "Alienation" alone. Another game gets no report. Metadata without the files is reported as
+  "probably Alienation" (or "not analyzable" for a package encrypted for a console), without the executable analysis.
+- **Package.** A `.pkg` is never unpacked: its inner file system is read in place, one file or byte range at a time.
+  `stream.dat` is read header by header; only the bytecode block is inflated, in memory. Audio and videos are not read.
+- **Executable.** `eboot.bin` and the bundled modules are parsed by the boot image's own SELF/ELF code
+  (`launcher/boot_image.cpp`) and linked in memory by the same linker as `boot.bin`, with explicit size limits (eboot
+  128 MiB, module 32 MiB, image 64 to 256 MiB). Image-relative relocations are applied to that private copy so the
+  checks see what the loader sees; no code runs and no file is written.
+- **Features.** Each build-specific feature is searched for and judged by the production function the loader or the
+  launcher uses (`*_locate` and `*_verify` in `src/`, `aln_apply_resolution`, `aln_apply_frame_rate`,
+  `aln_menu_buttons_confirm`, the script patchers). Functions that patch after checking run only on a scratch copy.
+  Each feature is also checked with the site table of every supported build. Data blocks (`stream.dat`) are compared by
+  header and CRC-32 at each supported build's offsets, and found again when the same block moved.
+- **Base, update, complete package.** An update (`gp`) is judged as an update: files it does not carry are its base's,
+  modules absent from it are expected in the base, and without its own `eboot.bin` no executable hash is made up.
+  Nothing from the installed game is combined with the selection; when the installer staged an update over an
+  installed base before refusing it, the report says so on its own line.
+
+### The report
+
+The block starts with `UNSUPPORTED ALIENATION BUILD DIAGNOSTICS BEGIN` and ends with
+`UNSUPPORTED ALIENATION BUILD DIAGNOSTICS END`, in 14 sections: Source, Identity, Known build comparison, Package
+classification, File inventory, Executable, ELF and SELF layout, Modules, Combined mapping, Archive and script evidence,
+Build-specific feature mapping, Production locator verdicts, Missing information and Summary. It holds metadata, SHA-256
+hashes, sizes, offsets, RVAs and file offsets, layouts, counts and the checks' own reasons; never code, bytecode, audio,
+video or save data, and no absolute path. Text taken from the selection (param.sfo values, file names) is reduced to
+printable UTF-8 on one line. The block stays under 32 KiB: when it would not, verbose and then detail lines are dropped
+and the section says how many; identity, hashes, verdicts and the summary are never dropped.
+
+Discovery results per feature: `unique` (every site found once), `missing`, `ambiguous` (more matches than the supported
+builds have), `partial` (anchors found but not all, or found and a relation failed), `unavailable` and `not analyzed`
+(the data it needs is not in the selection). Verdicts: `accepted` (the production check passes on the sites found in
+this build), `rejected` (it fails, with its reason), `not applicable` (the build has no such site) and `not analyzable`
+(nothing could be handed to the check). Each feature also lists the verdict of every supported build's own table. A
+unique match or an accepted verdict is evidence for a candidate site, never support: the build stays refused.
+
+Feature kinds: EXECUTABLE SITE (code in `eboot.bin`), SCRIPT SITE (the Stated bytecode), DATA SITE (`stream.dat`
+blocks), RESOURCE VALIDATION (the game's own content, such as Local co-op) and BUILD PROFILE (derived from other sites,
+such as Aspect Ratio). Features with no build-specific site (frame pacing, renderer, input, saves, online, Bug Report,
+updater) are listed as such, not as missing.
+
+### Sending it
+
+Open **Bug Report** in the same launcher: the session that refused the build is selected by default when it is newer
+than the last gameplay session, and stays in the list after the launcher is restarted. The preview shows exactly what
+goes out: the end of that log (at most 64 KiB), after the privacy filter. No game file, executable or package is sent.
+With **Detailed logging** off, a launcher session that closes normally deletes its log: send the report before closing.
+
+### From a report to a supported build
+
+1. The identity and Known build comparison sections give the build's TITLE_ID, CONTENT_ID, versions, category and
+   executable hash: the new entry of `launcher/game_profile.cpp` and `scripts/game_profiles.py`.
+2. Every executable site with an accepted verdict gives a candidate offset (with its file offset) found by the same
+   checks the loader runs; it still has to be confirmed with the game files and in play before it goes into a table.
+3. Script sites (Exit Game rows, cheats, Store shortcut, True Ultrawide covers) have no content locator: the report
+   gives the bytecode block and the string and import indexes next to each supported build's, and the sites are found
+   by hand, as for 1.06.
+4. Data blocks found at other offsets give the new offsets; blocks not found need new patch data.
+5. Section 13 lists what the selection lacked (the base's files for an update, `stream.dat`, the modules).
+
+Known limits: a package encrypted for a console cannot be read; an update without `eboot.bin` has no executable
+analysis; an incomplete `stream.dat` walk stops the script and data checks; the analysis of a package reads its
+`stream.dat` headers through the package's decryption, which takes some seconds.
 
 ## CUSA00062 1.06
 

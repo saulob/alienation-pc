@@ -9,6 +9,7 @@
 #include <system_error>
 #include <thread>
 
+#include "build_diagnostics.h"
 #include "game_profile.h"
 #include "localization/ui_text.h"
 #include "net/identity.h"
@@ -177,6 +178,12 @@ Session ReadSession(const fs::path& file) {
     return {LogActivity::kLauncher, holds(kLauncherClosedMark)};
 }
 
+// Only the end of a log is sent, so only a block there counts.
+bool HoldsBuildDiagnostics(const fs::path& file, uintmax_t bytes) {
+    const uintmax_t offset = bytes > kMostLogBytes ? bytes - kMostLogBytes : 0;
+    return ReadPart(file, offset, kMostLogBytes).find(kBuildDiagnosticsBegin) != std::string::npos;
+}
+
 std::string SessionHead(const fs::path& file) {
     std::string head = ReadPart(file, 0, kSessionHeadBytes);
     const uintmax_t start = SessionStart(file, head);
@@ -305,14 +312,17 @@ std::vector<GameLog> FindGameLogs(const fs::path& folder, const fs::path& runnin
     for (const Candidate& candidate : candidates) {
         if (logs.size() == most) break;
         const Session session = ReadSession(candidate.path);
-        // A session that ended without closing the launcher stays: that is what a launcher crash leaves.
-        if ((session.closed_in_launcher || session.build_only) && !candidate.running) continue;
+        const bool diagnostics = HoldsBuildDiagnostics(candidate.path, candidate.bytes);
+        // A session that ended without closing the launcher stays: that is what a launcher crash leaves. So does one that
+        // refused an unsupported build: its report is what supporting that build starts from.
+        if ((session.closed_in_launcher || session.build_only) && !candidate.running && !diagnostics) continue;
         LogRole role = LogRole::kNone;
         if (candidate.running) {
             role = session.activity == LogActivity::kGameplay ? LogRole::kCurrentGameplay : LogRole::kCurrentLauncher;
         }
         GameLog log{candidate.path, candidate.name, SystemTimeOf(candidate.written), candidate.bytes, session.activity, role, std::nullopt,
                     DumpProblem::kMissing};
+        log.build_diagnostics = diagnostics;
         NoteCrash(log);
         NoteEnding(log);
         logs.push_back(std::move(log));
@@ -383,6 +393,8 @@ bool DefaultAttachCrashReport(const GameLog& log) { return log.CanAttachCrash();
 
 size_t DefaultGameLog(const std::vector<GameLog>& logs) {
     const auto started = std::find_if(logs.begin(), logs.end(), [](const GameLog& log) { return log.activity != LogActivity::kLauncher; });
+    const auto diagnosed = std::find_if(logs.begin(), logs.end(), [](const GameLog& log) { return log.build_diagnostics; });
+    if (diagnosed < started) return size_t(diagnosed - logs.begin());
     if (started != logs.end()) return size_t(started - logs.begin());
     const auto earlier = std::find_if(logs.begin(), logs.end(), [](const GameLog& log) {
         return log.role != LogRole::kCurrentLauncher && log.role != LogRole::kCurrentGameplay;

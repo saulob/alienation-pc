@@ -141,6 +141,51 @@ int online_status_verify(const uint8_t *image, uint64_t size, const OnlineStatus
     return 0;
 }
 
+static uint32_t count_matches(const uint8_t *image, uint64_t size, const short *pattern, size_t count, uint64_t *first) {
+    uint32_t found = 0;
+    for (uint64_t at = 0; count <= size && at <= size - count && found < ALN_SITE_COUNT_LIMIT; ++at) {
+        if (image[at] != (uint8_t)pattern[0] || !matches(image, size, at, pattern, count)) continue;
+        if (!found++ && first) *first = at;
+    }
+    return found;
+}
+
+static void scan_anchor(AlnSiteAnchor *anchor, const uint8_t *image, uint64_t size, const short *pattern, size_t count) {
+    anchor->matches = count_matches(image, size, pattern, count, &anchor->first);
+    if (!anchor->matches)
+        anchor->partial = count_matches(image, size, pattern, count < ALN_SITE_PARTIAL_BYTES ? count : ALN_SITE_PARTIAL_BYTES, NULL);
+}
+
+int online_status_locate(const uint8_t *image, uint64_t size, uint32_t auth_code, OnlineStatusSite *site, AlnSiteScan *scan,
+                         const char **why) {
+    memset(site, 0, sizeof(*site));
+    site->build = "located";
+    scan->count = 0;
+    AlnSiteAnchor *auth = aln_site_anchor(scan, "server_request_auth_code"), *lookup = aln_site_anchor(scan, "localize lookup");
+    scan_anchor(auth, image, size, kAuthCode, sizeof(kAuthCode) / sizeof(*kAuthCode));
+    scan_anchor(lookup, image, size, kLookup, sizeof(kLookup) / sizeof(*kLookup));
+    if (size > UINT32_MAX) {
+        *why = "the image is too large";
+        return 0;
+    }
+    if (auth_code && !matches(image, size, auth_code, kAuthCode, sizeof(kAuthCode) / sizeof(*kAuthCode))) {
+        *why = "the registered server_request_auth_code differs";
+        return 0;
+    }
+    if (!auth_code && auth->matches != 1) {
+        *why = auth->matches ? "server_request_auth_code is not unique and not registered" : "server_request_auth_code not found";
+        return 0;
+    }
+    if (lookup->matches != 1) {
+        *why = lookup->matches ? "the localize lookup is not unique" : "the localize lookup not found";
+        return 0;
+    }
+    site->auth_code = auth_code ? auth_code : (uint32_t)auth->first;
+    site->lookup_language = (uint32_t)lookup->first + LOOKUP_LEAD;
+    site->lookup_default = site->lookup_language + LOOKUP_DEFAULT_CALL;
+    return 1;
+}
+
 size_t online_status_stub_bytes(void) {
     return HOOKS * guest_hook_stub_size();
 }

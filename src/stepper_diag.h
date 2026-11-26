@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "guest_hook.h"
+#include "site_locate.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -37,6 +38,9 @@ const StepperDiagSite *stepper_diag_site(const char *build);
 /* Checks the frame update, the stepper, its state accessor and setters against the build's fingerprints. 0 with *why
  * naming the failed check otherwise. */
 int stepper_diag_verify(const uint8_t *image, uint64_t size, const StepperDiagSite *site, const char **why);
+/* Finds the frame update by its fingerprint and follows its stepper call to the state object. 1 with the candidate in
+ * *site; 0 with *why otherwise. Reads only. */
+int stepper_diag_locate(const uint8_t *image, uint64_t size, StepperDiagSite *site, AlnSiteScan *scan, const char **why);
 
 size_t stepper_diag_stub_bytes(void);
 

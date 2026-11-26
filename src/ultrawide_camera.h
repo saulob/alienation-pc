@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "guest_hook.h"
+#include "site_locate.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,6 +25,9 @@ const UltrawideCameraSite *ultrawide_camera_site(const char *build);
 
 /* 0 with *why naming the failed check when the build's code is not the verified one. */
 int ultrawide_camera_verify(const uint8_t *image, uint64_t size, const UltrawideCameraSite *site, const char **why);
+/* Finds the camera constructor call and camera_set_fov by the fingerprints ultrawide_camera_verify checks. 1 with the
+ * candidate in *site; 0 with *why otherwise. Reads only. */
+int ultrawide_camera_locate(const uint8_t *image, uint64_t size, UltrawideCameraSite *site, AlnSiteScan *scan, const char **why);
 
 size_t ultrawide_camera_stub_bytes(void);
 

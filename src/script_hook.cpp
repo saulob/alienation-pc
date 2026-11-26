@@ -1057,6 +1057,61 @@ extern "C" int script_resolver_verify(const uint8_t *image, uint64_t size, const
     return 1;
 }
 
+namespace {
+
+bool PrefixAt(const uint8_t *image, uint64_t size, uint64_t at, const char *pattern, size_t count) {
+    if (at > size || size - at < count) return false;
+    for (size_t i = 0; i < count; ++i) {
+        const char *pair = pattern + 2 * i;
+        if (pair[0] != '?' && image[at + i] != uint8_t(HexValue(pair[0]) << 4 | HexValue(pair[1]))) return false;
+    }
+    return true;
+}
+
+uint32_t CountPattern(const uint8_t *image, uint64_t size, const char *pattern, size_t count, uint64_t *first) {
+    uint32_t found = 0;
+    for (uint64_t at = 0; count <= size && at <= size - count && found < ALN_SITE_COUNT_LIMIT; ++at)
+        if (PrefixAt(image, size, at, pattern, count) && !found++ && first) *first = at;
+    return found;
+}
+
+void ScanAnchor(AlnSiteAnchor *anchor, const uint8_t *image, uint64_t size, const char *pattern) {
+    const size_t count = std::strlen(pattern) / 2;
+    anchor->matches = CountPattern(image, size, pattern, count, &anchor->first);
+    if (!anchor->matches)
+        anchor->partial = CountPattern(image, size, pattern, std::min<size_t>(count, ALN_SITE_PARTIAL_BYTES), nullptr);
+}
+
+} // namespace
+
+extern "C" int script_interpreter_locate(const uint8_t *image, uint64_t size, ScriptBuild *build, AlnSiteScan *scan,
+                                         const char **why) {
+    *build = ScriptBuild{};
+    build->build = "located";
+    scan->count = 0;
+    AlnSiteAnchor *dispatch = aln_site_anchor(scan, "interpreter dispatch");
+    AlnSiteAnchor *resolver = aln_site_anchor(scan, "machine resolver");
+    AlnSiteAnchor *context = aln_site_anchor(scan, "interpreter context");
+    ScanAnchor(dispatch, image, size, kDispatchPattern);
+    ScanAnchor(resolver, image, size, kResolverPattern);
+    ScanAnchor(context, image, size, kContextSetupBytes);
+    if (size > UINT32_MAX) return *why = "the image is too large", 0;
+    if (dispatch->matches != 1)
+        return *why = dispatch->matches ? "the interpreter dispatch is not unique" : "the interpreter dispatch not found", 0;
+    int32_t lea;
+    std::memcpy(&lea, image + dispatch->first + kDispatchTableLea + 3, 4);
+    const int64_t table = int64_t(dispatch->first) + kDispatchTableLea + 7 + lea;
+    if (table < 0 || uint64_t(table) + 4u * SCRIPT_OPCODE_COUNT > size) return *why = "the opcode table leaves the image", 0;
+    const int64_t trap = TableTarget(image, uint32_t(table), SCRIPT_TRAP_OPCODE);
+    if (trap < 0 || uint64_t(trap) >= size) return *why = "the trap opcode handler leaves the image", 0;
+    build->dispatch = uint32_t(dispatch->first);
+    build->table = uint32_t(table);
+    build->trap_handler = uint32_t(trap);
+    if (resolver->matches == 1) build->resolver = uint32_t(resolver->first);
+    if (context->matches == 1 && context->first >= kContextSetup) build->interpreter = uint32_t(context->first - kContextSetup);
+    return 1;
+}
+
 extern "C" size_t script_hook_stub_bytes(void) {
     return guest_hook_stub_size();
 }

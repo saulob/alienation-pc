@@ -544,7 +544,7 @@ target_compile_options(aln-controller-prompts-tests PRIVATE -Wall -Wextra -Werro
 # Focused tests of True Ultrawide: aspect math, the video side fill, the menu layout, video placement and pause cover patches
 # on the prepared builds and the overlay the guest reads (tools/test.ps1, tools/build.sh --test); not part of the default build.
 add_executable(aln-true-ultrawide-tests EXCLUDE_FROM_ALL tests/true_ultrawide_tests.cpp launcher/ultrawide_layout.cpp
-    launcher/ultrawide_screen.cpp src/ultrawide_camera.c src/guest_hook.c
+    launcher/ultrawide_screen.cpp launcher/ultrawide_screen_pieces.c src/ultrawide_camera.c src/guest_hook.c
     launcher/ultrawide_script.c launcher/controller_prompts_data.c launcher/exit_game_script.c
     launcher/online_status_script.c launcher/resolution.c src/video_side_fill.c src/runtime_file.c
     $<$<BOOL:${WIN32}>:src/compat_win.c>)
