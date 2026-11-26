@@ -370,10 +370,22 @@ void runtime_thread_note_wait(const char *point,uintptr_t object) {
  * thread blocked in it (flip, vblank and GPU end-of-pipe events). */
 typedef int32_t (ABI *WaitEqueueFn)(void *queue, void *events, int32_t count, int32_t *out, const uint32_t *timeout);
 static WaitEqueueFn wait_equeue;
+#define ORBIS_KERNEL_ETIMEDOUT ((int32_t)0x8002003c)
+static uint64_t (*equeue_wait_begin)(void);
+static void (*equeue_wait_timed_out)(int64_t queue, uint32_t timeout_us, uint64_t token);
+void runtime_thread_set_equeue_timeout_hook(uint64_t (*begin)(void),
+                                            void (*timed_out)(int64_t queue, uint32_t timeout_us, uint64_t token)) {
+    __atomic_store_n(&equeue_wait_begin,begin,__ATOMIC_RELAXED);
+    __atomic_store_n(&equeue_wait_timed_out,timed_out,__ATOMIC_RELEASE);
+}
 static ABI int32_t wait_equeue_tracked(void *queue, void *events, int32_t count, int32_t *out, const uint32_t *timeout) {
     runtime_thread_note_wait("event queue wait",(uintptr_t)queue);
+    void (*timed_out)(int64_t,uint32_t,uint64_t)=__atomic_load_n(&equeue_wait_timed_out,__ATOMIC_ACQUIRE);
+    uint64_t (*begin)(void)=__atomic_load_n(&equeue_wait_begin,__ATOMIC_RELAXED);
+    const uint64_t token=timed_out && begin ? begin() : 0;
     const int32_t r=__atomic_load_n(&wait_equeue,__ATOMIC_ACQUIRE)(queue,events,count,out,timeout);
     runtime_thread_note_wait(NULL,0);
+    if (r==ORBIS_KERNEL_ETIMEDOUT && timed_out && timeout && *timeout) timed_out((int64_t)(intptr_t)queue,*timeout,token);
     return r;
 }
 uintptr_t runtime_thread_track_import(const char *name, uintptr_t target) {

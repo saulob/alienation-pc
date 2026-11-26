@@ -2,6 +2,7 @@
 #ifndef ALN_BOOT_DIAGNOSTIC_H
 #define ALN_BOOT_DIAGNOSTIC_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -28,6 +29,12 @@ int aln_boot_diag_enabled(void);
 /* Starts the stall watchdog; does nothing unless enabled. */
 void aln_boot_diag_start(void);
 void aln_boot_diag_set_gpu_probe(void (*probe)(AlnDiagGpu *out));
+/* ALN-8EWF87: VideoOut and presenter state in one line; nonzero when `queue` holds the guest's flip event. */
+void aln_boot_diag_set_videoout_probe(int (*probe)(int64_t queue, char *line, size_t size));
+uint64_t aln_boot_diag_flips(void);
+/* A guest event queue wait timed out. On a flip queue with no guest flip since `flips_before` it reports at once,
+ * before the game can stop on its own assertion; two reports at most. */
+void aln_boot_diag_wait_timeout(uint64_t now, int64_t queue, uint32_t timeout_us, uint64_t flips_before);
 /* One watchdog step at monotonic `now` (ms); 0 once it has nothing left to report. */
 void aln_boot_diag_watch_reset(uint64_t now);
 int aln_boot_diag_poll(uint64_t now);

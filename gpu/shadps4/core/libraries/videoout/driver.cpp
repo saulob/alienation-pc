@@ -18,6 +18,7 @@
 #endif
 #include "common/assert.h"
 #include "aln_frame_pacing.h"
+#include "aln_flip_stall.h"
 #include "aln_frame_report.h"
 #include "aln_latency_trace.h"
 #include "aln_present.h"
@@ -129,6 +130,15 @@ constexpr u32 PixelFormatBpp(PixelFormat pixel_format) {
     }
 }
 
+namespace {
+std::atomic<VideoOutDriver*> flip_stall_driver{nullptr};
+
+int FlipStallProbe(int64_t queue, char* line, size_t size) {
+    VideoOutDriver* driver = flip_stall_driver.load(std::memory_order_acquire);
+    return driver != nullptr && driver->DescribeFlipStall(queue, line, size) ? 1 : 0;
+}
+} // namespace
+
 VideoOutDriver::VideoOutDriver(u32 width, u32 height) {
     main_port.resolution.full_width = width;
     main_port.resolution.full_height = height;
@@ -142,6 +152,8 @@ VideoOutDriver::VideoOutDriver(u32 width, u32 height) {
     swap_thread = std::jthread([&](std::stop_token token) { SwapThread(token); });
     present_thread = std::jthread([&](std::stop_token token) { PresentThread(token); });
     aln_boot_diag_set_gpu_probe(&AlnStallProbe::Probe);
+    flip_stall_driver.store(this, std::memory_order_release);
+    aln_boot_diag_set_videoout_probe(&FlipStallProbe);
 }
 
 void VideoOutDriver::RunPresenter(std::function<void()> work, bool if_idle) {
@@ -164,9 +176,11 @@ bool VideoOutDriver::FlipWaitsForPresenter() {
     {
         std::scoped_lock lock{swap_mutex};
         if (swap_queue.empty()) {
+            AlnFlipStall::NoteDeferral(false);
             return false;
         }
     }
+    AlnFlipStall::NoteDeferral(true);
     std::scoped_lock lock{mutex};
     if (!requests.empty()) {
         static bool logged = false;
@@ -194,11 +208,40 @@ void VideoOutDriver::SwapThread(std::stop_token token) {
             swap_queue.pop_front();
             swap_busy = true;
         }
+        const AlnFlipStall::Waiting busy{AlnFlipStall::swap_busy_since_ns};
         work();
     }
 }
 
-VideoOutDriver::~VideoOutDriver() = default;
+VideoOutDriver::~VideoOutDriver() {
+    aln_boot_diag_set_videoout_probe(nullptr);
+    flip_stall_driver.store(nullptr, std::memory_order_release);
+}
+
+bool VideoOutDriver::DescribeFlipStall(s64 queue, char* line, std::size_t size) {
+    AlnFlipStall::DriverState state;
+    // try_lock only: the report must never wait behind the threads it describes.
+    if (std::unique_lock lock{main_port.port_mutex, std::try_to_lock}; lock) {
+        state.flips = main_port.flip_status.count;
+        state.pending = main_port.flip_status.flip_pending_num;
+        state.gc_queue = main_port.flip_status.gc_queue_num;
+    }
+    if (std::unique_lock lock{mutex, std::try_to_lock}; lock) {
+        state.requests = static_cast<std::int64_t>(requests.size());
+    }
+    if (std::unique_lock lock{swap_mutex, std::try_to_lock}; lock) {
+        state.swap_queue = static_cast<std::int64_t>(swap_queue.size());
+    }
+    state.vblanks = main_port.vblank_status.count;
+    state.flip_rate = main_port.flip_rate;
+    auto& settings = AlnSettings::Get();
+    state.frame_rate = settings.frame_rate.load();
+    state.display_hz = settings.display_refresh_hz.load();
+    state.cadence = repeat_cadence.load(std::memory_order_relaxed);
+    state.gamescope = AlnPresent::GamescopeSession();
+    AlnFlipStall::Format(state, AlnStats::SteadyNs(), line, size);
+    return std::ranges::find(main_port.flip_events, queue) != main_port.flip_events.end();
+}
 
 int VideoOutDriver::Open(const ServiceThreadParams* params) {
     if (main_port.is_open) {
@@ -390,6 +433,7 @@ void VideoOutDriver::Flip(const Request& req) {
     aln_boot_diag_count(ALN_DIAG_FLIP);
     static const bool first_flip = (aln_checkpoint("VideoOut: first guest flip"), true);
     (void)first_flip;
+    AlnFlipStall::flip_taken_ns.store(AlnStats::SteadyNs(), std::memory_order_relaxed);
     const bool present = AlnFramePacing::PresentsFlip(AlnSettings::Get().frame_rate.load(), flips_consumed++,
                                                       req.port->flip_rate);
     AlnOverlay::LogGuestFlip();
@@ -841,6 +885,7 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
             .submitted = submitted,
         });
     }
+    AlnFlipStall::request_pushed_ns.store(AlnStats::SteadyNs(), std::memory_order_relaxed);
 }
 
 void VideoOutDriver::PresentThread(std::stop_token token) {
@@ -860,6 +905,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     const auto start_pacing = [&] {
         const unsigned cadence = RepeatCadence(frame_rate, display_hz);
         repeats = AlnFramePacing::RepeatPlan{cadence, EmulatorSettings.GetVblankFrequency()};
+        repeat_cadence.store(cadence, std::memory_order_relaxed);
         std::printf("VideoOut: vblank %u Hz, frame rate %s, repeat cadence %s, VSync %s%s, display %.2f Hz\n",
                     EmulatorSettings.GetVblankFrequency(), AlnFramePacing::ModeName(frame_rate).c_str(),
                     cadence ? (std::to_string(cadence) + " FPS").c_str() : "none", vsync ? "on" : "off",

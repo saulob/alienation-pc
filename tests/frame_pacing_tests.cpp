@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "aln_flip_stall.h"
 #include "aln_frame_pacing.h"
 #include "aln_frame_report.h"
 #include "aln_stall_probe.h"
@@ -1534,6 +1535,141 @@ void TestVecbnjStallProbeWiring() {
     CHECK(Contains(runtime, "return runtime_thread_track_import(name, alngpu_resolve(name));"));
 }
 
+// ALN-8EWF87: the report's Frame rate 144 on a 119.98 Hz Gamescope display repeats at 120. A planned repeat is never
+// due at the next vblank, where a queued present would hold the guest's flip back; a wake later than the whole
+// interval drops the rest of it.
+void Test8ewf87RepeatsStayInsideTheInterval() {
+    CHECK(Pacing::RepeatCadenceHz(144, 119.98) == 120 && Pacing::RepeatCadenceHz(120, 119.98) == 120);
+    CHECK(Pacing::RepeatCadenceHz(165, 119.98) == 120 && Pacing::RepeatCadenceHz(240, 119.98) == 120);
+    CHECK(Pacing::RepeatCadenceHz(0, 119.98) == 120 && Pacing::RepeatCadenceHz(90, 119.98) == 90);
+    CHECK(Pacing::RepeatCadenceHz(60, 119.98) == 0 && Pacing::RepeatCadenceHz(30, 119.98) == 0);
+    CHECK(Pacing::RepeatCadenceHz(144, 60.0) == 0 && Pacing::RepeatCadenceHz(144, 144.0) == 144);
+    const double displays[] = {60.0, 90.0, 119.98, 144.0, 165.0, 240.0};
+    for (const int setting : Pacing::kFrameRateModes) {
+        for (const double display : displays) {
+            const unsigned cadence = Pacing::RepeatCadenceHz(setting, display);
+            for (const bool new_frames : {true, false}) {
+                Pacing::RepeatPlan plan{cadence, 60};
+                for (int k = 0; k < 600; ++k) {
+                    const auto start = At(1.0) + k * kVblank;
+                    plan.BeginInterval(start, kVblank, new_frames);
+                    while (const auto slot = plan.NextRepeat()) {
+                        CHECK(*slot >= start && *slot + kVblank / (2 * plan.Presents()) < start + kVblank);
+                        plan.Repeated(*slot);
+                    }
+                }
+            }
+        }
+    }
+    Pacing::RepeatPlan late{120, 60};
+    const auto start = At(2.0);
+    late.BeginInterval(start, kVblank, false);
+    CHECK(late.Presents() == 2 && late.NextRepeat() == start);
+    late.Repeated(start + kVblank + std::chrono::milliseconds(1));
+    CHECK(!late.NextRepeat());
+}
+
+// ALN-8EWF87: the line the flip-wait timeout prints, with the report's counts.
+void Test8ewf87FlipStallLine() {
+    namespace Stall = AlnFlipStall;
+    constexpr std::uint64_t kNow = 500'000'000'000ULL;
+    Stall::request_pushed_ns = kNow - 2'412'000'000ULL;
+    Stall::flip_taken_ns = kNow - 2'420'000'000ULL;
+    Stall::deferrals = 1;
+    Stall::deferred_since_ns = 0;
+    Stall::swap_busy_since_ns = kNow - 3'000'000ULL;
+    Stall::label_wait_since_ns = kNow - 2'400'000'000ULL;
+    Stall::frame_wait_since_ns = 0;
+    Stall::tick_waits_running = 0;
+    Stall::tick_wait_since_ns = 0;
+    Stall::DriverState state;
+    state.flips = 308;
+    state.pending = 1;
+    state.gc_queue = 1;
+    state.requests = 0;
+    state.swap_queue = 0;
+    state.vblanks = 1700;
+    state.frame_rate = 144;
+    state.cadence = 120;
+    state.display_hz = 119.98;
+    state.gamescope = true;
+    char line[768];
+    Stall::Format(state, kNow, line, sizeof(line));
+    const std::string text = line;
+    CHECK(text == "VideoOut flips 308, pending 1 (EOP 1), requests queued 0, last request 2412 ms ago, last flip taken "
+                  "2420 ms ago, vblank 1700, flip rate 0; presenter queue 0, busy 3 ms; Gamescope deferrals 1 "
+                  "(deferring for not now); GPU command thread: display buffer label wait 2400 ms, free frame wait no; "
+                  "GPU tick waits none; frame rate 144, repeat cadence 120, Gamescope yes, display 119.98 Hz");
+    CHECK(text.size() < 400);
+
+    Stall::request_pushed_ns = 0;
+    Stall::flip_taken_ns = 0;
+    Stall::swap_busy_since_ns = 0;
+    Stall::label_wait_since_ns = kNow + 5'000'000ULL; // stamped after the reader's clock: never negative
+    const Stall::DriverState unread_state; // its locks were busy: counts not read
+    Stall::Format(unread_state, kNow, line, sizeof(line));
+    const std::string unread = line;
+    CHECK(Contains(unread, "pending -1 (EOP -1), requests queued -1, last request never, last flip taken never"));
+    CHECK(Contains(unread, "presenter queue -1, busy idle;") && Contains(unread, "display buffer label wait 0 ms"));
+    Stall::label_wait_since_ns = 0;
+
+    {
+        const Stall::Waiting frame{Stall::frame_wait_since_ns};
+        CHECK(Stall::frame_wait_since_ns != 0);
+    }
+    CHECK(Stall::frame_wait_since_ns == 0);
+    {
+        const Stall::TickWait first;
+        const std::uint64_t since = Stall::tick_wait_since_ns;
+        {
+            const Stall::TickWait second;
+            CHECK(Stall::tick_waits_running == 2 && Stall::tick_wait_since_ns == since);
+        }
+        Stall::tick_wait_since_ns = kNow - 7'000'000ULL;
+        Stall::Format(state, kNow, line, sizeof(line));
+        CHECK(Contains(line, "GPU tick waits 1 for 7 ms;"));
+    }
+    CHECK(Stall::tick_waits_running == 0 && Stall::tick_wait_since_ns == 0);
+
+    Stall::NoteDeferral(true);
+    const std::uint64_t first_deferral = Stall::deferred_since_ns;
+    Stall::NoteDeferral(true);
+    CHECK(Stall::deferrals == 3 && first_deferral != 0 && Stall::deferred_since_ns == first_deferral);
+    Stall::NoteDeferral(false);
+    CHECK(Stall::deferrals == 3 && Stall::deferred_since_ns == 0);
+}
+
+void Test8ewf87Wiring() {
+    const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
+    CHECK(InOrder(driver, "aln_boot_diag_set_gpu_probe(&AlnStallProbe::Probe);",
+                  "aln_boot_diag_set_videoout_probe(&FlipStallProbe);"));
+    CHECK(InOrder(driver, "VideoOutDriver::~VideoOutDriver() {", "aln_boot_diag_set_videoout_probe(nullptr);"));
+    CHECK(InOrder(driver, "bool VideoOutDriver::DescribeFlipStall(",
+                  "std::unique_lock lock{main_port.port_mutex, std::try_to_lock}"));
+    CHECK(InOrder(driver, "std::unique_lock lock{mutex, std::try_to_lock}",
+                  "std::unique_lock lock{swap_mutex, std::try_to_lock}"));
+    CHECK(InOrder(driver, "AlnFlipStall::NoteDeferral(false);\n            return false;",
+                  "AlnFlipStall::NoteDeferral(true);\n    std::scoped_lock lock{mutex};"));
+    CHECK(InOrder(driver, "swap_busy = true;",
+                  "const AlnFlipStall::Waiting busy{AlnFlipStall::swap_busy_since_ns};\n        work();"));
+    CHECK(InOrder(driver, "void VideoOutDriver::Flip(const Request& req) {", "AlnFlipStall::flip_taken_ns.store("));
+    CHECK(InOrder(driver, "requests.push({", "AlnFlipStall::request_pushed_ns.store("));
+    CHECK(InOrder(driver, "repeats = AlnFramePacing::RepeatPlan{cadence,", "repeat_cadence.store(cadence"));
+    const std::string liverpool = ReadSource("gpu/shadps4/video_core/amdgpu/liverpool.cpp");
+    CHECK(InOrder(liverpool, "const AlnFlipStall::Waiting label_wait{AlnFlipStall::label_wait_since_ns};",
+                  "vo_port->WaitVoLabel("));
+    const std::string presenter = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp");
+    CHECK(InOrder(presenter, "const AlnFlipStall::Waiting frame_wait{AlnFlipStall::frame_wait_since_ns};",
+                  "free_cv.wait(lock, [this] { return !free_queue.empty(); });"));
+    const std::string scheduler = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp");
+    CHECK(InOrder(scheduler, "const AlnFlipStall::TickWait tick_wait;", "work_semaphore.Wait(tick);"));
+    const std::string threads = ReadSource("src/runtime_thread.c");
+    CHECK(InOrder(threads, "const uint64_t token=timed_out && begin ? begin() : 0;", "if (r==ORBIS_KERNEL_ETIMEDOUT"));
+    const std::string boot = ReadSource("src/boot_diagnostic.c");
+    CHECK(InOrder(boot, "runtime_thread_track_waits(1);",
+                  "runtime_thread_set_equeue_timeout_hook(aln_boot_diag_flips, report_equeue_timeout);"));
+}
+
 } // namespace
 
 int main() {
@@ -1589,6 +1725,9 @@ int main() {
     TestAwmhbyPresentationAtTheOriginalRate();
     TestAwmhbyPeersKeepTheSameGameTime();
     TestAwmhbyWiring();
+    Test8ewf87RepeatsStayInsideTheInterval();
+    Test8ewf87FlipStallLine();
+    Test8ewf87Wiring();
     if (g_failures) {
         std::printf("%d check(s) failed\n", g_failures);
         return 1;

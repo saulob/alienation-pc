@@ -14,6 +14,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "aln_flip_stall.h"
 #include "aln_overlay.h"
 #include "aln_present_blit.h"
 #include "aln_settings.h"
@@ -758,6 +759,7 @@ Frame* Presenter::GetRenderFrame() {
     const auto wait_start = std::chrono::steady_clock::now();
     {
         std::unique_lock lock{free_mutex};
+        const AlnFlipStall::Waiting frame_wait{AlnFlipStall::frame_wait_since_ns};
         free_cv.wait(lock, [this] { return !free_queue.empty(); });
         LOG_DEBUG(Render_Vulkan, "Got render frame, remaining {}", free_queue.size() - 1);
 

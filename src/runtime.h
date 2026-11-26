@@ -69,6 +69,10 @@ int runtime_thread_tracking_waits(void);
 void runtime_thread_note_wait(const char *point, uintptr_t object);
 /* `target`, or a wrapper that records the wait for a blocking import the GPU library serves. */
 uintptr_t runtime_thread_track_import(const char *name, uintptr_t target);
+/* ALN-8EWF87: `begin` before each tracked sceKernelWaitEqueue; `timed_out` with its token when the wait ends in
+ * ETIMEDOUT with a timeout. */
+void runtime_thread_set_equeue_timeout_hook(uint64_t (*begin)(void),
+                                            void (*timed_out)(int64_t queue, uint32_t timeout_us, uint64_t token));
 void runtime_thread_diag_dump(void);
 void runtime_sema_diag_dump(void);
 uintptr_t runtime_sema_resolve(const char *name);

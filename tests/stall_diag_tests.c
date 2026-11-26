@@ -23,6 +23,11 @@ static int checks, failures;
 static const char *main_wait;
 void runtime_thread_note_wait(const char *point, uintptr_t object) { (void)object; main_wait = point; }
 void runtime_thread_track_waits(int enabled) { (void)enabled; }
+static uint64_t (*hook_begin)(void);
+void runtime_thread_set_equeue_timeout_hook(uint64_t (*begin)(void), void (*timed_out)(int64_t, uint32_t, uint64_t)) {
+    (void)timed_out;
+    hook_begin = begin;
+}
 void runtime_thread_diag_dump(void) {
     if (main_wait) printf("BootDiag:   'main' (host) in %s (0x0) for 0 ms\n", main_wait);
     else printf("BootDiag:   'main' (host) running or in an untracked call\n");
@@ -215,6 +220,67 @@ static void test_snapshots_bounded(void) {
     CHECK(lines(log) <= 6 * 8);
 }
 
+/* ALN-8EWF87: the report's game waits 2.4 s on its flip event queue (sceKernelWaitEqueue, Display_Control_Orbis.cpp:568)
+ * and asserts when it times out, 2.6 s before the 5 s watchdog would look. The timeout itself reports at once, from the
+ * waiting thread, with the VideoOut and presenter state; only for the flip queue, only after a wait without any flip. */
+#define FLIP_QUEUE 0x40001
+static int probe_calls;
+static int videoout_probe(int64_t queue, char *line, size_t size) {
+    ++probe_calls;
+    snprintf(line, size, "VideoOut flips 308, pending 1 (EOP 1), requests queued 0, last request 2412 ms ago");
+    return queue == FLIP_QUEUE;
+}
+static void game_flip_wait(uint32_t timeout_us, int flip_during_wait) {
+    const uint64_t token = hook_begin();
+    main_wait = "event queue wait";
+    now += timeout_us / 1000;
+    if (flip_during_wait) aln_boot_diag_count(ALN_DIAG_FLIP);
+    main_wait = NULL;
+    aln_boot_diag_wait_timeout(now, FLIP_QUEUE, timeout_us, token);
+}
+static void test_flip_wait_timeout_reports_at_once(void) {
+    char log[16384];
+    CHECK(aln_boot_diag_flips() > 0);
+    aln_boot_diag_set_videoout_probe(videoout_probe);
+    aln_boot_diag_watch_reset(now);
+    play_second();
+
+    capture_begin();
+    game_flip_wait(16000, 0);          /* a short wait is the game's normal pacing */
+    game_flip_wait(2400000, 1);        /* a flip arrived during the wait: no stall */
+    aln_boot_diag_wait_timeout(now, 0x40002, 2400000, aln_boot_diag_flips()); /* not the flip queue */
+    aln_boot_diag_wait_timeout(now, FLIP_QUEUE, 2400000, 0); /* before the first guest flip */
+    capture_end(log, sizeof(log));
+    CHECK(log[0] == 0);
+
+    play_second();
+    capture_begin();
+    main_wait = "event queue wait";
+    const uint64_t token = hook_begin();
+    now += 2400;
+    aln_boot_diag_wait_timeout(now, FLIP_QUEUE, 2400000, token);
+    main_wait = NULL;
+    capture_end(log, sizeof(log));
+    CHECK(strstr(log, "FlipStall: report 1 of 2 at +") != NULL);
+    CHECK(strstr(log, "the game's wait on flip event queue 0x40001 timed out after 2400 ms with no guest flip during it") != NULL);
+    CHECK(strstr(log, "FlipStall: VideoOut flips 308, pending 1 (EOP 1), requests queued 0, last request 2412 ms ago\n") != NULL);
+    CHECK(strstr(log, "BootDiag: in the last 2400 ms: 0 flip requests, 0 draws") != NULL);
+    CHECK(strstr(log, "BootDiag:   'main' (host) in event queue wait") != NULL);
+    CHECK(strstr(log, "FlipStall: end of report 1\n") != NULL);
+    CHECK(count(log, "BootDiag: snapshot ") == 0);
+    CHECK(lines(log) == 5);
+
+    capture_begin();
+    for (int i = 0; i < 3; ++i) {
+        play_second();
+        game_flip_wait(2400000, 0);
+    }
+    capture_end(log, sizeof(log));
+    CHECK(count(log, "FlipStall: report 2 of 2") == 1 && strstr(log, "FlipStall: report 3") == NULL);
+    CHECK(count(log, "FlipStall: end of report") == 1);
+    aln_boot_diag_set_videoout_probe(NULL);
+}
+
 int main(void) {
     snprintf(root, sizeof(root), "%s", ALN_STALL_TEST_ROOT);
     if (!aln_test_root_safe(root, "stall-diag-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR)) {
@@ -249,6 +315,8 @@ int main(void) {
     test_stall_inside_save_commit();
     test_stall_on_gpu_during_explosion();
     test_snapshots_bounded();
+    hook_begin = aln_boot_diag_flips;
+    test_flip_wait_timeout_reports_at_once();
     remove(log_path);
     printf("stall diag tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

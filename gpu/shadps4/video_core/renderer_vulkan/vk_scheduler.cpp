@@ -12,6 +12,7 @@
 #include <functional>
 
 #include "aln_copy_pool.h"
+#include "aln_flip_stall.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "aln_toggles.h"
 #include "startup_phase.h"
@@ -422,7 +423,10 @@ void Scheduler::Wait(u64 tick, std::source_location caller, u64 submit_ns) {
         Flush(info);
     }
     const auto submitted = std::chrono::steady_clock::now();
-    work_semaphore.Wait(tick);
+    {
+        const AlnFlipStall::TickWait tick_wait;
+        work_semaphore.Wait(tick);
+    }
     const u64 wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - submitted).count();
     AlnStats::tick_wait_ns.fetch_add(wait_ns, std::memory_order_relaxed);

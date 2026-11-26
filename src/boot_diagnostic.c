@@ -11,6 +11,8 @@
 #define MAX_EVENTS 300
 #define MAX_SNAPSHOTS 6
 #define STALL_MS 5000
+#define MAX_WAIT_REPORTS 2
+#define MIN_REPORTED_WAIT_US 1000000u
 
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static int enabled;
@@ -66,6 +68,14 @@ static int sample_gpu(AlnDiagGpu *out) {
     probe(out);
     return 1;
 }
+
+static int (*videoout_probe)(int64_t queue, char *line, size_t size);
+void aln_boot_diag_set_videoout_probe(int (*probe)(int64_t queue, char *line, size_t size)) {
+    __atomic_store_n(&videoout_probe, probe, __ATOMIC_RELEASE);
+}
+
+static pthread_mutex_t report_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned wait_reports;
 
 static struct {
     uint64_t flips, progress_ms;
@@ -123,6 +133,7 @@ void aln_boot_diag_watch_reset(uint64_t now) {
 }
 
 int aln_boot_diag_poll(uint64_t now) {
+    pthread_mutex_lock(&report_lock);
     const uint64_t flips = counter(ALN_DIAG_FLIP);
     if (flips != watch.flips) {
         if (!watch.armed)
@@ -133,7 +144,39 @@ int aln_boot_diag_poll(uint64_t now) {
         watch.armed = 0;
         snapshot(++watch.taken, now - watch.progress_ms);
     }
-    return watch.taken < MAX_SNAPSHOTS || !watch.armed;
+    const int more = watch.taken < MAX_SNAPSHOTS || !watch.armed;
+    pthread_mutex_unlock(&report_lock);
+    return more;
+}
+
+uint64_t aln_boot_diag_flips(void) { return counter(ALN_DIAG_FLIP); }
+
+void aln_boot_diag_wait_timeout(uint64_t now, int64_t queue, uint32_t timeout_us, uint64_t flips_before) {
+    if (!aln_boot_diag_enabled() || timeout_us < MIN_REPORTED_WAIT_US || flips_before == 0 ||
+        counter(ALN_DIAG_FLIP) != flips_before)
+        return;
+    char video[768] = "";
+    int (*probe)(int64_t, char *, size_t) = __atomic_load_n(&videoout_probe, __ATOMIC_ACQUIRE);
+    if (probe && !probe(queue, video, sizeof(video))) return;
+    pthread_mutex_lock(&report_lock);
+    if (wait_reports < MAX_WAIT_REPORTS) {
+        ++wait_reports;
+        printf("FlipStall: report %u of %d at +%.3f s: the game's wait on flip event queue 0x%llx timed out after %u ms "
+               "with no guest flip during it (flips=%llu, presents=%llu), phase '%s'\n",
+               wait_reports, MAX_WAIT_REPORTS, elapsed_s(), (unsigned long long)queue, timeout_us / 1000,
+               (unsigned long long)flips_before, (unsigned long long)counter(ALN_DIAG_PRESENT),
+               aln_startup_phase_current());
+        printf("FlipStall: %s\n", video[0] ? video : "VideoOut state not available");
+        gpu_progress(now - watch.progress_ms);
+        runtime_thread_diag_dump();
+        printf("FlipStall: end of report %u\n", wait_reports);
+        fflush(stdout);
+    }
+    pthread_mutex_unlock(&report_lock);
+}
+
+static void report_equeue_timeout(int64_t queue, uint32_t timeout_us, uint64_t flips_before) {
+    aln_boot_diag_wait_timeout(now_ms(), queue, timeout_us, flips_before);
 }
 
 static void *watchdog(void *unused) {
@@ -148,6 +191,7 @@ static void *watchdog(void *unused) {
 void aln_boot_diag_start(void) {
     if (!aln_boot_diag_enabled()) return;
     runtime_thread_track_waits(1);
+    runtime_thread_set_equeue_timeout_hook(aln_boot_diag_flips, report_equeue_timeout);
     aln_boot_diag_watch_reset(now_ms());
     pthread_t thread;
     if (pthread_create(&thread, NULL, watchdog, NULL)) {

@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <deque>
 #include <functional>
 
@@ -96,6 +98,9 @@ public:
 
     bool SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false);
 
+    /// ALN-8EWF87: one line of flip and presenter state; true when `queue` has the port's flip event.
+    bool DescribeFlipStall(s64 queue, char* line, std::size_t size);
+
 private:
     struct Request {
         VideoCore::PresentFrame* frame;
@@ -134,6 +139,7 @@ private:
     std::jthread present_thread;
     std::queue<Request> requests;
     u64 flips_consumed = 0; ///< present thread only
+    std::atomic<unsigned> repeat_cadence{0};
 };
 
 } // namespace Libraries::VideoOut

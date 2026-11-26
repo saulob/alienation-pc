@@ -311,6 +311,46 @@ static void test_event_queue_wait_named(void) {
     runtime_thread_track_waits(0);
 }
 
+/* ALN-8EWF87: the stall report hears of a wait that ended in ETIMEDOUT with a timeout, with the token taken before it;
+ * a delivered event, an error or a wait without a timeout is passed back untouched and reports nothing. */
+#define FAKE_ETIMEDOUT ((int32_t)0x8002003c)
+static int32_t ABI fake_timed_wait(void *queue, void *events, int32_t count, int32_t *out, const uint32_t *timeout) {
+    (void)events; (void)count; (void)timeout;
+    const uintptr_t kind = (uintptr_t)queue & 0xf;
+    *out = kind == 1 ? 1 : 0;
+    return kind == 1 ? 0 : kind == 2 ? FAKE_ETIMEDOUT : (int32_t)0x80020009;
+}
+static int begins, timeouts;
+static int64_t timed_out_queue;
+static uint32_t timed_out_us;
+static uint64_t timed_out_token;
+static uint64_t hook_begin(void) { return 100 + (uint64_t)++begins; }
+static void hook_timed_out(int64_t queue, uint32_t timeout_us, uint64_t token) {
+    ++timeouts;
+    timed_out_queue = queue;
+    timed_out_us = timeout_us;
+    timed_out_token = token;
+}
+static void test_event_queue_timeout_hook(void) {
+    WaitEqueueFn wait = (WaitEqueueFn)runtime_thread_track_import("fzyMKs9kim0#libkernel", (uintptr_t)fake_timed_wait);
+    const uint32_t flip_timeout = 2400000, zero = 0;
+    int32_t out = -1;
+    CHECK(wait((void *)0x40002, NULL, 1, &out, &flip_timeout) == FAKE_ETIMEDOUT && out == 0);
+    CHECK(begins == 0 && timeouts == 0);
+    runtime_thread_set_equeue_timeout_hook(hook_begin, hook_timed_out);
+    CHECK(wait((void *)0x40001, NULL, 1, &out, &flip_timeout) == 0 && out == 1);
+    CHECK(wait((void *)0x40003, NULL, 1, &out, &flip_timeout) == (int32_t)0x80020009);
+    CHECK(wait((void *)0x40002, NULL, 1, &out, NULL) == FAKE_ETIMEDOUT);
+    CHECK(wait((void *)0x40002, NULL, 1, &out, &zero) == FAKE_ETIMEDOUT);
+    CHECK(timeouts == 0);
+    CHECK(wait((void *)0x40002, NULL, 1, &out, &flip_timeout) == FAKE_ETIMEDOUT && out == 0);
+    CHECK(timeouts == 1 && timed_out_queue == 0x40002 && timed_out_us == flip_timeout && timed_out_token == 105);
+    runtime_thread_set_equeue_timeout_hook(NULL, NULL);
+    CHECK(wait((void *)0x40002, NULL, 1, &out, &flip_timeout) == FAKE_ETIMEDOUT);
+    CHECK(timeouts == 1 && begins == 5);
+    runtime_thread_track_import("fzyMKs9kim0#libkernel", (uintptr_t)fake_wait_equeue);
+}
+
 static void test_cancel_during_shutdown(const char *self) {
     char command[1200];
 #ifdef _WIN32
@@ -408,6 +448,7 @@ int main(int argc, char **argv) {
     test_detach_after_cancel_runs_key_destructors();
     test_concurrent_cancel();
     test_event_queue_wait_named();
+    test_event_queue_timeout_hook();
     test_cancel_during_shutdown(argv[0]);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
