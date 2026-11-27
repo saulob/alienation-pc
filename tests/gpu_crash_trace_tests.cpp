@@ -23,6 +23,7 @@
 #include "log_line.h"
 #include "shader_recompiler/backend/spirv/geometry_output.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/texture_cache/image.h"
 
 extern "C" void alngpu_set_fatal_stop(void (*stop)(const char* what, int status));
@@ -609,6 +610,208 @@ void DepthRedirectChecksTheViewRange() {
           std::string::npos);
 }
 
+using AmdGpu::ImageType;
+using Vulkan::MakeImageCopyRegions;
+
+VideoCore::ImageInfo CopyInfo(ImageType type, u32 width, u32 height, u32 depth, u32 levels, u32 layers,
+                              bool is_depth = false) {
+    VideoCore::ImageInfo info{};
+    info.type = type;
+    info.size = {width, height, depth};
+    info.resources = {levels, layers};
+    info.pixel_format = is_depth ? vk::Format::eD32Sfloat : vk::Format::eR8G8B8A8Unorm;
+    info.props.is_depth = is_depth;
+    return info;
+}
+
+bool Is3D(const VideoCore::ImageInfo& info) {
+    return info.type == ImageType::Color3D;
+}
+
+// One side of a vkCmdCopyImage region against the image it names; between 2D and 3D, the extent's depth
+// stands for the 2D side's layers.
+bool SideInside(const vk::ImageSubresourceLayers& sub, const vk::Extent3D& extent,
+                const VideoCore::ImageInfo& info) {
+    if (sub.mipLevel >= info.resources.levels) {
+        return false;
+    }
+    const u32 mip = sub.mipLevel;
+    if (extent.width > std::max(info.size.width >> mip, 1u) ||
+        extent.height > std::max(info.size.height >> mip, 1u)) {
+        return false;
+    }
+    if (Is3D(info)) {
+        return sub.baseArrayLayer == 0 && sub.layerCount == 1 &&
+               extent.depth <= std::max(info.size.depth >> mip, 1u);
+    }
+    return sub.layerCount > 0 && u64{sub.baseArrayLayer} + sub.layerCount <= info.resources.layers;
+}
+
+bool RegionsInside(const Vulkan::ImageCopyRegions& regions, const VideoCore::ImageInfo& src,
+                   const VideoCore::ImageInfo& dst) {
+    for (const auto& r : regions) {
+        if (!SideInside(r.srcSubresource, r.extent, src) || !SideInside(r.dstSubresource, r.extent, dst)) {
+            return false;
+        }
+        if (Is3D(src) != Is3D(dst)) {
+            const auto& array = Is3D(src) ? r.dstSubresource : r.srcSubresource;
+            if (r.extent.depth != array.layerCount) {
+                return false;
+            }
+        } else if (!Is3D(src) && r.extent.depth != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Vulkan::ImageCopyRegions CopyRegions(const VideoCore::ImageInfo& src, const VideoCore::ImageInfo& dst) {
+    return MakeImageCopyRegions(src, dst, vk::ImageAspectFlagBits::eColor, vk::ImageAspectFlagBits::eColor);
+}
+
+// ALN-SWYMQ3: the report's copy into an image grown from 4 to 5 layers copies layers 0..3 only; the fifth
+// is left to the guest upload that ExpandImage runs before the copy. The reverse drops one source layer.
+void ReportCopyStaysInsideBothImages() {
+    const auto four = CopyInfo(ImageType::Color2DArray, 256, 128, 1, 1, 4);
+    const auto five = CopyInfo(ImageType::Color2DArray, 256, 128, 1, 1, 5);
+    auto regions = CopyRegions(four, five);
+    CHECK(regions.size() == 1 && RegionsInside(regions, four, five));
+    CHECK(regions[0].srcSubresource.layerCount == 4 && regions[0].dstSubresource.layerCount == 4);
+    CHECK(regions[0].srcSubresource.baseArrayLayer == 0 && regions[0].dstSubresource.baseArrayLayer == 0);
+    CHECK(regions[0].extent == vk::Extent3D(256, 128, 1));
+
+    regions = CopyRegions(five, four);
+    CHECK(regions.size() == 1 && RegionsInside(regions, five, four) &&
+          regions[0].dstSubresource.layerCount == 4);
+
+    const auto six = CopyInfo(ImageType::Color2DArray, 64, 64, 1, 3, 6);
+    regions = CopyRegions(six, six);
+    CHECK(regions.size() == 3 && RegionsInside(regions, six, six));
+    CHECK(regions[2].extent == vk::Extent3D(16, 16, 1) && regions[2].dstSubresource.layerCount == 6 &&
+          regions[2].srcSubresource.mipLevel == 2 && regions[2].dstSubresource.mipLevel == 2);
+
+    // Mips and sizes: only levels both images have, each the smaller extent.
+    const auto wide = CopyInfo(ImageType::Color2D, 128, 64, 1, 3, 1);
+    const auto tall = CopyInfo(ImageType::Color2D, 64, 128, 1, 2, 1);
+    regions = CopyRegions(wide, tall);
+    CHECK(regions.size() == 2 && RegionsInside(regions, wide, tall));
+    CHECK(regions[0].extent == vk::Extent3D(64, 64, 1) && regions[1].extent == vk::Extent3D(32, 32, 1));
+
+    const auto tiny = CopyInfo(ImageType::Color2D, 4, 2, 1, 4, 1);
+    regions = CopyRegions(tiny, tiny);
+    CHECK(regions.size() == 4 && RegionsInside(regions, tiny, tiny) &&
+          regions[3].extent == vk::Extent3D(1, 1, 1));
+}
+
+// ALN-SWYMQ3: 3D and 2D <-> 3D copies stay inside both images. Before, a 3D copy took its depth from the
+// destination alone and a 2D <-> 3D copy as many layers as the 3D image had slices.
+void VolumeCopiesStayInsideBothImages() {
+    const auto shallow = CopyInfo(ImageType::Color3D, 64, 64, 4, 3, 1);
+    const auto deep = CopyInfo(ImageType::Color3D, 64, 64, 8, 3, 1);
+    auto regions = CopyRegions(shallow, deep);
+    CHECK(regions.size() == 3 && RegionsInside(regions, shallow, deep));
+    CHECK(regions[0].extent.depth == 4 && regions[1].extent.depth == 2 && regions[2].extent.depth == 1);
+    regions = CopyRegions(deep, shallow);
+    CHECK(regions.size() == 3 && RegionsInside(regions, deep, shallow) && regions[0].extent.depth == 4);
+    regions = CopyRegions(deep, deep);
+    CHECK(regions.size() == 3 && RegionsInside(regions, deep, deep));
+    CHECK(regions[0].extent == vk::Extent3D(64, 64, 8) && regions[2].extent == vk::Extent3D(16, 16, 2));
+
+    const auto four_layers = CopyInfo(ImageType::Color2DArray, 64, 64, 1, 1, 4);
+    const auto eight_slices = CopyInfo(ImageType::Color3D, 64, 64, 8, 1, 1);
+    regions = CopyRegions(four_layers, eight_slices);
+    CHECK(regions.size() == 1 && RegionsInside(regions, four_layers, eight_slices));
+    CHECK(regions[0].srcSubresource.layerCount == 4 && regions[0].extent.depth == 4);
+    regions = CopyRegions(eight_slices, four_layers);
+    CHECK(regions.size() == 1 && RegionsInside(regions, eight_slices, four_layers));
+    CHECK(regions[0].dstSubresource.layerCount == 4 && regions[0].extent.depth == 4);
+
+    // Matching layers and slices copy everything, mip by mip.
+    const auto eight_layers = CopyInfo(ImageType::Color2DArray, 64, 64, 1, 2, 8);
+    const auto volume = CopyInfo(ImageType::Color3D, 64, 64, 8, 2, 1);
+    regions = CopyRegions(eight_layers, volume);
+    CHECK(regions.size() == 2 && RegionsInside(regions, eight_layers, volume));
+    CHECK(regions[0].srcSubresource.layerCount == 8 && regions[0].extent == vk::Extent3D(64, 64, 8));
+    CHECK(regions[1].srcSubresource.layerCount == 4 && regions[1].extent == vk::Extent3D(32, 32, 4));
+    regions = CopyRegions(volume, eight_layers);
+    CHECK(regions.size() == 2 && RegionsInside(regions, volume, eight_layers));
+    CHECK(regions[0].dstSubresource.layerCount == 8 && regions[1].dstSubresource.layerCount == 4);
+}
+
+// The aspects given are the regions' aspects on each side (CopyImage strips stencil before).
+void CopyRegionAspects() {
+    const auto depth = CopyInfo(ImageType::Color2D, 32, 32, 1, 1, 2, true);
+    const auto color = CopyInfo(ImageType::Color2D, 32, 32, 1, 1, 3);
+    const auto regions = MakeImageCopyRegions(depth, color, vk::ImageAspectFlagBits::eDepth,
+                                              vk::ImageAspectFlagBits::eColor);
+    CHECK(regions.size() == 1 && RegionsInside(regions, depth, color));
+    CHECK(regions[0].srcSubresource.aspectMask == vk::ImageAspectFlagBits::eDepth &&
+          regions[0].dstSubresource.aspectMask == vk::ImageAspectFlagBits::eColor &&
+          regions[0].dstSubresource.layerCount == 2);
+}
+
+// ALN-SWYMQ3: the report's last events. DrawRec copies 4 layers into a 5-layer image just before submitting
+// draw tick 1100001; the GPU command thread submits 1100002 and 1100003 and its wait on 1100003 meets the loss.
+int CopyEventChild(const std::string& path) {
+    using namespace Common::GpuTrace;
+    if (!std::freopen(path.c_str(), "w", stderr)) {
+        return 2;
+    }
+    for (u64 tick = 1099990; tick <= 1100000; ++tick) {
+        Record(Event::Submit, tick, 0, 0, u64(Timeline::Draw) << 32);
+        SetSubmittedTick(Timeline::Draw, tick);
+        Record(Event::BlockingWait, tick, tick - 1, u64(Timeline::Draw));
+        SetCompletedTick(Timeline::Draw, tick);
+    }
+    const auto four = CopyInfo(ImageType::Color2DArray, 256, 128, 1, 1, 4);
+    const auto five = CopyInfo(ImageType::Color2DArray, 256, 128, 1, 1, 5);
+    const auto matching = CopyInfo(ImageType::Color2DArray, 256, 128, 1, 1, 5);
+    CopyRegions(five, matching);
+    MakeImageCopyRegions(four, five, vk::ImageAspectFlagBits::eColor, vk::ImageAspectFlagBits::eColor,
+                         vk::ImageLayout::eTransferDstOptimal);
+    const auto depth_four = CopyInfo(ImageType::Color2DArray, 64, 32, 1, 2, 4, true);
+    const auto depth_five = CopyInfo(ImageType::Color2DArray, 64, 32, 1, 2, 5, true);
+    CopyRegions(depth_four, depth_five);
+    for (u64 tick = 1100001; tick <= 1100003; ++tick) {
+        Record(Event::Submit, tick, 0, 0, u64(Timeline::Draw) << 32);
+        SetSubmittedTick(Timeline::Draw, tick);
+    }
+    Record(Event::BlockingWait, 1100003, 1100000, u64(Timeline::Draw));
+    VulkanFailure("semwait", -4, 1100003);
+    std::fflush(stderr);
+    return 0;
+}
+
+void CopyEventNamesBothImages(const char* self, const std::string& path) {
+    const std::string command = std::string{"\""} + self + "\" --copy-event-child";
+    int status = std::system(command.c_str());
+#ifndef _WIN32
+    status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+    CHECK(status == 0);
+    const std::string text = ReadFile(path.c_str());
+    const std::string report_copy =
+        "image copy layers coerced (image copy): source 2D color 4 layers from 0, 1 levels, 256x128x1, "
+        "format 37; destination 2D color 5 layers from 0, 1 levels, 256x128x1, format 37, was TransferDst; "
+        "4 layers copied\n";
+    const size_t copy = text.find(report_copy);
+    CHECK(copy != std::string::npos);
+    CHECK(copy > text.find("blocking wait for draw tick 1100000 (completed 1099999)"));
+    CHECK(copy < text.find("draw submit tick 1100001, 0 waits"));
+    CHECK(text.find("DEVICE LOST at semwait, result -4, draw tick 1100003") != std::string::npos);
+    // A depth destination from ResolveDepthOverlap is new: its fifth layer has no data, which the line shows.
+    CHECK(Count(text, "source 2D depth 4 layers from 0, 2 levels, 64x32x1, format 126; destination 2D depth 5 "
+                      "layers from 0, 2 levels, 64x32x1, format 126, was Undefined; 4 layers copied\n") == 2);
+    // Matching layer counts never print.
+    CHECK(Count(text, "image copy layers coerced") == 3);
+    size_t longest = 0;
+    for (size_t at = text.find("image copy layers coerced"); at != std::string::npos;
+         at = text.find("image copy layers coerced", at + 1)) {
+        longest = std::max(longest, text.find('\n', at) - text.rfind('\n', at));
+    }
+    CHECK(longest < 320);
+}
+
 int fault_reports = 0;
 
 void CountFaultReport() {
@@ -1127,6 +1330,10 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string{argv[1]} == "--report-transition-child") {
         return ReportTransitionChild(transition_path);
     }
+    const std::string copy_event_path = self + ".copy-event.txt";
+    if (argc == 2 && std::string{argv[1]} == "--copy-event-child") {
+        return CopyEventChild(copy_event_path);
+    }
     FaultAddressesArePlaced();
     AddressMapStaysBoundedUnderConcurrency();
     InstrumentationCost();
@@ -1149,6 +1356,11 @@ int main(int argc, char** argv) {
     DepthRedirectNeedsTheViewRange();
     DepthLinkLifetime();
     DepthRedirectChecksTheViewRange();
+    ReportCopyStaysInsideBothImages();
+    VolumeCopiesStayInsideBothImages();
+    CopyRegionAspects();
+    CopyEventNamesBothImages(self.c_str(), copy_event_path);
+    std::remove(copy_event_path.c_str());
     TimelinesStaySeparate(self.c_str(), timeline_path);
     std::remove(timeline_path.c_str());
     TraceLinesStayWhole(self.c_str(), lines_path);

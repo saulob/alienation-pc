@@ -291,6 +291,39 @@ void PrintTag(char* out, u64 tag) noexcept {
     out[8] = '\0';
 }
 
+const char* CopyKindName(u64 kind) noexcept {
+    switch (CopyKind(kind)) {
+    case CopyKind::Image:
+        return "image copy";
+    case CopyKind::Mip:
+        return "mip copy";
+    case CopyKind::Resolve:
+        return "resolve";
+    }
+    return "unknown copy";
+}
+
+// VkImageLayout values 0 to 8.
+const char* LayoutName(u64 layout) noexcept {
+    constexpr const char* names[] = {
+        "Undefined",           "General",          "ColorAttachment",
+        "DepthStencil",        "DepthStencilRead", "ShaderRead",
+        "TransferSrc",         "TransferDst",      "Preinitialized",
+    };
+    return layout < std::size(names) ? names[layout] : "another layout";
+}
+
+void PrintCopySide(char* out, size_t size, u64 side, u64 extent) noexcept {
+    constexpr const char* types[] = {"1D", "2D", "3D"};
+    const u64 type = side >> 40 & 0xF;
+    std::snprintf(out, size, "%s %s %llu layers from %llu, %llu levels, %llux%llux%llu, format %llu",
+                  type < std::size(types) ? types[type] : "?", side >> 44 & 1 ? "depth" : "color",
+                  (unsigned long long)(side & 0xFFFF), (unsigned long long)(side >> 16 & 0xFFFF),
+                  (unsigned long long)(side >> 32 & 0xFF), (unsigned long long)(extent & 0xFFFF),
+                  (unsigned long long)(extent >> 16 & 0xFFFF),
+                  (unsigned long long)(extent >> 32 & 0xFFFF), (unsigned long long)(extent >> 48));
+}
+
 void PrintEntry(u64 seq, const char* when, Event event, u32 thread, const u64 (&a)[4]) noexcept {
     char tag[9];
     switch (event) {
@@ -337,12 +370,17 @@ void PrintEntry(u64 seq, const char* when, Event event, u32 thread, const u64 (&
                       (unsigned long long)seq, when, thread, (unsigned long long)a[0],
                       (unsigned long long)a[1], (unsigned long long)a[2]);
         break;
-    case Event::CopyLayersCoerced:
+    case Event::CopyLayersCoerced: {
+        char source[112], destination[112];
+        PrintCopySide(source, sizeof(source), a[0], a[2]);
+        PrintCopySide(destination, sizeof(destination), a[1], a[3]);
         aln_log_linef(stderr,
-                      "  #%llu%s tid %u image copy layers coerced: source %llu, destination %llu",
-                      (unsigned long long)seq, when, thread, (unsigned long long)a[0],
-                      (unsigned long long)a[1]);
+                      "  #%llu%s tid %u image copy layers coerced (%s): source %s; destination %s, "
+                      "was %s; %llu layers copied",
+                      (unsigned long long)seq, when, thread, CopyKindName(a[0] >> 48 & 0xF), source,
+                      destination, LayoutName(a[1] >> 52), (unsigned long long)(a[0] >> 52));
         break;
+    }
     case Event::GeometryOutputClamp:
         aln_log_linef(stderr,
                       "  #%llu%s tid %u gs %#010llx output vertices %llu -> %llu (%llu components each)",

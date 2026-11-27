@@ -104,6 +104,29 @@ constexpr u64 PackGroups(u32 x, u32 y, u32 z) noexcept {
 // An indirect dispatch: its group counts live in a GPU buffer, unknown when it is recorded.
 constexpr u64 IndirectGroups = 1ull << 63;
 
+// CopyLayersCoerced arguments: a[0] and a[1] are PackCopySide of the source and destination, with
+// the copy kind and copied layers in a[0]'s high bits and the destination's prior layout in a[1]'s;
+// a[2] and a[3] are PackCopyExtent of the source and destination.
+enum class CopyKind : u64 { Image, Mip, Resolve };
+
+constexpr u64 Clip(u64 value, u32 bits) noexcept {
+    const u64 max = (1ull << bits) - 1;
+    return value < max ? value : max;
+}
+
+constexpr u64 PackCopySide(u32 layers, u32 base, u32 levels, u32 vk_type, bool depth) noexcept {
+    return Clip(layers, 16) | Clip(base, 16) << 16 | Clip(levels, 8) << 32 | Clip(vk_type, 4) << 40 |
+           u64(depth) << 44;
+}
+
+constexpr u64 PackCopyHigh(u64 value) noexcept {
+    return Clip(value, 12) << 52;
+}
+
+constexpr u64 PackCopyExtent(u32 width, u32 height, u32 depth, u32 format) noexcept {
+    return Clip(width, 16) | Clip(height, 16) << 16 | Clip(depth, 16) << 32 | Clip(format, 16) << 48;
+}
+
 // First eight bytes of a short name, for stage and site tags in event payloads.
 constexpr u64 Tag(const char* text) noexcept {
     u64 value = 0;

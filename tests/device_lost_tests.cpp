@@ -524,6 +524,60 @@ void SubmitLossPlacesTheFaultAddress() {
     std::printf("fault section of the largest report: %zu bytes\n", fault_section);
 }
 
+// ALN-SWYMQ3 (RTX 5070 Ti): the GPU command thread's wait on draw tick 1100003 met the loss; draw ticks
+// 1100001 to 1100003 unfinished. The driver listed the instruction pointer first (0x2000509e0, precision 0x10),
+// then an invalid read at 0x77b940000 (precision 0x1000) and a 268032-byte vendor binary.
+void SemwaitLossWithInstructionPointerFirst() {
+    using namespace Common;
+    using GpuTrace::Timeline;
+    const auto lose = [](Monitor& monitor) {
+        rec.fault.status = FaultStatus::Captured;
+        rec.fault.address_count = 2;
+        rec.fault.addresses[0] = {6, 0x2000509e0, 0x10};
+        rec.fault.addresses[1] = {1, 0x77b940000, 0x1000};
+        rec.fault.vendor_binary_size = 268032;
+        CHECK(CallSite(monitor, Operation::WaitSemaphores, DeviceLostResult) == Outcome::Stopped);
+    };
+    ResetRecorder();
+    GpuTrace::SetCompletedTick(Timeline::Draw, 1100000);
+    GpuTrace::NoteShaders(GpuTrace::PipelineKind::Compute, 0x13e00ef4);
+    GpuTrace::NoteShaders(GpuTrace::PipelineKind::Compute, 0x03813bb4);
+    GpuTrace::SetSubmittedTick(Timeline::Draw, 1100001);
+    GpuTrace::SetSubmittedTick(Timeline::Draw, 1100002);
+    GpuTrace::SetSubmittedTick(Timeline::Draw, 1100003);
+    GpuAddressMap::Register(0x700000000, 0x40000000, 0x1000000000, "Sparse");
+    Monitor monitor{TestHooks};
+    lose(monitor);
+    CHECK(Has(rec.output, "GPU device lost: first detected in vkWaitSemaphores ("));
+    CHECK(Has(rec.output, "Device fault: instruction pointer fault at 0x2000509e0 (precision 0x10)\n"
+                          "Device fault: invalid read at 0x77b940000 (precision 0x1000)\n"
+                          "Device fault:   as a buffer device address: outside every recorded buffer"));
+    CHECK(Has(rec.output, "; nearest below Sparse #"));
+    CHECK(Count(rec.output, "as a buffer device address") == 1);
+    CHECK(Has(rec.output, "no shader of the unfinished ticks reads through raw device addresses\n"));
+    CHECK(Has(rec.output, "Device fault: vendor binary of 268032 bytes (not kept)"));
+    CHECK(Has(rec.summary, "2 addresses, first instruction pointer fault at 0x2000509e0"));
+    CHECK(rec.captures == 1 && rec.shutdowns == 1 && rec.fault_queries == 1);
+    CHECK(CallSite(monitor, Operation::QueueSubmit, DeviceLostResult) == Outcome::Parked);
+    CHECK(CallSite(monitor, Operation::GetSemaphoreCounterValue, DeviceLostResult) == Outcome::Parked);
+    CHECK(rec.captures == 1 && rec.shutdowns == 1 && rec.fault_queries == 1);
+    CHECK(Count(rec.output, "Device fault: invalid read") == 1);
+
+    // The read inside a buffer destroyed before the loss, its range since reused by a live one: both named.
+    ResetRecorder();
+    GpuAddressMap::Register(0x77b900000, 0x100000, 0x1200000000, "Vertex");
+    GpuAddressMap::Retire(0x77b900000);
+    GpuAddressMap::Register(0x77b940000, 0x2000, 0x1300000000, "Staging");
+    Monitor reused{TestHooks};
+    lose(reused);
+    CHECK(Has(rec.output, "as a buffer device address: inside Staging #"));
+    CHECK(Has(rec.output, "; earlier inside destroyed Vertex #"));
+    CHECK(Has(rec.output, " at +0x40000 (guest 0x1200040000), created at draw tick "));
+    CHECK(Count(rec.output, "as a buffer device address") == 1);
+    const size_t fault_section = rec.output.size() - rec.output.find("Device fault:");
+    CHECK(fault_section < 6 * 1024);
+}
+
 // Mutation G: the crash report's reason is the root cause with the device and its fault.
 void CrashReportCarriesTheRootCause() {
     ResetRecorder();
@@ -1039,6 +1093,7 @@ int main(int argc, char** argv) {
     FaultQueryFailureIsReported();
     CrashReportCarriesTheRootCause();
     SubmitLossPlacesTheFaultAddress();
+    SemwaitLossWithInstructionPointerFirst();
     SecondaryReportsAreBounded();
     ConcurrentReportsWaitForTheOwner();
     WorkersObserveTheLoss();

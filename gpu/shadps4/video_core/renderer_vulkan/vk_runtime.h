@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <boost/container/small_vector.hpp>
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_barrier_tracker.h"
@@ -21,6 +22,16 @@ class SceneTargets;
 
 class Instance;
 class Scheduler;
+
+using ImageCopyRegions = boost::container::small_vector<vk::ImageCopy, 8>;
+
+/// The regions Runtime::CopyImage records. `dst_layout` is the destination's layout before the
+/// copy, kept in the trace when the layer counts differ.
+ImageCopyRegions MakeImageCopyRegions(const VideoCore::ImageInfo& src,
+                                      const VideoCore::ImageInfo& dst,
+                                      vk::ImageAspectFlags src_aspect,
+                                      vk::ImageAspectFlags dst_aspect,
+                                      vk::ImageLayout dst_layout = vk::ImageLayout::eUndefined);
 
 class Runtime {
 public:
