@@ -382,16 +382,37 @@ void TestPrepare(const fs::path& scratch) {
 }
 
 // The settings recomplauncher.json offers: real alienation.ini keys and values, the launcher's defaults, nothing private.
+using IniPairs = std::vector<std::pair<std::string, std::string>>;
+
+IniPairs PairsOf(const std::string& object) {
+    static const std::regex pair("\"([a-z_]+)\": \"([^\"]*)\"");
+    IniPairs pairs;
+    for (std::sregex_iterator it(object.begin(), object.end(), pair), end; it != end; ++it) {
+        pairs.emplace_back((*it)[1], (*it)[2]);
+    }
+    return pairs;
+}
+
+std::vector<IniPairs> ObjectsAfter(const std::string& manifest, const char* name) {
+    const std::regex object(std::string("\"") + name + "\": \\{ ([^}]*) \\}");
+    std::vector<IniPairs> objects;
+    for (std::sregex_iterator it(manifest.begin(), manifest.end(), object), end; it != end; ++it) {
+        objects.push_back(PairsOf((*it)[1]));
+    }
+    return objects;
+}
+
 void TestManifestSettings() {
     std::printf("manifest settings\n");
     const std::string manifest = SourceFile("recomplauncher.json");
     std::set<std::string> keys;
-    std::set<std::pair<std::string, std::string>> choices;
-    static const std::regex set_pair("\"set\": \\{ \"([a-z_]+)\": \"([^\"]*)\" \\}");
-    for (std::sregex_iterator it(manifest.begin(), manifest.end(), set_pair), end; it != end; ++it) {
-        keys.insert((*it)[1]);
-        choices.insert({(*it)[1], (*it)[2]});
-        CHECK(IsValidSetting((*it)[1].str(), (*it)[2].str()));
+    std::set<IniPairs> choices;
+    for (const IniPairs& set : ObjectsAfter(manifest, "set")) {
+        choices.insert(set);
+        for (const auto& [key, value] : set) {
+            keys.insert(key);
+            CHECK(IsValidSetting(key, value));
+        }
     }
     CHECK(keys == std::set<std::string>({"display_mode", "render_resolution", "aspect_ratio", "vsync", "frame_rate",
                                          "gameplay_frame_rate", "controller_prompts", "skip_intro"}));
@@ -402,25 +423,38 @@ void TestManifestSettings() {
         }
         CHECK(managed && !IsOnlineSetting(key) && !IsLauncherPlacementSetting(key));
     }
-    static const std::regex default_pair("\"defaults\": \\{ \"([a-z_]+)\": \"([^\"]*)\" \\}");
     size_t defaults = 0;
-    for (std::sregex_iterator it(manifest.begin(), manifest.end(), default_pair), end; it != end; ++it, ++defaults) {
-        for (const ManagedSetting& setting : ManagedSettings()) {
-            if (setting.key == (*it)[1].str()) {
-                CHECK(setting.default_value == (*it)[2].str());
+    for (const IniPairs& pairs : ObjectsAfter(manifest, "defaults")) {
+        for (const auto& [key, value] : pairs) {
+            ++defaults;
+            for (const ManagedSetting& setting : ManagedSettings()) {
+                if (setting.key == key) {
+                    CHECK(setting.default_value == value);
+                }
             }
         }
-        CHECK(choices.count({(*it)[1], (*it)[2]}) == 1);
+        CHECK(choices.count(pairs) == 1);
     }
     CHECK(defaults == keys.size());
-    CHECK(choices.count({"gameplay_frame_rate", "30"}) && choices.count({"gameplay_frame_rate", "60"}));
-    CHECK(std::string(kDefaultGameplayFrameRate) == "30");
-    CHECK(Contains(manifest, "\"label\": \"30 FPS (Original)\", \"set\": { \"gameplay_frame_rate\": \"30\" }"));
-    CHECK(Contains(manifest, "\"label\": \"60 FPS (Enhanced)\", \"set\": { \"gameplay_frame_rate\": \"60\" }"));
-    CHECK(!Contains(manifest, "60 FPS (Original)"));
-    for (const char* fps : {"30", "60", "90", "120", "144", "165", "240", "0"}) {
-        CHECK(choices.count({"frame_rate", fps}) == 1);
+
+    // ALN-FPS-UI: one Frame rate setting whose choices store both keys, as the launcher's choices do.
+    CHECK(!Contains(manifest, "\"id\": \"gameplay_frame_rate\"") && !Contains(manifest, "Gameplay frame rate"));
+    CHECK(Contains(manifest, "\"defaults\": { \"gameplay_frame_rate\": \"30\", \"frame_rate\": \"60\" }"));
+    for (const aln::frame_rate::Choice& choice : aln::frame_rate::kChoices) {
+        const std::string gameplay = std::to_string(choice.gameplay);
+        const std::string presented = std::to_string(choice.presented);
+        CHECK(choices.count({{"gameplay_frame_rate", gameplay}, {"frame_rate", presented}}) == 1);
+        CHECK(Contains(manifest, std::string("{ \"label\": \"") + choice.label +
+                                     "\", \"set\": { \"gameplay_frame_rate\": \"" + gameplay + "\", \"frame_rate\": \"" +
+                                     presented + "\" } }"));
     }
+    size_t frame_rate_choices = 0;
+    for (const IniPairs& set : choices) {
+        frame_rate_choices += set.size() == 2;
+        CHECK(set.size() == 1 || (set[0].first == "gameplay_frame_rate" && set[1].first == "frame_rate"));
+    }
+    CHECK(frame_rate_choices == std::size(aln::frame_rate::kChoices));
+    CHECK(!Contains(manifest, "60 FPS (Original)"));
 }
 
 // RecompLauncher edits alienation.ini line by line: the game and the launcher read its values, unrelated lines survive,
@@ -434,7 +468,8 @@ void TestSettingsRoundTrip(const fs::path& scratch) {
     CHECK(aln_gameplay_frame_rate(Utf8(file).c_str()) == ALN_GAMEPLAY_FPS_ENHANCED);
     CHECK(aln_skip_intro(Utf8(file).c_str()) == 1);
     LauncherSettings settings(file);
-    CHECK(settings.Get(kFrameRateKey, "60") == "120");
+    CHECK(settings.Get(kFrameRateKey) == "120");
+    CHECK(aln::frame_rate::ChoiceOf(SavedFrameRate(settings)) == aln::frame_rate::Find("120"));
     CHECK(settings.Get(kControllerPromptsKey, kDefaultControllerPrompts) == "xbox");
     settings.Set(kVSyncKey, "0");
     CHECK(settings.Save());
@@ -446,6 +481,55 @@ void TestSettingsRoundTrip(const fs::path& scratch) {
     CHECK(aln_gameplay_frame_rate(Utf8(file).c_str()) == ALN_GAMEPLAY_FPS_ENHANCED);
     Write(file, "gameplay_frame_rate=120\n");
     CHECK(aln_gameplay_frame_rate(Utf8(file).c_str()) == ALN_GAMEPLAY_FPS_ORIGINAL);
+}
+
+// ALN-FPS-UI: RecompLauncher shows the choice whose "set" equals the file's two values, a missing key taken from the
+// setting's "defaults". For every valid older file that is the choice the launcher shows, or no choice for both.
+void TestFrameRateInterpretation(const fs::path& scratch) {
+    std::printf("frame rate interpretation\n");
+    const std::string manifest = SourceFile("recomplauncher.json");
+    static const std::regex labelled("\\{ \"label\": \"([^\"]+)\", \"set\": \\{ ([^}]*) \\} \\}");
+    std::vector<std::pair<std::string, IniPairs>> frame_rate_choices;
+    for (std::sregex_iterator it(manifest.begin(), manifest.end(), labelled), end; it != end; ++it) {
+        IniPairs set = PairsOf((*it)[2]);
+        if (set.size() == 2) {
+            frame_rate_choices.emplace_back((*it)[1], std::move(set));
+        }
+    }
+    IniPairs defaults;
+    for (const IniPairs& pairs : ObjectsAfter(manifest, "defaults")) {
+        if (pairs.size() == 2) {
+            defaults = pairs;
+        }
+    }
+    CHECK(frame_rate_choices.size() == std::size(aln::frame_rate::kChoices) && defaults.size() == 2);
+
+    const fs::path file = scratch / "interpretation" / "alienation.ini";
+    for (const char* text : {"", "skip_intro=1\n", "gameplay_frame_rate=60\n", "gameplay_frame_rate=30\n",
+                             "frame_rate=60\n", "frame_rate=30\n", "frame_rate=120\n", "frame_rate=0\n",
+                             "gameplay_frame_rate=60\nframe_rate=90\n", "gameplay_frame_rate=60\nframe_rate=30\n",
+                             "gameplay_frame_rate=30\nframe_rate=144\n", "frame_rate=240\ngameplay_frame_rate=60\n"}) {
+        Write(file, text);
+        const trg::TextFileSettings stored(Utf8(file));
+        IniPairs view = defaults;
+        for (auto& [key, value] : view) {
+            if (stored.Has(key)) {
+                value = stored.Get(key);
+            }
+        }
+        std::string shown_by_recomplauncher;
+        for (const auto& [label, set] : frame_rate_choices) {
+            if (set == view) {
+                shown_by_recomplauncher = label;
+            }
+        }
+        const aln::frame_rate::Choice* launcher = aln::frame_rate::ChoiceOf(SavedFrameRate(LauncherSettings(file)));
+        CHECK(shown_by_recomplauncher == (launcher ? launcher->label : ""));
+        if (shown_by_recomplauncher != (launcher ? launcher->label : "")) {
+            std::printf("  file \"%s\": RecompLauncher \"%s\", launcher \"%s\"\n", text, shown_by_recomplauncher.c_str(),
+                        launcher ? launcher->label : "Custom");
+        }
+    }
 }
 
 } // namespace
@@ -460,6 +544,7 @@ int main() {
     TestPrepare(scratch);
     TestManifestSettings();
     TestSettingsRoundTrip(scratch);
+    TestFrameRateInterpretation(scratch);
     ClearEnvironment();
     std::error_code ec;
     fs::remove_all(scratch, ec);

@@ -100,8 +100,8 @@ every build: 29.97 at mission start and when the main menu accepts an invitation
 and on the loading screen. Every call but the invitation one is followed by `engine_set_max_frame_skip(0)`. So the
 original game plays at 30 FPS and shows its menus at 60, and never catches up a slow frame (below).
 
-The Gameplay frame rate setting (`gameplay_frame_rate`, read at game start) chooses between them. 30 (Original, the
-default) leaves the binding alone. 60 makes the binding return at once (EUR `0x2507b0`, EUR 1.06 `0x253f10`, Asia
+The Frame rate setting stores the choice in `gameplay_frame_rate` (read at game start). Its 30 FPS choice (Original,
+the default) leaves the binding alone. 60 and every faster choice make the binding return at once (EUR `0x2507b0`, EUR 1.06 `0x253f10`, Asia
 `0x2513c0`: `mov rax,[rdi+0x28]` becomes `xor eax,eax; ret`; `launcher/frame_rate.c`), so the startup 59.94 stays in
 gameplay with a delta of `1 / 59.94`; max frame skip 0 still applies, so a host that cannot keep 60 in gameplay plays
 in slow motion (ALN-AWMHBY: a Steam Deck at 20 to 31 game FPS ran at 35 to 52%).
@@ -126,8 +126,16 @@ the console too. The same code is in every build (`tests/patch_site_tests.py` ch
 
 ### Frame rate setting
 
-The Frame rate setting (`frame_rate`: 30, 60, 90, 120, 144, 165, 240, 0 for Unlimited; 60 by default) is presentation
-only and changes nothing in the game: the guest vblank stays 60 Hz and every flip is taken and completed on time. 30
+Each Frame rate choice writes both keys at once (`src/aln_frame_rate_choice.h`): 30 is `gameplay_frame_rate = 30` with
+`frame_rate = 60`, 60 is 60 with 60, and 90, 120, 144, 165, 240 and Unlimited are 60 with that `frame_rate`. At
+`frame_rate = 60` no flip is dropped or repeated, so the game's own flip rate decides what is shown: 30 a second in
+original gameplay (29.97, a flip every second vblank) and 60 in menus (59.94), as on the console. A missing key uses its
+own default (gameplay 30, `frame_rate` 60), the same in the launcher, the game and `recomplauncher.json`. A pair no
+choice writes, from an older version (30 gameplay at 30, 90 to 240 or Unlimited; 60 gameplay at 30), is kept and shown
+as Custom until the player picks a choice.
+
+The `frame_rate` key (30, 60, 90, 120, 144, 165, 240, 0 for Unlimited) is presentation only and changes nothing in the
+game: the guest vblank stays 60 Hz and every flip is taken and completed on time. 30
 shows a flip once two vblanks have passed since the last one shown: a game flipping every vblank shows every second
 flip, and a game already at 30 or below is shown whole, never halved. Above 60 the present thread shows
 the last frame again on the slots of the target rate that fall before the next vblank (`gpu/shim/aln_frame_pacing.h`):

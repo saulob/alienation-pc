@@ -147,15 +147,6 @@ constexpr char kAntiAliasingHelp[] =
     "SMAA smooths jagged edges on the finished picture, at a small cost in performance.";
 constexpr char kAnisotropyHelp[] =
     "Sharper textures on floors and walls seen at an angle. Game uses the game's own filtering.";
-constexpr char kFrameRateHelp[] =
-    "How often frames reach the window. It never changes how many frames the game makes (Gameplay frame rate) or its "
-    "speed. 30 shows every second frame. Faster rates show the last frame again until the next one (no interpolation), "
-    "up to the display's refresh: a repeat beyond it is never seen. Unlimited repeats up to the display's refresh "
-    "(480 a second when it is unknown).";
-constexpr char kGameplayFrameRateHelp[] =
-    "30 FPS is the original game: 30 frames a second in gameplay, 60 in menus. 60 FPS makes 60 frames a second in "
-    "gameplay too. The game never catches up frames it could not make in time, so a computer that cannot keep the "
-    "chosen rate during gameplay plays in slow motion. Applies at the next game start.";
 constexpr char kShowFpsTitleHelp[] =
     "Shows the game's frame rate in the window title: Alienation | FPS: 60.00. When the window shows a different "
     "number of frames (30, repeats) it follows in brackets: FPS: 60.00 (presented 144.00)";
@@ -1324,14 +1315,28 @@ private:
         ui.EndRows();
     }
 
-    void PageGameplay(trg::Ui& ui) {
-        std::vector<trg::Option> frame_rates;
-        for (const int fps : {30, 60, 90, 120, 144, 165, 240, 0}) {
-            frame_rates.push_back({std::to_string(fps), FrameRateLabel(fps)});
+    // An older pair no choice stores is shown as Custom and kept until the player picks a choice.
+    void FrameRateCombo() {
+        const frame_rate::Config saved = SavedFrameRate(settings_);
+        const frame_rate::Choice* current = frame_rate::ChoiceOf(saved);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::BeginCombo("##frame_rate", Tr(frame_rate::Label(saved)).c_str(), ImGuiComboFlags_HeightLarge)) {
+            for (const frame_rate::Choice& choice : frame_rate::kChoices) {
+                const bool on = &choice == current;
+                if (ImGui::Selectable(Tr(choice.label), on) && !on) {
+                    ChooseFrameRate(settings_, choice);
+                }
+                if (on) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
         }
-        ui.Combo("Gameplay frame rate", kGameplayFrameRateHelp, kGameplayFrameRateKey, kDefaultGameplayFrameRate,
-                 {{"30", GameplayFrameRateLabel(30)}, {"60", GameplayFrameRateLabel(60)}});
-        ui.Combo("Frame rate", kFrameRateHelp, kFrameRateKey, "60", frame_rates);
+    }
+
+    void PageGameplay(trg::Ui& ui) {
+        ui.Row("Frame rate", frame_rate::kHelp);
+        FrameRateCombo();
         ui.Toggle("Frame rate in title", kShowFpsTitleHelp, kShowFpsTitleKey, false, "Off", "On");
         ui.Toggle("Render resolution in title", kShowResolutionTitleHelp, kShowResolutionTitleKey, false, "Off", "On");
         ui.Toggle("Frame counter", kFrameCounterHelp, kShowFrameCounterKey, false, "Hidden", "Shown");

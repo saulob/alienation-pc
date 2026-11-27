@@ -127,8 +127,8 @@ The simulation runs at the engine's frame rate in every build: the frame update 
 `an__delta_t_multiplier` tunable (1.00 `0x14035fc`, 1.06 `0x140a01c`) and the engine starts with `SetFps(59.94)` (1.00
 `0x1402f4f`, 1.06 `0x140996f`). Every build's scripts make the same five rate changes (29.97 at mission start and an
 accepted invitation, 59.94 at startup, front end and loading) and pair them with `engine_set_max_frame_skip(0)`. With
-Gameplay frame rate 30 (Original, the default) the binding is untouched; with 60 it is a no-op, so gameplay steps at
-59.94 like the menus.
+Frame rate 30 (Original, the default; `gameplay_frame_rate = 30`) the binding is untouched; with 60 and above it is a
+no-op, so gameplay steps at 59.94 like the menus.
 
 ### Game timing (not changed)
 

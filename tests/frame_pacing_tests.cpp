@@ -766,7 +766,8 @@ void TestWiring() {
     CHECK(Contains(launcher_settings, "{kFrameRateKey, \"60\"},"));
     CHECK(Contains(launcher_settings, "one_of({\"30\", \"60\", \"90\", \"120\", \"144\", \"165\", \"240\", \"0\"})"));
     const std::string launcher = ReadSource("launcher/launcher.cpp");
-    CHECK(Contains(launcher, "ui.Combo(\"Frame rate\", kFrameRateHelp, kFrameRateKey, \"60\", frame_rates);"));
+    CHECK(InOrder(launcher, "ui.Row(\"Frame rate\", frame_rate::kHelp);", "FrameRateCombo();"));
+    CHECK(Contains(launcher, "ChooseFrameRate(settings_, choice);"));
 }
 
 // The Steam Deck under Gamescope: VSync off in the settings, but the compositor shows one image per refresh.
@@ -1392,9 +1393,13 @@ void TestAwmhbyWiring() {
                   "aln_apply_gameplay_frame_rate(image,size,game_build.frame_rate,gameplay_fps,error,sizeof(error))"));
     CHECK(!Contains(loader, "aln_apply_frame_rate("));
     const std::string menu = ReadSource("gpu/shim/aln_options_menu.h");
-    CHECK(InOrder(menu, "{Id::GameplayFrameRate, Page::Gameplay, \"gameplay_frame_rate\"", "Apply::Restart, kGameplayFrameRates}"));
-    CHECK(Contains(ReadSource("launcher/launcher.cpp"),
-                   "ui.Combo(\"Gameplay frame rate\", kGameplayFrameRateHelp, kGameplayFrameRateKey, kDefaultGameplayFrameRate,"));
+    // ALN-FPS-UI: one Frame rate row saves the gameplay rate with the presentation rate.
+    CHECK(!Contains(menu, "Id::GameplayFrameRate") && !Contains(menu, "\"Gameplay frame rate\""));
+    CHECK(InOrder(menu, "return {{\"gameplay_frame_rate\", std::to_string(choice.gameplay)},",
+                  "{\"frame_rate\", std::to_string(choice.presented)}};"));
+    CHECK(!Contains(ReadSource("launcher/launcher.cpp"), "Gameplay frame rate"));
+    CHECK(InOrder(ReadSource("launcher/settings.cpp"), "settings.Set(kGameplayFrameRateKey, std::to_string(choice.gameplay));",
+                  "settings.Set(kFrameRateKey, std::to_string(choice.presented));"));
 }
 
 using Waits = Vulkan::WaitDiagnostics;

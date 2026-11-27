@@ -87,7 +87,7 @@ def _common(save, prompts, languages, menu_buttons, install_update, remove_updat
         'Skip Intro': (SUPPORTED, STATIC, 'Controller_Orbis hooks'),
         'Exit Game: Options': (SUPPORTED, HEADLESS, 'last of 6 rows; ' + _EXIT_MENUS),
         'Exit Game: Select Campaign': (SUPPORTED, HEADLESS, 'after LOAD; ' + _EXIT_MENUS),
-        '60 FPS': (SUPPORTED, STATIC, 'engine_set_fps binding, Gameplay frame rate 60 only (30 Original is the default)'),
+        '60 FPS': (SUPPORTED, STATIC, 'engine_set_fps binding, Frame rate 60 and above only (30 Original is the default)'),
         'Frame rate': (SUPPORTED, HEADLESS, 'presentation only, no guest patch; the flip-paced fixed-step timing is '
                        'checked per build by tests/patch_site_tests.py and modelled by tests/frame_pacing_tests.cpp'),
         'Render Resolution': (SUPPORTED, STATIC, 'display size sites'),
@@ -185,7 +185,7 @@ PLATFORMS = (WINDOWS, LINUX, DECK)
 EQUIVALENT = 'EQUIVALENT'
 ALL_BUILDS = 'all'
 _S, _E, _U = SUPPORTED, EQUIVALENT, UNAVAILABLE
-_REPEATS = 'above the game\'s own rate (Gameplay frame rate: 30 or 60) the latest game frame is shown again'
+_REPEATS = 'one setting: 30 Original, 60 Enhanced; above 60 the game makes 60 and the latest frame is shown again'
 _GAMESCOPE = 'Gamescope paces presentation itself: rates above the display\'s refresh may not show'
 
 # feature: (Windows, Linux, Steam Deck, builds, note). builds is ALL_BUILDS or the build feature whose SUPPORTED

@@ -336,7 +336,10 @@ def check_platforms():
     named = next(feature for feature in parity.PLATFORM_FEATURES if feature.startswith('Frame rate ('))
     shown = ['Unlimited' if mode.strip() == '0' else mode.strip() for mode in modes.split(',')]
     check(named == f'Frame rate ({", ".join(shown)})', f'the Frame rate modes are {shown}, the table says {named}')
-    check(f'for (const int fps : {{{modes}}})' in read('launcher/launcher.cpp'), 'the launcher offers other Frame rates')
+    choices = re.findall(r'\{"(\d+)", \d+, \d+, "[^"]+"\}', read('src/aln_frame_rate_choice.h'))
+    check(choices == [mode.strip() for mode in modes.split(',')] and
+          'for (const frame_rate::Choice& choice : frame_rate::kChoices)' in read('launcher/launcher.cpp'),
+          'the launcher offers other Frame rates')
     check('CanRepeatFrames() const override { return true; }' in read('gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h'),
           'the Vulkan presenter no longer repeats frames')
     present = read('gpu/shim/aln_present.h')

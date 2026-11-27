@@ -266,15 +266,15 @@ bool LauncherSettings::WriteFile(const Values& changes) {
     return file.Save();
 }
 
-std::string FrameRateLabel(int fps) {
-    if (fps == 0) {
-        return "Unlimited";
-    }
-    return std::to_string(fps) + " FPS";
+frame_rate::Config SavedFrameRate(const LauncherSettings& settings) {
+    const int gameplay =
+        aln_parse_gameplay_frame_rate(settings.Get(kGameplayFrameRateKey, kDefaultGameplayFrameRate).c_str());
+    return {gameplay, std::atoi(settings.Get(kFrameRateKey, "60").c_str())};
 }
 
-std::string GameplayFrameRateLabel(int fps) {
-    return fps == ALN_GAMEPLAY_FPS_ENHANCED ? "60 FPS" : "30 FPS (Original)";
+void ChooseFrameRate(LauncherSettings& settings, const frame_rate::Choice& choice) {
+    settings.Set(kGameplayFrameRateKey, std::to_string(choice.gameplay));
+    settings.Set(kFrameRateKey, std::to_string(choice.presented));
 }
 
 bool LauncherWanted(bool game_ready, bool show_setting, bool shift_held, bool skip_once) {
@@ -390,9 +390,8 @@ std::string SettingsSummary(const LauncherSettings& settings, const GameBuild* b
     line(std::string("Controller prompts ") + AlnPromptStyleLabel(aln_controller_prompts_style(Utf8(settings.file()).c_str())));
 
     const std::string mode = settings.Get(kDisplayModeKey, "windowed");
-    line("Gameplay frame rate " + GameplayFrameRateLabel(aln_gameplay_frame_rate(Utf8(settings.file()).c_str())));
-    line(std::string("Window ") + (mode == "borderless" ? "Borderless Fullscreen" : "Windowed") + ", frame rate " +
-         FrameRateLabel(std::atoi(settings.Get(kFrameRateKey, "60").c_str())) + ", frame counter " +
+    line("Frame rate " + frame_rate::Label(SavedFrameRate(settings)));
+    line(std::string("Window ") + (mode == "borderless" ? "Borderless Fullscreen" : "Windowed") + ", frame counter " +
          OnOff(settings.GetBool(kShowFrameCounterKey, false)) + ", frame rate in title " +
          OnOff(settings.GetBool(kShowFpsTitleKey, false)) + ", render resolution in title " +
          OnOff(settings.GetBool(kShowResolutionTitleKey, false)));

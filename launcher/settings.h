@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 
+#include "aln_frame_rate_choice.h"
 #include "controller_prompts.h"
 #include "game_profile.h"
 #include "trg/settings.h"
@@ -39,10 +40,9 @@ inline constexpr char kGraphicsCardKey[] = "graphics_card";
 inline constexpr char kObsoleteRendererKey[] = "renderer";
 inline constexpr char kAntiAliasingKey[] = "smaa";
 inline constexpr char kAnisotropyKey[] = "anisotropy";
-// How often frames reach the window (30, 60, 90, 120, 144, 165, 240; 0 is Unlimited). Presentation only
-// (gpu/shim/aln_frame_pacing.h).
+// The two keys of the one Frame rate setting (src/aln_frame_rate_choice.h): presentation (gpu/shim/aln_frame_pacing.h)
+// and the game's own rate in gameplay, read when the game starts (launcher/aln_frame_rate.h).
 inline constexpr char kFrameRateKey[] = "frame_rate";
-// The game's own frame rate in gameplay: 30 (original) or 60 (launcher/aln_frame_rate.h). Read when the game starts.
 inline constexpr char kGameplayFrameRateKey[] = "gameplay_frame_rate";
 inline constexpr char kDefaultGameplayFrameRate[] = "30";
 inline constexpr char kShowFpsTitleKey[] = "show_fps_title";
@@ -94,9 +94,6 @@ bool IsLauncherPlacementSetting(std::string_view key);
 // False for a value the game would not accept for the key (it uses the default then, and so does the launcher).
 bool IsValidSetting(std::string_view key, std::string_view value);
 
-std::string FrameRateLabel(int fps);
-std::string GameplayFrameRateLabel(int fps);
-
 // Pending launcher edits over the saved values. Nothing is written until Save() or SaveNow(); lines of the file
 // the launcher does not manage (other keys, comments) are kept as they are.
 class LauncherSettings final : public trg::SettingsStore {
@@ -121,6 +118,11 @@ private:
     Values saved_;
     Values pending_;
 };
+
+// The Frame rate pair the game will use.
+frame_rate::Config SavedFrameRate(const LauncherSettings& settings);
+// Sets both keys of a Frame rate choice together (pending until Save).
+void ChooseFrameRate(LauncherSettings& settings, const frame_rate::Choice& choice);
 
 // The launcher opens when the game files are not ready, or when the setting is On or Shift is held, unless it was
 // skipped once. A game that is not ready always shows it: it is where the files are installed.

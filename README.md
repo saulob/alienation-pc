@@ -34,7 +34,7 @@ Release notes, including known issues: [docs/releases](docs/releases).
 - **Built-in Bug Report page** with a previewed, filtered log. See [Bug Report](#bug-report)
 - **4K internal render resolution** (480p to 4K), separate from the window size
 - **True Ultrawide** (experimental) with 21:9 and 32:9
-- **Presentation modes** of 30 / 60 / 90 / 120 / 144 / 165 / 240 / Unlimited FPS. See [Frame rate](#frame-rate)
+- **One Frame rate setting**: 30 FPS (Original, Recommended), 60 FPS (Enhanced), and 90 / 120 / 144 / 165 / 240 / Unlimited with repeated frames. See [Frame rate](#frame-rate)
 - **Vulkan**, **SMAA**, **FSR 1** with **RCAS**, **anisotropic filtering** and **VSync**. See [Graphics and display](#graphics-and-display)
 - **Xbox prompts**, **PlayStation and Xbox controllers** and **keyboard**
 - **Skip Intro**, and **Exit Game** as the last row of the Options and Select Campaign menus, in the game's language
@@ -61,9 +61,17 @@ Release notes, including known issues: [docs/releases](docs/releases).
 
 ### Frame rate
 
-The **Gameplay frame rate** option (Gameplay page, applies at the next start) is how many frames the game itself makes in gameplay: **30 (Original, default)**, as on the PlayStation 4, with menus at 60; or **60**, for gameplay at 60 as well. The game never catches up a frame it could not make in time, so a computer that cannot keep the chosen rate during gameplay plays in slow motion; choose 30 on a Steam Deck or when gameplay feels slow.
+The **Frame rate** option (Gameplay page of the launcher and of the in-game Options menu) is the only frame rate setting:
 
-The **Frame rate** option (Gameplay page) offers 30, 60 (default), 90, 120, 144, 165, 240 or Unlimited frames per second reaching the window. It never changes how many frames the game makes or its speed. 30 shows every second frame of a game making 60. Faster rates **repeat the latest game frame** until the next one: there is **no interpolation**, and the game does not simulate at 120 Hz or above. Repeats never go beyond the display's refresh, where a repeated image can no longer be seen (480 a second for Unlimited when the refresh is unknown). The window title and the frame counter show the game's own frame rate, with the presented rate in brackets when it differs: `FPS: 60.00 (presented 144.00)`. An overlay that counts presents (MangoHud, Steam) counts the repeats too, so its number is not the game's frame rate.
+| Choice | Gameplay | Shown |
+| --- | --- | --- |
+| **30 FPS (Original, Recommended)**, the default | 30, as on the PlayStation 4 | up to 30 a second in gameplay and 60 in menus, as on the PlayStation 4 |
+| **60 FPS (Enhanced)** | 60 | up to 60 a second |
+| **90, 120, 144, 165, 240 FPS** or **Unlimited** | 60 | the chosen rate, by repeating the latest frame |
+
+30 FPS is the original game speed and is recommended for better stability and fewer slowdowns; higher frame rates require more performance. The game never catches up a frame it could not make in time, so a computer that cannot keep 60 during gameplay plays in slow motion. 30 FPS lowers that risk, but does not prevent every slowdown or crash.
+
+Above 60 the game still makes 60 frames a second and **repeats the latest one**: there is **no interpolation**. Repeats never go beyond the display's refresh, where a repeated image can no longer be seen (480 a second for Unlimited when the refresh is unknown). In the in-game menu, moving between 30 and a faster choice applies after a restart; the rest applies at once. A setting from an older version that no choice matches (for example 30 FPS gameplay shown at 30 or 120) is kept, shown as Custom, until you pick a choice. The window title and the frame counter show the game's own frame rate, with the presented rate in brackets when it differs: `FPS: 60.00 (presented 144.00)`. An overlay that counts presents (MangoHud, Steam) counts the repeats too, so its number is not the game's frame rate.
 
 ## Download and install
 

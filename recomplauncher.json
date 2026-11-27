@@ -91,31 +91,20 @@
       ]
     },
     {
-      "id": "gameplay_frame_rate",
-      "label": "Gameplay frame rate",
-      "help": "30 FPS is the original game: 30 frames a second in gameplay, 60 in menus. 60 FPS makes 60 frames a second in gameplay too; a computer that cannot keep it plays in slow motion.",
-      "group": "Frame rate",
-      "defaults": { "gameplay_frame_rate": "30" },
-      "choices": [
-        { "label": "30 FPS (Original)", "set": { "gameplay_frame_rate": "30" } },
-        { "label": "60 FPS (Enhanced)", "set": { "gameplay_frame_rate": "60" } }
-      ]
-    },
-    {
       "id": "frame_rate",
       "label": "Frame rate",
-      "help": "How often frames reach the window. It never changes how many frames the game makes (Gameplay frame rate) or its speed.",
+      "help": "30 FPS is the original game speed and is recommended for better stability and fewer slowdowns, higher frame rates require more performance",
       "group": "Frame rate",
-      "defaults": { "frame_rate": "60" },
+      "defaults": { "gameplay_frame_rate": "30", "frame_rate": "60" },
       "choices": [
-        { "label": "30 FPS", "set": { "frame_rate": "30" } },
-        { "label": "60 FPS", "set": { "frame_rate": "60" } },
-        { "label": "90 FPS", "set": { "frame_rate": "90" } },
-        { "label": "120 FPS", "set": { "frame_rate": "120" } },
-        { "label": "144 FPS", "set": { "frame_rate": "144" } },
-        { "label": "165 FPS", "set": { "frame_rate": "165" } },
-        { "label": "240 FPS", "set": { "frame_rate": "240" } },
-        { "label": "Unlimited", "set": { "frame_rate": "0" } }
+        { "label": "30 FPS (Original, Recommended)", "set": { "gameplay_frame_rate": "30", "frame_rate": "60" } },
+        { "label": "60 FPS (Enhanced)", "set": { "gameplay_frame_rate": "60", "frame_rate": "60" } },
+        { "label": "90 FPS (60 FPS gameplay + repeats)", "set": { "gameplay_frame_rate": "60", "frame_rate": "90" } },
+        { "label": "120 FPS (60 FPS gameplay + repeats)", "set": { "gameplay_frame_rate": "60", "frame_rate": "120" } },
+        { "label": "144 FPS (60 FPS gameplay + repeats)", "set": { "gameplay_frame_rate": "60", "frame_rate": "144" } },
+        { "label": "165 FPS (60 FPS gameplay + repeats)", "set": { "gameplay_frame_rate": "60", "frame_rate": "165" } },
+        { "label": "240 FPS (60 FPS gameplay + repeats)", "set": { "gameplay_frame_rate": "60", "frame_rate": "240" } },
+        { "label": "Unlimited (60 FPS gameplay + repeats)", "set": { "gameplay_frame_rate": "60", "frame_rate": "0" } }
       ]
     },
     {

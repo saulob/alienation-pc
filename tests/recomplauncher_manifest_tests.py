@@ -302,29 +302,49 @@ def check_settings(manifest):
     INI_VALUES['aspect_ratio'] = set(re.findall(r'\{"(\d+:\d+)", "[^"]+", \d+, \d+\}', resolution))
     check(len(INI_VALUES['render_resolution']) == 6 and len(INI_VALUES['aspect_ratio']) == 6, 'resolution tables')
     settings = manifest['settings']
-    check([s['id'] for s in settings] == ['display_mode', 'render_resolution', 'aspect_ratio', 'vsync',
-                                          'gameplay_frame_rate', 'frame_rate', 'controller_prompts', 'skip_intro'],
-          'the settings offered')
+    check([s['id'] for s in settings] == ['display_mode', 'render_resolution', 'aspect_ratio', 'vsync', 'frame_rate',
+                                          'controller_prompts', 'skip_intro'],
+          'the settings offered (ALN-FPS-UI: one Frame rate, no Gameplay frame rate)')
     check(manifest['config'] == [{'id': 'main', 'format': 'ini', 'file': [{'path': '{data}/user/alienation.ini'}]}],
           'one alienation.ini in the data folder, never reset at start (no always, ensure or new)')
     for setting in settings:
         key = setting['id']
         check(not PRIVATE_KEYS.match(key), f'{key} is private')
         check(setting.get('in', 'main') == 'main' and 'args' not in setting, f'{key} is not an alienation.ini key')
+        if key == 'frame_rate':
+            continue
         values = [choice['set'] for choice in setting['choices']]
         check(all(list(v) == [key] for v in values), f'{key}: a choice sets another key')
         offered = {v[key] for v in values}
         check(offered == INI_VALUES[key], f'{key}: offers {sorted(offered)}, the game takes {sorted(INI_VALUES[key])}')
         check(list(setting.get('defaults', {})) == [key] and setting['defaults'][key] in offered, f'{key}: default')
-    labels = {s['id']: {c['set'][s['id']]: c['label'] for c in s['choices']} for s in settings}
-    check(labels['gameplay_frame_rate'] == {'30': '30 FPS (Original)', '60': '60 FPS (Enhanced)'},
-          'Gameplay frame rate: 30 FPS (Original) and 60 FPS (Enhanced)')
-    gameplay = next(s for s in settings if s['id'] == 'gameplay_frame_rate')
-    check(gameplay['defaults'] == {'gameplay_frame_rate': '30'}, 'Gameplay frame rate defaults to 30 Original')
-    check(labels['frame_rate']['120'] == '120 FPS' and labels['frame_rate']['0'] == 'Unlimited' and
-          'Original' not in ''.join(labels['frame_rate'].values()), 'Frame rate is presentation only, up to Unlimited')
-    check('{kGameplayFrameRateKey, kDefaultGameplayFrameRate}' in read('launcher/settings.cpp') and
-          'kDefaultGameplayFrameRate[] = "30"' in read('launcher/settings.h'), 'the launcher default is 30')
+    check_frame_rate(next(s for s in settings if s['id'] == 'frame_rate'))
+
+
+# ALN-FPS-UI: the launcher's choices (src/aln_frame_rate_choice.h), each storing both keys.
+def check_frame_rate(setting):
+    source = read('src/aln_frame_rate_choice.h')
+    rows = re.findall(r'\{"(\d+)", (\d+), (\d+), "([^"]+)"\}', source)
+    check([row[0] for row in rows] == ['30', '60', '90', '120', '144', '165', '240', '0'],
+          'Frame rate choices in the launcher source')
+    expected = [({'gameplay_frame_rate': gameplay, 'frame_rate': presented}, label)
+                for _, gameplay, presented, label in rows]
+    choices = setting['choices']
+    check([(c['set'], c['label']) for c in choices] == expected,
+          'Frame rate: the launcher labels, order and both keys of each choice')
+    check(expected[0] == ({'gameplay_frame_rate': '30', 'frame_rate': '60'}, '30 FPS (Original, Recommended)'),
+          'Frame rate: 30 Original shows menus at 60')
+    for choice in choices:
+        check(all(k in INI_VALUES and v in INI_VALUES[k] for k, v in choice['set'].items()),
+              f'Frame rate {choice["label"]}: values the game takes')
+    check(setting['defaults'] == {'gameplay_frame_rate': '30', 'frame_rate': '60'},
+          'Frame rate defaults are the game defaults (30 Original)')
+    check(setting['label'] == 'Frame rate', 'Frame rate label')
+    help_text = ''.join(re.findall(r'"([^"]*)"', re.search(r'kHelp\[\] =\s*((?:"[^"]*"\s*)+);', source).group(1)))
+    check(setting['help'] == help_text, 'Frame rate help matches the launcher')
+    check('Gameplay frame rate' not in json.dumps(setting), 'no second gameplay rate control')
+    check('{kFrameRateKey, "60"}' in read('launcher/settings.cpp') and 'kDefaultPresented = 60;' in source and
+          'kDefaultGameplayFrameRate[] = "30"' in read('launcher/settings.h'), 'the launcher default is 30 Original')
 
 
 def check_saves(manifest):

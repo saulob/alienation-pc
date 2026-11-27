@@ -15,6 +15,7 @@
 #include <SDL3/SDL_scancode.h>
 
 #include "aln_frame_pacing.h"
+#include "aln_frame_rate_choice.h"
 #include "aln_graphics.h"
 #include "aln_menu_input.h"
 #include "aln_settings.h"
@@ -113,10 +114,13 @@ inline constexpr Choice kAntiAliasing[] = {{"0", "Off"}, {"1", "SMAA"}};
 inline constexpr Choice kDisplayModes[] = {{"windowed", "Windowed"}, {"borderless", "Borderless Fullscreen"}};
 inline constexpr Choice kPresentations[] = {{"letterbox", "Letterbox"}, {"stretch", "Stretch"}};
 inline constexpr Choice kAnisotropy[] = {{"0", "Game"}, {"2", "2x"}, {"4", "4x"}, {"8", "8x"}, {"16", "16x"}};
-inline constexpr Choice kFrameRates[] = {{"30", "30 FPS"},   {"60", "60 FPS"},   {"90", "90 FPS"},
-                                         {"120", "120 FPS"}, {"144", "144 FPS"}, {"165", "165 FPS"},
-                                         {"240", "240 FPS"}, {"0", "Unlimited"}};
-inline constexpr Choice kGameplayFrameRates[] = {{"30", "30 FPS (Original)"}, {"60", "60 FPS"}};
+inline constexpr auto kFrameRates = [] {
+    std::array<Choice, std::size(aln::frame_rate::kChoices)> choices{};
+    for (size_t i = 0; i < choices.size(); ++i) {
+        choices[i] = {aln::frame_rate::kChoices[i].id, aln::frame_rate::kChoices[i].label};
+    }
+    return choices;
+}();
 inline constexpr Choice kStrengths[] = {
     {"0", "0%"},   {"5", "5%"},   {"10", "10%"}, {"15", "15%"}, {"20", "20%"}, {"25", "25%"}, {"30", "30%"},
     {"35", "35%"}, {"40", "40%"}, {"45", "45%"}, {"50", "50%"}, {"55", "55%"}, {"60", "60%"}, {"65", "65%"},
@@ -133,7 +137,6 @@ enum class Id {
     SharpeningStrength,
     AntiAliasing,
     TextureFiltering,
-    GameplayFrameRate,
     FrameRate,
     FrameRateInTitle,
     ResolutionInTitle,
@@ -176,15 +179,8 @@ inline constexpr Setting kSettings[] = {
      "SMAA smooths jagged edges on the finished picture, at a small cost in speed.", Apply::Live, kAntiAliasing},
     {Id::TextureFiltering, Page::Graphics, "anisotropy", "Texture filtering",
      "Sharper textures seen at an angle. Game uses the game's own filtering.", Apply::Restart, kAnisotropy},
-    {Id::GameplayFrameRate, Page::Gameplay, "gameplay_frame_rate", "Gameplay frame rate",
-     "30 FPS is the original game: 30 frames a second in gameplay, 60 in menus. 60 FPS makes 60 in gameplay too. The "
-     "game never catches up frames it could not make in time, so a computer that cannot keep the chosen rate during "
-     "gameplay plays in slow motion.",
-     Apply::Restart, kGameplayFrameRates},
-    {Id::FrameRate, Page::Gameplay, "frame_rate", "Frame rate",
-     "How often frames reach the window. It never changes how many frames the game makes or its speed: 30 shows every "
-     "second one, faster rates show the last frame again until the next.",
-     Apply::Live, kFrameRates},
+    // Presentation applies live; the gameplay rate it also saves waits for the next start (Options::Choose).
+    {Id::FrameRate, Page::Gameplay, "frame_rate", "Frame rate", aln::frame_rate::kHelp, Apply::Live, kFrameRates},
     {Id::FrameRateInTitle, Page::Gameplay, "show_fps_title", "Frame rate in title",
      "Shows the frame rate in the window title.", Apply::Live, kOffOn},
     {Id::ResolutionInTitle, Page::Gameplay, "show_resolution_title", "Render resolution in title",
@@ -237,8 +233,12 @@ inline std::string Current(const AlnSettings::Values& v, Id id) {
     case Id::SharpeningStrength: return std::to_string(v.rcas_strength.load());
     case Id::AntiAliasing: return flag(v.smaa);
     case Id::TextureFiltering: return std::to_string(v.anisotropy.load());
-    case Id::GameplayFrameRate: return std::to_string(v.gameplay_frame_rate.load());
-    case Id::FrameRate: return std::to_string(v.frame_rate.load());
+    case Id::FrameRate: {
+        // A pair no choice stores shows as its own description and is kept until a choice is made.
+        const aln::frame_rate::Config running{v.gameplay_frame_rate.load(), v.frame_rate.load()};
+        const aln::frame_rate::Choice* choice = aln::frame_rate::ChoiceOf(running);
+        return choice ? std::string(choice->id) : aln::frame_rate::Label(running);
+    }
     case Id::FrameRateInTitle: return flag(v.show_fps_title);
     case Id::ResolutionInTitle: return flag(v.show_resolution_title);
     case Id::FrameCounter: return flag(v.show_fps);
@@ -263,14 +263,17 @@ inline void ApplyLive(AlnSettings::Values& v, Id id, std::string_view value) {
     case Id::Sharpening: v.rcas = on; break;
     case Id::SharpeningStrength: v.rcas_strength = AlnGraphics::ParseRcasStrength(std::atoi(std::string(value).c_str())); break;
     case Id::AntiAliasing: v.smaa = on; break;
-    case Id::FrameRate: v.frame_rate = AlnFramePacing::ParseFrameRate(std::string(value)); break;
+    case Id::FrameRate:
+        if (const aln::frame_rate::Choice* choice = aln::frame_rate::Find(value)) {
+            v.frame_rate = choice->presented;
+        }
+        break;
     case Id::FrameRateInTitle: v.show_fps_title = on; break;
     case Id::ResolutionInTitle: v.show_resolution_title = on; break;
     case Id::FrameCounter: v.show_fps = on; break;
     case Id::AspectRatio:
     case Id::RenderResolution:
     case Id::TextureFiltering:
-    case Id::GameplayFrameRate:
     case Id::SkipIntro: break;
     }
 }
@@ -307,7 +310,11 @@ public:
         if (ChoiceIndex(setting, value) < 0 || Shown(id) == value) {
             return {};
         }
-        if (setting.apply == Apply::Live) {
+        if (id == Id::FrameRate) {
+            ApplyLive(values_, id, value);
+            const int gameplay = aln::frame_rate::Find(value)->gameplay;
+            pending_[size_t(id)] = gameplay == values_.gameplay_frame_rate ? std::string() : std::string(value);
+        } else if (setting.apply == Apply::Live) {
             ApplyLive(values_, id, value);
         } else {
             pending_[size_t(id)] = value == Current(values_, id) ? std::string() : std::string(value);
@@ -328,8 +335,14 @@ public:
     }
 
 private:
-    // An aspect ratio also saves the window width that keeps the window the same height, as the launcher does.
+    // A frame rate saves both of its keys in one write. An aspect ratio also saves the window width that keeps the
+    // window the same height, as the launcher does.
     AlnSettings::Entries EntriesFor(const Setting& setting, std::string_view value) const {
+        if (setting.id == Id::FrameRate) {
+            const aln::frame_rate::Choice& choice = *aln::frame_rate::Find(value);
+            return {{"gameplay_frame_rate", std::to_string(choice.gameplay)},
+                    {"frame_rate", std::to_string(choice.presented)}};
+        }
         AlnSettings::Entries entries{{setting.key, std::string(value)}};
         if (setting.id == Id::AspectRatio) {
             const int height = values_.requested_height > 0 ? values_.requested_height.load() : kDefaultWindowHeight;
