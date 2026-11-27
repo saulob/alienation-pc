@@ -8,7 +8,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
+#include <random>
 #include <mutex>
 #include <set>
 #include <string>
@@ -1466,6 +1468,126 @@ void TestFastStartSourceContracts() {
           Pos(storage, "if (!std::filesystem::exists(path, error))"));
 }
 
+// A program's permutations as GetProgram keeps them: a specialization per slot (0 = an empty slot) beside the store's
+// slots, whose meta and SPIR-V are written under the slot index. A draw gets the module, fetch data, SPIR-V hash and
+// pipeline key of one slot; all four must be the slot of its own specialization.
+struct PermutationModel {
+    std::vector<int> modules;
+    std::map<std::size_t, int> store;
+    std::size_t last_used = 0, restores = 0, wrong_draws = 0, store_mismatches = 0;
+
+    bool Restore(std::size_t index) {
+        const auto stored = store.find(index);
+        if (stored == store.end() || (index < modules.size() && modules[index] != 0)) {
+            return false;
+        }
+        modules.resize(std::max(modules.size(), index + 1));
+        modules[index] = stored->second;
+        ++restores;
+        return true;
+    }
+
+    // `upstream` replays the slot choice before ALN-ISSUE14: the index taken before the restore.
+    void Draw(int spec, bool upstream) {
+        std::size_t key_slot, module_slot;
+        if (upstream) {
+            const std::size_t before = modules.size();
+            auto it = std::find(modules.begin(), modules.end(), spec);
+            if (it == modules.end() && Restore(before)) {
+                it = std::find(modules.begin(), modules.end(), spec);
+            }
+            if (it != modules.end()) {
+                key_slot = module_slot = std::size_t(it - modules.begin());
+            } else {
+                store[before] = spec;
+                modules.push_back(spec);
+                key_slot = before;
+                module_slot = modules.size() - 1;
+            }
+        } else {
+            const PermutationSlot slot = FindPermutation(
+                modules, last_used, spec, [](int s) { return s; }, true,
+                [this](std::size_t index) { return Restore(index); });
+            if (slot.found) {
+                last_used = slot.index;
+            } else {
+                store[slot.index] = spec;
+                modules.resize(std::max(modules.size(), slot.index + 1));
+                modules[slot.index] = spec;
+            }
+            key_slot = module_slot = slot.index;
+        }
+        wrong_draws += modules[key_slot] != spec || modules[module_slot] != spec;
+    }
+
+    void CheckStore() {
+        for (std::size_t i = 0; i < modules.size(); ++i) {
+            const auto stored = store.find(i);
+            store_mismatches += modules[i] != 0 && stored != store.end() && stored->second != modules[i];
+        }
+    }
+};
+
+// ALN-ISSUE14: on a warm store a missing permutation restored the store's next slot even when it held another
+// specialization, then compiled the draw's own into that same slot index on disk while appending it one slot later:
+// the draw got the restored slot's fetch data, SPIR-V hash and pipeline key with its own module, and the binary
+// index learned that pair for the next run. A cold store never restores, so only warm runs were affected.
+void TestWarmRestoreNeverReusesAnotherPermutationsSlot() {
+    PermutationModel report;
+    report.modules = {0, 0, 3};
+    report.store = {{0, 1}, {1, 2}, {2, 3}, {3, 4}};
+    const PermutationSlot slot = FindPermutation(
+        report.modules, 0, 1, [](int s) { return s; }, true,
+        [&](std::size_t index) { return report.Restore(index); });
+    CHECK(!slot.found);
+    CHECK(report.modules.size() == 4 && report.modules[3] == 4);
+    CHECK(slot.index == 4);
+
+    PermutationModel same = report;
+    same.modules = {0, 0, 3};
+    const PermutationSlot hit = FindPermutation(
+        same.modules, 0, 4, [](int s) { return s; }, true, [&](std::size_t index) { return same.Restore(index); });
+    CHECK(hit.found && hit.index == 3);
+    const PermutationSlot fast = FindPermutation(
+        same.modules, 3, 4, [](int s) { return s; }, true, [](std::size_t) { return false; });
+    CHECK(fast.found && fast.index == 3);
+    const auto cache = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp");
+    CHECK(Count(cache, "PipelineCachePolicy::FindPermutation(") == 1);
+    CHECK(Count(cache, "program->InsertPermut(module, std::move(spec), perm_idx, spv_hash);") == 1);
+    const PermutationSlot cold = FindPermutation(
+        std::vector<int>{}, 0, 7, [](int s) { return s; }, false, [](std::size_t) -> bool { throw 1; });
+    CHECK(!cold.found && cold.index == 0);
+
+    // Sessions over one store, each drawing the specializations in its own order: the first is cold.
+    for (const bool upstream : {true, false}) {
+        PermutationModel session;
+        std::mt19937 random{0x14};
+        std::size_t wrong = 0, mismatches = 0, restores = 0;
+        for (int run = 0; run < 6; ++run) {
+            session.modules.clear();
+            session.last_used = 0;
+            session.wrong_draws = session.store_mismatches = 0;
+            std::vector<int> order{1, 2, 3, 4, 5, 6, 7, 8};
+            std::shuffle(order.begin(), order.end(), random);
+            for (int round = 0; round < 3; ++round) {
+                for (const int spec : order) session.Draw(spec, upstream);
+            }
+            session.CheckStore();
+            wrong += session.wrong_draws;
+            mismatches += session.store_mismatches;
+        }
+        restores = session.restores;
+        std::printf("  ALN-ISSUE14 %s slot choice: %zu draws given another permutation's slot, %zu store slots "
+                    "disagreeing with memory, %zu restores over 6 runs\n",
+                    upstream ? "upstream" : "current", wrong, mismatches, restores);
+        if (upstream) {
+            CHECK(wrong > 0);
+        } else {
+            CHECK(wrong == 0 && mismatches == 0 && restores > 0);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1510,6 +1632,7 @@ int main() {
     TestStartupOrderPriorityAndFallback();
     TestBackgroundWarmupClaimAndShutdown();
     TestFastStartSourceContracts();
+    TestWarmRestoreNeverReusesAnotherPermutationsSlot();
     std::printf("pipeline cache tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

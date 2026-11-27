@@ -18,6 +18,44 @@ struct GcLimits {
     u64 critical;
 };
 
+inline constexpr s64 GcDefaultPressure = 1_GB + 512_MB;
+inline constexpr s64 GcDefaultCritical = 3_GB;
+inline constexpr s64 GcTargetThreshold = 8_GB;
+
+struct GcMemoryThresholds {
+    u64 trigger;
+    u64 pressure;
+    u64 critical;
+    u64 pressure_ceiling; ///< upstream's 1 GiB spacing below the budget
+};
+
+/// Upstream shadPS4's thresholds for the driver's usage of a device-local budget.
+constexpr GcMemoryThresholds ComputeGcThresholds(s64 device_local_memory) {
+    const s64 min_spacing_expected = device_local_memory - s64(1_GB);
+    const s64 min_spacing_critical = device_local_memory - s64(512_MB);
+    const s64 mem_threshold = std::min<s64>(device_local_memory, GcTargetThreshold);
+    const s64 min_vacancy_expected = (6 * mem_threshold) / 10;
+    const s64 min_vacancy_critical = (2 * mem_threshold) / 10;
+    return {
+        .trigger = u64(std::max<s64>((device_local_memory - mem_threshold) / 2, 0)),
+        .pressure = u64(std::max(std::min(device_local_memory - min_vacancy_expected, min_spacing_expected),
+                                 GcDefaultPressure)),
+        .critical = u64(std::max(std::min(device_local_memory - min_vacancy_critical, min_spacing_critical),
+                                 GcDefaultCritical)),
+        .pressure_ceiling = u64(std::max<s64>(min_spacing_expected, 0)),
+    };
+}
+
+/// The pressure mark for a driver usage that includes `fixed_usage` bytes no eviction can free
+/// (buffers backing guest memory, the swapchain). Upstream's mark leaves room for little else: on a
+/// 6 GB card those bytes alone reach it, and every pass then evicts whatever has aged. The mark moves
+/// up by them, never past the spacing below the budget or the critical mark.
+constexpr u64 GcPressureWithFixedUsage(const GcMemoryThresholds& thresholds, u64 fixed_usage) {
+    const u64 raised = thresholds.pressure + std::min(fixed_usage, ~u64{0} - thresholds.pressure);
+    const u64 capped = std::min({raised, thresholds.pressure_ceiling, thresholds.critical});
+    return std::max(thresholds.pressure, capped);
+}
+
 /// What the next use of an evicted image rebuilds it from.
 enum class EvictedContent : u8 {
     GuestMemory,    ///< never GPU-written: the same bytes are uploaded again
@@ -102,6 +140,7 @@ struct GcDroppedImage {
 
 struct GcCacheSize {
     u64 device_image_bytes, images, image_bytes, awaiting_release_bytes;
+    u64 budget_bytes = 0; ///< the driver's budget now, 0 when unknown
 };
 
 /// Texture cache pressure, summarized at most once a period: a bug report keeps only the last
@@ -166,6 +205,10 @@ public:
             content(EvictedContent::GpuOnlyDropped), N(recreated), MiB(recreated_bytes),
             N(expansions), MiB(expanded_bytes));
         std::string line(text, std::clamp(size, 0, int(sizeof(text)) - 1));
+        if (cache.budget_bytes != 0) {
+            std::snprintf(text, sizeof(text), "; budget now %llu MiB", MiB(cache.budget_bytes));
+            line += text;
+        }
         if (has_dropped) {
             const GcDroppedImage& image = last_dropped;
             const std::string format = format_name(image.format);

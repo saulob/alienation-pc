@@ -51,24 +51,17 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
     // Set up garbage collection parameters.
     if (!instance.CanReportMemoryUsage()) {
         trigger_gc_memory = 0;
-        pressure_gc_memory = DEFAULT_PRESSURE_GC_MEMORY;
-        critical_gc_memory = DEFAULT_CRITICAL_GC_MEMORY;
+        pressure_gc_memory = GcDefaultPressure;
+        critical_gc_memory = GcDefaultCritical;
         return;
     }
 
-    const s64 device_local_memory = static_cast<s64>(instance.GetTotalMemoryBudget());
-    const s64 min_spacing_expected = device_local_memory - 1_GB;
-    const s64 min_spacing_critical = device_local_memory - 512_MB;
-    const s64 mem_threshold = std::min<s64>(device_local_memory, TARGET_GC_THRESHOLD);
-    const s64 min_vacancy_expected = (6 * mem_threshold) / 10;
-    const s64 min_vacancy_critical = (2 * mem_threshold) / 10;
-    pressure_gc_memory = static_cast<u64>(
-        std::max<u64>(std::min(device_local_memory - min_vacancy_expected, min_spacing_expected),
-                      DEFAULT_PRESSURE_GC_MEMORY));
-    critical_gc_memory = static_cast<u64>(
-        std::max<u64>(std::min(device_local_memory - min_vacancy_critical, min_spacing_critical),
-                      DEFAULT_CRITICAL_GC_MEMORY));
-    trigger_gc_memory = static_cast<u64>((device_local_memory - mem_threshold) / 2);
+    const GcMemoryThresholds thresholds =
+        ComputeGcThresholds(static_cast<s64>(instance.GetTotalMemoryBudget()));
+    trigger_gc_memory = thresholds.trigger;
+    pressure_gc_memory = thresholds.pressure;
+    critical_gc_memory = thresholds.critical;
+    pressure_gc_ceiling = thresholds.pressure_ceiling;
 }
 
 TextureCache::~TextureCache() {
@@ -1535,16 +1528,26 @@ void TextureCache::GarbageCollectImages() {
         }
         FreeImage(image_id);
     };
-    const GcLimits limits{pressure_gc_memory, critical_gc_memory};
+    GcLimits limits{pressure_gc_memory, critical_gc_memory};
+    if (instance.CanReportMemoryUsage() && !instance.IsIntegrated()) {
+        const u64 image_bytes = device_image_bytes.load(std::memory_order_relaxed);
+        const u64 fixed_usage = usage_before > image_bytes ? usage_before - image_bytes : 0;
+        limits.pressure = GcPressureWithFixedUsage(
+            {trigger_gc_memory, pressure_gc_memory, critical_gc_memory, pressure_gc_ceiling},
+            fixed_usage);
+    }
     const GcRun run = CollectUnused(lru_cache, gc_tick, limits,
                                     [this] { return total_used_memory; }, classify, evict);
-    if (run.pressured || written_back != 0) {
+    if (run.pressured || run.evicted != 0 || written_back != 0) {
         gc_report.Pass(usage_before, run.evicted, written_back);
     }
     const auto now = GcReport::Clock::now();
     if (gc_report.Due(now)) {
         GcCacheSize cache{.device_image_bytes = device_image_bytes.load(),
-                          .awaiting_release_bytes = pending_release_bytes.load()};
+                          .awaiting_release_bytes = pending_release_bytes.load(),
+                          .budget_bytes = instance.CanReportMemoryUsage()
+                                              ? instance.GetDeviceMemoryBudgetNow()
+                                              : 0};
         for (const Image& image : slot_images) {
             ++cache.images;
             cache.image_bytes += image.HostBytes();

@@ -12,7 +12,21 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/ucontext.h>
+#endif
+
 #include "common/lru_cache.h"
+#include "core/signals.h"
+#include "shader_recompiler/ir/passes/srt.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/texture_cache/image.h"
@@ -831,6 +845,235 @@ void PressureSummaryLineIsExact() {
     const std::string longest = extreme.Take(now, {~0ull, ~0ull}, {~0ull, ~0ull, ~0ull, ~0ull},
                                              [](u32) { return std::string(200, 'F'); });
     CHECK(longest.size() + 1 < 2048);
+
+    const GcCacheSize with_budget{.device_image_bytes = 901 * MiB, .images = 640, .image_bytes = 1210 * MiB,
+                                  .awaiting_release_bytes = 3 * MiB, .budget_bytes = 4389 * MiB};
+    report.Pass(2700 * MiB, 1, 0);
+    const std::string budgeted = report.Take(now, limits, with_budget, format_name);
+    CHECK(budgeted.find("0 expansions (0 MiB); budget now 4389 MiB") != std::string::npos);
+}
+
+constexpr u64 kMiB = 1ull << 20;
+
+// The heap budgets of the two Issue #14 machines (RTX 3060 Laptop, 6 GB): the device budget D is the startup
+// budget less min(B/8, 1 GiB), as Instance computes it for a discrete GPU.
+constexpr s64 DiscreteGcBudget(u64 heap_budget) {
+    return s64(heap_budget - std::min<u64>(heap_budget / 8, 1ull << 30));
+}
+
+// ALN-ISSUE14: the production thresholds per device budget. Below 8 GiB pressure and critical are 40 % and 80 % of
+// D (both logs: 1536/3072 and 1829/3658 MiB), above it they keep 4.8 and 1.6 GiB vacant, and pressure never passes
+// critical or the 1 GiB spacing below the budget.
+void GcThresholdsPerDeviceBudget() {
+    const GcMemoryThresholds linux_log = ComputeGcThresholds(3840 * s64(kMiB));
+    CHECK(linux_log.pressure / kMiB == 1536 && linux_log.critical / kMiB == 3072 && linux_log.trigger == 0);
+    const GcMemoryThresholds windows_log = ComputeGcThresholds(DiscreteGcBudget(5226 * kMiB));
+    CHECK(windows_log.pressure / kMiB == 1829 && windows_log.critical / kMiB == 3658);
+    CHECK(DiscreteGcBudget(4389 * kMiB) / s64(kMiB) == 3840);
+
+    for (const u64 gib : {2ull, 4ull, 6ull, 8ull, 12ull}) {
+        const s64 d = DiscreteGcBudget(gib << 30);
+        const GcMemoryThresholds t = ComputeGcThresholds(d);
+        std::printf("  ALN-ISSUE14: %llu GiB heap -> D %lld MiB: trigger %llu, pressure %llu, critical %llu, "
+                    "ceiling %llu MiB\n",
+                    (unsigned long long)gib, (long long)(d / s64(kMiB)), (unsigned long long)(t.trigger / kMiB),
+                    (unsigned long long)(t.pressure / kMiB), (unsigned long long)(t.critical / kMiB),
+                    (unsigned long long)(t.pressure_ceiling / kMiB));
+        CHECK(t.pressure <= t.critical);
+        CHECK(t.pressure >= u64(GcDefaultPressure) && t.critical >= u64(GcDefaultCritical));
+        if (d < GcTargetThreshold) {
+            CHECK(t.trigger == 0);
+        } else {
+            CHECK(t.trigger == u64((d - GcTargetThreshold) / 2));
+            CHECK(t.pressure == u64(d) - 48 * (8ull << 30) / 80);
+        }
+    }
+    for (s64 d = 1 << 30; d <= (s64(24) << 30); d += 37 * s64(kMiB)) {
+        const GcMemoryThresholds t = ComputeGcThresholds(d);
+        CHECK(t.pressure <= t.critical);
+        CHECK(t.pressure_ceiling == u64(d) - (1ull << 30));
+    }
+}
+
+// ALN-ISSUE14: the logs' driver usage holds 1625 (Windows) and 1753 MiB (Linux) besides device images. On Linux that
+// alone is over the 1536 MiB pressure mark: an empty cache would still be pressured, so every pass evicted whatever
+// had aged. The mark moves up by what eviction cannot free, within the spacing and the critical mark.
+void PressureMarkAccountsForFixedUsage() {
+    const GcMemoryThresholds linux_log = ComputeGcThresholds(3840 * s64(kMiB));
+    CHECK(1753 * kMiB >= linux_log.pressure);
+    const u64 linux_mark = GcPressureWithFixedUsage(linux_log, 1753 * kMiB);
+    CHECK(linux_mark == 2816 * kMiB);
+    CHECK(linux_mark > 1753 * kMiB && linux_mark < linux_log.critical);
+
+    const GcMemoryThresholds windows_log = ComputeGcThresholds(DiscreteGcBudget(5226 * kMiB));
+    const u64 windows_mark = GcPressureWithFixedUsage(windows_log, 1625 * kMiB);
+    CHECK(windows_mark == windows_log.pressure + 1625 * kMiB);
+    CHECK(windows_mark < windows_log.pressure_ceiling && windows_mark < windows_log.critical);
+
+    for (const u64 gib : {2ull, 4ull, 6ull, 8ull, 12ull}) {
+        const GcMemoryThresholds t = ComputeGcThresholds(DiscreteGcBudget(gib << 30));
+        CHECK(GcPressureWithFixedUsage(t, 0) == t.pressure);
+        u64 previous = t.pressure;
+        for (u64 fixed = 0; fixed <= (16ull << 30); fixed += 97 * kMiB) {
+            const u64 mark = GcPressureWithFixedUsage(t, fixed);
+            CHECK(mark >= previous);
+            CHECK(mark >= t.pressure && mark <= t.critical);
+            CHECK(mark <= std::max(t.pressure, t.pressure_ceiling));
+            previous = mark;
+        }
+        CHECK(GcPressureWithFixedUsage(t, ~0ull) == std::max(t.pressure, std::min(t.pressure_ceiling, t.critical)));
+    }
+}
+
+struct ChurnRun {
+    size_t evictions = 0, recreated = 0, pressured_passes = 0, critical_passes = 0;
+    u64 peak_total = 0;
+};
+
+// A cache beside `fixed` bytes of buffers: `reused` images each used again every 90-150 GC ticks (between the
+// pressured and the idle minimum age), plus streamed images used for 30-600 ticks. An evicted reused image is
+// created again at its next use. `raise` applies GcPressureWithFixedUsage as GarbageCollectImages does.
+ChurnRun RunCacheBesideFixedUsage(const GcMemoryThresholds& t, u64 fixed, bool raise, size_t reused,
+                                  u64 stream_every, u64 ticks, u64 seed) {
+    ImageCache cache;
+    std::mt19937_64 random{seed};
+    struct Reuse {
+        u32 id;
+        u64 bytes, period, next;
+    };
+    std::vector<Reuse> working_set;
+    std::vector<u64> used_until;
+    // Past the start, where the minimum age is clamped to the tick.
+    constexpr u64 start = 2 * GcMinimumAge(false, false);
+    for (size_t i = 0; i < reused; ++i) {
+        const u64 bytes = 2 * kMiB + (random() % 4) * kMiB;
+        working_set.push_back({cache.Add(bytes, false, start), bytes, 90 + random() % 61, start + 1 + random() % 90});
+        used_until.push_back(0);
+    }
+    ChurnRun run;
+    for (u64 tick = start + 1; tick <= start + ticks; ++tick) {
+        for (Reuse& image : working_set) {
+            if (tick < image.next) {
+                continue;
+            }
+            image.next = tick + image.period;
+            if (!cache.images[image.id].alive) {
+                image.id = cache.Add(image.bytes, false, tick);
+                used_until.push_back(0);
+                ++run.recreated;
+            } else {
+                cache.lru.Touch(cache.images[image.id].lru_id, tick);
+            }
+        }
+        if (stream_every != 0 && tick % stream_every == 0) {
+            cache.Add(kMiB + (random() % 2048) * 1024, false, tick);
+            used_until.push_back(tick + 30 + random() % 570);
+        }
+        for (u32 id = 0; id < cache.images.size(); ++id) {
+            if (cache.images[id].alive && used_until[id] >= tick && (random() & 7) == 0) {
+                cache.lru.Touch(cache.images[id].lru_id, tick);
+            }
+        }
+        const u64 total = fixed + cache.usage;
+        const u64 pressure = raise ? GcPressureWithFixedUsage(t, total - cache.usage) : t.pressure;
+        run.pressured_passes += total >= pressure;
+        run.critical_passes += total >= t.critical;
+        const auto offset = [&](u64 mark) { return mark > fixed ? mark - fixed : 0; };
+        run.evictions += cache.Collect(tick, {offset(pressure), offset(t.critical)}).evicted;
+        run.peak_total = std::max(run.peak_total, fixed + cache.usage);
+    }
+    return run;
+}
+
+// ALN-ISSUE14: the Windows log's machine (1625 MiB fixed, about 1.2 GiB of images, 1.9 GiB under its startup budget).
+// Upstream's mark kept every pass pressured, so the images used every 90-150 ticks were evicted and created again
+// each cycle; with the fixed usage accounted for none is.
+void FixedUsageNoLongerChurnsTheWorkingSet() {
+    const u64 heap_budget = 5226 * kMiB;
+    const GcMemoryThresholds t = ComputeGcThresholds(DiscreteGcBudget(heap_budget));
+    const ChurnRun before = RunCacheBesideFixedUsage(t, 1625 * kMiB, false, 300, 0, 6000, 0x14);
+    const ChurnRun after = RunCacheBesideFixedUsage(t, 1625 * kMiB, true, 300, 0, 6000, 0x14);
+    std::printf("  ALN-ISSUE14 working set: upstream mark %zu evictions, %zu re-created, %zu/6000 pressured; "
+                "fixed usage counted %zu evictions, %zu re-created, %zu pressured; peak %llu MiB of %llu\n",
+                before.evictions, before.recreated, before.pressured_passes, after.evictions, after.recreated,
+                after.pressured_passes, (unsigned long long)(after.peak_total / kMiB),
+                (unsigned long long)(heap_budget / kMiB));
+    CHECK(before.pressured_passes == 6000);
+    CHECK(before.recreated > 1000);
+    CHECK(after.recreated == 0 && after.evictions == 0 && after.pressured_passes == 0);
+    CHECK(after.peak_total < t.critical);
+}
+
+// ALN-ISSUE14: the Linux log's machine (D 3840 MiB, 1753 MiB fixed) with streaming. The raised mark stops at the
+// spacing below the budget, critical is unchanged, and the cache keeps the total under the startup budget as before.
+void RaisedMarkKeepsTheBudgetUnderStreaming() {
+    const u64 heap_budget = 4389 * kMiB;
+    const GcMemoryThresholds t = ComputeGcThresholds(DiscreteGcBudget(heap_budget));
+    const ChurnRun before = RunCacheBesideFixedUsage(t, 1753 * kMiB, false, 300, 1, 6000, 0x9);
+    const ChurnRun after = RunCacheBesideFixedUsage(t, 1753 * kMiB, true, 300, 1, 6000, 0x9);
+    std::printf("  ALN-ISSUE14 streaming: upstream mark peak %llu MiB, %zu re-created; fixed usage counted peak "
+                "%llu MiB, %zu re-created, %zu critical passes; budget %llu MiB, critical %llu\n",
+                (unsigned long long)(before.peak_total / kMiB), before.recreated,
+                (unsigned long long)(after.peak_total / kMiB), after.recreated, after.critical_passes,
+                (unsigned long long)(heap_budget / kMiB), (unsigned long long)(t.critical / kMiB));
+    CHECK(after.peak_total < heap_budget);
+    CHECK(after.peak_total < t.critical + 64 * kMiB);
+    CHECK(after.recreated <= before.recreated);
+    CHECK(after.evictions > 0);
+
+    // Fixed usage at the spacing: the mark is the spacing, so the cache is pressured as soon as it holds anything.
+    const ChurnRun tight = RunCacheBesideFixedUsage(t, t.pressure_ceiling, true, 100, 2, 3000, 0x2);
+    CHECK(tight.pressured_passes == 3000);
+    CHECK(tight.evictions > 0);
+}
+
+// A fault as the loader's handler passes it on: the context of a read at `rip`.
+struct FaultContext {
+#ifdef _WIN32
+    CONTEXT context{};
+    EXCEPTION_RECORD record{};
+    EXCEPTION_POINTERS pointers{&record, &context};
+    explicit FaultContext(const void* rip) {
+        context.Rip = reinterpret_cast<DWORD64>(rip);
+    }
+    void* Get() {
+        return &pointers;
+    }
+#else
+    ucontext_t context{};
+    explicit FaultContext(const void* rip) {
+        context.uc_mcontext.gregs[REG_RIP] = reinterpret_cast<greg_t>(rip);
+    }
+    void* Get() {
+        return &context;
+    }
+#endif
+};
+
+// ALN-ISSUE14: a warm shader cache restores SRT walkers with RegisterWalkerCode before any is compiled. Only a
+// compiled walker registered the fault handler and started its range, so a read fault in a restored walker reached
+// the fatal handler where a cold run's identical walker was patched to read zero.
+void RestoredSrtWalkersAreFaultHandled() {
+    const u8 walker[] = {0x48, 0x8B, 0x7F, 0x10, 0x45, 0x8B, 0x57, 0x08, 0xC3}; // mov rdi,[rdi+16]; mov r10d,[rdi+8]
+    const auto restored = reinterpret_cast<u8*>(Shader::RegisterWalkerCode(walker, sizeof(walker)));
+    auto* signals = Core::Signals::Instance();
+
+    FaultContext first{restored};
+    CHECK(signals->DispatchAccessViolation(first.Get(), reinterpret_cast<void*>(0x10)));
+    CHECK(restored[0] == 0x48 && restored[1] == 0x31 && restored[2] == 0xFF && restored[3] == 0x90);
+    FaultContext second{restored + 4};
+    CHECK(signals->DispatchAccessViolation(second.Get(), reinterpret_cast<void*>(0x8)));
+    CHECK(restored[4] == 0x45 && restored[5] == 0x31 && restored[6] == 0xD2 && restored[7] == 0x90);
+    CHECK(restored[8] == 0xC3);
+
+    const u8 outside[] = {0x48, 0x8B, 0x7F, 0x10};
+    FaultContext elsewhere{outside};
+    CHECK(!signals->DispatchAccessViolation(elsewhere.Get(), reinterpret_cast<void*>(0x10)));
+
+    const auto later = reinterpret_cast<u8*>(Shader::RegisterWalkerCode(walker, sizeof(walker)));
+    CHECK(later > restored);
+    FaultContext third{later};
+    CHECK(signals->DispatchAccessViolation(third.Get(), reinterpret_cast<void*>(0x10)));
 }
 
 } // namespace
@@ -857,6 +1100,11 @@ int main() {
     EvictionHistoryFindsRecreatedImages();
     PressureSummaryFitsTheBugReportLog();
     PressureSummaryLineIsExact();
+    GcThresholdsPerDeviceBudget();
+    PressureMarkAccountsForFixedUsage();
+    FixedUsageNoLongerChurnsTheWorkingSet();
+    RaisedMarkKeepsTheBudgetUnderStreaming();
+    RestoredSrtWalkersAreFaultHandled();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

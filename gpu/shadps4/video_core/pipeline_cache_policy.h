@@ -27,6 +27,39 @@
 
 namespace PipelineCachePolicy {
 
+struct PermutationSlot {
+    std::size_t index;
+    bool found;
+};
+
+/// Where `spec` sits in a program's `modules` (`spec_of(module)` reads each one's), else the slot
+/// a new compile appends to. `restore(index)` may load that slot's stored permutation, which can
+/// be another specialization: the new one then goes after it, never into the restored slot.
+template <typename Modules, typename Spec, typename SpecOf, typename Restore>
+PermutationSlot FindPermutation(const Modules& modules, std::size_t last_used, const Spec& spec,
+                                SpecOf&& spec_of, bool may_restore, Restore&& restore) {
+    const auto find = [&](bool try_last_used) -> std::optional<std::size_t> {
+        if (try_last_used && last_used < modules.size() && spec_of(modules[last_used]) == spec) {
+            return last_used;
+        }
+        for (std::size_t i = 0; i < modules.size(); ++i) {
+            if (spec_of(modules[i]) == spec) {
+                return i;
+            }
+        }
+        return std::nullopt;
+    };
+    if (const auto index = find(true)) {
+        return {*index, true};
+    }
+    if (may_restore && restore(modules.size())) {
+        if (const auto index = find(false)) {
+            return {*index, true};
+        }
+    }
+    return {modules.size(), false};
+}
+
 /// Largest blob the cache writes or reads; bounds every allocation made from a stored size.
 constexpr std::size_t MaxBlobBytes = 64u * 1024 * 1024;
 

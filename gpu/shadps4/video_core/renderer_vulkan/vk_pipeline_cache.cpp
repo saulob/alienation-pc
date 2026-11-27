@@ -1253,24 +1253,21 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     info.RefreshFlatBuf();
     auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
 
-    size_t perm_idx = program->modules.size();
-    u64 perm_hash = HashCombine(params.hash, perm_idx);
+    // aln: consecutive draws of a program almost always use the same permutation (last_used).
+    const auto slot = PipelineCachePolicy::FindPermutation(
+        program->modules, program->last_used, spec,
+        [](const Program::Module& m) -> const Shader::StageSpecialization& { return m.spec; },
+        disk_restore_allowed && !program->pending,
+        [&](size_t idx) { return TryLoadPermutationFromDisk(*program, params.hash, idx); });
+    const size_t perm_idx = slot.index;
+    const u64 perm_hash = HashCombine(params.hash, perm_idx);
 
     vk::ShaderModule module{};
-
-    // aln: consecutive draws of a program almost always use the same permutation.
-    auto it = program->last_used < program->modules.size() &&
-                      program->modules[program->last_used].spec == spec
-                  ? program->modules.begin() + program->last_used
-                  : std::ranges::find(program->modules, spec, &Program::Module::spec);
-    if (it == program->modules.end() && disk_restore_allowed && !program->pending &&
-        TryLoadPermutationFromDisk(*program, params.hash, perm_idx)) {
-        it = std::ranges::find(program->modules, spec, &Program::Module::spec);
-    }
-    if (it != program->modules.end()) {
-        program->last_used = std::distance(program->modules.begin(), it);
-    }
-    if (it == program->modules.end()) {
+    if (slot.found) {
+        program->last_used = perm_idx;
+        info.AddBindings(binding);
+        module = program->modules[perm_idx].module;
+    } else {
         if (program->pending || std::ranges::find(program->failed_permutations, spec) !=
                                     program->failed_permutations.end()) {
             return {};
@@ -1286,12 +1283,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
         std::unique_lock lk{programs_mutex};
-        program->AddPermut(module, std::move(spec), spv_hash);
-    } else {
-        info.AddBindings(binding);
-        module = it->module;
-        perm_idx = std::distance(program->modules.begin(), it);
-        perm_hash = HashCombine(params.hash, perm_idx);
+        program->InsertPermut(module, std::move(spec), perm_idx, spv_hash);
     }
     sel.spv_hashes[spv_slot] = program->modules[perm_idx].spv_hash;
     return std::make_tuple(&program->info, module,
