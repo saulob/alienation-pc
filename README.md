@@ -154,6 +154,8 @@ In game, the squad menus offer Create Squad, Join Squad, Friends only, Invite on
 
 Xbox, PlayStation and other controllers that SDL3 knows work without setup, and so does the keyboard. If a controller does nothing, look in the log for `joystick without a gamepad mapping`: SDL sees the device but has no mapping for it, and the line gives its name, GUID and VID:PID. Add a standard [SDL GameControllerDB](https://github.com/mdqinc/SDL_GameControllerDB) line for that GUID, ending in `platform:Windows,` or `platform:Linux,`, to `user/gamecontrollerdb.txt` (beside `alienation.ini`) and restart the game. The file is optional, and a mapping set in `SDL_GAMECONTROLLERCONFIG` takes priority over it. The game never guesses a mapping.
 
+**F1** opens and closes the port's Options menu in game, and so does a controller shortcut, **L3 + R3** by default. To stop opening it by accident in combat, pick another one in the launcher's **Controls** page, **Controller shortcuts**, **Options Menu Shortcut**: **L3 + R3 (Original)**, **View / Back + D-pad Up**, **L1 + D-pad Up**, **R1 + D-pad Up** or **Off**. With any choice other than L3 + R3, L3 and R3 pressed together are normal game input again; with **Off** no controller combination opens the menu and F1 still does. Each button alone always reaches the game; once the whole combination is held, the game does not see those buttons until each one is released. It is saved as `controller_options_menu` in `alienation.ini` (`l3+r3`, `back+dpad_up`, `l1+dpad_up`, `r1+dpad_up` or `off`; a missing or unknown value means `l3+r3`) and applies at the next game start. The Options menu's Controls page shows the shortcut in use.
+
 ## Local Co-op
 
 **CUSA00062 1.06**, installed from the official base + update or from a verified complete 1.06 package, has local co-op for **up to four players**: connect up to four controllers and press **OPTIONS** on another controller to join ("Join Local Co-op"). Each player gets their own class, gear and save. The first gamepad (or the keyboard) is player 1; further gamepads become players 2 to 4 in the order they connect.
@@ -219,7 +221,7 @@ chmod +x AlienationPC-v<version>-x86_64.AppImage
 ./AlienationPC-v<version>-x86_64.AppImage
 ```
 
-**Steam Deck (experimental):** in Desktop Mode, download the AppImage into its own folder, make it executable (Properties, Permissions, Is executable), start it and install your package. Then add it to Steam with **Add a Non-Steam Game**. In Gaming Mode, put `--launcher` in its Launch Options when you need the launcher; L3 + R3 opens the Options menu in game. The Linux and Steam Deck build is checked headlessly but **has not been tested on Steam Deck hardware yet**. Details: [docs/LINUX.md](docs/LINUX.md).
+**Steam Deck (experimental):** in Desktop Mode, download the AppImage into its own folder, make it executable (Properties, Permissions, Is executable), start it and install your package. Then add it to Steam with **Add a Non-Steam Game**. In Gaming Mode, put `--launcher` in its Launch Options when you need the launcher; L3 + R3 opens the Options menu in game (the launcher's Controls page can change or turn off this shortcut). The Linux and Steam Deck build is checked headlessly but **has not been tested on Steam Deck hardware yet**. Details: [docs/LINUX.md](docs/LINUX.md).
 
 ## Screenshots
 

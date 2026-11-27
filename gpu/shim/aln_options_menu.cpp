@@ -2,7 +2,6 @@
 #include "aln_options_ui.h"
 
 #include <algorithm>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -20,8 +19,6 @@ namespace {
 
 using AlnOptions::Page;
 
-constexpr uint32_t kChordButtons = (1u << SDL_GAMEPAD_BUTTON_LEFT_STICK) | (1u << SDL_GAMEPAD_BUTTON_RIGHT_STICK);
-
 // The menu's text height as a share of the window height, so it reads the same from the couch at any size.
 constexpr float kFontShareOfHeight = 1.0f / 46.0f;
 constexpr float kWidthEm = 40.0f;
@@ -35,11 +32,37 @@ const ImVec4 kPanel(0.03f, 0.04f, 0.09f, 0.94f);
 const ImVec4 kDim(0.64f, 0.66f, 0.76f, 1.0f);
 const ImVec4 kShade(0.0f, 0.0f, 0.0f, 0.55f);
 
-struct PadChord {
-    uint32_t buttons = 0;
-    aln::menu::Chord chord{kChordButtons};
-};
-std::map<uint32_t, PadChord> pad_chords;
+// The shortcut is read once at start, before the first controller event.
+aln::menu::PadChords& Chords() {
+    static aln::menu::PadChords chords{aln_options_shortcut(AlnSettings::Get().options_shortcut)->buttons};
+    return chords;
+}
+
+ImGuiKey GamepadKey(int button) {
+    switch (button) {
+    case SDL_GAMEPAD_BUTTON_SOUTH: return ImGuiKey_GamepadFaceDown;
+    case SDL_GAMEPAD_BUTTON_EAST: return ImGuiKey_GamepadFaceRight;
+    case SDL_GAMEPAD_BUTTON_WEST: return ImGuiKey_GamepadFaceLeft;
+    case SDL_GAMEPAD_BUTTON_NORTH: return ImGuiKey_GamepadFaceUp;
+    case SDL_GAMEPAD_BUTTON_DPAD_UP: return ImGuiKey_GamepadDpadUp;
+    case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return ImGuiKey_GamepadDpadDown;
+    case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return ImGuiKey_GamepadDpadLeft;
+    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return ImGuiKey_GamepadDpadRight;
+    case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return ImGuiKey_GamepadL1;
+    case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return ImGuiKey_GamepadR1;
+    case SDL_GAMEPAD_BUTTON_START: return ImGuiKey_GamepadStart;
+    case SDL_GAMEPAD_BUTTON_BACK: return ImGuiKey_GamepadBack;
+    default: return ImGuiKey_None;
+    }
+}
+
+// A controller that leaves, or a press ended while the window had no focus, may never send its button-up.
+void ReleaseGamepadKeys() {
+    ImGuiIO& io = ImGui::GetIO();
+    for (int key = ImGuiKey_GamepadStart; key <= ImGuiKey_GamepadRStickDown; ++key) {
+        io.AddKeyEvent(ImGuiKey(key), false);
+    }
+}
 
 enum class Kind { Setting, Info, Cheat };
 
@@ -74,7 +97,7 @@ std::string KeyName(int scancode) {
 
 std::vector<Info> Hotkeys() {
     const auto& settings = AlnSettings::Get();
-    return {{aln::Tr("Options menu"), KeyName(AlnOptions::kKey) + "  /  L3 + R3"},
+    return {{aln::Tr("Options menu"), AlnOptions::MenuShortcutsText(KeyName(AlnOptions::kKey), settings.options_shortcut)},
             {aln::Tr("Cheats menu"), KeyName(settings.cheat_menu_key)},
             {aln::Tr("Display mode"), KeyName(settings.window_mode_key)},
             {aln::Tr("Frame counter"), KeyName(AlnOptions::kFrameCounterKey)}};
@@ -446,6 +469,7 @@ void Draw(const AlnOptions::PageList& pages, int page_index, float em, float sca
 
 void Reset() {
     state = {};
+    Chords().DropHeldBack();
 }
 
 Result Frame() {
@@ -468,18 +492,31 @@ Result Frame() {
     return Result::Stay;
 }
 
-bool TrackChord(uint32_t pad, int sdl_button, bool down) {
-    if (sdl_button < 0 || sdl_button >= 32) {
-        return false;
+View CurrentView() {
+    return {state.page, state.row};
+}
+
+aln::menu::RoutedButton RouteButton(uint32_t pad, int sdl_button, bool down, bool options_open) {
+    return Chords().Route(pad, sdl_button, down, options_open);
+}
+
+void SendToMenu(const aln::menu::RoutedButton& routed) {
+    ImGuiIO& io = ImGui::GetIO();
+    for (int i = 0; i < routed.count; ++i) {
+        if (const ImGuiKey key = GamepadKey(routed.events[i].button); key != ImGuiKey_None) {
+            io.AddKeyEvent(key, routed.events[i].down);
+        }
     }
-    PadChord& chord = pad_chords[pad];
-    const uint32_t bit = 1u << sdl_button;
-    chord.buttons = down ? chord.buttons | bit : chord.buttons & ~bit;
-    return chord.chord.Poll(chord.buttons);
 }
 
 void ForgetPad(uint32_t pad) {
-    pad_chords.erase(pad);
+    Chords().Forget(pad);
+    ReleaseGamepadKeys();
+}
+
+void ForgetAllPads() {
+    Chords().ForgetAll();
+    ReleaseGamepadKeys();
 }
 
 } // namespace AlnOptionsUi

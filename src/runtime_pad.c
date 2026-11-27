@@ -7,6 +7,7 @@
 #include "runtime.h"
 #include "alngpu.h"
 #include "aln_keys.h"
+#include "aln_options_shortcut.h"
 #include "aln_pad_axes.h"
 #include "aln_pad_diag.h"
 #include "aln_pad_mapping.h"
@@ -70,6 +71,7 @@ typedef struct {
     SDL_Gamepad *gamepad;
     uint8_t connected_count;
     int hold_after_capture;
+    AlnShortcutLatch options_shortcut;
     AlnPadDiag stick_diag;
 } PadSlot;
 static PadSlot slots[MAX_PADS]; /* slots[N-1]: player N, pad handle N */
@@ -167,6 +169,7 @@ static void refresh_gamepads(void) {
         printf("Runtime: gamepad %d disconnected\n",i+1);
         SDL_CloseGamepad(slots[i].gamepad);
         slots[i].gamepad=NULL;
+        slots[i].options_shortcut=(AlnShortcutLatch){0};
         aln_pad_diag_reset(&slots[i].stick_diag);
     }
     static uint64_t last_scan, last_unmapped_scan;
@@ -185,6 +188,7 @@ static void refresh_gamepads(void) {
         if (!g) continue;
         const int slot=free_slot();
         slots[slot].gamepad=g;
+        slots[slot].options_shortcut=(AlnShortcutLatch){0};
         ++slots[slot].connected_count;
         const unsigned vendor=SDL_GetGamepadVendor(g), product=SDL_GetGamepadProduct(g);
         printf("Runtime: gamepad %d connected: %s (%04x:%04x%s)\n",slot+1,SDL_GetGamepadName(g),vendor,product,
@@ -294,6 +298,14 @@ int runtime_pad_slot_human(int slot) {
     if (slot==0) return 1;
     return slot>0 && slot<MAX_PADS && slots[slot].gamepad;
 }
+/* The Options menu's controller shortcut belongs to the menu: the gamepad buttons of this controller the game must not see. */
+static uint32_t options_shortcut_hidden(int slot, SDL_Gamepad *g) {
+    const uint32_t shortcut=alngpu_options_shortcut_buttons();
+    uint32_t held=0;
+    for (int button=0;button<32;++button)
+        if ((shortcut & ALN_PAD_BIT(button)) && SDL_GetGamepadButton(g,(SDL_GamepadButton)button)) held|=ALN_PAD_BIT(button);
+    return aln_options_shortcut_hide(&slots[slot].options_shortcut,shortcut,held);
+}
 static void sample_host(int slot, PadData *d) {
     memset(d,0,sizeof(*d));
     d->left_x=d->left_y=d->right_x=d->right_y=128;
@@ -303,15 +315,14 @@ static void sample_host(int slot, PadData *d) {
     SDL_Gamepad *g=slots[slot].gamepad;
     d->connected=slot_connected(slot);
     d->connected_count=slots[slot].connected_count ? slots[slot].connected_count : d->connected;
+    const uint32_t hidden=g ? options_shortcut_hidden(slot,g) : 0;
     if (alngpu_overlay_captures_input()) return; /* settings menu open: neutral input */
     const bool *k=slot==0 && SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     load_button_maps();
     if (g) {
-        /* L3 and R3 together belong to the Options menu: the game never sees the pair. */
-        const bool chord=SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_LEFT_STICK) && SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_RIGHT_STICK);
         for (size_t i=0;i<pad_map.count;++i) {
             const int source=pad_map.entries[i].source;
-            if (chord && (source==SDL_GAMEPAD_BUTTON_LEFT_STICK || source==SDL_GAMEPAD_BUTTON_RIGHT_STICK)) continue;
+            if (source>=0 && source<32 && (hidden & ALN_PAD_BIT(source))) continue;
             if (SDL_GetGamepadButton(g,(SDL_GamepadButton)source)) d->buttons|=pad_map.entries[i].ps;
         }
         const uint32_t mapped=d->buttons;

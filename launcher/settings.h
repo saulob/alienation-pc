@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "aln_frame_rate_choice.h"
+#include "aln_options_shortcut.h"
 #include "controller_prompts.h"
 #include "game_profile.h"
 #include "trg/settings.h"
@@ -58,6 +59,8 @@ inline constexpr char kShowFrameCounterKey[] = "show_fps";
 inline constexpr char kSkipIntroKey[] = "skip_intro";
 // On: Circle confirms and Cross cancels in the menus, as in the Asian release (launcher/aln_menu_buttons.h).
 inline constexpr char kAsianMenuButtonsKey[] = "asian_menu_buttons";
+// The controller shortcut of the in-game Options menu (src/aln_options_shortcut.h). Read when the game starts.
+inline constexpr char kControllerOptionsMenuKey[] = ALN_OPTIONS_SHORTCUT_KEY;
 // Keeps the run log of normal sessions; crash logs are kept whatever it says.
 inline constexpr char kDetailedLoggingKey[] = "detailed_logging";
 // Windows, on: Play starts the game as a separate process that overlay programs can attach to (game_process.h).

@@ -160,6 +160,9 @@ constexpr char kSkipIntroHelp[] = "Skip startup videos and go directly to the ti
 constexpr char kAsianMenuButtonsHelp[] =
     "Off: %s confirms and %s cancels in menus. On: %s confirms and %s cancels, as in the Asian release. Gameplay "
     "controls do not change. Applies at the next game start.";
+constexpr char kOptionsMenuShortcutHelp[] =
+    "The controller buttons that open and close the in-game Options menu. F1 always works. Off: no controller "
+    "combination opens it, and L3 and R3 stay normal game buttons. Applies at the next game start.";
 constexpr char kAllowOverlayProgramsHelp[] =
     "For programs that draw over games (recording, chat, store and performance overlays). On, PLAY starts the game as a "
     "separate program from this launcher, so they can attach to it cleanly. Off starts the game the usual way.";
@@ -1470,6 +1473,14 @@ private:
             for (int action = ALN_KEY_FIRST_HOTKEY; action < ALN_KEY_COUNT; ++action) {
                 KeyRow(ui, static_cast<AlnKeyAction>(action));
             }
+        }
+        if (ui.Section("Controller shortcuts", true)) {
+            std::vector<trg::Option> shortcuts;
+            for (int i = 0; i < ALN_OPTIONS_SHORTCUT_COUNT; ++i) {
+                shortcuts.push_back({aln_options_shortcut(i)->key, aln_options_shortcut(i)->label});
+            }
+            ui.Combo("Options Menu Shortcut", kOptionsMenuShortcutHelp, kControllerOptionsMenuKey,
+                     aln_options_shortcut(ALN_OPTIONS_SHORTCUT_DEFAULT)->key, shortcuts);
         }
     }
 

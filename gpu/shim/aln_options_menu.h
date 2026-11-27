@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The Options menu (F1, or L3 + R3): the alienation.ini settings it offers, how each applies and where it saves. Settings the
+// The Options menu (F1, or the controller shortcut): the alienation.ini settings it offers, how each applies and where it saves. Settings the
 // launcher alone owns have no row.
 #pragma once
 
@@ -18,6 +18,7 @@
 #include "aln_frame_rate_choice.h"
 #include "aln_graphics.h"
 #include "aln_menu_input.h"
+#include "aln_options_shortcut.h"
 #include "aln_settings.h"
 
 namespace AlnOptions {
@@ -25,6 +26,12 @@ namespace AlnOptions {
 inline constexpr int kKey = SDL_SCANCODE_F1;
 inline constexpr int kFrameCounterKey = SDL_SCANCODE_F2;
 inline constexpr char kTitle[] = "OPTIONS";
+
+// The Controls page's "Options menu" value: the key, and the controller shortcut the launcher chose.
+inline std::string MenuShortcutsText(const std::string& key_name, int shortcut) {
+    const char* buttons = aln_options_shortcut(shortcut)->buttons_text;
+    return buttons ? key_name + "  /  " + buttons : key_name + "  (Controller shortcut Off)";
+}
 
 enum class Page { Display, Graphics, Gameplay, Controls, Cheats };
 inline constexpr std::array kPages{Page::Display, Page::Graphics, Page::Gameplay, Page::Controls, Page::Cheats};
@@ -80,7 +87,7 @@ constexpr const char* PageNote(Page page) {
     case Page::Gameplay:
         return "";
     case Page::Controls:
-        return "Keyboard bindings, controller prompts and port hotkeys are launcher-only.";
+        return "Keyboard bindings, controller prompts, controller shortcuts and port hotkeys are launcher-only.";
     case Page::Cheats:
         return "Session only: nothing here is saved to the launcher.";
     }

@@ -606,7 +606,23 @@ void TestLifecycle(const fs::path& source) {
     const std::string report = Between(app, "AlnLauncherResult ReportLauncherFailure(", "AlnLauncherResult ExplainInWindow(");
     CHECK(report.find("ShowNativeError(") != std::string::npos && report.find("return ALN_LAUNCHER_BLOCKED;") != std::string::npos);
     CHECK(Count(app, "host_.Close()") == 1);
-    CHECK(Count(app, "StartGameProcess(config_, error)") == 1 && Count(app, "StartGameProcess(config, error)") == 1);
+    // One definition and one start on each path (the launcher's Play and Play without the launcher), never a second
+    // process; the saved settings go with it so the session-only cheats reach the game process as arguments.
+    CHECK(Count(app, "StartGameProcess(") == 3);
+    CHECK(Count(app, "bool StartGameProcess(const AlnLauncherConfig& config, const LauncherSettings& settings, "
+                     "std::string& error) {") == 1);
+    CHECK(Count(app, "StartGameProcess(config_, settings_, error)") == 1 &&
+          Count(app, "StartGameProcess(config, settings, error)") == 1);
+    const std::string start = Between(app, "bool StartGameProcess(", "enum class Outcome");
+    const size_t session = start.find("SessionCheatArguments(settings)");
+    const size_t created = start.find("CreateGameProcess(");
+    CHECK(session != std::string::npos && created != std::string::npos && session < created);
+    const std::string frame = Between(app, "Outcome Frame() {", "ImGuiIO& io = ImGui::GetIO();");
+    const size_t separate = frame.find("if (!SeparateGameProcess(config_, settings_)) {");
+    const size_t frame_start = frame.find("if (StartGameProcess(config_, settings_, error)) {");
+    const size_t marked = frame.find("game_process_started_ = true;", frame_start);
+    CHECK(separate != std::string::npos && frame_start != std::string::npos && separate < frame_start &&
+          marked != std::string::npos && frame.find("return Outcome::kPlay;", marked) != std::string::npos);
 
     const std::string explain = Between(app, "AlnLauncherResult ExplainInWindow(", "AlnLauncherResult PlayOrExplain(");
     CHECK(explain.find("LauncherHost host;") != std::string::npos && explain.find("host.Open(options)") != std::string::npos);
@@ -617,7 +633,11 @@ void TestLifecycle(const fs::path& source) {
     CHECK(Between(app, "bool Run(Outcome& outcome) {", "host_.Open(options)").find(
               "options.renderer_option = config_.launcher_renderer;") != std::string::npos);
     const std::string play = Between(app, "AlnLauncherResult PlayOrExplain(", "} // namespace\n} // namespace aln");
-    CHECK(play.find("LauncherHost") == std::string::npos && play.find("StartGameProcess(config, error)") != std::string::npos);
+    const size_t play_separate = play.find("if (!SeparateGameProcess(config, settings)) {");
+    const size_t play_start = play.find("if (StartGameProcess(config, settings, error)) {");
+    CHECK(play.find("LauncherHost") == std::string::npos && play_separate != std::string::npos &&
+          play_start != std::string::npos && play_separate < play_start &&
+          play.find("return ALN_LAUNCHER_GAME_STARTED;", play_start) != std::string::npos);
 
     // The game's renderer is Vulkan: the launcher's choice never reaches the video core.
     const std::string shim = ReadAll(source / "gpu" / "shim" / "window.cpp");

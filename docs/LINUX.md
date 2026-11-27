@@ -105,7 +105,8 @@ monitor selection have no effect in Gaming Mode.
 4. In Steam, **Games**, **Add a Non-Steam Game to My Library**, browse to the AppImage and add it.
 5. In Gaming Mode, start it from the library. To open the launcher there (settings, online, installing), add
    `--launcher` to the shortcut's **Launch Options** in its **Properties**, then remove it again to start straight into
-   the game. In game, L3 + R3 opens the Options menu.
+   the game. In game, L3 + R3 opens the Options menu (the launcher's Controls page, Options Menu Shortcut, can change
+   it to View + D-pad Up, L1 + D-pad Up or R1 + D-pad Up, or turn it off).
 
 The Steam Deck support is what the Linux build is designed to do there; real Steam Deck hardware, Gaming Mode online
 play and controller behaviour still have to be tested by hand.

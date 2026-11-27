@@ -50,7 +50,10 @@ INSTALL
 
 PLAYING
 -------
-- F1 (or L3 + R3 on a controller) opens the Options menu.
+- F1 (or L3 + R3 on a controller) opens the Options menu. The launcher's
+  Controls page, Options Menu Shortcut, changes the controller shortcut to
+  View / Back + D-pad Up, L1 + D-pad Up or R1 + D-pad Up, or turns it off
+  (F1 always works). It applies at the next game start.
 - F2 shows the frame counter. F11 switches between Windowed and Borderless
   Fullscreen.
 - Xbox and PlayStation controllers and the keyboard are supported; the

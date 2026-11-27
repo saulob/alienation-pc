@@ -1,10 +1,11 @@
 // The input rules the in-game menus (Cheats, Options) share: when the game gets its input back after a menu closes,
-// the L3 + R3 chord, and stepping through rows, pages and choices. Logic only.
+// the controller shortcut chord, and stepping through rows, pages and choices. Logic only.
 #pragma once
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 
 namespace aln::menu {
 
@@ -40,14 +41,14 @@ private:
 };
 
 // True once per press of every button in `mask` together. After a press, all of them must be let go before the next
-// one counts, so a held chord never repeats and a half-release does not re-arm it.
+// one counts, so a held chord never repeats and a half-release does not re-arm it. An empty mask never counts.
 class Chord {
 public:
     explicit Chord(uint32_t mask) : mask_(mask) {}
 
     bool Poll(uint32_t buttons) {
         const uint32_t held = buttons & mask_;
-        const bool pressed = armed_ && held == mask_;
+        const bool pressed = armed_ && mask_ != 0 && held == mask_;
         if (pressed) {
             armed_ = false;
         } else if (held == 0) {
@@ -59,6 +60,102 @@ public:
 private:
     uint32_t mask_;
     bool armed_ = true;
+};
+
+struct ButtonEvent {
+    int button;
+    bool down;
+};
+
+// What one controller button event gives a menu, in order, and whether it completed the chord.
+struct RoutedButton {
+    bool completes = false;
+    int count = 0;
+    ButtonEvent events[4]{};
+
+    void Add(int button, bool down) {
+        if (count < 4) {
+            events[count++] = {button, down};
+        }
+    }
+};
+
+// One chord per controller, from its button events: buttons held on different controllers never make one chord.
+class PadChords {
+public:
+    explicit PadChords(uint32_t mask) : mask_(mask) {}
+
+    // While the menu is open, a press of a chord button is held back: the chord completed drops it, so opening or
+    // closing never also navigates; released alone it goes through as a whole press; another button's press lets it
+    // through first, in order.
+    RoutedButton Route(uint32_t pad, int button, bool down, bool menu_open) {
+        RoutedButton routed;
+        routed.completes = Button(pad, button, down);
+        const auto found = pads_.find(pad);
+        if (!menu_open || found == pads_.end()) {
+            routed.Add(button, down);
+            return routed;
+        }
+        Pad& state = found->second;
+        const uint32_t bit = button >= 0 && button < 32 ? (1u << button) & mask_ : 0;
+        if (routed.completes) {
+            state.held_back = 0;
+        } else if (bit == 0) {
+            if (down) {
+                ReleaseHeldBack(state, routed);
+            }
+        } else if (down) {
+            state.held_back |= bit;
+            return routed;
+        } else if (state.held_back & bit) {
+            state.held_back &= ~bit;
+            routed.Add(button, true);
+        }
+        routed.Add(button, down);
+        return routed;
+    }
+
+    // The menu just opened: what was held back belongs to before it.
+    void DropHeldBack() {
+        for (auto& entry : pads_) {
+            entry.second.held_back = 0;
+        }
+    }
+
+    // True when this event (`button`: an SDL gamepad button index) completes the chord on `pad`.
+    bool Button(uint32_t pad, int button, bool down) {
+        if (mask_ == 0 || button < 0 || button >= 32) {
+            return false;
+        }
+        Pad& state = pads_.try_emplace(pad, mask_).first->second;
+        const uint32_t bit = 1u << button;
+        state.buttons = down ? state.buttons | bit : state.buttons & ~bit;
+        return state.chord.Poll(state.buttons);
+    }
+
+    // A controller that leaves, or every controller when the window loses focus: what was held is no longer known.
+    void Forget(uint32_t pad) { pads_.erase(pad); }
+    void ForgetAll() { pads_.clear(); }
+
+private:
+    struct Pad {
+        explicit Pad(uint32_t mask) : chord(mask) {}
+        uint32_t buttons = 0;
+        uint32_t held_back = 0;
+        Chord chord;
+    };
+
+    static void ReleaseHeldBack(Pad& state, RoutedButton& routed) {
+        for (int button = 0; button < 32 && state.held_back != 0; ++button) {
+            if (state.held_back & (1u << button)) {
+                state.held_back &= ~(1u << button);
+                routed.Add(button, true);
+            }
+        }
+    }
+
+    uint32_t mask_;
+    std::map<uint32_t, Pad> pads_;
 };
 
 enum class ToggleAction { None, Open, Close };

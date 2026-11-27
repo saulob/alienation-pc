@@ -6,6 +6,7 @@
 #include "aln_pad_axes.h"
 #include "aln_pad_diag.h"
 #include "aln_pad_mapping.h"
+#include "aln_options_shortcut.h"
 #include <SDL3/SDL.h>
 #include <math.h>
 #include <stdio.h>
@@ -16,8 +17,15 @@
 static int checks, failures;
 #define CHECK(condition) do { ++checks; if (!(condition)) { ++failures; printf("FAIL line %d: %s\n", __LINE__, #condition); } } while (0)
 
+#define BTN_L3 0x2u
+#define BTN_R3 0x4u
 #define BTN_OPTIONS 0x8u
+#define BTN_UP 0x10u
+#define BTN_DOWN 0x40u
+#define BTN_L1 0x400u
+#define BTN_R1 0x800u
 #define BTN_CROSS 0x4000u
+#define BTN_TOUCHPAD 0x100000u
 #define USER_NO_EVENT ((int32_t)0x80960007)
 #define PAD_USER_NOT_LOGIN ((int32_t)0x809b0081)
 #define PAD_ALREADY_OPENED ((int32_t)0x80920004)
@@ -28,7 +36,10 @@ uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *n
     for (size_t i=0;i<count;++i) if (!strcmp(nid,table[i].name)) return (uintptr_t)table[i].function;
     return 0;
 }
-int alngpu_overlay_captures_input(void) { return 0; }
+static int overlay_captures; /* the Options menu open, or closing while it still holds the game's input */
+static int options_shortcut=ALN_OPTIONS_SHORTCUT_DEFAULT;
+int alngpu_overlay_captures_input(void) { return overlay_captures; }
+uint32_t alngpu_options_shortcut_buttons(void) { return aln_options_shortcut(options_shortcut)->buttons; }
 void alngpu_choice_set_input(uint32_t (*buttons)(void)) { (void)buttons; }
 int alngpu_latency_trace_enabled(void) { return 0; }
 uint64_t alngpu_latency_press_ns(void) { return 0; }
@@ -702,6 +713,129 @@ static void run_scenarios(const char *self) {
     }
 }
 
+/* Issue #1: what the game reads while the Options menu's controller shortcut is pressed, with each launcher choice. `a` and
+ * `b` are players 1 and 2, nothing held. */
+static void press_pair(Virtual v, SDL_GamepadButton first, SDL_GamepadButton second, bool down) {
+    press(v,first,down);
+    press(v,second,down);
+}
+static void options_shortcut_tests(Virtual a, int32_t p1, Virtual b, int32_t p2) {
+    const uint32_t l1_up=BTN_L1|BTN_UP;
+
+    /* L3 + R3 (Original, the default): each alone is the game's, the pair is not, and after a partial release the other
+     * stays hidden until it is let go too (it used to reach the game as a new press). */
+    options_shortcut=ALN_OPTIONS_SHORTCUT_DEFAULT;
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_STICK,true);
+    CHECK((buttons(p1,NULL)&(BTN_L3|BTN_R3))==BTN_L3);
+    press(a,SDL_GAMEPAD_BUTTON_RIGHT_STICK,true);
+    CHECK((buttons(p1,NULL)&(BTN_L3|BTN_R3))==0);
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_STICK,false);
+    CHECK((buttons(p1,NULL)&(BTN_L3|BTN_R3))==0);
+    press(a,SDL_GAMEPAD_BUTTON_RIGHT_STICK,false);
+    CHECK(buttons(p1,NULL)==0);
+    press(a,SDL_GAMEPAD_BUTTON_RIGHT_STICK,true);
+    CHECK((buttons(p1,NULL)&(BTN_L3|BTN_R3))==BTN_R3);
+    press(a,SDL_GAMEPAD_BUTTON_RIGHT_STICK,false);
+
+    /* Another choice gives L3 + R3 back to the game; Off gives every button back. */
+    for (int choice=ALN_OPTIONS_SHORTCUT_BACK_DPAD_UP;choice<=ALN_OPTIONS_SHORTCUT_OFF;++choice) {
+        options_shortcut=choice;
+        press_pair(a,SDL_GAMEPAD_BUTTON_LEFT_STICK,SDL_GAMEPAD_BUTTON_RIGHT_STICK,true);
+        CHECK((buttons(p1,NULL)&(BTN_L3|BTN_R3))==(BTN_L3|BTN_R3));
+        press_pair(a,SDL_GAMEPAD_BUTTON_LEFT_STICK,SDL_GAMEPAD_BUTTON_RIGHT_STICK,false);
+    }
+    options_shortcut=ALN_OPTIONS_SHORTCUT_OFF;
+    press_pair(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,SDL_GAMEPAD_BUTTON_DPAD_UP,true);
+    CHECK((buttons(p1,NULL)&l1_up)==l1_up);
+    press_pair(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,SDL_GAMEPAD_BUTTON_DPAD_UP,false);
+
+    /* L1 + D-pad Up, in either order: single buttons and other pairs stay the game's; once complete both are hidden,
+     * each until released, and the next single press is the game's again. */
+    options_shortcut=ALN_OPTIONS_SHORTCUT_L1_DPAD_UP;
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,true);
+    CHECK(buttons(p1,NULL)==BTN_L1);
+    press(a,SDL_GAMEPAD_BUTTON_DPAD_DOWN,true);
+    CHECK(buttons(p1,NULL)==(BTN_L1|BTN_DOWN));
+    press(a,SDL_GAMEPAD_BUTTON_DPAD_DOWN,false);
+    press(a,SDL_GAMEPAD_BUTTON_DPAD_UP,true);
+    CHECK(buttons(p1,NULL)==0);
+    press(a,SDL_GAMEPAD_BUTTON_SOUTH,true);
+    CHECK(buttons(p1,NULL)==BTN_CROSS);
+    press(a,SDL_GAMEPAD_BUTTON_SOUTH,false);
+    press(a,SDL_GAMEPAD_BUTTON_DPAD_UP,false);
+    CHECK(buttons(p1,NULL)==0);
+    press(a,SDL_GAMEPAD_BUTTON_DPAD_UP,true);
+    CHECK(buttons(p1,NULL)==0);
+    press_pair(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,SDL_GAMEPAD_BUTTON_DPAD_UP,false);
+    CHECK(buttons(p1,NULL)==0);
+    press(a,SDL_GAMEPAD_BUTTON_DPAD_UP,true);
+    CHECK(buttons(p1,NULL)==BTN_UP);
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,true);
+    CHECK(buttons(p1,NULL)==0);
+    press_pair(a,SDL_GAMEPAD_BUTTON_DPAD_UP,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,false);
+    CHECK(buttons(p1,NULL)==0);
+    press(a,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,true);
+    press(a,SDL_GAMEPAD_BUTTON_DPAD_UP,true);
+    CHECK(buttons(p1,NULL)==(BTN_R1|BTN_UP));
+    press_pair(a,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,SDL_GAMEPAD_BUTTON_DPAD_UP,false);
+
+    /* R1 + D-pad Up and View / Back + D-pad Up (Back is the touchpad click on pads without one). */
+    options_shortcut=ALN_OPTIONS_SHORTCUT_R1_DPAD_UP;
+    press(a,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,true);
+    CHECK(buttons(p1,NULL)==BTN_R1);
+    press(a,SDL_GAMEPAD_BUTTON_DPAD_UP,true);
+    CHECK(buttons(p1,NULL)==0);
+    press_pair(a,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,SDL_GAMEPAD_BUTTON_DPAD_UP,false);
+    options_shortcut=ALN_OPTIONS_SHORTCUT_BACK_DPAD_UP;
+    press(a,SDL_GAMEPAD_BUTTON_BACK,true);
+    CHECK(buttons(p1,NULL)==BTN_TOUCHPAD);
+    press(a,SDL_GAMEPAD_BUTTON_DPAD_UP,true);
+    CHECK(buttons(p1,NULL)==0);
+    press_pair(a,SDL_GAMEPAD_BUTTON_BACK,SDL_GAMEPAD_BUTTON_DPAD_UP,false);
+    CHECK(buttons(p1,NULL)==0);
+
+    /* Two controllers holding one button each: no shortcut, each keeps its own button. */
+    options_shortcut=ALN_OPTIONS_SHORTCUT_L1_DPAD_UP;
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,true);
+    press(b,SDL_GAMEPAD_BUTTON_DPAD_UP,true);
+    CHECK(buttons(p1,NULL)==BTN_L1 && buttons(p2,NULL)==BTN_UP);
+    press(b,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,true);
+    CHECK(buttons(p2,NULL)==0 && buttons(p1,NULL)==BTN_L1);
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,false);
+    press_pair(b,SDL_GAMEPAD_BUTTON_DPAD_UP,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,false);
+    CHECK(buttons(p2,NULL)==0);
+
+    /* The shortcut opens the menu (input held neutral), the same shortcut closes it, and the game gets nothing from it:
+     * not on release of one button while the other is still held, not when that one goes. */
+    press_pair(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,SDL_GAMEPAD_BUTTON_DPAD_UP,true);
+    CHECK(buttons(p1,NULL)==0);
+    overlay_captures=1;
+    press_pair(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,SDL_GAMEPAD_BUTTON_DPAD_UP,false);
+    CHECK(buttons(p1,NULL)==0);
+    press_pair(a,SDL_GAMEPAD_BUTTON_DPAD_UP,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,true);
+    CHECK(buttons(p1,NULL)==0);
+    overlay_captures=0;
+    CHECK(buttons(p1,NULL)==0);
+    press(a,SDL_GAMEPAD_BUTTON_DPAD_UP,false);
+    CHECK(buttons(p1,NULL)==0);
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,false);
+    CHECK(buttons(p1,NULL)==0);
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,true);
+    CHECK(buttons(p1,NULL)==BTN_L1);
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,false);
+
+    /* The same close with L3 + R3, which the menu itself never sees: R3 let go first, L3 stays hidden. */
+    options_shortcut=ALN_OPTIONS_SHORTCUT_DEFAULT;
+    overlay_captures=1;
+    press_pair(a,SDL_GAMEPAD_BUTTON_LEFT_STICK,SDL_GAMEPAD_BUTTON_RIGHT_STICK,true);
+    overlay_captures=0;
+    CHECK(buttons(p1,NULL)==0);
+    press(a,SDL_GAMEPAD_BUTTON_RIGHT_STICK,false);
+    CHECK(buttons(p1,NULL)==0);
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_STICK,false);
+    CHECK(buttons(p1,NULL)==0 && buttons(p2,NULL)==0);
+}
+
 int main(int argc, char **argv) {
     if (argc>=4 && !strcmp(argv[1],"scenario")) return run_scenario(argv[2],argv[3]);
     static const char *const backends[]={"SDL_JOYSTICK_HIDAPI","SDL_JOYSTICK_RAWINPUT","SDL_JOYSTICK_DIRECTINPUT",
@@ -783,6 +917,7 @@ int main(int argc, char **argv) {
             press(devices[n],SDL_GAMEPAD_BUTTON_SOUTH,false);
         }
     }
+    options_shortcut_tests(a,p1,b,p2);
     /* Issue #2: left stick diagonals on player 1 and on another pad, each pad's stick its own. */
     left_stick_tests(a,p1);
     left_stick(b,-host_of(0.7071),-host_of(0.7071));
@@ -824,6 +959,11 @@ int main(int argc, char **argv) {
      * spare fifth controller would take the free slot at once, so it goes first.) */
     CHECK(SDL_DetachVirtualJoystick(e.id));
     SDL_UpdateJoysticks();
+    /* Issue #1: unplugged while holding the Options menu shortcut, the slot forgets it: the next controller's own
+     * single press is the game's. */
+    options_shortcut=ALN_OPTIONS_SHORTCUT_L1_DPAD_UP;
+    press_pair(c,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,SDL_GAMEPAD_BUTTON_DPAD_UP,true);
+    CHECK(buttons(p3,NULL)==0);
     CHECK(SDL_DetachVirtualJoystick(c.id));
     SDL_UpdateJoysticks();
     buttons(p3,&connected);
@@ -833,6 +973,10 @@ int main(int argc, char **argv) {
     Virtual c2=attach(6);
     buttons(p3,&connected);
     CHECK(connected==1 && logins(users,8)==0);
+    press(c2,SDL_GAMEPAD_BUTTON_DPAD_UP,true);
+    CHECK(buttons(p3,NULL)==BTN_UP);
+    press(c2,SDL_GAMEPAD_BUTTON_DPAD_UP,false);
+    options_shortcut=ALN_OPTIONS_SHORTCUT_DEFAULT;
     CHECK(((Info)pad("scePadGetControllerInformation"))(p3,info)==0 && info[12]==1);
     left_stick(c2,30000,-30000);
     for (int n=0;n<200;++n) sticks(p3);

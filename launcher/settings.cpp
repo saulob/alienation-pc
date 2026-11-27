@@ -51,6 +51,7 @@ constexpr ManagedSetting kBaseSettings[] = {
     {kShowFrameCounterKey, "0"},
     {kSkipIntroKey, "0"},
     {kAsianMenuButtonsKey, "0"},
+    {kControllerOptionsMenuKey, "l3+r3"},
     {kDetailedLoggingKey, "1"},
     {kAllowOverlayProgramsKey, "0"},
     {kOnlineEnabledKey, "0"},
@@ -142,6 +143,9 @@ bool IsValidSetting(std::string_view key, std::string_view value) {
     }
     if (key == kGameplayFrameRateKey) {
         return one_of({"30", "60"});
+    }
+    if (key == kControllerOptionsMenuKey) {
+        return aln_options_shortcut_from_key(std::string(value).c_str()) >= 0;
     }
     if (key == kPresentationKey) {
         return std::any_of(std::begin(kPresentationChoices), std::end(kPresentationChoices),
@@ -470,7 +474,8 @@ std::string SettingsSummary(const LauncherSettings& settings, const GameBuild* b
     line(std::string("Overlay programs ") +
          (kSeparateGameProcessAvailable ? OnOff(settings.GetBool(kAllowOverlayProgramsKey, false)) : "unsupported"));
     line(std::string("Skip Intro ") + OnOff(settings.GetBool(kSkipIntroKey, false)) + ", Asian Menu Buttons " +
-         OnOff(settings.GetBool(kAsianMenuButtonsKey, false)));
+         OnOff(settings.GetBool(kAsianMenuButtonsKey, false)) + ", Options menu shortcut " +
+         settings.Get(kControllerOptionsMenuKey, aln_options_shortcut(ALN_OPTIONS_SHORTCUT_DEFAULT)->key));
     return out;
 }
 

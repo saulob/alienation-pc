@@ -54,7 +54,8 @@ STEAM DECK
 ----------
 Set it up in Desktop Mode as above, then add the AppImage to Steam with
 "Add a Non-Steam Game". In Gaming Mode, put --launcher in its Launch Options
-to open the launcher; L3 + R3 opens the Options menu in game.
+to open the launcher; L3 + R3 opens the Options menu in game (Controls page,
+Options Menu Shortcut, changes it or turns it off).
 
 ONLINE
 ------

@@ -194,6 +194,19 @@ target_compile_options(aln-incident-tests PRIVATE -Wall -Wextra)
 set(ALN_TEST_IMGUI_SOURCES ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp
     ${IMGUI_DIR}/imgui_widgets.cpp)
 set_source_files_properties(${ALN_TEST_IMGUI_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
+
+# Issue #1: the Options menu's controller shortcut in the launcher, the video core's settings reader, the overlay's
+# recognition and the pad layer's hiding, and the real Options menu on a headless ImGui context; no window, no game.
+add_executable(aln-options-shortcut-tests EXCLUDE_FROM_ALL ../tests/options_shortcut_tests.cpp
+    ${PROJECT_SOURCE_DIR}/gpu/shim/aln_settings.cpp ${PROJECT_SOURCE_DIR}/gpu/shim/aln_options_menu.cpp
+    ${PROJECT_SOURCE_DIR}/src/runtime_cheats.cpp ${ALN_TEST_IMGUI_SOURCES})
+target_include_directories(aln-options-shortcut-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/shim ${PROJECT_SOURCE_DIR}/tests
+    ${IMGUI_DIR})
+target_compile_definitions(aln-options-shortcut-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+    ALN_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}")
+target_link_libraries(aln-options-shortcut-tests PRIVATE aln_launcher_core)
+set_target_properties(aln-options-shortcut-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-options-shortcut-tests PRIVATE -Wall -Wextra -Werror)
 # TRG's launcher on Dear ImGui alone, so the tests draw its real frames (sidebar scrolling, navigation, DPI).
 add_library(trg_launcher_headless STATIC EXCLUDE_FROM_ALL ${TRG_DIR}/src/launcher.cpp ${ALN_TEST_IMGUI_SOURCES})
 target_include_directories(trg_launcher_headless PUBLIC ${IMGUI_DIR})

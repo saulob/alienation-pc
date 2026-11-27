@@ -11,6 +11,8 @@
 
 #include <SDL3/SDL_scancode.h>
 
+#include "aln_options_shortcut.h"
+
 namespace AlnSettings {
 
 enum Feature : unsigned {
@@ -54,6 +56,8 @@ struct Values {
     // The window mode switch and the Cheats menu as SDL scancodes (aln_keys.h).
     std::atomic<int> window_mode_key{SDL_SCANCODE_F11};
     std::atomic<int> cheat_menu_key{SDL_SCANCODE_F10};
+    // Read once at start: the Options menu's controller shortcut (aln_options_shortcut.h).
+    std::atomic<int> options_shortcut{ALN_OPTIONS_SHORTCUT_DEFAULT};
 };
 
 Values& Get();

@@ -135,24 +135,6 @@ ImGuiKey KeyFromSdl(SDL_Keycode key) {
     }
 }
 
-ImGuiKey KeyFromGamepad(u8 button) {
-    switch (button) {
-    case SDL_GAMEPAD_BUTTON_SOUTH: return ImGuiKey_GamepadFaceDown;
-    case SDL_GAMEPAD_BUTTON_EAST: return ImGuiKey_GamepadFaceRight;
-    case SDL_GAMEPAD_BUTTON_WEST: return ImGuiKey_GamepadFaceLeft;
-    case SDL_GAMEPAD_BUTTON_NORTH: return ImGuiKey_GamepadFaceUp;
-    case SDL_GAMEPAD_BUTTON_DPAD_UP: return ImGuiKey_GamepadDpadUp;
-    case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return ImGuiKey_GamepadDpadDown;
-    case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return ImGuiKey_GamepadDpadLeft;
-    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return ImGuiKey_GamepadDpadRight;
-    case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return ImGuiKey_GamepadL1;
-    case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return ImGuiKey_GamepadR1;
-    case SDL_GAMEPAD_BUTTON_START: return ImGuiKey_GamepadStart;
-    case SDL_GAMEPAD_BUTTON_BACK: return ImGuiKey_GamepadBack;
-    default: return ImGuiKey_None;
-    }
-}
-
 float PixelDensity(SDL_WindowID id) {
     SDL_Window* window = SDL_GetWindowFromID(id);
     const float density = window ? SDL_GetWindowPixelDensity(window) : 1.0f;
@@ -432,8 +414,9 @@ void PressCheatMenuKey(bool repeat) {
     }
 }
 
-// F1 and the L3 + R3 chord open and close the Options menu; it stays away from the Cheats menu and the game's dialogs.
-void PressOptionsMenuKey(bool repeat) {
+// F1 and the controller shortcut open and close the Options menu; it stays away from the Cheats menu and the game's
+// dialogs. True when the menu opened or started closing.
+bool PressOptionsMenuKey(bool repeat) {
     const bool busy = cheat_open || text_entry_active || choice_active || loading;
     switch (aln::menu::TogglePress(repeat, options_open, busy)) {
     case aln::menu::ToggleAction::Open:
@@ -442,10 +425,26 @@ void PressOptionsMenuKey(bool repeat) {
         menu_pressed.reset();
         AlnOptionsUi::Reset();
         ImGui::GetIO().MouseDrawCursor = true;
-        break;
-    case aln::menu::ToggleAction::Close: menu_close.Request(); break;
+        return true;
+    case aln::menu::ToggleAction::Close: menu_close.Request(); return true;
     case aln::menu::ToggleAction::None: break;
     }
+    return false;
+}
+
+// Every controller event reaches the shortcut, also under the game's dialogs, so what it holds stays true.
+aln::menu::RoutedButton TrackOptionsShortcut(const SDL_Event& event) {
+    switch (event.type) {
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        return AlnOptionsUi::RouteButton(event.gbutton.which, event.gbutton.button,
+                                         event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, options_open);
+    case SDL_EVENT_GAMEPAD_ADDED:
+    case SDL_EVENT_GAMEPAD_REMOVED: AlnOptionsUi::ForgetPad(event.gdevice.which); break;
+    case SDL_EVENT_WINDOW_FOCUS_LOST: AlnOptionsUi::ForgetAllPads(); break;
+    default: break;
+    }
+    return {};
 }
 
 // The game's text dialog: what is typed, and how to finish (keyboard or controller).
@@ -807,6 +806,7 @@ bool HandleEvent(const SDL_Event& event) {
     if (!initialized) {
         return false;
     }
+    const aln::menu::RoutedButton button = TrackOptionsShortcut(event);
     if (choice_active) {
         return HandleChoiceEvent(event);
     }
@@ -846,21 +846,15 @@ bool HandleEvent(const SDL_Event& event) {
     }
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
     case SDL_EVENT_GAMEPAD_BUTTON_UP: {
-        const bool down = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
-        if (AlnOptionsUi::TrackChord(event.gbutton.which, event.gbutton.button, down)) {
-            PressOptionsMenuKey(false);
+        if (button.completes && PressOptionsMenuKey(false)) {
+            return true;
         }
         if (!MenuOpen()) {
             return false;
         }
-        if (const ImGuiKey key = KeyFromGamepad(event.gbutton.button); key != ImGuiKey_None) {
-            io.AddKeyEvent(key, down);
-        }
+        AlnOptionsUi::SendToMenu(button);
         return true;
     }
-    case SDL_EVENT_GAMEPAD_REMOVED:
-        AlnOptionsUi::ForgetPad(event.gdevice.which);
-        return false;
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
         if (MenuOpen() && (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX || event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY)) {
             constexpr float kStickDeadZone = 0.25f;
