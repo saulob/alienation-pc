@@ -80,11 +80,25 @@ constexpr unsigned RepeatCadenceHz(int setting, double display_hz = 0.0) {
     return cadence > kGameHz ? static_cast<unsigned>(cadence) : 0u;
 }
 
-// 30 shows every second flip of a game that flips every vblank; every flip is still consumed. A game already flipping
-// every second vblank (flip_rate 1 or more) is shown whole, so 30 never halves it again.
-constexpr bool PresentsFlip(int setting, std::uint64_t flip_index, int flip_rate = 0) {
-    return RenderFps(setting) != 30 || flip_rate > 0 || flip_index % 2 == 0;
-}
+// Which flips reach the window; every flip is still consumed. 30 shows a flip once two vblanks have passed since the
+// last one shown: a game flipping every vblank shows every second flip, and one already at 30 or slower, by its flip
+// rate or by its own frame time, is shown whole and never halved.
+class FlipFilter {
+public:
+    bool Presents(int setting, std::uint64_t vblank) {
+        // The vblank count restarts when the port is reopened.
+        const bool show = RenderFps(setting) != 30 || !shown_ || vblank < last_ || vblank - last_ >= 2;
+        if (show) {
+            shown_ = true;
+            last_ = vblank;
+        }
+        return show;
+    }
+
+private:
+    bool shown_ = false;
+    std::uint64_t last_ = 0;
+};
 
 // The presents of each vblank interval, the new frame included: a whole number from the exact cadence to vblank ratio
 // (90 on 60 alternates 1 and 2), spread evenly over the interval. A repeat is never closer to the next new frame than

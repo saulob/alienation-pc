@@ -3,6 +3,7 @@
 // log line (aln_frame_report.h, aln_title.h), and a model of the game's own timing driven through them at every setting.
 // No window, no GPU and no game files.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -90,27 +91,48 @@ void TestOriginalRateAddsNothing() {
         CHECK(Pacing::RepeatCadenceHz(60, display) == 0);
         CHECK(Pacing::RepeatCadenceHz(30, display) == 0);
     }
-    for (std::uint64_t flip = 0; flip < 8; ++flip) {
-        CHECK(Pacing::PresentsFlip(60, flip));
+    Pacing::FlipFilter filter;
+    for (std::uint64_t vblank = 0; vblank < 8; ++vblank) {
+        CHECK(filter.Presents(60, vblank));
     }
 }
 
-void TestThirtyShowsEverySecondFlip() {
+int ShownAtThirty(const std::vector<std::uint64_t>& flip_vblanks) {
+    Pacing::FlipFilter filter;
     int shown = 0;
-    for (std::uint64_t flip = 0; flip < 100; ++flip) {
-        shown += Pacing::PresentsFlip(30, flip) ? 1 : 0;
+    for (const std::uint64_t vblank : flip_vblanks) {
+        shown += filter.Presents(30, vblank) ? 1 : 0;
     }
-    CHECK(shown == 50);
-    // A game that flips every second vblank by itself is already at 30: every flip is shown.
-    for (std::uint64_t flip = 0; flip < 8; ++flip) {
-        CHECK(Pacing::PresentsFlip(30, flip, 1) && Pacing::PresentsFlip(30, flip, 2));
+    return shown;
+}
+
+std::vector<std::uint64_t> FlipsEvery(std::uint64_t vblanks, int count, std::uint64_t first = 0) {
+    std::vector<std::uint64_t> flips;
+    for (int i = 0; i < count; ++i) {
+        flips.push_back(first + vblanks * std::uint64_t(i));
     }
+    return flips;
+}
+
+void TestThirtyShowsEverySecondFlip() {
+    CHECK(ShownAtThirty(FlipsEvery(1, 100)) == 50);
+    CHECK(ShownAtThirty(FlipsEvery(1, 100, 7)) == 50);
+    // A game already at 30 or slower, by its flip rate or its frame time, is shown whole.
+    CHECK(ShownAtThirty(FlipsEvery(2, 100)) == 100 && ShownAtThirty(FlipsEvery(2, 100, 1)) == 100);
+    CHECK(ShownAtThirty(FlipsEvery(3, 100)) == 100 && ShownAtThirty(FlipsEvery(4, 100)) == 100);
+    // A port reopened restarts its vblank count: the first flip after it is shown.
+    Pacing::FlipFilter filter;
+    CHECK(filter.Presents(30, 500) && !filter.Presents(30, 501) && filter.Presents(30, 0) && !filter.Presents(30, 1));
+    CHECK(filter.Presents(30, 2));
+    // Another setting shows every flip and leaves 30 to count from the last flip shown.
+    CHECK(filter.Presents(60, 3) && !filter.Presents(30, 4) && filter.Presents(30, 5));
 }
 
 void TestRepeatCadence() {
     for (const int fps : {90, 120, 144, 165, 240}) {
         CHECK(Pacing::RepeatCadenceHz(fps) == static_cast<unsigned>(fps));
-        CHECK(Pacing::PresentsFlip(fps, 1));
+        Pacing::FlipFilter filter;
+        CHECK(filter.Presents(fps, 1) && filter.Presents(fps, 2));
     }
     // Unknown refresh: the setting, Unlimited up to 480.
     CHECK(Pacing::RepeatCadenceHz(0) == static_cast<unsigned>(Pacing::kUnlimitedCadenceHz));
@@ -475,7 +497,13 @@ struct Scenario {
     std::function<double(double now)> fps_at{}; ///< script rate changes, read at each frame start
     int max_frame_skip = 0;
     std::function<double(double start)> work_at{}; ///< replaces `work` when set: the frame's work by its start time
+    bool old_thirty = false; ///< ALN-ISSUE5: 30 as before, every second flip by its index
 };
+
+// The rule 30 used before ALN-ISSUE5, kept to show what the regression tests catch.
+bool OldThirtyPresents(int setting, std::uint64_t flip_index, int flip_rate) {
+    return Pacing::RenderFps(setting) != 30 || flip_rate > 0 || flip_index % 2 == 0;
+}
 
 // SetFps also sets the display's flip rate (0x1fbc20): clamp(round(1 / (fps * vblank period)) - 1, 0, 2).
 int FlipRate(double fps, double vblank_hz) {
@@ -485,6 +513,7 @@ int FlipRate(double fps, double vblank_hz) {
 struct Outcome {
     long long ticks = 0, steps = 0, dropped = 0, max_steps = 0, pump_calls = 0;
     long long flips = 0, shown = 0, repeats = 0, max_presents_per_vblank = 0;
+    double max_flip_wait = 0.0; ///< from a flip's submit to its completion
     double lead = 0.0;      ///< stepper clock minus the wall time of the game's last frame
     double game_time = 0.0; ///< time the game simulated
     std::vector<int> steps_per_tick;
@@ -531,6 +560,7 @@ Outcome Simulate(const Scenario& s) {
     int setting = s.setting;
     Pacing::RepeatPlan plan{Pacing::RepeatCadenceHz(setting, s.display_hz), Pacing::kGameHz};
     const auto vblank_period = std::chrono::nanoseconds(std::llround(period * 1e9));
+    Pacing::FlipFilter filter;
     std::uint64_t consumed = 0;
     for (long long k = 1;; ++k) {
         const double vblank = k * period + s.jitter(k);
@@ -546,7 +576,10 @@ Outcome Simulate(const Scenario& s) {
         if (submit <= vblank && k % (flip_rate + 1) == 0) {
             ++out.flips;
             out.flip_times.push_back(vblank);
-            if (Pacing::PresentsFlip(setting, consumed++, flip_rate)) {
+            out.max_flip_wait = std::max(out.max_flip_wait, vblank - submit);
+            const bool show = s.old_thirty ? OldThirtyPresents(setting, consumed++, flip_rate)
+                                           : filter.Presents(setting, std::uint64_t(k));
+            if (show) {
                 ++out.shown;
                 ++presents;
                 new_frame = true;
@@ -690,7 +723,7 @@ void TestVblankLeadIsTheSameAtEveryRate() {
 
 void TestWiring() {
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
-    CHECK(InOrder(driver, "PresentsFlip(AlnSettings::Get().frame_rate.load(), flips_consumed++,",
+    CHECK(InOrder(driver, "flip_filter.Presents(AlnSettings::Get().frame_rate.load(), req.port->vblank_status.count);",
                   "presenter->RetireFrame(frame);"));
     CHECK(InOrder(driver, "new_frame = true;", "Flip(request);"));
     CHECK(Contains(driver, "if (vblank_status.count % (main_port.flip_rate + 1) == 0 && !FlipWaitsForPresenter()) {"));
@@ -848,8 +881,8 @@ long long Presents(const Outcome& run) {
 
 constexpr double kReportDisplayHz = 119.95; // Virtual-sunshine-vmon in the Issue #5 logs
 
-// The player's numbers: a game making about 34 frames a second shows ~17 at 30, 34 at 60, and Unlimited adds repeats
-// of the same frames. An overlay counting presents (MangoHud) counts those repeats as frames.
+// The player's numbers: a game making about 34 frames a second showed ~17 at 30 (ALN-ISSUE5 fixed that), 34 at 60, and
+// Unlimited adds repeats of the same frames. An overlay counting presents (MangoHud) counts those repeats as frames.
 void TestIssue5PlayerNumbers() {
     std::printf("  Issue #5 model, %.2f Hz display, 10 s: presents (new frames + repeats) by game FPS and setting\n",
                 kReportDisplayHz);
@@ -861,7 +894,7 @@ void TestIssue5PlayerNumbers() {
             const Outcome run = Simulate({.setting = setting, .display_hz = kReportDisplayHz, .work = WorkForFlipRate(fps)});
             CHECK(run.flips == base.flips && run.steps == base.steps && run.steps_per_tick == base.steps_per_tick);
             if (setting == 30) {
-                CHECK(std::llabs(run.shown * 2 - run.flips) <= 1);
+                CHECK(run.shown <= 301 && (fps == 60 ? std::llabs(run.shown * 2 - run.flips) <= 1 : run.shown * 4 >= run.flips * 3));
             } else {
                 CHECK(run.shown == run.flips);
             }
@@ -879,7 +912,7 @@ void TestIssue5PlayerNumbers() {
     const auto work = WorkForFlipRate(34);
     const Outcome at30 = Simulate({.setting = 30, .display_hz = kReportDisplayHz, .work = work});
     const Outcome at60 = Simulate({.setting = 60, .display_hz = kReportDisplayHz, .work = work});
-    CHECK(std::llabs(at30.shown - 170) <= 1 && at30.flips == at60.flips && at30.repeats == 0);
+    CHECK(at30.shown >= 250 && at30.shown <= 301 && at30.flips == at60.flips && at30.repeats == 0);
     CHECK(std::llabs(at60.shown - 340) <= 1 && at60.repeats == 0);
     // The report's run: VSync off, Mailbox, no Gamescope, so the old rule asked for 480 a second.
     const Outcome before = Simulate({.setting = 0, .work = work});
@@ -1046,7 +1079,7 @@ void TestIssue5SummaryLine() {
     CHECK(!AlnFrameReport::SummaryClock{At(5.0)}.Due(At(64.999)) && AlnFrameReport::SummaryClock{At(5.0)}.Due(At(65.0)));
 
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
-    CHECK(InOrder(driver, "if (!AlnStats::enabled) {", "PrintFrameRate(seconds);"));
+    CHECK(InOrder(driver, "if (!AlnStats::enabled) {", "PrintFrameRate(seconds, final);"));
     CHECK(InOrder(driver, "if (rates.game_fps > 0.0) {", "AlnFrameReport::SummaryLine(rates, load)"));
     CHECK(InOrder(driver, "main_port.vblank_cv.notify_all();", "summary.Tick(tick_start);"));
     CHECK(InOrder(driver, "summary.Tick(tick_start);", "repeats.BeginInterval(tick_start, vblank_period, new_frame);"));
@@ -1055,7 +1088,7 @@ void TestIssue5SummaryLine() {
 // The counters are taken where the game's flips and the window's presents happen.
 void TestIssue5CounterWiring() {
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
-    CHECK(InOrder(driver, "flips_consumed++,", "AlnOverlay::LogGuestFlip();"));
+    CHECK(InOrder(driver, "flip_filter.Presents(", "AlnOverlay::LogGuestFlip();"));
     CHECK(InOrder(driver, "AlnOverlay::LogGuestFlip();", "if (!present) {"));
     const std::string overlay = ReadSource("gpu/shim/aln_overlay.cpp");
     CHECK(Contains(overlay, "AlnFrameReport::CounterText(AlnFrameReport::RatesBetween(from, to, seconds))"));
@@ -1159,8 +1192,9 @@ void TestIssue5StepperReportRate() {
     CHECK(Contains(line, "game speed 66.7%"));
 
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
-    CHECK(InOrder(driver, "if (!clock_.Due(now)) {", "PrintFrameRate(seconds);"));
-    CHECK(InOrder(driver, "PrintFrameRate(seconds);", "stepper_diag_report(seconds, stepper, sizeof(stepper))"));
+    CHECK(InOrder(driver, "AlnFrameReport::ReportDue(clock_, now, final_summary.Pending());",
+                  "PrintFrameRate(seconds, final);"));
+    CHECK(InOrder(driver, "PrintFrameRate(seconds, final);", "stepper_diag_report(seconds, stepper, sizeof(stepper))"));
     CHECK(InOrder(driver, "stepper_diag_report(seconds, stepper, sizeof(stepper))", "Restart(now);"));
     const std::string loader = ReadSource("src/loader.c");
     CHECK(InOrder(loader, "const size_t stepper_bytes = known_build ? stepper_diag_stub_bytes() : 0;",
@@ -1706,6 +1740,216 @@ void TestExmwmnFaultMark() {
                   "AlnFaultMark::Install(&runtime_thread_fault_enter, &runtime_thread_fault_leave);"));
 }
 
+// ALN-ISSUE5: Frame rate 30 halved any game that was already at 30 or below, because it showed every second flip by
+// index. The game flips on the 60 Hz vblank, so a frame of 17 to 33 ms lasts two vblanks: 30 FPS became 15, and the
+// report's ~34 became ~17. Only presentation changed; flips, steps and game speed are the same as before.
+void TestIssue5ThirtyNeverHalvesASlowGame() {
+    const double seconds = 10.0;
+    std::printf("  ALN-ISSUE5 Frame rate 30, %.2f Hz display, game at 59.94 (flip rate 0), 10 s: new frames shown\n",
+                kReportDisplayHz);
+    for (const int fps : {16, 20, 30, 34, 40, 60}) {
+        const auto run = [&](int setting, bool old_thirty) {
+            return Simulate({.setting = setting, .display_hz = kReportDisplayHz, .seconds = seconds,
+                             .work = WorkForFlipRate(fps), .old_thirty = old_thirty});
+        };
+        const Outcome at60 = run(60, false), before = run(30, true), now = run(30, false);
+        CHECK(std::llabs(at60.flips - fps * 10) <= 1 && at60.shown == at60.flips);
+        for (const Outcome* o : {&before, &now}) {
+            CHECK(o->flips == at60.flips && o->steps == at60.steps && o->steps_per_tick == at60.steps_per_tick);
+            CHECK(o->max_flip_wait == at60.max_flip_wait && o->repeats == 0);
+        }
+        CHECK(std::llabs(before.shown * 2 - before.flips) <= 1);
+        CHECK(now.shown <= 30 * seconds + 1);
+        if (fps <= 30) {
+            CHECK(now.shown == now.flips);
+        } else if (fps == 60) {
+            CHECK(now.shown == before.shown);
+        } else {
+            CHECK(now.shown >= 29 * seconds && now.shown > before.shown);
+        }
+        std::printf("    game %d FPS: before %lld, now %lld (Frame rate 60 shows %lld)\n", fps, before.shown, now.shown,
+                    at60.shown);
+    }
+    // The original 29.97 flips every second vblank by itself: both rules show it whole, a slow host included.
+    for (const double work : {0.008, 0.040}) {
+        const auto run = [&](bool old_thirty) {
+            return Simulate({.setting = 30, .display_hz = kReportDisplayHz, .seconds = seconds,
+                             .work = [work](long long) { return work; }, .fps = kGameplayFps, .old_thirty = old_thirty});
+        };
+        const Outcome before = run(true), now = run(false);
+        CHECK(before.shown == before.flips && now.shown == now.flips && now.flips == before.flips);
+    }
+}
+
+// Every Frame rate on 60 to 144 Hz displays, both gameplay rates, a host that keeps up and one that does not: the game's
+// flips, steps, flip waits and speed never depend on the setting or the display; 30 never shows fewer new frames than
+// the game makes up to 30; repeats fill exactly the cadence, which never passes the refresh.
+void TestIssue5PacingMatrix() {
+    const double seconds = 10.0;
+    struct Host {
+        const char* name;
+        double work;
+    };
+    struct Simulation {
+        const char* name;
+        double fps;
+    };
+    const Host hosts[] = {{"normal", 0.008}, {"slow", 0.040}};
+    const Simulation simulations[] = {{"30 Original", kGameplayFps}, {"60 Enhanced", kMenuFps}};
+    std::printf("  ALN-ISSUE5 matrix, 10 s: per Frame rate, new frames shown / presents a second\n");
+    for (const Simulation& sim : simulations) {
+        for (const Host& host : hosts) {
+            const auto work = [w = host.work](long long) { return w; };
+            for (const double display : {60.0, 75.0, 90.0, 119.95, 120.0, 144.0}) {
+                const Outcome base = Simulate({.setting = 60, .display_hz = display, .seconds = seconds, .work = work,
+                                               .fps = sim.fps});
+                const double game_fps = base.flips / seconds;
+                char head[96];
+                std::snprintf(head, sizeof(head), "    %s, %s host, %.2f Hz: game %.0f FPS", sim.name, host.name,
+                              display, game_fps);
+                std::string row = head;
+                for (const int setting : {30, 60, 90, 120, 0}) {
+                    const Outcome run = Simulate({.setting = setting, .display_hz = display, .seconds = seconds,
+                                                  .work = work, .fps = sim.fps});
+                    CHECK(run.flips == base.flips && run.steps == base.steps && run.steps_per_tick == base.steps_per_tick);
+                    CHECK(run.max_flip_wait == base.max_flip_wait && run.max_steps == 1);
+                    CHECK(std::abs(GameSpeed(run, seconds) - GameSpeed(base, seconds)) < 1e-9);
+                    if (setting == 30) {
+                        const long long expected = game_fps > 31.0 ? (run.flips + 1) / 2 : run.flips;
+                        CHECK(run.shown == expected && run.shown <= 30 * seconds + 1);
+                    } else {
+                        CHECK(run.shown == run.flips);
+                    }
+                    const unsigned cadence = Pacing::RepeatCadenceHz(setting, display);
+                    CHECK(cadence <= unsigned(Pacing::NominalHz(display)));
+                    if (cadence == 0) {
+                        CHECK(run.repeats == 0);
+                    } else {
+                        CHECK(std::abs(Presents(run) / seconds - cadence) <= 1.1);
+                    }
+                    char cell[64];
+                    std::snprintf(cell, sizeof(cell), "  %s %.0f/%.0f", Pacing::ModeName(setting).c_str(),
+                                  run.shown / seconds, Presents(run) / seconds);
+                    row += cell;
+                }
+                const double speed = GameSpeed(base, seconds);
+                if (host.work < 1.0 / 60.0) {
+                    CHECK(std::abs(speed - 1.0) < 0.003);
+                } else {
+                    // 40 ms frames: 3 vblanks at 59.94 (20 FPS, 33%); at 29.97 the next even vblank after 33.3 ms is the
+                    // 4th (15 FPS, 50%).
+                    const double expected = sim.fps == kMenuFps ? 20.0 / 59.94 : 15.0 / 29.97;
+                    CHECK(std::abs(speed - expected) < 0.01);
+                }
+                std::printf("%s; speed %.0f%%\n", row.c_str(), speed * 100.0);
+            }
+        }
+    }
+}
+
+// The three rates a log has to keep apart: steps the game simulates, new frames it renders (guest flips, the ones
+// shown), presents the window makes (repeats included). 30 Original at Unlimited on the report's display: 30 / 30 / 120.
+void TestIssue5ThreeRates() {
+    const double seconds = 60.0;
+    const auto rates_of = [&](const Outcome& run) {
+        return AlnFrameReport::RatesBetween(
+            {}, {std::uint64_t(run.flips), std::uint64_t(Presents(run)), std::uint64_t(run.repeats)}, seconds);
+    };
+    const Outcome original = Simulate({.setting = 0, .display_hz = kReportDisplayHz, .seconds = seconds,
+                                       .fps = kGameplayFps});
+    const AlnFrameReport::Rates r = rates_of(original);
+    CHECK(std::abs(original.stepper.steps / seconds - 30.0) < 0.1 && std::abs(r.game_fps - 30.0) < 0.1);
+    CHECK(std::abs(r.new_fps - 30.0) < 0.1 && std::abs(r.presented_fps - 120.0) < 1.1);
+    CHECK(std::abs(r.repeat_fps - 90.0) < 1.1);
+    CHECK(std::abs(stepper_window_game_speed(&original.stepper) - 100.0) < 1e-9);
+
+    // The report's build (59.94 forced) on a ~34 FPS host at Frame rate 30: 34 steps and frames, ~57% speed, and the
+    // new frames shown are no longer half of them.
+    const Outcome report = Simulate({.setting = 30, .display_hz = kReportDisplayHz, .seconds = seconds,
+                                     .step_cost = 0.007, .work = WorkForFlipRate(34)});
+    const AlnFrameReport::Rates rr = rates_of(report);
+    CHECK(std::abs(report.stepper.steps / seconds - 34.0) < 0.1 && std::abs(rr.game_fps - 34.0) < 0.1);
+    CHECK(rr.new_fps >= 25.0 && rr.new_fps <= 30.1 && rr.repeat_fps == 0.0);
+    CHECK(std::abs(stepper_window_game_speed(&report.stepper) - 100.0 * 34.0 / 59.94) < 0.3);
+    char line[320];
+    CHECK(stepper_window_format(&report.stepper, seconds, line, sizeof(line)) && Contains(line, "target 59.94/s"));
+    std::printf("  ALN-ISSUE5 rates: 30 Original at Unlimited: steps %.1f/s, new %.1f, presents %.1f; the report's "
+                "build at 30: steps %.1f/s, game %.1f, new %.1f, speed %.1f%%\n",
+                original.stepper.steps / seconds, r.new_fps, r.presented_fps, report.stepper.steps / seconds,
+                rr.game_fps, rr.new_fps, stepper_window_game_speed(&report.stepper));
+}
+
+// The report's runs ended under a minute after the first flip, before the first minute line. Closing the window now
+// asks the present thread for the minute in progress, bounded in time.
+void TestIssue5WindowCloseSummary() {
+    using AlnFrameReport::Report;
+    const AlnFrameReport::SummaryClock clock{At(0.0)};
+    CHECK(AlnFrameReport::ReportDue(clock, At(37.0), false) == Report::None);
+    CHECK(AlnFrameReport::ReportDue(clock, At(60.0), false) == Report::Minute);
+    CHECK(AlnFrameReport::ReportDue(clock, At(37.0), true) == Report::Final);
+    CHECK(AlnFrameReport::ReportDue(clock, At(10.0), true) == Report::Final);
+    CHECK(AlnFrameReport::ReportDue(clock, At(9.9), true) == Report::FinalTooShort);
+    CHECK(AlnFrameReport::ReportDue(clock, At(75.0), true) == Report::Final);
+    CHECK(AlnFrameReport::FinalHeader(37.04) == "Frame rate: window closed, the last 37.0 s:");
+
+    {
+        AlnFrameReport::FinalSummary summary;
+        summary.Done(); // nothing asked yet: no answer is recorded
+        CHECK(!summary.Pending());
+        int served = 0;
+        std::atomic<bool> stop{false};
+        std::thread present([&] {
+            while (!stop.load()) {
+                if (summary.Pending()) {
+                    ++served;
+                    summary.Done();
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        const auto start = Clock::now();
+        CHECK(summary.RequestAndWait(std::chrono::milliseconds(5000)));
+        CHECK(Clock::now() - start < std::chrono::milliseconds(2000));
+        CHECK(!summary.Pending() && summary.RequestAndWait(std::chrono::milliseconds(5000)));
+        stop.store(true);
+        present.join();
+        CHECK(served == 1);
+    }
+    {
+        AlnFrameReport::FinalSummary summary;
+        const auto start = Clock::now();
+        CHECK(!summary.RequestAndWait(std::chrono::milliseconds(20)));
+        const auto waited = Clock::now() - start;
+        CHECK(waited >= std::chrono::milliseconds(20) && waited < std::chrono::milliseconds(2000));
+        CHECK(!summary.Pending()); // a present thread that wakes later writes nothing more
+        summary.Done();
+        CHECK(!summary.RequestAndWait(std::chrono::milliseconds(5000)));
+    }
+
+    const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
+    CHECK(InOrder(driver, "AlnFrameReport::ReportDue(clock_, now, final_summary.Pending());",
+                  "if (report != AlnFrameReport::Report::FinalTooShort) {"));
+    CHECK(InOrder(driver, "stepper_diag_report(seconds, stepper, sizeof(stepper))", "final_summary.Done();"));
+    CHECK(InOrder(driver, "aln_log_line(stdout, AlnFrameReport::FinalHeader(seconds).c_str());",
+                  "AlnFrameReport::SummaryLine(rates, load)"));
+    const std::string gpu = ReadSource("gpu/shim/alngpu.cpp");
+    CHECK(InOrder(gpu,
+                  "Common::DeviceLost::Global().Observe(\"closing the window\");\n        } else {\n"
+                  "            AlnFrameReport::WindowCloseSummary().RequestAndWait(std::chrono::milliseconds(250));",
+                  "runtime_log_finalize();"));
+}
+
+void TestIssue5FlipFilterWiring() {
+    const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
+    CHECK(InOrder(driver, "void VideoOutDriver::Flip(const Request& req) {",
+                  "flip_filter.Presents(AlnSettings::Get().frame_rate.load(), req.port->vblank_status.count);"));
+    // The count is that of the vblank taking the flip: it advances only after the flip.
+    CHECK(InOrder(driver, "Flip(request);", "vblank_status.count++;"));
+    CHECK(!Contains(driver, "flips_consumed") && !Contains(ReadSource("gpu/shim/aln_frame_pacing.h"), "PresentsFlip"));
+    CHECK(Contains(ReadSource("gpu/shadps4/core/libraries/videoout/driver.h"),
+                   "AlnFramePacing::FlipFilter flip_filter; ///< present thread only"));
+}
+
 } // namespace
 
 int main() {
@@ -1765,6 +2009,11 @@ int main() {
     Test8ewf87FlipStallLine();
     Test8ewf87Wiring();
     TestExmwmnFaultMark();
+    TestIssue5ThirtyNeverHalvesASlowGame();
+    TestIssue5PacingMatrix();
+    TestIssue5ThreeRates();
+    TestIssue5WindowCloseSummary();
+    TestIssue5FlipFilterWiring();
     if (g_failures) {
         std::printf("%d check(s) failed\n", g_failures);
         return 1;

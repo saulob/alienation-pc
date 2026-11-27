@@ -4,10 +4,13 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <string>
 
 namespace AlnFrameReport {
@@ -38,7 +41,7 @@ inline Rates RatesBetween(const Counters& from, const Counters& to, double secon
     return r;
 }
 
-// 30 FPS halves the shown frames and repeats add presents: only then is the presentation rate worth naming.
+// 30 FPS drops flips and repeats add presents: only then is the presentation rate worth naming.
 inline bool PresentationDiffers(const Rates& r) {
     return std::abs(r.presented_fps - r.game_fps) >= 1.0;
 }
@@ -91,5 +94,70 @@ public:
 private:
     Clock::time_point window_start_;
 };
+
+// Closing the window asks the present thread for the minute in progress, so a run shorter than a minute still logs its
+// rates. The wait is bounded: a present thread that is stuck or gone never holds up the exit.
+class FinalSummary {
+public:
+    static constexpr std::chrono::seconds kMinimum{10};
+
+    // Present thread, polled every vblank.
+    bool Pending() const {
+        return requested_.load(std::memory_order_acquire) && !closed_.load(std::memory_order_acquire);
+    }
+
+    // Present thread, after writing the lines or deciding there are none.
+    void Done() {
+        {
+            std::scoped_lock lock{mutex_};
+            if (!requested_.load(std::memory_order_relaxed) || closed_.load(std::memory_order_relaxed)) {
+                return;
+            }
+            answered_ = true;
+            closed_.store(true, std::memory_order_release);
+        }
+        done_cv_.notify_all();
+    }
+
+    // Window thread. True when the present thread answered in time; after a timeout no answer is asked for any more.
+    bool RequestAndWait(std::chrono::milliseconds timeout) {
+        std::unique_lock lock{mutex_};
+        if (!closed_.load(std::memory_order_relaxed)) {
+            requested_.store(true, std::memory_order_release);
+            done_cv_.wait_for(lock, timeout, [this] { return answered_; });
+            closed_.store(true, std::memory_order_release);
+        }
+        return answered_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable done_cv_;
+    std::atomic<bool> requested_{false};
+    std::atomic<bool> closed_{false};
+    bool answered_ = false;
+};
+
+enum class Report { None, Minute, Final, FinalTooShort };
+
+inline Report ReportDue(const SummaryClock& clock, SummaryClock::Clock::time_point now, bool final_pending) {
+    if (final_pending) {
+        return clock.Seconds(now) >= std::chrono::duration<double>(FinalSummary::kMinimum).count()
+                   ? Report::Final
+                   : Report::FinalTooShort;
+    }
+    return clock.Due(now) ? Report::Minute : Report::None;
+}
+
+inline std::string FinalHeader(double seconds) {
+    char text[96];
+    std::snprintf(text, sizeof(text), "Frame rate: window closed, the last %.1f s:", seconds);
+    return text;
+}
+
+inline FinalSummary& WindowCloseSummary() {
+    static FinalSummary summary;
+    return summary;
+}
 
 } // namespace AlnFrameReport

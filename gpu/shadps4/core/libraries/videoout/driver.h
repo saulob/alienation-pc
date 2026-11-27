@@ -9,6 +9,7 @@
 #include <deque>
 #include <functional>
 
+#include "aln_frame_pacing.h"
 #include "common/debug.h"
 #include "common/polyfill_thread.h"
 #include "core/libraries/videoout/video_out.h"
@@ -138,7 +139,7 @@ private:
     VideoOutPort main_port{};
     std::jthread present_thread;
     std::queue<Request> requests;
-    u64 flips_consumed = 0; ///< present thread only
+    AlnFramePacing::FlipFilter flip_filter; ///< present thread only
     std::atomic<unsigned> repeat_cadence{0};
 };
 

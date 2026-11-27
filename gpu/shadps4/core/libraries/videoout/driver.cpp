@@ -436,8 +436,7 @@ void VideoOutDriver::Flip(const Request& req) {
     static const bool first_flip = (aln_checkpoint("VideoOut: first guest flip"), true);
     (void)first_flip;
     AlnFlipStall::flip_taken_ns.store(AlnStats::SteadyNs(), std::memory_order_relaxed);
-    const bool present = AlnFramePacing::PresentsFlip(AlnSettings::Get().frame_rate.load(), flips_consumed++,
-                                                      req.port->flip_rate);
+    const bool present = flip_filter.Presents(AlnSettings::Get().frame_rate.load(), req.port->vblank_status.count);
     AlnOverlay::LogGuestFlip();
     // Update HDR status before presenting, then present the frame on the swap thread.
     RunPresenter([this, frame = req.frame, hdr = req.port->is_hdr, submitted = req.submitted, present] {
@@ -775,25 +774,36 @@ public:
     explicit FrameRateSummary(std::chrono::steady_clock::time_point now) : clock_{now} { Restart(now); }
 
     void Tick(std::chrono::steady_clock::time_point now) {
-        if (!clock_.Due(now)) {
+        auto& final_summary = AlnFrameReport::WindowCloseSummary();
+        const auto report = AlnFrameReport::ReportDue(clock_, now, final_summary.Pending());
+        if (report == AlnFrameReport::Report::None) {
             return;
         }
-        const double seconds = clock_.Seconds(now);
-        if (!AlnStats::enabled) {
-            PrintFrameRate(seconds);
+        if (report != AlnFrameReport::Report::FinalTooShort) {
+            const double seconds = clock_.Seconds(now);
+            const bool final = report == AlnFrameReport::Report::Final;
+            if (!AlnStats::enabled) {
+                PrintFrameRate(seconds, final);
+            }
+            char stepper[320];
+            if (stepper_diag_report(seconds, stepper, sizeof(stepper))) {
+                aln_log_line(stdout, stepper);
+            }
+            Restart(now);
         }
-        char stepper[320];
-        if (stepper_diag_report(seconds, stepper, sizeof(stepper))) {
-            aln_log_line(stdout, stepper);
+        if (report != AlnFrameReport::Report::Minute) {
+            final_summary.Done();
         }
-        Restart(now);
     }
 
 private:
-    void PrintFrameRate(double seconds) {
+    void PrintFrameRate(double seconds, bool final) {
         const AlnFrameReport::Counters counters = AlnOverlay::FrameCounters();
         const AlnFrameReport::Rates rates = AlnFrameReport::RatesBetween(counters_, counters, seconds);
         if (rates.game_fps > 0.0) {
+            if (final) {
+                aln_log_line(stdout, AlnFrameReport::FinalHeader(seconds).c_str());
+            }
             const auto share = [seconds](u64 from, u64 to) { return to > from ? (to - from) / (seconds * 1e7) : 0.0; };
             const u64 draws = AlnStats::draws.load();
             const u64 flips = counters.guest_flips - counters_.guest_flips;

@@ -17,6 +17,7 @@
 #include "common/device_lost.h"
 #include "common/polyfill_thread.h"
 #include "aln_copy_pool.h"
+#include "aln_frame_report.h"
 #include "aln_latency_trace.h"
 #include "aln_overlay.h"
 #include "aln_renderer.h"
@@ -237,6 +238,8 @@ extern "C" int alngpu_init(const AlnGpuConfig* config) {
         // A clean exit here would drop the log and cut short the device-lost crash report being written.
         if (Common::DeviceLost::IsLost()) {
             Common::DeviceLost::Global().Observe("closing the window");
+        } else {
+            AlnFrameReport::WindowCloseSummary().RequestAndWait(std::chrono::milliseconds(250));
         }
         aln_startup_phase("runtime window closed");
         std::printf("Window: closed, ending the process with exit code 0 in phase '%s'\n",

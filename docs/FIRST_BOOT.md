@@ -128,7 +128,8 @@ the console too. The same code is in every build (`tests/patch_site_tests.py` ch
 
 The Frame rate setting (`frame_rate`: 30, 60, 90, 120, 144, 165, 240, 0 for Unlimited; 60 by default) is presentation
 only and changes nothing in the game: the guest vblank stays 60 Hz and every flip is taken and completed on time. 30
-shows every second flip (a game already flipping every second vblank is shown whole). Above 60 the present thread shows
+shows a flip once two vblanks have passed since the last one shown: a game flipping every vblank shows every second
+flip, and a game already at 30 or below is shown whole, never halved. Above 60 the present thread shows
 the last frame again on the slots of the target rate that fall before the next vblank (`gpu/shim/aln_frame_pacing.h`):
 the game still makes its own frames (30 a second in original gameplay, 60 otherwise), so there is no interpolation. A repeat is
 the same image again, so in any present mode no more than one a refresh can be seen: the display's refresh bounds the
@@ -144,6 +145,8 @@ waiting for the GPU ..%, ...` (`ALN_FRAME_STATS=1` replaces it with its 5 second
 stepper itself (`src/stepper_diag.c`): `Issue5Diag: game steps 34.0/s, target 59.94/s, game speed 56.7%, dropped 1560
 steps in 1560 of 2040 frames, ...`. Game speed is the steps run of all the steps the engine's clock advanced by; a
 dropped step is lag the stepper discarded: with the scripts' max frame skip 0, every frame longer than one step.
+Closing the window writes the same lines for the minute in progress (`Frame rate: window closed, the last 37.0 s:`
+first) when it is 10 s or longer, so a short run still has them.
 
 Known, not caused by the setting: the guest vblank is 60.000 Hz and the step `1 / 59.94`, so the stepper's clock runs
 0.1% ahead of the wall clock (about 3.6 s an hour). While that lead lasts, a stretch the host renders below 60 is not
