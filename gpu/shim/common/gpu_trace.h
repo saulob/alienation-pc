@@ -67,6 +67,9 @@ const char* TimelineName(Timeline timeline) noexcept;
 
 void SetDeviceIdentity(const char* identity) noexcept;
 const char* DeviceIdentity() noexcept;
+// Compute subgroup width: fixed at 64 when the device can require it, otherwise the driver's choice.
+void SetSubgroups(u32 default_size, u32 min_size, u32 max_size, bool requires_64) noexcept;
+void SubgroupSummary(char* out, size_t size) noexcept;
 void SetLayerSummary(const char* summary) noexcept;
 void SetDispatchSummary(const char* summary) noexcept;
 // Called once after a fatal Vulkan result, after the trace (driver fault report).
@@ -76,6 +79,9 @@ void SetFaultReporter(void (*reporter)()) noexcept;
 void VulkanFailure(const char* where, s32 vk_result, u64 tick = 0,
                    Timeline timeline = Timeline::Draw) noexcept;
 void Dump(const char* reason) noexcept;
+
+// Events printed in full by Dump; older successful submits and blocking waits are summarized.
+constexpr u32 FullEvents = 48;
 
 constexpr u64 PackGroups(u32 x, u32 y, u32 z) noexcept {
     return u64(x & 0x1FFFFF) | (u64(y & 0x1FFFFF) << 21) | (u64(z & 0x1FFFFF) << 42);

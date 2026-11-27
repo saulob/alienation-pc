@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include "aln_win_compat.h"
@@ -23,6 +24,7 @@ struct Entry {
     std::atomic<u64> seq{};
     std::atomic<u32> event{};
     std::atomic<u32> thread{};
+    std::atomic<u64> time_us{};
     std::atomic<u64> args[4]{};
 };
 
@@ -31,6 +33,19 @@ std::atomic<u64> next_seq{1};
 constexpr u32 NumTimelines = u32(Timeline::Count);
 std::array<std::atomic<u64>, NumTimelines> submitted_ticks{};
 std::array<std::atomic<u64>, NumTimelines> completed_ticks{};
+std::array<std::atomic<u64>, NumTimelines> completed_changed_us{};
+std::atomic<u32> subgroup_default{}, subgroup_min{}, subgroup_max{};
+std::atomic<bool> subgroup_requires_64{};
+
+u64 NowUs() noexcept {
+    return u64(std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+                   .count());
+}
+
+double AgeMs(u64 now_us, u64 then_us) noexcept {
+    return now_us > then_us ? double(now_us - then_us) / 1000.0 : 0.0;
+}
 
 const char* TimelineName(u64 timeline) noexcept {
     switch (Timeline(timeline)) {
@@ -251,29 +266,29 @@ void PrintTag(char* out, u64 tag) noexcept {
     out[8] = '\0';
 }
 
-void PrintEntry(u64 seq, Event event, u32 thread, const u64 (&a)[4]) noexcept {
+void PrintEntry(u64 seq, const char* when, Event event, u32 thread, const u64 (&a)[4]) noexcept {
     char tag[9];
     switch (event) {
     case Event::Submit:
         aln_log_linef(stderr,
-                      "  #%llu tid %u %s submit tick %llu, %llu waits (first %llu), result %lld",
-                      (unsigned long long)seq, thread, TimelineName(a[3] >> 32), (unsigned long long)a[0],
+                      "  #%llu%s tid %u %s submit tick %llu, %llu waits (first %llu), result %lld",
+                      (unsigned long long)seq, when, thread, TimelineName(a[3] >> 32), (unsigned long long)a[0],
                       (unsigned long long)a[1], (unsigned long long)a[2], (long long)(s32)a[3]);
         break;
     case Event::SparseBind:
-        aln_log_linef(stderr, "  #%llu tid %u sparse bind memory tick %llu, %llu buffers, result %lld",
-                      (unsigned long long)seq, thread, (unsigned long long)a[0],
+        aln_log_linef(stderr, "  #%llu%s tid %u sparse bind memory tick %llu, %llu buffers, result %lld",
+                      (unsigned long long)seq, when, thread, (unsigned long long)a[0],
                       (unsigned long long)a[1], (long long)(s32)a[2]);
         break;
     case Event::BlockingWait:
-        aln_log_linef(stderr, "  #%llu tid %u blocking wait for %s tick %llu (completed %llu)",
-                      (unsigned long long)seq, thread, TimelineName(a[2]), (unsigned long long)a[0],
+        aln_log_linef(stderr, "  #%llu%s tid %u blocking wait for %s tick %llu (completed %llu)",
+                      (unsigned long long)seq, when, thread, TimelineName(a[2]), (unsigned long long)a[0],
                       (unsigned long long)a[1]);
         break;
     case Event::ShaderCompile:
         PrintTag(tag, a[1]);
-        aln_log_linef(stderr, "  #%llu tid %u compile %s shader %#018llx, permutation %#llx",
-                      (unsigned long long)seq, thread, tag, (unsigned long long)a[0],
+        aln_log_linef(stderr, "  #%llu%s tid %u compile %s shader %#018llx, permutation %#llx",
+                      (unsigned long long)seq, when, thread, tag, (unsigned long long)a[0],
                       (unsigned long long)a[2]);
         break;
     case Event::PipelineFirstUse: {
@@ -281,79 +296,235 @@ void PrintEntry(u64 seq, Event event, u32 thread, const u64 (&a)[4]) noexcept {
         if (a[0] == u64(PipelineKind::Compute)) {
             char groups[48];
             PrintGroups(groups, sizeof(groups), a[2]);
-            aln_log_linef(stderr, "  #%llu tid %u %s compute pipeline cs %#010llx, groups %s",
-                          (unsigned long long)seq, thread, what, (unsigned long long)a[1], groups);
+            aln_log_linef(stderr, "  #%llu%s tid %u %s compute pipeline cs %#010llx, groups %s",
+                          (unsigned long long)seq, when, thread, what, (unsigned long long)a[1], groups);
         } else {
             aln_log_linef(stderr,
-                          "  #%llu tid %u %s graphics pipeline vs %#010llx gs %#010llx ps %#010llx",
-                          (unsigned long long)seq, thread, what, (unsigned long long)a[1],
+                          "  #%llu%s tid %u %s graphics pipeline vs %#010llx gs %#010llx ps %#010llx",
+                          (unsigned long long)seq, when, thread, what, (unsigned long long)a[1],
                           (unsigned long long)a[2], (unsigned long long)a[3]);
         }
         break;
     }
     case Event::ArenaCreated:
         aln_log_linef(stderr,
-                      "  #%llu tid %u buffer arena at %#llx, %llu bytes, aliasing %llu resident ranges",
-                      (unsigned long long)seq, thread, (unsigned long long)a[0],
+                      "  #%llu%s tid %u buffer arena at %#llx, %llu bytes, aliasing %llu resident ranges",
+                      (unsigned long long)seq, when, thread, (unsigned long long)a[0],
                       (unsigned long long)a[1], (unsigned long long)a[2]);
         break;
     case Event::CopyLayersCoerced:
         aln_log_linef(stderr,
-                      "  #%llu tid %u image copy layers coerced: source %llu, destination %llu",
-                      (unsigned long long)seq, thread, (unsigned long long)a[0],
+                      "  #%llu%s tid %u image copy layers coerced: source %llu, destination %llu",
+                      (unsigned long long)seq, when, thread, (unsigned long long)a[0],
                       (unsigned long long)a[1]);
         break;
     case Event::GeometryOutputClamp:
         aln_log_linef(stderr,
-                      "  #%llu tid %u gs %#010llx output vertices %llu -> %llu (%llu components each)",
-                      (unsigned long long)seq, thread, (unsigned long long)a[0],
+                      "  #%llu%s tid %u gs %#010llx output vertices %llu -> %llu (%llu components each)",
+                      (unsigned long long)seq, when, thread, (unsigned long long)a[0],
                       (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
         break;
     case Event::RenderingMismatch:
-        aln_log_linef(stderr, "  #%llu tid %u unpaired dynamic rendering (kind %llu), corrected",
-                      (unsigned long long)seq, thread, (unsigned long long)a[0]);
+        aln_log_linef(stderr, "  #%llu%s tid %u unpaired dynamic rendering (kind %llu), corrected",
+                      (unsigned long long)seq, when, thread, (unsigned long long)a[0]);
         break;
     case Event::NonUniformSubgroupOp:
         PrintTag(tag, a[1]);
-        aln_log_linef(stderr, "  #%llu tid %u shader %#018llx: %s in non-uniform control flow",
-                      (unsigned long long)seq, thread, (unsigned long long)a[0], tag);
+        aln_log_linef(stderr, "  #%llu%s tid %u shader %#018llx: %s in non-uniform control flow",
+                      (unsigned long long)seq, when, thread, (unsigned long long)a[0], tag);
         break;
     case Event::AllocationFallback:
         if (a[2] == u64(Fallback::BufferOverBudget)) {
             PrintTag(tag, a[1]);
-            aln_log_linef(stderr, "  #%llu tid %u %s buffer of %llu MiB allocated over the memory budget",
-                          (unsigned long long)seq, thread, tag, (unsigned long long)(a[0] >> 20));
+            aln_log_linef(stderr, "  #%llu%s tid %u %s buffer of %llu MiB allocated over the memory budget",
+                          (unsigned long long)seq, when, thread, tag, (unsigned long long)(a[0] >> 20));
             break;
         }
         if (a[2] == u64(Fallback::SparseBackingInSystemMemory)) {
-            aln_log_linef(stderr, "  #%llu tid %u buffer arena backing of %llu KiB in memory type %llu",
-                          (unsigned long long)seq, thread, (unsigned long long)(a[0] >> 10),
+            aln_log_linef(stderr, "  #%llu%s tid %u buffer arena backing of %llu KiB in memory type %llu",
+                          (unsigned long long)seq, when, thread, (unsigned long long)(a[0] >> 10),
                           (unsigned long long)a[1]);
             break;
         }
-        aln_log_linef(stderr, "  #%llu tid %u image %llux%llu allocated %s", (unsigned long long)seq,
-                      thread, (unsigned long long)a[0], (unsigned long long)a[1],
+        aln_log_linef(stderr, "  #%llu%s tid %u image %llux%llu allocated %s", (unsigned long long)seq,
+                      when, thread, (unsigned long long)a[0], (unsigned long long)a[1],
                       a[2] == u64(Fallback::ImageOverBudget) ? "over the memory budget"
                                                             : "in system memory");
         break;
     case Event::HeapBudget:
-        aln_log_linef(stderr, "  #%llu tid %u heap %llu %s: %llu MiB used of %llu MiB budget",
-                      (unsigned long long)seq, thread, (unsigned long long)a[0],
+        aln_log_linef(stderr, "  #%llu%s tid %u heap %llu %s: %llu MiB used of %llu MiB budget",
+                      (unsigned long long)seq, when, thread, (unsigned long long)a[0],
                       a[3] ? "went over its budget" : "is back within its budget",
                       (unsigned long long)(a[1] >> 20), (unsigned long long)(a[2] >> 20));
         break;
     case Event::ForeignRecording:
-        aln_log_linef(stderr, "  #%llu tid %u recorded while thread %llu owns recording, at %s:%llu",
-                      (unsigned long long)seq, thread, (unsigned long long)a[1],
+        aln_log_linef(stderr, "  #%llu%s tid %u recorded while thread %llu owns recording, at %s:%llu",
+                      (unsigned long long)seq, when, thread, (unsigned long long)a[1],
                       a[2] ? reinterpret_cast<const char*>(a[2]) : "?", (unsigned long long)a[3]);
         break;
     case Event::VulkanFailure:
         PrintTag(tag, a[0]);
-        aln_log_linef(stderr, "  #%llu tid %u %s at %s, result %lld, %s tick %llu",
-                      (unsigned long long)seq, thread,
+        aln_log_linef(stderr, "  #%llu%s tid %u %s at %s, result %lld, %s tick %llu",
+                      (unsigned long long)seq, when, thread,
                       s32(a[1]) == DeviceLostResult ? "DEVICE LOST" : "Vulkan failure", tag,
                       (long long)(s32)a[1], TimelineName(a[3]), (unsigned long long)a[2]);
         break;
+    }
+}
+
+struct Snapshot {
+    u64 seq;
+    Event event;
+    u32 thread;
+    u64 time_us;
+    u64 args[4];
+};
+
+std::array<Snapshot, Capacity> snapshot;
+
+bool IsSummarized(const Snapshot& entry) noexcept {
+    return (entry.event == Event::Submit && s32(entry.args[3]) == 0) ||
+           entry.event == Event::BlockingWait;
+}
+
+u64 EventTimeline(const Snapshot& entry) noexcept {
+    return entry.event == Event::Submit ? entry.args[3] >> 32 : entry.args[2];
+}
+
+void PrintOlderSummary(u32 older) noexcept {
+    struct Group {
+        u32 thread;
+        Event event;
+        u64 timeline, count, first_tick, last_tick;
+    };
+    constexpr u32 MaxGroups = 16;
+    std::array<Group, MaxGroups> groups{};
+    u32 used = 0;
+    u64 folded = 0;
+    for (u32 i = 0; i < older; ++i) {
+        const Snapshot& entry = snapshot[i];
+        if (!IsSummarized(entry)) {
+            continue;
+        }
+        const u64 timeline = EventTimeline(entry);
+        Group* group = nullptr;
+        for (u32 g = 0; g < used && !group; ++g) {
+            if (groups[g].thread == entry.thread && groups[g].event == entry.event &&
+                groups[g].timeline == timeline) {
+                group = &groups[g];
+            }
+        }
+        if (!group && used < MaxGroups) {
+            group = &groups[used++];
+            *group = {entry.thread, entry.event, timeline, 0, entry.args[0], entry.args[0]};
+        }
+        if (!group) {
+            ++folded;
+            continue;
+        }
+        ++group->count;
+        group->first_tick = std::min(group->first_tick, entry.args[0]);
+        group->last_tick = std::max(group->last_tick, entry.args[0]);
+    }
+    for (u32 g = 0; g < used; ++g) {
+        const Group& group = groups[g];
+        aln_log_linef(stderr, "GPU trace:   tid %u %s x%llu, %s ticks %llu..%llu", group.thread,
+                      group.event == Event::Submit ? "submit" : "blocking wait",
+                      (unsigned long long)group.count, TimelineName(group.timeline),
+                      (unsigned long long)group.first_tick, (unsigned long long)group.last_tick);
+    }
+    if (folded) {
+        aln_log_linef(stderr, "GPU trace:   and %llu more submits and waits", (unsigned long long)folded);
+    }
+}
+
+// A blocking wait ends at its thread's next event: a failure, a return, or none yet at the trace.
+void PrintWaitDurations(u32 count, u64 now_us) noexcept {
+    double longest_ms = -1.0, failed_ms = 0.0, pending_ms = 0.0;
+    const Snapshot* longest = nullptr;
+    const Snapshot* failed = nullptr;
+    const Snapshot* pending = nullptr;
+    u32 waits = 0;
+    for (u32 i = 0; i < count; ++i) {
+        const Snapshot& wait = snapshot[i];
+        if (wait.event != Event::BlockingWait) {
+            continue;
+        }
+        ++waits;
+        const Snapshot* end = nullptr;
+        for (u32 j = i + 1; j < count && !end; ++j) {
+            if (snapshot[j].thread == wait.thread) {
+                end = &snapshot[j];
+            }
+        }
+        if (!end) {
+            pending = &wait;
+            pending_ms = AgeMs(now_us, wait.time_us);
+        } else if (end->event == Event::VulkanFailure) {
+            failed = &wait;
+            failed_ms = AgeMs(end->time_us, wait.time_us);
+        } else if (const double ms = AgeMs(end->time_us, wait.time_us); ms > longest_ms) {
+            longest_ms = ms;
+            longest = &wait;
+        }
+    }
+    if (waits == 0) {
+        return;
+    }
+    char text[384];
+    int used = std::snprintf(text, sizeof(text), "GPU trace: %u blocking waits", waits);
+    const auto append = [&](const char* what, const Snapshot* wait, double ms) {
+        if (wait && used > 0 && size_t(used) < sizeof(text)) {
+            used += std::snprintf(text + used, sizeof(text) - size_t(used), "; %s tick %llu %s %.1f ms (tid %u)",
+                                  TimelineName(wait->args[2]), (unsigned long long)wait->args[0], what, ms,
+                                  wait->thread);
+        }
+    };
+    append("was the longest that returned,", longest, longest_ms);
+    append("waited until the Vulkan failure,", failed, failed_ms);
+    append("was still waiting when the trace started, for", pending, pending_ms);
+    aln_log_line(stderr, text);
+}
+
+void PrintEvents(u64 first, u64 last, u64 now_us) noexcept {
+    u32 count = 0;
+    for (u64 seq = first; seq <= last; ++seq) {
+        const Entry& entry = ring[seq % Capacity];
+        if (entry.seq.load(std::memory_order_acquire) != seq) {
+            continue;
+        }
+        Snapshot& out = snapshot[count++];
+        out.seq = seq;
+        out.event = Event(entry.event.load(std::memory_order_relaxed));
+        out.thread = entry.thread.load(std::memory_order_relaxed);
+        out.time_us = entry.time_us.load(std::memory_order_relaxed);
+        for (u32 i = 0; i < 4; ++i) {
+            out.args[i] = entry.args[i].load(std::memory_order_relaxed);
+        }
+    }
+    const u32 older = count > FullEvents ? count - FullEvents : 0;
+    u32 summarized = 0;
+    for (u32 i = 0; i < older; ++i) {
+        summarized += IsSummarized(snapshot[i]) ? 1 : 0;
+    }
+    if (summarized) {
+        aln_log_linef(stderr,
+                      "GPU trace: events %llu..%llu (oldest first), %u older submits and waits summarized",
+                      (unsigned long long)first, (unsigned long long)last, summarized);
+        PrintOlderSummary(older);
+    } else {
+        aln_log_linef(stderr, "GPU trace: events %llu..%llu (oldest first)", (unsigned long long)first,
+                      (unsigned long long)last);
+    }
+    PrintWaitDurations(count, now_us);
+    for (u32 i = 0; i < count; ++i) {
+        const Snapshot& entry = snapshot[i];
+        if (i < older && IsSummarized(entry)) {
+            continue;
+        }
+        char when[32];
+        std::snprintf(when, sizeof(when), " -%.1f ms", AgeMs(now_us, entry.time_us));
+        PrintEntry(entry.seq, when, entry.event, entry.thread, entry.args);
     }
 }
 
@@ -365,6 +536,7 @@ void Record(Event event, u64 a, u64 b, u64 c, u64 d) noexcept {
     entry.seq.store(0, std::memory_order_relaxed);
     entry.event.store(u32(event), std::memory_order_relaxed);
     entry.thread.store(ThreadId(), std::memory_order_relaxed);
+    entry.time_us.store(NowUs(), std::memory_order_relaxed);
     entry.args[0].store(a, std::memory_order_relaxed);
     entry.args[1].store(b, std::memory_order_relaxed);
     entry.args[2].store(c, std::memory_order_relaxed);
@@ -446,7 +618,9 @@ void SetSubmittedTick(Timeline timeline, u64 tick) noexcept {
 }
 
 void SetCompletedTick(Timeline timeline, u64 tick) noexcept {
-    completed_ticks[u32(timeline)].store(tick, std::memory_order_relaxed);
+    if (completed_ticks[u32(timeline)].exchange(tick, std::memory_order_relaxed) != tick) {
+        completed_changed_us[u32(timeline)].store(NowUs(), std::memory_order_relaxed);
+    }
 }
 
 void SetPendingWork(u64 operations, u64 record_chunks) noexcept {
@@ -496,6 +670,32 @@ const char* DeviceIdentity() noexcept {
     return device_identity;
 }
 
+void SetSubgroups(u32 default_size, u32 min_size, u32 max_size, bool requires_64) noexcept {
+    subgroup_default.store(default_size, std::memory_order_relaxed);
+    subgroup_min.store(min_size, std::memory_order_relaxed);
+    subgroup_max.store(max_size, std::memory_order_relaxed);
+    subgroup_requires_64.store(requires_64, std::memory_order_relaxed);
+}
+
+void SubgroupSummary(char* out, size_t size) noexcept {
+    const u32 lanes = subgroup_default.load(std::memory_order_relaxed);
+    const u32 min_size = subgroup_min.load(std::memory_order_relaxed);
+    const u32 max_size = subgroup_max.load(std::memory_order_relaxed);
+    if (lanes == 0) {
+        std::snprintf(out, size, "unknown");
+    } else if (subgroup_requires_64.load(std::memory_order_relaxed)) {
+        std::snprintf(out, size, "64 lanes required (device %u to %u, default %u)", min_size, max_size,
+                      lanes);
+    } else if (min_size == max_size) {
+        std::snprintf(out, size, "%u lanes, fixed by the device", lanes);
+    } else {
+        // SPIR-V 1.6 lets the driver pick any width in range; the wave64 lowering assumes the default.
+        std::snprintf(out, size,
+                      "width chosen by the driver, %u to %u lanes (default %u, shaders lowered for %u)",
+                      min_size, max_size, lanes, lanes);
+    }
+}
+
 void SetLayerSummary(const char* summary) noexcept {
     CopyBounded(layer_summary, sizeof(layer_summary), summary);
 }
@@ -517,6 +717,7 @@ void Dump(const char* reason) noexcept {
     if (dumped.exchange(true)) {
         return;
     }
+    const u64 now_us = NowUs();
     const u64 last = next_seq.load(std::memory_order_acquire) - 1;
     char dims[48];
     PrintGroups(dims, sizeof(dims), last_dispatch.load(std::memory_order_relaxed));
@@ -525,6 +726,9 @@ void Dump(const char* reason) noexcept {
     aln_log_linef(stderr, "GPU trace: %s, detected on thread %u (%s)", reason, ThreadId(),
                   detecting);
     aln_log_linef(stderr, "GPU trace: device %s", device_identity[0] ? device_identity : "unknown");
+    char subgroups[160];
+    SubgroupSummary(subgroups, sizeof(subgroups));
+    aln_log_linef(stderr, "GPU trace: compute subgroups %s", subgroups);
     aln_log_linef(stderr, "GPU trace: Vulkan layers %s",
                   layer_summary[0] ? layer_summary : "unknown");
     aln_log_linef(stderr, "GPU trace: Vulkan dispatch %s",
@@ -534,10 +738,17 @@ void Dump(const char* reason) noexcept {
         if (submitted == 0 && timeline != u32(Timeline::Draw)) {
             continue;
         }
+        const u64 completed = completed_ticks[timeline].load(std::memory_order_relaxed);
+        const u64 changed_us = completed_changed_us[timeline].load(std::memory_order_relaxed);
+        char progress[64] = "";
+        if (submitted > completed && changed_us != 0) {
+            std::snprintf(progress, sizeof(progress), ", reached %.1f ms before the trace",
+                          AgeMs(now_us, changed_us));
+        }
         aln_log_linef(stderr,
-                      "GPU trace: %s timeline: last submitted tick %llu, last completed tick %llu",
+                      "GPU trace: %s timeline: last submitted tick %llu, last completed tick %llu%s",
                       TimelineName(timeline), (unsigned long long)submitted,
-                      (unsigned long long)completed_ticks[timeline].load(std::memory_order_relaxed));
+                      (unsigned long long)completed, progress);
     }
     aln_log_linef(stderr, "GPU trace: at the last submission %llu operations waited for GPU ticks, "
                           "%llu recorded chunks were queued",
@@ -570,20 +781,7 @@ void Dump(const char* reason) noexcept {
                       (unsigned long long)ownership_takeovers.load(std::memory_order_relaxed));
     }
     PrintThreadNames(first, last);
-    aln_log_linef(stderr, "GPU trace: events %llu..%llu (oldest first)", (unsigned long long)first,
-                  (unsigned long long)last);
-    for (u64 seq = first; seq <= last; ++seq) {
-        const Entry& entry = ring[seq % Capacity];
-        if (entry.seq.load(std::memory_order_acquire) != seq) {
-            continue;
-        }
-        const u64 args[4] = {entry.args[0].load(std::memory_order_relaxed),
-                             entry.args[1].load(std::memory_order_relaxed),
-                             entry.args[2].load(std::memory_order_relaxed),
-                             entry.args[3].load(std::memory_order_relaxed)};
-        PrintEntry(seq, Event(entry.event.load(std::memory_order_relaxed)),
-                   entry.thread.load(std::memory_order_relaxed), args);
-    }
+    PrintEvents(first, last, now_us);
     std::fflush(stderr);
 }
 

@@ -604,6 +604,13 @@ bool Instance::CreateDevice() {
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
+    Common::GpuTrace::SetSubgroups(vk11_props.subgroupSize, vk13_props.minSubgroupSize,
+                                   vk13_props.maxSubgroupSize, IsSubgroupSize64Supported());
+    {
+        char subgroups[160];
+        Common::GpuTrace::SubgroupSummary(subgroups, sizeof(subgroups));
+        fmt::print("GPU: compute subgroups {}\n", subgroups);
+    }
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
             .queueCreateInfoCount = 1u,

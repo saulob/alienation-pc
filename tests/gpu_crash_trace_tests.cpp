@@ -257,7 +257,13 @@ void TraceIsBoundedAndPrintedOnce(const char* path) {
           std::string::npos);
     CHECK(text.find("detected on thread " + std::to_string(CurrentThreadId()) + " (") !=
           std::string::npos);
-    CHECK(Count(text, " submit tick ") == 502);
+    // ALN-PJ28VW: of the 500 draw submits in the ring, the newest 48 events are printed in full.
+    CHECK(Count(text, " submit tick ") == 38);
+    CHECK(text.find("464 older submits and waits summarized") != std::string::npos);
+    CHECK(text.find("GPU trace:   tid " + std::to_string(CurrentThreadId()) + " submit x464, draw ticks 1501..1964\n") !=
+          std::string::npos);
+    CHECK(text.find("submit tick 1964,") == std::string::npos);
+    CHECK(text.find("submit tick 1965,") != std::string::npos);
     CHECK(text.find("submit tick 2000,") != std::string::npos);
     CHECK(text.find("compile gs") == std::string::npos);
 }
@@ -660,6 +666,142 @@ void TimelinesStaySeparate(const char* self, const std::string& path) {
     CHECK(text.find("fault report 1") > text.find("DEVICE LOST at present"));
 }
 
+// ALN-PJ28VW (Intel Arc B390): the GPU command thread submits and waits on every draw tick, DrawRec and the
+// presenter submit between them; tick 1019599 never completes and the wait on 1019601 ends in a semread loss.
+int ReportShapeChild(const std::string& path) {
+    using namespace Common::GpuTrace;
+    if (!std::freopen(path.c_str(), "w", stderr)) {
+        return 2;
+    }
+    SetSubgroups(32, 8, 32, false);
+    enum Job : int { Idle, DrawSubmit, PresentSubmit, PresentWait, Exit };
+    std::atomic<int> job{Idle};
+    std::atomic<u64> job_tick{};
+    std::thread other([&] {
+        for (;;) {
+            const int next = job.load(std::memory_order_acquire);
+            if (next == Exit) {
+                return;
+            }
+            const u64 tick = job_tick.load(std::memory_order_relaxed);
+            if (next == DrawSubmit) {
+                Record(Event::Submit, tick, 0, 0, u64(Timeline::Draw) << 32);
+                SetSubmittedTick(Timeline::Draw, tick);
+            } else if (next == PresentSubmit) {
+                Record(Event::Submit, tick, 2, 1, u64(Timeline::Present) << 32);
+                SetSubmittedTick(Timeline::Present, tick);
+                SetCompletedTick(Timeline::Present, tick - 2);
+            } else if (next == PresentWait) {
+                Record(Event::BlockingWait, tick, tick - 2, u64(Timeline::Present));
+            }
+            if (next != Idle) {
+                job.store(Idle, std::memory_order_release);
+            }
+            std::this_thread::yield();
+        }
+    });
+    const auto run = [&](int what, u64 tick) {
+        job_tick.store(tick, std::memory_order_relaxed);
+        job.store(what, std::memory_order_release);
+        while (job.load(std::memory_order_acquire) != Idle) {
+            std::this_thread::yield();
+        }
+    };
+    u64 present = 82112;
+    for (u64 tick = 1019341; tick <= 1019598; ++tick) {
+        if (tick % 20 == 19) {
+            run(DrawSubmit, tick);
+            run(PresentSubmit, present++);
+            continue;
+        }
+        if (tick == 1019400) {
+            Record(Event::ShaderCompile, 0x8cdf3073, Tag("cs"), 0);
+        }
+        Record(Event::Submit, tick, 0, 0, u64(Timeline::Draw) << 32);
+        SetSubmittedTick(Timeline::Draw, tick);
+        Record(Event::BlockingWait, tick, tick - 1, u64(Timeline::Draw));
+        SetCompletedTick(Timeline::Draw, tick);
+    }
+    run(DrawSubmit, 1019599);
+    Record(Event::Submit, 1019600, 0, 0, u64(Timeline::Draw) << 32);
+    SetSubmittedTick(Timeline::Draw, 1019600);
+    run(PresentSubmit, 82124);
+    Record(Event::Submit, 1019601, 0, 0, u64(Timeline::Draw) << 32);
+    SetSubmittedTick(Timeline::Draw, 1019601);
+    Record(Event::BlockingWait, 1019601, 1019598, u64(Timeline::Draw));
+    run(PresentSubmit, 82125);
+    run(PresentWait, 82125);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    VulkanFailure("semread", -4, 1019598);
+    job.store(Exit, std::memory_order_release);
+    other.join();
+    std::fflush(stderr);
+    return 0;
+}
+
+double MsAfter(const std::string& text, const std::string& prefix) {
+    const size_t at = text.find(prefix);
+    return at == std::string::npos ? -1.0 : std::atof(text.c_str() + at + prefix.size());
+}
+
+void ReportShapeIsTimedAndBounded(const char* self, const std::string& path) {
+    const std::string command = std::string{"\""} + self + "\" --report-shape-child";
+    int status = std::system(command.c_str());
+#ifndef _WIN32
+    status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+    CHECK(status == 0);
+    const std::string text = ReadFile(path.c_str());
+    CHECK(Count(text, "GPU trace: Vulkan device lost") == 1);
+    CHECK(text.find("GPU trace: compute subgroups width chosen by the driver, 8 to 32 lanes (default 32, shaders "
+                    "lowered for 32)\n") != std::string::npos);
+    // No draw tick completed for the whole failed wait: the hang shape, as opposed to an immediate fault.
+    const double stalled = MsAfter(text, "draw timeline: last submitted tick 1019601, last completed tick 1019598, "
+                                         "reached ");
+    CHECK(stalled >= 55.0 && stalled < 5000.0);
+    CHECK(MsAfter(text, "present timeline: last submitted tick 82125, last completed tick 82123, reached ") >= 55.0);
+    const double failed = MsAfter(text, "; draw tick 1019601 waited until the Vulkan failure, ");
+    CHECK(failed >= 55.0 && failed <= stalled);
+    CHECK(text.find("was the longest that returned, ") != std::string::npos);
+    CHECK(MsAfter(text, "; present tick 82125 was still waiting when the trace started, for ") >= 55.0);
+    // Older successful submits and waits are one line per thread and timeline; failures and other events stay whole.
+    CHECK(text.find(" submit x") != std::string::npos);
+    CHECK(text.find(" blocking wait x") != std::string::npos);
+    CHECK(text.find(", present ticks 82112..") != std::string::npos);
+    CHECK(text.find("compile cs shader 0x000000008cdf3073") != std::string::npos);
+    const size_t events = text.find("GPU trace: events ");
+    CHECK(events != std::string::npos);
+    size_t full = 0;
+    for (size_t at = text.find("\n  #", events); at != std::string::npos; at = text.find("\n  #", at + 1)) {
+        ++full;
+    }
+    CHECK(full == Common::GpuTrace::FullEvents + 1);
+    CHECK(text.find("blocking wait for draw tick 1019601 (completed 1019598)") != std::string::npos);
+    const size_t lost = text.find("DEVICE LOST at semread, result -4, draw tick 1019598");
+    CHECK(lost != std::string::npos && text.find("\n  #", lost) == std::string::npos);
+    const size_t lost_line = text.rfind("\n  #", lost);
+    CHECK(lost_line != std::string::npos && text.find(" -0.", lost_line) < lost);
+    // The report's trace took 512 event lines; the 64 KiB report tail must keep the startup lines.
+    CHECK(text.size() < 9 * 1024);
+}
+
+void SubgroupSummaries() {
+    using namespace Common::GpuTrace;
+    char text[160];
+    SetSubgroups(64, 32, 64, true);
+    SubgroupSummary(text, sizeof(text));
+    CHECK(std::string{text} == "64 lanes required (device 32 to 64, default 64)");
+    SetSubgroups(32, 32, 32, false);
+    SubgroupSummary(text, sizeof(text));
+    CHECK(std::string{text} == "32 lanes, fixed by the device");
+    SetSubgroups(32, 16, 32, false);
+    SubgroupSummary(text, sizeof(text));
+    CHECK(std::string{text} == "width chosen by the driver, 16 to 32 lanes (default 32, shaders lowered for 32)");
+    SetSubgroups(0, 0, 0, false);
+    SubgroupSummary(text, sizeof(text));
+    CHECK(std::string{text} == "unknown");
+}
+
 constexpr const char* NoiseLine = "Audio stats port 0: a whole line from another thread";
 
 // stdout and stderr on one file, unbuffered, as runtime_log.c redirects them for the run log.
@@ -736,8 +878,9 @@ void TraceLinesStayWhole(const char* self, const std::string& path) {
     CHECK(torn == 0);
     CHECK(noise >= 200);
     CHECK(Count(text, "GPU trace: Vulkan device lost") == 1);
-    CHECK(Count(text, " submit tick ") == 511);
-    CHECK(text.find("\n  #600 tid ") != std::string::npos);
+    CHECK(Count(text, " submit tick ") == 47);
+    CHECK(text.find(" submit x464, draw ticks 90..553\n") != std::string::npos);
+    CHECK(text.find("\n  #600 -") != std::string::npos);
     CHECK(text.find("tick 6285056 was not completed; it recorded 0 pipelines (0 compute, 0 graphics), 3 dispatches\n") !=
           std::string::npos);
     CHECK(text.find("\nGPU trace:     cs 0x00000002 0x0x0 cs 0xf05de2d5 64x1x1 cs 0x31f41dfe indirect\n") !=
@@ -828,6 +971,10 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string{argv[1]} == "--lines-child") {
         return LinesChild(lines_path);
     }
+    const std::string report_shape_path = self + ".report-shape.txt";
+    if (argc == 2 && std::string{argv[1]} == "--report-shape-child") {
+        return ReportShapeChild(report_shape_path);
+    }
     const std::string transition_path = self + ".transition.txt";
     if (argc == 2 && std::string{argv[1]} == "--report-transition-child") {
         return ReportTransitionChild(transition_path);
@@ -855,6 +1002,9 @@ int main(int argc, char** argv) {
     std::remove(timeline_path.c_str());
     TraceLinesStayWhole(self.c_str(), lines_path);
     std::remove(lines_path.c_str());
+    ReportShapeIsTimedAndBounded(self.c_str(), report_shape_path);
+    std::remove(report_shape_path.c_str());
+    SubgroupSummaries();
     const std::string format_path = self + ".format.txt";
     LogLineFormatting(format_path);
     std::remove(format_path.c_str());

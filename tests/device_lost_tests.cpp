@@ -676,6 +676,39 @@ void NoFakeCompletion() {
     CHECK(garbage.Root().operation == Operation::GetSemaphoreCounterValue);
 }
 
+// ALN-PJ28VW: the wait for draw tick 1019601 returned (a lost device may end a wait with success), and the
+// counter read after it met the loss. The read owns the report at the last known tick, 1019598.
+void WaitReturnsThenReadMeetsTheLoss() {
+    ResetRecorder();
+    Monitor monitor{TestHooks};
+    Vulkan::TimelineTicks ticks;
+    ticks.gpu_tick = 1019598;
+    ticks.current_tick = 1019602;
+    int reads = 0, waits = 0, failures = 0;
+    CHECK(Run([&] {
+              Vulkan::WaitForTick(
+                  ticks, monitor, Timeline::Draw, 1019601,
+                  [&] {
+                      ++waits;
+                      return Success;
+                  },
+                  [&](u64& counter) {
+                      counter = 1019598;
+                      return ++reads == 1 ? Success : DeviceLostResult;
+                  },
+                  [&](const char*, s32, u64) { ++failures; });
+          }) == Outcome::Stopped);
+    CHECK(reads == 2 && waits == 1 && failures == 0);
+    CHECK(monitor.Root().operation == Operation::GetSemaphoreCounterValue);
+    CHECK(monitor.Root().tick == 1019598);
+    CHECK(monitor.Root().timeline == Timeline::Draw);
+    CHECK(ticks.gpu_tick == 1019598);
+    CHECK(rec.captures == 1 && rec.shutdowns == 1);
+    CHECK(CallSite(monitor, Operation::WaitForFences, DeviceLostResult) == Outcome::Parked);
+    CHECK(CallSite(monitor, Operation::QueuePresent, DeviceLostResult) == Outcome::Parked);
+    CHECK(rec.captures == 1 && rec.shutdowns == 1);
+}
+
 // Retirement runs on known GPU ticks only: work submitted before the loss is never taken as done.
 void RetirementWaitsForRealCompletion() {
     ResetRecorder();
@@ -941,6 +974,7 @@ int main(int argc, char** argv) {
     HealthyTimelineUnchanged();
     OtherFailuresKeepTheirBehaviour();
     NoFakeCompletion();
+    WaitReturnsThenReadMeetsTheLoss();
     RetirementWaitsForRealCompletion();
     DriverTextIsBounded();
     CallSitesGoThroughTheMonitor();
