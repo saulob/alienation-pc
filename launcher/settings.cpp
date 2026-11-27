@@ -1,8 +1,11 @@
 #include "settings.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <initializer_list>
@@ -103,7 +106,9 @@ std::span<const ManagedSetting> ManagedSettings() {
         static std::deque<std::string> default_names;
         std::vector<ManagedSetting> all(std::begin(kBaseSettings), std::end(kBaseSettings));
         for (const cheats::CheatInfo& cheat : cheats::kCheats) {
-            all.push_back({cheat.key, cheats::OffSaved(cheat.cheat)});
+            if (cheats::Persisted(cheat.cheat)) {
+                all.push_back({cheat.key, cheats::OffSaved(cheat.cheat)});
+            }
         }
         for (const AlnKeyInfo& action : aln_key_actions) {
             char name[32];
@@ -154,7 +159,7 @@ bool IsValidSetting(std::string_view key, std::string_view value) {
         return IsValidOnlineSetting(key, value);
     }
     for (const cheats::CheatInfo& cheat : cheats::kCheats) {
-        if (key == cheat.key) {
+        if (cheats::Persisted(cheat.cheat) && key == cheat.key) {
             return std::any_of(cheat.choices.begin(), cheat.choices.end(),
                                [&](const cheats::Choice& choice) { return value == choice.saved; });
         }
@@ -168,11 +173,62 @@ bool OnlinePlayRequested(const LauncherSettings& settings) {
     return online.enabled;
 }
 
+namespace {
+
+static_assert(std::string_view(cheats::kSessionCheatArgument) == ALN_SESSION_CHEAT_ARGUMENT);
+std::array<std::atomic<int>, cheats::kCheatCount> g_session_cheats{};
+
+} // namespace
+
+int SessionCheatValue(cheats::Cheat cheat) {
+    return cheats::Persisted(cheat) ? cheats::OffValue(cheat)
+                                    : cheats::Listed(cheat, g_session_cheats[cheats::Index(cheat)].load());
+}
+
+void SetSessionCheatValue(cheats::Cheat cheat, int value) {
+    if (!cheats::Persisted(cheat)) {
+        g_session_cheats[cheats::Index(cheat)].store(cheats::Listed(cheat, value));
+    }
+}
+
+void ClearSessionCheats() {
+    for (std::atomic<int>& value : g_session_cheats) {
+        value.store(0);
+    }
+}
+
+std::vector<std::string> SessionCheatArguments(const LauncherSettings& settings) {
+    std::vector<std::string> arguments;
+    if (OnlinePlayRequested(settings)) {
+        return arguments;
+    }
+    for (const cheats::CheatInfo& cheat : cheats::kCheats) {
+        if (!cheats::Persisted(cheat.cheat) && !cheats::IsOff(cheat.cheat, SessionCheatValue(cheat.cheat))) {
+            arguments.push_back(std::string(cheats::kSessionCheatArgument) + cheat.key);
+        }
+    }
+    return arguments;
+}
+
+bool ApplySessionCheatArgument(std::string_view argument) {
+    const std::string_view prefix = cheats::kSessionCheatArgument;
+    if (argument.substr(0, prefix.size()) != prefix) {
+        return false;
+    }
+    for (const cheats::CheatInfo& cheat : cheats::kCheats) {
+        if (!cheats::Persisted(cheat.cheat) && argument.substr(prefix.size()) == cheat.key) {
+            SetSessionCheatValue(cheat.cheat, cheat.choices.back().value);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool TurnCheatsOff(trg::SettingsStore& settings) {
     bool changed = false;
     for (const cheats::CheatInfo& cheat : cheats::kCheats) {
         const std::string off = cheats::OffSaved(cheat.cheat);
-        if (settings.Get(cheat.key, off) != off) {
+        if (cheats::Persisted(cheat.cheat) && settings.Get(cheat.key, off) != off) {
             settings.Set(cheat.key, off);
             changed = true;
         }
@@ -353,9 +409,16 @@ extern "C" void aln_saved_cheats(const char* settings_file, int* values, size_t 
     for (const cheats::CheatInfo& cheat : cheats::kCheats) {
         const size_t index = cheats::Index(cheat.cheat);
         if (index < count) {
-            values[index] = online ? cheats::OffValue(cheat.cheat)
-                                   : cheats::ValueFromSaved(cheat.cheat, settings.Get(cheat.key, cheats::OffSaved(cheat.cheat)));
+            values[index] = online                           ? cheats::OffValue(cheat.cheat)
+                            : !cheats::Persisted(cheat.cheat) ? SessionCheatValue(cheat.cheat)
+                                                              : cheats::ValueFromSaved(cheat.cheat, settings.Get(cheat.key, cheats::OffSaved(cheat.cheat)));
         }
+    }
+}
+
+extern "C" void aln_session_cheat_argument(const char* argument) {
+    if (argument && aln::ApplySessionCheatArgument(argument)) {
+        std::printf("Cheats: session choice from the launcher: %s\n", argument + std::strlen(aln::cheats::kSessionCheatArgument));
     }
 }
 

@@ -54,6 +54,8 @@ struct UpdateConfig {
   std::optional<std::filesystem::path> release_json_override;
   std::optional<std::string> sha256_override;
   std::function<void(std::string_view)> log;
+  // Replaces the stale workspace cleanup, which runs off the caller's thread; only the tests set it.
+  std::function<void()> workspace_cleanup;
 };
 
 struct UpdateSnapshot {

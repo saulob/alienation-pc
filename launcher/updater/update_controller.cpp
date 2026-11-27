@@ -6,6 +6,7 @@
 #include <fstream>
 #include <sstream>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include <trg/download.h>
@@ -143,7 +144,8 @@ UpdateController::WorkspaceCleanup::~WorkspaceCleanup() {
 }
 
 UpdateController::UpdateController(UpdateConfig config) : config_(std::move(config)) {
-  CleanupStaleWorkspaces();
+  // It lists the whole temporary folder: on the UI thread its size would delay the launcher's first frame.
+  std::thread(config_.workspace_cleanup ? config_.workspace_cleanup : std::function<void()>(CleanupStaleWorkspaces)).detach();
   snapshot_.current_version = config_.current_version;
   snapshot_.install_supported = config_.install_supported;
   snapshot_.install_unsupported_reason = config_.install_unsupported_reason;

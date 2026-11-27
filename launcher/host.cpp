@@ -469,10 +469,27 @@ void LauncherHost::Close() {
     aln_startup_phase("launcher host closed");
 }
 
+void LauncherHost::NoteInput(const SDL_Event& event, bool imgui) {
+    launcher::InputEvent kind;
+    switch (event.type) {
+    case SDL_EVENT_WINDOW_FOCUS_GAINED: kind = launcher::InputEvent::kFocus; break;
+    case SDL_EVENT_MOUSE_MOTION: kind = launcher::InputEvent::kMotion; break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: kind = launcher::InputEvent::kButtonDown; break;
+    case SDL_EVENT_MOUSE_BUTTON_UP: kind = launcher::InputEvent::kButtonUp; break;
+    case SDL_EVENT_KEY_DOWN: kind = launcher::InputEvent::kKey; break;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN: kind = launcher::InputEvent::kGamepad; break;
+    default: return;
+    }
+    trace_->Event(kind, event.common.timestamp / kNsPerMs, SDL_GetTicks(), imgui);
+}
+
 bool LauncherHost::PumpEvents() {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
-        ImGui_ImplSDL3_ProcessEvent(&event);
+        const bool imgui = ImGui_ImplSDL3_ProcessEvent(&event);
+        if (trace_ && !trace_->Done()) {
+            NoteInput(event, imgui);
+        }
         switch (event.type) {
         case SDL_EVENT_QUIT:
             quit_ = true;
@@ -516,12 +533,19 @@ bool LauncherHost::Minimized() const {
     return (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0;
 }
 
+bool LauncherHost::Focused() const {
+    return window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS) != 0;
+}
+
 bool LauncherHost::WaitForFrame() {
+    events_ns_ = 0;
     for (;;) {
+        const int64_t pumping = NowNs();
         if (!PumpEvents()) {
             return false;
         }
         const int64_t polled = NowNs();
+        events_ns_ += polled - pumping;
         if (Minimized()) {
             pacer_.Reset();
             monitor_.Reset();

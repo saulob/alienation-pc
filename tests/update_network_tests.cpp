@@ -1335,6 +1335,66 @@ void TestCurlPollFailures() {
 
 }  // namespace
 
+// The stale workspace cleanup runs off the caller's thread: a slow one never delays the controller (the launcher builds
+// it before its first frame), and the real one still removes only stale trg-update-* folders of the temporary root.
+void SetTemporaryRoot(const std::filesystem::path& root) {
+#ifdef _WIN32
+  _wputenv_s(L"TMP", root.wstring().c_str());
+  _wputenv_s(L"TEMP", root.wstring().c_str());
+#else
+  setenv("TMPDIR", root.string().c_str(), 1);
+#endif
+}
+
+void TestWorkspaceCleanupOffThread() {
+  {
+    std::atomic<bool> ran{false};
+    UpdateConfig config;
+    config.current_version = "1.0.0";
+    config.workspace_cleanup = [&ran] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+      ran = true;
+    };
+    const auto started = std::chrono::steady_clock::now();
+    {
+      UpdateController controller(config);
+      CHECK(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(500));
+      CHECK(!ran);
+    }
+    for (int i = 0; i < 100 && !ran; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(ran);
+  }
+
+  std::error_code ec;
+  const std::filesystem::path system_temp = std::filesystem::temp_directory_path(ec);
+  CHECK(!ec && system_temp.is_absolute());
+  if (ec || !system_temp.is_absolute()) return;
+  const std::filesystem::path root =
+      std::filesystem::weakly_canonical(system_temp / ("aln-workspace-cleanup-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())), ec);
+  CHECK(!ec && root.parent_path() == std::filesystem::weakly_canonical(system_temp, ec) &&
+        root.filename().string().rfind("aln-workspace-cleanup-", 0) == 0);
+  if (ec || root.parent_path() != std::filesystem::weakly_canonical(system_temp, ec)) return;
+  std::filesystem::remove_all(root, ec);
+  std::filesystem::create_directories(root / "trg-update-stale" / "inner", ec);
+  std::filesystem::create_directories(root / "trg-update-fresh", ec);
+  std::filesystem::create_directories(root / "other-stale", ec);
+  const auto old = std::filesystem::file_time_type::clock::now() - std::chrono::hours(48);
+  std::filesystem::last_write_time(root / "trg-update-stale", old, ec);
+  std::filesystem::last_write_time(root / "other-stale", old, ec);
+  SetTemporaryRoot(root);
+  {
+    UpdateConfig config;
+    config.current_version = "1.0.0";
+    UpdateController controller(config);
+  }
+  for (int i = 0; i < 100 && std::filesystem::exists(root / "trg-update-stale"); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CHECK(!std::filesystem::exists(root / "trg-update-stale"));
+  CHECK(std::filesystem::exists(root / "trg-update-fresh") && std::filesystem::exists(root / "other-stale"));
+  SetTemporaryRoot(system_temp);
+  std::filesystem::remove_all(root, ec);
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   TestReleaseCheckFailures();
@@ -1354,6 +1414,7 @@ int main() {
   TestCancellation();
   TestDownloadFileDestination();
   TestRedirectTargets();
+  TestWorkspaceCleanupOffThread();
 #ifndef _WIN32
   TestCurlIgnoresUserConfig();
   TestCurlWithoutStatus();

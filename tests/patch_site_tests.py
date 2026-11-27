@@ -330,7 +330,18 @@ SCRIPT_FRAME_HANDLERS = {0x08: bytes.fromhex('498b8a98000000410fb74301488bb530fc
 SCRIPT_TRAP = 0x44
 SCRIPT_SITE_COUNTS = {'HEALTH_FLOOR': 4, 'RUSH_KEEP': 4, 'MAGAZINE_KEEP': 4, 'MOVE_SPEED': 1, 'COOLDOWN_GRENADE': 1,
                       'COOLDOWN_ABILITY': 1, 'LEVEL_CHECK': 1, 'XP_TICK': 1, 'POINTS_PLAYER': 1, 'POINTS_MENU': 1,
-                      'DAMAGE_SCALE': 27}
+                      'DAMAGE_SCALE': 27, 'NOCLIP_TOGGLE': 2, 'NOCLIP_PLACE': 1, 'NOCLIP_GROUND': 1, 'NOCLIP_ENTRY': 1, 'NOCLIP_RESUME': 1, 'NOCLIP_STEP': 3}
+# Free movement's own fall_through branch exists in 1.06 and KR only (EU 1.00 just returns after the placement).
+NOCLIP_FALL_BUILDS = ('CUSA00062-1.06', 'CUSA04430-1.00')
+# ALN-NOCLIP: the player's `wallhack` handler: `op18 debug_events; op10 player_toggle_wallhack` before each toggle branch,
+# `add; setv wallhack_marker_pos` for the marker store, `pick 0; getf hit` before the ground probe's branch.
+NOCLIP_TOGGLE_TEST = bytes.fromhex('18d6a5fedd1060107168')
+NOCLIP_MARKER_STORE = bytes.fromhex('22197d4c199c')
+NOCLIP_GROUND_HIT = bytes.fromhex('0b00114e5e3542')
+NOCLIP_ENTRY_TEST = bytes.fromhex('171f66beeb042c')
+LAYER_FIELD = 0x2fe1a0d2
+PLACEMENT_SETTERS = ('havok_behavior_character_set_mtx', 'scene_set_transform', 'rigidbody_set_transform')
+WALLHACK = 0xebbe661f
 # The game's own XP multiplier, `_money.pocket_multiplier`: the write that grows it from XP, the HUD's store of the
 # displayed number, the HUD helper that reads the field, and the player property defaults (money_use_pocket false,
 # money_multiplier_max 5.0) that make the one-step increment valid.
@@ -383,12 +394,77 @@ def check_script_interpreter(label, image, build, spans):
     check(bytes(image[equal:equal + 0x400]).find(SCRIPT_STRING_EQUAL) > 0,
           f'{label}: the VM equality no longer compares heap strings by hash and text')
     check_script_resolver(label, image, build, table)
+    check_body_native(label, image, build)
+    check_script_loader(label, image)
+
+
+# The game's script loader pass: `movzbl (%r12),%esi; lea 1(%r12),%rdx; cmp $0x3f,%rsi; ja; movslq (%rcx,%rsi,4),%rsi;
+# add %rcx,%rsi; jmp *%rsi`, its 64-entry jump table loaded by the `lea rcx` before it.
+SCRIPT_LOADER_LOOP = re.compile(rb'\x41\x0f\xb6\x34\x24\x49\x8d\x54\x24\x01\x48\x83\xfe\x3f\x77.\x48\x63\x34\xb1\x48\x01'
+                                rb'\xce\xff\xe6', re.S)
+SCRIPT_LOADER_REWRITE = bytes.fromhex('41883424' '41c644240147' '41c644240247')
+
+
+def check_script_loader(label, image):
+    """ALN-NOCLIP: the loader's instruction lengths and native-call rewrite are the ones src/script_hook.cpp walks with."""
+    source = (ROOT / 'src' / 'script_hook.cpp').read_text(encoding='utf-8')
+    body = re.search(r'kLoaderLengths\[0x40\] = \{([0-9,\s]+)\};', source)
+    check(body is not None, f'{label}: no loader length table in the source')
+    if not body:
+        return
+    expected = [int(x) for x in re.findall(r'\d+', body.group(1))]
+    whole = bytes(image)
+    loops = [m.start() for m in SCRIPT_LOADER_LOOP.finditer(whole[:0x1ea0000])]
+    check(len(loops) == 1, f'{label}: script loader loop found {len(loops)} times')
+    if len(loops) != 1:
+        return
+    lea = whole.rfind(bytes.fromhex('488d0d'), loops[0] - 0x40, loops[0])
+    table = lea + 7 + struct.unpack_from('<i', whole, lea + 3)[0]
+    lengths, calls = [], []
+    for op in range(0x40):
+        target = table + struct.unpack_from('<i', whole, table + 4 * op)[0]
+        if whole[target:target + 3] == bytes.fromhex('4983c4'):
+            lengths.append(whole[target + 3])
+        elif whole[target:target + 6] == bytes.fromhex('490fbf742401'):
+            lengths.append(3)
+            calls.append(op)
+        else:
+            lengths.append(1)
+    check(lengths == expected, f'{label}: the script loader lengths differ from the source')
+    check(calls == [0x1f], f'{label}: the script loader rewrites opcodes {calls}')
+    check(whole.find(SCRIPT_LOADER_REWRITE, loops[0] - 0x60, loops[0]) > 0,
+          f'{label}: the script loader no longer rewrites intrinsic calls in place')
+
+
+def check_body_native(label, image, build):
+    """ALN-NOCLIP: rigidbody_set_transform, whose stored placement request No Clip's snapshot reads (read only)."""
+    source = (ROOT / 'src' / 'script_hook.cpp').read_text(encoding='utf-8')
+    row = re.search(r'\{"' + re.escape(build) + r'",.*?u, \d+, \d+, (0x[0-9a-f]+)u\}', source, re.S)
+    body = re.search(r'kTransformNativePattern\[\] =((?:\s*"[0-9a-f?]+")+);', source)
+    check(row and body, f'{label}: no body native row or pattern')
+    if not (row and body):
+        return
+    native = int(row.group(1), 16)
+    pattern = ''.join(re.findall(r'"([0-9a-f?]+)"', body.group(1)))
+    whole = bytes(image)
+    check(all(pattern[2 * i] == '?' or int(pattern[2 * i:2 * i + 2], 16) == whole[native + i] for i in range(len(pattern) // 2)),
+          f'{label}: rigidbody_set_transform differs at {native:#x}')
+    check(registered_natives(image).get(native) == 'rigidbody_set_transform', f'{label}: {native:#x} is not the native')
+    expression = re.compile(b''.join(b'.' if pattern[2 * i] == '?' else re.escape(bytes([int(pattern[2 * i:2 * i + 2], 16)]))
+                                     for i in range(len(pattern) // 2)), re.S)
+    check([m.start() for m in expression.finditer(whole[:0x1ea0000])] == [native], f'{label}: the body native is not unique')
+    global_at = native + 0xd + 7 + dword(image, native + 0x10)
+    check(0 < global_at < len(whole), f'{label}: the rigid body type global leaves the image')
+    # The request the snapshot reads: the fourth matrix row at +0x110, dirty bit 0x04 at +0xc8.
+    check(whole[native + 0xbb:native + 0xc3] == bytes.fromhex('c5f8299b10010000') and
+          whole[native + 0xc3:native + 0xca] == bytes.fromhex('808bc800000004'), f'{label}: the placement request layout differs')
 
 
 def check_script_resolver(label, image, build, table):
     """The machine reference resolver and the interpreter context it reads, as src/script_hook.cpp ports them."""
     source = (ROOT / 'src' / 'script_hook.cpp').read_text(encoding='utf-8')
-    row = re.search(r'\{"' + re.escape(build) + r'",.*?std::size\(\w+\),\s*(0x[0-9a-f]+)u, (0x[0-9a-f]+)u, \d+, \d+\}', source, re.S)
+    row = re.search(r'\{"' + re.escape(build) + r'",.*?std::size\(\w+\),\s*(0x[0-9a-f]+)u, (0x[0-9a-f]+)u, \d+, \d+, 0x[0-9a-f]+u\}',
+                    source, re.S)
     pattern = re.search(r'kResolverPattern\[\] = "([0-9a-f?]+)"', source)
     context = re.search(r'kContextSetupBytes\[\] =\s*"([0-9a-f]+)"\s*"([0-9a-f]+)"', source)
     check(row and pattern and context, f'{label}: no resolver row or pattern')
@@ -436,7 +512,7 @@ def check_script_sites(label, build, code_block):
     check(code_block[name_offset:code_block.index(b'\0', name_offset)] == b'AN.Player.Player_Character',
           f'{label}: constant {player} is not the player machine')
     source = (ROOT / 'src' / 'script_hook.cpp').read_text(encoding='utf-8')
-    active = re.search(r'\{"' + re.escape(build) + r'",.*?u, (\d+), (\d+)\}', source, re.S)
+    active = re.search(r'\{"' + re.escape(build) + r'",.*?u, (\d+), (\d+), 0x[0-9a-f]+u\}', source, re.S)
     active_offset = struct.unpack_from('<I', code_block, table + 8 * int(active.group(1)) + 4)[0] if active else 0
     check(bool(active) and code_block[active_offset:code_block.index(b'\0', active_offset)] == b'charging',
           f'{label}: the ability state constant is not "charging"')
@@ -450,9 +526,121 @@ def check_script_sites(label, build, code_block):
         check(offset in starts and code[offset] == opcode and code[offset - before:offset - before + len(w)] == w,
               f'{label}: script site {offset:#x} differs')
         check(code.count(w) == 1, f'{label}: script site {offset:#x} is ambiguous')
-    check(counts == SCRIPT_SITE_COUNTS, f'{label}: script sites {counts}')
+    expected = dict(SCRIPT_SITE_COUNTS, **({'NOCLIP_FALL': 1} if build in NOCLIP_FALL_BUILDS else {}))
+    check(counts == expected, f'{label}: script sites {counts}')
     check(len({offset for _, offset, *_ in sites}) == len(sites), f'{label}: two script sites share an instruction')
+    check_noclip_sites(label, code, sites)
+    check_noclip_ground(label, code, sites, script_imports(code_block), lengths)
+    check_noclip_entry(label, code, sites)
+    check_noclip_fall(label, code, sites, script_imports(code_block), build in NOCLIP_FALL_BUILDS)
     check_native_xp(label, build, code, lengths, starts, {offset for _, offset, *_ in sites})
+
+
+def check_noclip_ground(label, code, sites, imports, lengths):
+    """The ground probe's branch: the `jt` on `hit` after the handler's one layer-20 raycast_instant, past the marker
+    store. Its target places the character; the path No Clip forces when it refuses the ground places nothing."""
+    grounds = [offset for action, offset, *_ in sites if action == 'NOCLIP_GROUND']
+    places = [offset for action, offset, *_ in sites if action == 'NOCLIP_PLACE']
+    check(len(grounds) == 1 and len(places) == 1, f'{label}: No Clip ground sites {grounds}')
+    if len(grounds) != 1 or len(places) != 1:
+        return
+    at, place = grounds[0], places[0]
+    shaped = code[at] == 0x1c and code[at - len(NOCLIP_GROUND_HIT):at] == NOCLIP_GROUND_HIT and place < at < place + 0x60
+    check(shaped, f'{label}: No Clip ground site {at:#x} is not the probe\'s hit branch')
+    if not shaped:
+        return
+
+    def calls(pc, stop):
+        found, layer20 = [], False
+        while pc < stop and lengths[code[pc]]:
+            op = code[pc]
+            if op == 0x1f:
+                found.append(imports.get(struct.unpack_from('<H', code, pc + 1)[0]))
+            layer20 = layer20 or (op == 0x06 and code[pc + 1] == 20 and code[pc + 4] == 0x14 and
+                                  struct.unpack_from('<I', code, pc + 5)[0] == LAYER_FIELD)
+            if op in (0x38, 0x1b, 0x09):
+                break
+            pc += lengths[op]
+        return found, layer20
+
+    probe, layer20 = calls(place, at)
+    check(probe.count('raycast_instant') == 1 and layer20, f'{label}: no layer-20 ground probe before {at:#x}')
+    hit, _ = calls(struct.unpack_from('<i', code, at + 1)[0], len(code))
+    miss, _ = calls(at + 5, len(code))
+    check([c for c in hit if c in PLACEMENT_SETTERS] == list(PLACEMENT_SETTERS),
+          f'{label}: the probe\'s hit path does not place the character')
+    check(not any(c in PLACEMENT_SETTERS or c == 'rigidbody_set_transform_teleport' for c in miss),
+          f'{label}: the probe\'s no-ground path moves the character')
+
+
+def check_noclip_entry(label, code, sites):
+    """The free-movement block's own test: `getv wallhack; true; eq; jt` after the toggle branches, jumping forward into
+    the block that holds the marker store."""
+    entries = [offset for action, offset, *_ in sites if action == 'NOCLIP_ENTRY']
+    toggles = [offset for action, offset, *_ in sites if action == 'NOCLIP_TOGGLE']
+    places = [offset for action, offset, *_ in sites if action == 'NOCLIP_PLACE']
+    check(len(entries) == 1 and len(places) == 1 and toggles, f'{label}: No Clip entry sites {entries}')
+    if len(entries) != 1 or len(places) != 1 or not toggles:
+        return
+    at = entries[0]
+    target = struct.unpack_from('<i', code, at + 1)[0]
+    resumes = [offset for action, offset, *_ in sites if action == 'NOCLIP_RESUME']
+    moving = [offset for action, offset, opcode, *_ in sites if action == 'NOCLIP_TOGGLE' and opcode == 0x1c]
+    check(resumes == [at - 9] and moving == [at - 14] and code[at - 9] == 0x00,
+          f'{label}: No Clip resume site {resumes} is not the instruction after the toggle branch')
+    steps = sorted((offset, opcode) for action, offset, opcode, *_ in sites if action == 'NOCLIP_STEP')
+    check(steps == [(at - 7, 0x17), (at - 2, 0x04), (at - 1, 0x2c)] and
+          all(code[offset] == opcode for offset, opcode in steps) and
+          struct.unpack_from('<I', code, at - 6)[0] == WALLHACK,
+          f'{label}: No Clip step sites {steps} are not getv wallhack, true and eq before the block test')
+    check(code[at] == 0x1c and code[at - len(NOCLIP_ENTRY_TEST):at] == NOCLIP_ENTRY_TEST and min(toggles) < at < places[0] and
+          at < target < places[0], f'{label}: No Clip entry site {at:#x} is not the free-movement block test')
+
+
+def check_noclip_fall(label, code, sites, imports, present):
+    """ALN-NOCLIP (alienation_234): the `jf` on free movement's fall_through answer, which both of its paths return to;
+    its other way teleports the body 10 units down."""
+    falls = [offset for action, offset, *_ in sites if action == 'NOCLIP_FALL']
+    check(len(falls) == (1 if present else 0), f'{label}: No Clip fall sites {falls}')
+    for at in falls:
+        returns = sum(1 for pc in range(len(code) - 5) if code[pc] == 0x09 and struct.unpack_from('<I', code, pc + 1)[0] == at - 2)
+        drop = struct.unpack_from('<i', code, at + 6)[0]
+        teleport = imports.get(struct.unpack_from('<H', code, drop + 23)[0])
+        check(code[at] == 0x1d and code[at - 2:at] == bytes.fromhex('0e01') and returns == 2 and code[at + 5] == 0x1b and
+              code[drop + 12:drop + 18] == bytes.fromhex('0600 06f6 0600'.replace(' ', '')) and code[drop + 22] == 0x1f and
+              teleport == 'rigidbody_set_transform_teleport', f'{label}: No Clip fall site {at:#x} is not the fall-through drop')
+
+
+def script_imports(code_block):
+    """Native call index -> name, from the bytecode's import table (header words 3 and 4)."""
+    offset, count = struct.unpack_from('<2I', code_block, 0x0c)
+    table = struct.unpack_from('<I', code_block, 0x20)[0]
+    names = {}
+    for i in range(count):
+        name = struct.unpack_from('<H', code_block, offset + 4 * i)[0]
+        text = struct.unpack_from('<I', code_block, table + 8 * name + 4)[0]
+        names[i] = code_block[text:code_block.index(b'\0', text)].decode('latin-1')
+    return names
+
+
+def check_noclip_sites(label, code, sites):
+    """No Clip traps the two debug toggle branches of one handler, which reach the same toggle, and its marker store."""
+    toggles = sorted((offset, opcode) for action, offset, opcode, *_ in sites if action == 'NOCLIP_TOGGLE')
+    places = [offset for action, offset, *_ in sites if action == 'NOCLIP_PLACE']
+    check(len(toggles) == 2 and len(places) == 1, f'{label}: No Clip sites {toggles} {places}')
+    if len(toggles) != 2 or len(places) != 1:
+        return
+    for offset, _ in toggles:
+        check(code[offset - len(NOCLIP_TOGGLE_TEST):offset] == NOCLIP_TOGGLE_TEST,
+              f'{label}: No Clip site {offset:#x} is not the debug wallhack toggle branch')
+    (moving, moving_op), (idle, idle_op) = sorted(toggles, key=lambda t: t[1])
+    target = struct.unpack_from('<i', code, moving + 1)[0]
+    check(moving_op == 0x1c and idle_op == 0x1d and code[idle + 5] == 0x1b and
+          struct.unpack_from('<i', code, idle + 6)[0] == target, f'{label}: the No Clip branches reach different toggles')
+    check(code[target + 2] == 0x17 and struct.unpack_from('<I', code, target + 3)[0] == WALLHACK,
+          f'{label}: the No Clip toggle does not read wallhack')
+    check(code[places[0] - 1:places[0] + 5] == NOCLIP_MARKER_STORE and moving < places[0] < idle,
+          f'{label}: the No Clip marker store is not the handler\'s')
 
 
 def check_native_xp(label, build, code, lengths, starts, trapped):

@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cfloat>
 #include <cmath>
@@ -34,6 +35,9 @@
 #include <imgui_internal.h>
 
 #include "aln_displays.h"
+#include "cheats_page.h"
+#include "graphics_cards.h"
+#include "settings.h"
 #include "incident_page.h"
 #include "launcher_quit.h"
 #include "options.h"
@@ -638,12 +642,19 @@ void TestStartupOrder(const fs::path& source) {
     const std::string run = Between(app, "bool Run(Outcome& outcome) {", "Outcome Frame() {");
     CHECK(InOrder(run, {"options.restore = ReadPlacement(settings_);", "aln_startup_phase(\"launcher opening\");",
                         "if (!host_.Open(options)) {", "aln_startup_phase(\"launcher loading pages\");",
-                        "LoadSystemFonts(", "updater_->StartCheck();", "Log(\"pages ready in %llu ms\"",
+                        "aln::launcher::StartupSteps steps(SDL_GetTicks());", "steps.Done(\"displays\"",
+                        "LoadSystemFonts(", "steps.Done(\"fonts\"", "steps.Done(\"dlc\"", "steps.Done(\"layout\"",
+                        "updater_->StartCheck();", "steps.Done(\"updater\"", "Log(\"%s\", steps.Line().c_str());",
                         "aln_startup_phase(\"launcher first frame\");", "host_.BeginFrame();", "outcome = Frame();",
                         "host_.EndFrame(LauncherTheme().bg);", "aln_startup_phase(\"launcher showing\");", "host_.Show();",
                         "Log(\"shown, first frame in %llu ms\"", "aln_startup_phase(\"launcher running\");",
-                        "while (outcome == Outcome::kRunning) {", "host_.EndFrame(LauncherTheme().bg);",
-                        "GraphicsProbeDue(", "aln_startup_phase(\"launcher loop ended\");",
+                        "aln::launcher::InteractionTrace trace(SDL_GetTicks(), host_.Focused());",
+                        "host_.TraceInput(&trace);", "while (outcome == Outcome::kRunning) {", "host_.WaitForFrame()",
+                        "outcome = Frame();", "trace.Release(", "host_.EndFrame(LauncherTheme().bg);",
+                        "trace.PageShown(presented, SidebarPageName(shown_page))", "GraphicsProbeDue(",
+                        "graphics_detection_.Take()", "trace.Frame(ended,", "host_.TraceInput(nullptr);",
+                        "trace.Close(SDL_GetTicks())", "graphics_detection_.Wait();",
+                        "aln_startup_phase(\"launcher loop ended\");",
                         "SavePlacement(placement_.Flush());", "host_.LogPlacement(\"close\", *placement_.Current());",
                         "host_.Close();"}));
     CHECK(Count(run, "host_.Show();") == 1);
@@ -1064,6 +1075,105 @@ void TestSidebarScrollFrames() {
     }
 }
 
+// The first click after the window appears selects its page at once, at every scale and maximized; hover alone selects
+// nothing; clicks queued behind a stall are applied in order; a focus loss does not eat the next click; and graphics
+// card detection running in the background never holds a page change back.
+void TestFirstInteraction() {
+    const int dlc = SidebarIndex(PageId::kDlc), cheats = SidebarIndex(PageId::kCheats);
+    const int controls = SidebarIndex(PageId::kControls), display = SidebarIndex(PageId::kDisplay);
+    constexpr LogicalWindow kMaximized{1536, 824};  // a 1920x1080 display at 125% less its taskbar
+    for (const float scale : {1.0f, 1.25f, 1.5f, 2.25f}) {
+        for (const LogicalWindow& window : {kRoomyWindows[1], kMaximized}) {
+            HeadlessLauncher launcher(window, scale);
+            launcher.Frames(1);
+            ImGuiIO& io = ImGui::GetIO();
+            const ImVec2 target = launcher.RowCenter(controls);
+            io.AddMousePosEvent(target.x, target.y);
+            io.AddMouseButtonEvent(0, true);
+            launcher.Frames(1);
+            io.AddMouseButtonEvent(0, false);
+            launcher.Frames(2);
+            CHECK(launcher.page() == controls);
+            launcher.MoveMouse(launcher.RowCenter(dlc));
+            launcher.Frames(3);
+            CHECK(launcher.page() == controls);
+            launcher.Click(launcher.RowCenter(dlc));
+            CHECK(launcher.page() == dlc);
+        }
+    }
+
+    {
+        HeadlessLauncher launcher(kRoomyWindows[1], 1.25f);
+        launcher.Frames(1);
+        ImGuiIO& io = ImGui::GetIO();
+        const ImVec2 first = launcher.RowCenter(cheats), passing = launcher.RowCenter(display);
+        const ImVec2 last = launcher.RowCenter(controls);
+        io.AddMousePosEvent(first.x, first.y);
+        io.AddMouseButtonEvent(0, true);
+        io.AddMouseButtonEvent(0, false);
+        io.AddMousePosEvent(passing.x, passing.y);
+        io.AddMousePosEvent(last.x, last.y);
+        io.AddMouseButtonEvent(0, true);
+        io.AddMouseButtonEvent(0, false);
+        std::vector<int> pages;
+        for (int frame = 0; frame < 8; ++frame) {
+            launcher.Frames(1);
+            if (pages.empty() || pages.back() != launcher.page()) pages.push_back(launcher.page());
+        }
+        CHECK((pages == std::vector<int>{0, cheats, controls}));
+    }
+
+    {
+        HeadlessLauncher launcher(kMaximized, 1.25f);
+        launcher.Frames(1);
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddFocusEvent(false);
+        launcher.Frames(2);
+        const ImVec2 target = launcher.RowCenter(controls);
+        io.AddFocusEvent(true);
+        io.AddMousePosEvent(target.x, target.y);
+        io.AddMouseButtonEvent(0, true);
+        launcher.Frames(1);
+        io.AddMouseButtonEvent(0, false);
+        launcher.Frames(2);
+        CHECK(launcher.page() == controls);
+        // Focus lost in the middle of a click: the next click works on its own.
+        launcher.MoveMouse(launcher.RowCenter(display));
+        io.AddMouseButtonEvent(0, true);
+        launcher.Frames(1);
+        io.AddFocusEvent(false);
+        launcher.Frames(1);
+        io.AddFocusEvent(true);
+        io.AddMouseButtonEvent(0, false);
+        launcher.Frames(2);
+        launcher.Click(launcher.RowCenter(dlc));
+        CHECK(launcher.page() == dlc);
+    }
+
+    {
+        HeadlessLauncher launcher(kRoomyWindows[1], 1.5f);
+        launcher.Frames(1);
+        GraphicsDetection detection;
+        std::atomic<bool> clicked{false}, saw_click{false};
+        CHECK(detection.Start([&] {
+            const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!clicked.load() && std::chrono::steady_clock::now() < give_up) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            saw_click = clicked.load();
+            return GraphicsCards{};
+        }));
+        launcher.Click(launcher.RowCenter(controls));
+        CHECK(launcher.page() == controls && detection.Busy());
+        clicked = true;
+        std::optional<GraphicsCards> cards;
+        for (int frame = 0; frame < 5000 && !(cards = detection.Take()); ++frame) {
+            launcher.Frames(1);
+        }
+        CHECK(cards.has_value() && saw_click.load());
+    }
+}
+
 // The labels fit beside the scrollbar in the system font the launcher really uses, at every scale.
 void TestSidebarLabelsFit() {
     using namespace trg::layout;
@@ -1376,6 +1486,125 @@ void TestClosingWithWorkInFlight() {
     CHECK(PlayerTestOf(folders.Saved("ALN-BBBBBB")) == PlayerTest::kAwaitingAnswer);
 }
 
+// ALN-NOCLIP: the launcher's Cheats page as the launcher draws it (DrawCheatRows): seven rows, No Clip last with Off and
+// On bound to this launcher session, never to the settings file; disabled without its verified hooks.
+class CheatsFrames {
+public:
+    explicit CheatsFrames(uint32_t supported) : supported_(supported) {
+        context_ = ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.LogFilename = nullptr;
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+        io.Fonts->AddFontDefault();
+        io.DisplaySize = ImVec2(1400, 3000);
+        GImGui->TestEngineHookItems = true;
+        trg::LauncherConfig config;
+        config.settings = &settings_;
+        config.fonts.size = trg::layout::kTextBody;
+        trg::Page page;
+        page.name = "Cheats";
+        page.draw = [this](trg::Ui& ui) {
+            aln::DrawCheatRows(ui, supported_);
+            ui.EndRows();
+        };
+        config.pages.push_back(std::move(page));
+        launcher_ = std::make_unique<trg::Launcher>(std::move(config));
+        Frames(3);
+    }
+    ~CheatsFrames() {
+        launcher_.reset();
+        ImGui::DestroyContext(context_);
+    }
+    CheatsFrames(const CheatsFrames&) = delete;
+    CheatsFrames& operator=(const CheatsFrames&) = delete;
+
+    void Frames(int count = 1) {
+        for (int i = 0; i < count; ++i) {
+            g_items.clear();
+            ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            launcher_->Frame();
+            ImGui::Render();
+        }
+    }
+
+    std::vector<SeenItem> Items(std::string_view label) const {
+        std::vector<SeenItem> found;
+        for (const SeenItem& item : g_items) {
+            if (VisibleLabel(item.label) == label) found.push_back(item);
+        }
+        return found;
+    }
+
+    bool Click(const SeenItem& item) {
+        if (item.disabled) return false;
+        const ImVec2 at = item.rect.GetCenter();
+        ImGui::GetIO().AddMousePosEvent(at.x, at.y);
+        Frames();
+        ImGui::GetIO().AddMouseButtonEvent(0, true);
+        Frames();
+        ImGui::GetIO().AddMouseButtonEvent(0, false);
+        Frames(2);
+        return true;
+    }
+
+    MemorySettings& settings() { return settings_; }
+
+private:
+    uint32_t supported_;
+    ImGuiContext* context_ = nullptr;
+    MemorySettings settings_;
+    std::unique_ptr<trg::Launcher> launcher_;
+};
+
+void TestCheatsPage() {
+    using aln::cheats::Cheat;
+    aln::ClearSessionCheats();
+    const uint32_t all = aln::cheats::SupportedCheats("CUSA00062-1.06");
+    {
+        CheatsFrames page(all);
+        const std::vector<SeenItem> off = page.Items("Off"), on = page.Items("On");
+        // Infinite Health, Infinite Ammo, Infinite Rush, Fast Cooldowns and No Clip are Off/On; the two multipliers are
+        // combos between Fast Cooldowns and No Clip.
+        CHECK(off.size() == 5 && on.size() == 5);
+        if (off.size() != 5 || on.size() != 5) return;
+        int between = 0;
+        for (const SeenItem& item : g_items) {
+            between += item.rect.Min.y > on[3].rect.Max.y && item.rect.Max.y < on[4].rect.Min.y;
+        }
+        CHECK(between >= 2);
+        for (size_t row = 0; row < 4; ++row) {
+            CHECK(on[row].rect.Max.y < on[4].rect.Min.y && off[row].rect.Max.y < off[4].rect.Min.y);
+        }
+        CHECK(!on[4].disabled && aln::SessionCheatValue(Cheat::NoClip) == 0);
+        CHECK(page.Click(on[4]));
+        CHECK(aln::SessionCheatValue(Cheat::NoClip) == 1);
+        CHECK(page.settings().Get(aln::cheats::Info(Cheat::NoClip).key, "absent") == "absent");
+        CHECK(page.Click(page.Items("Off")[4]));
+        CHECK(aln::SessionCheatValue(Cheat::NoClip) == 0);
+        CHECK(page.Click(page.Items("On")[4]));
+        CHECK(page.Click(page.Items("On")[0]));
+        CHECK(page.settings().Get(aln::cheats::Info(Cheat::InfiniteHealth).key, "absent") != "absent");
+        CHECK(aln::SessionCheatValue(Cheat::NoClip) == 1);
+        CHECK(page.settings().Get(aln::cheats::Info(Cheat::NoClip).key, "absent") == "absent");
+    }
+    {
+        // A build whose No Clip hooks did not verify: the row is there and cannot be chosen.
+        aln::ClearSessionCheats();
+        CheatsFrames page(all & ~aln::cheats::Bit(Cheat::NoClip));
+        const std::vector<SeenItem> on = page.Items("On");
+        CHECK(on.size() == 5 && on.size() == 5 && on[4].disabled && !on[0].disabled);
+        if (on.size() == 5) CHECK(!page.Click(on[4]));
+        CHECK(aln::SessionCheatValue(Cheat::NoClip) == 0);
+    }
+    const std::string help = aln::CheatRowHelp(aln::cheats::Info(Cheat::NoClip));
+    CHECK(help.rfind("Walk through walls and obstacles without falling", 0) == 0 &&
+          help.find(aln::cheats::kSessionOnlyNote) != std::string::npos);
+    CHECK(aln::CheatRowHelp(aln::cheats::Info(Cheat::MovementSpeed)) == aln::cheats::Info(Cheat::MovementSpeed).help);
+    aln::ClearSessionCheats();
+}
+
 } // namespace
 
 void ImGuiTestEngineHook_ItemAdd(ImGuiContext*, ImGuiID id, const ImRect& bb, const ImGuiLastItemData* item) {
@@ -1414,12 +1643,14 @@ int main() {
     TestStartupOrder(source);
     TestSidebarScrollRange();
     TestSidebarScrollFrames();
+    TestFirstInteraction();
     TestSidebarLabelsFit();
     TestBugReportLoadsItsLogsOffTheUiThread();
     TestNewReplyOpensItsOwnReportFirst();
     TestAnAnswerThatCannotBeSentIsNotKept();
     TestStillHappeningLeadsToANewReport();
     TestClosingWithWorkInFlight();
+    TestCheatsPage();
     std::printf("%d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

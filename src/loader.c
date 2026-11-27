@@ -551,6 +551,8 @@ int main(int argc, char **argv) {
     int skip_launcher = 0, force_launcher = 0, game_child = 0;
     const char *boot=NULL, *content_profile=NULL, *app0=NULL, *user_dir=NULL, *logs_dir=NULL, *log_file=NULL, *launcher_renderer=NULL;
     int first_option = 1;
+    const char *session_cheats[ALN_SESSION_CHEAT_ARGUMENTS_MAX];
+    int session_cheat_count = 0;
     if (argc > 1 && strncmp(argv[1], "--", 2)) { boot = argv[1]; first_option = 2; }
     for (int i = first_option; i < argc; ++i) {
         if (!strcmp(argv[i], "--cpu-only")) cpu_only = 1;
@@ -565,12 +567,17 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--launcher")) force_launcher = 1;
         else if (!strcmp(argv[i], "--launcher-renderer") && i+1<argc) launcher_renderer=argv[++i];
         else if (!strcmp(argv[i], "--aln-game")) game_child = 1;
+        else if (!strncmp(argv[i], ALN_SESSION_CHEAT_ARGUMENT, strlen(ALN_SESSION_CHEAT_ARGUMENT)) &&
+                 session_cheat_count < ALN_SESSION_CHEAT_ARGUMENTS_MAX)
+            session_cheats[session_cheat_count++] = argv[i];
         else if (!strcmp(argv[i], "--timeout") && i+1<argc) timeout_seconds=(unsigned)strtoul(argv[++i],NULL,10);
         else {
             fprintf(stderr, "Unknown option: %s\nUsage: %s [boot.bin] [--cpu-only] [--strict-imports] [--check-imports] [--content-profile file] [--app0 dir] [--user dir] [--logs dir] [--log file] [--aln-skip-launcher] [--launcher] [--launcher-renderer auto|software|direct3d11] [--timeout seconds]\n", argv[i], argv[0]);
             return 1;
         }
     }
+    /* Only the launcher's own game process takes a session-only cheat: a plain start always begins with it Off. */
+    for (int i = 0; game_child && i < session_cheat_count; ++i) aln_session_cheat_argument(session_cheats[i]);
     static AlnPaths paths;
     const AlnPathRequest request={boot,content_profile,app0,user_dir,logs_dir};
     if (!aln_resolve_paths(&request,&paths)) fail(paths.error[0] ? paths.error : "cannot locate the game folders");

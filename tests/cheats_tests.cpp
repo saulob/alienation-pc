@@ -25,6 +25,7 @@
 #include "net/online_config.h"
 #include "options.h"
 #include "runtime_cheats.h"
+#include "game_process.h"
 #include "settings.h"
 
 namespace fs = std::filesystem;
@@ -92,11 +93,11 @@ std::string ReadSource(const char* relative) {
 }
 
 void TestCanonicalList() {
-  constexpr Cheat order[] = {Cheat::InfiniteHealth, Cheat::InfiniteAmmo,         Cheat::InfiniteRush,
-                             Cheat::FastCooldowns,  Cheat::MovementSpeed,        Cheat::DamageMultiplier};
-  constexpr const char* labels[] = {"Infinite Health", "Infinite Ammo",  "Infinite Rush",
-                                    "Fast Cooldowns",  "Movement Speed", "Damage Multiplier"};
-  CHECK(std::size(kCheats) == kCheatCount && kCheatCount == 6 && ALN_CHEAT_COUNT == 6);
+  constexpr Cheat order[] = {Cheat::InfiniteHealth, Cheat::InfiniteAmmo,  Cheat::InfiniteRush,     Cheat::FastCooldowns,
+                             Cheat::MovementSpeed,  Cheat::DamageMultiplier, Cheat::NoClip};
+  constexpr const char* labels[] = {"Infinite Health", "Infinite Ammo",     "Infinite Rush", "Fast Cooldowns",
+                                    "Movement Speed",  "Damage Multiplier", "No Clip"};
+  CHECK(std::size(kCheats) == kCheatCount && kCheatCount == 7 && ALN_CHEAT_COUNT == 7);
   for (const CheatInfo& info : kCheats) {
     CHECK(std::string(info.key) != "cheat_experience_multiplier" && std::string(info.label).find("Experience") == std::string::npos);
   }
@@ -113,9 +114,12 @@ void TestCanonicalList() {
   for (size_t i = 0; i < 4; ++i) {
     CHECK(kCheats[i].toggle());
   }
-  for (size_t i = 4; i < kCheatCount; ++i) {
-    CHECK(!kCheats[i].toggle());
+  CHECK(!kCheats[4].toggle() && !kCheats[5].toggle() && kCheats[6].toggle());
+  // ALN-NOCLIP: No Clip is the one session-only cheat; every other cheat keeps its launcher setting.
+  for (const CheatInfo& info : kCheats) {
+    CHECK(Persisted(info.cheat) == (info.cheat != Cheat::NoClip));
   }
+  CHECK(std::string(Info(Cheat::NoClip).help) == "Walk through walls and obstacles without falling");
 }
 
 bool ChoicesAre(Cheat cheat, std::initializer_list<std::pair<int, const char*>> expected) {
@@ -143,6 +147,10 @@ void TestChoicesAndDefaults() {
   for (size_t i = 0; i < 4; ++i) {
     CHECK(ChoicesAre(kCheats[i].cheat, {{0, "Off"}, {1, "On"}}));
   }
+  CHECK(ChoicesAre(Cheat::NoClip, {{0, "Off"}, {1, "On"}}) && OffValue(Cheat::NoClip) == 0);
+  for (const char* saved : {"1", "on", "true", "yes", "0", ""}) {
+    CHECK(ValueFromSaved(Cheat::NoClip, saved) == 0);
+  }
   CHECK(ChoicesAre(Cheat::MovementSpeed, {{1, "Off"}, {2, "2x"}, {4, "4x"}}));
   CHECK(ChoicesAre(Cheat::DamageMultiplier, {{1, "Off"}, {2, "2x"}, {4, "4x"}, {6, "6x"}, {10, "10x"}, {100, "100x"}}));
   CHECK(std::string(Info(Cheat::DamageMultiplier).key) == "cheat_damage_multiplier");
@@ -160,9 +168,10 @@ void TestChoicesAndDefaults() {
   for (const CheatInfo& info : kCheats) {
     for (const aln::ManagedSetting& setting : aln::ManagedSettings()) {
       managed += setting.key == info.key;
+      CHECK(Persisted(info.cheat) || setting.key != info.key);
     }
   }
-  CHECK(managed == kCheatCount);
+  CHECK(managed == kCheatCount - 1);
 }
 
 void TestSavedParsing() {
@@ -480,7 +489,7 @@ void TestSavedSettingsAndOnline(const fs::path& temp) {
   WriteFile(file, AllOnFile(false));
   std::array<int, ALN_CHEAT_COUNT> values = SavedOf(file);
   for (const CheatInfo& info : kCheats) {
-    CHECK(values[Index(info.cheat)] == info.choices.back().value);
+    CHECK(values[Index(info.cheat)] == (Persisted(info.cheat) ? info.choices.back().value : OffValue(info.cheat)));
   }
 
   WriteFile(file, AllOnFile(true));
@@ -535,6 +544,73 @@ void TestSavedSettingsAndOnline(const fs::path& temp) {
   aln_saved_cheats(file.string().c_str(), nullptr, 0);
 }
 
+// ALN-NOCLIP: the launcher's No Clip choice reaches the game started by Play (same process, or the separate game
+// process through its arguments), is never written, and is Off again in a new program start.
+void TestSessionCheatHandoff(const fs::path& temp) {
+  using aln::ApplySessionCheatArgument, aln::ClearSessionCheats, aln::SessionCheatArguments, aln::SessionCheatValue,
+      aln::SetSessionCheatValue;
+  const fs::path file = temp / "handoff.ini";
+  SetEnv("ALN_ONLINE", nullptr);
+  WriteFile(file, "cheat_movement_speed = 2\n");
+  const std::string before = ReadFile(file);
+  ClearSessionCheats();
+  CHECK(SessionCheatValue(Cheat::NoClip) == 0 && SavedOf(file)[Index(Cheat::NoClip)] == 0);
+  {
+    const aln::LauncherSettings settings(file);
+    CHECK(SessionCheatArguments(settings).empty());
+  }
+  SetSessionCheatValue(Cheat::NoClip, 1);
+  SetSessionCheatValue(Cheat::InfiniteHealth, 1);
+  CHECK(SessionCheatValue(Cheat::NoClip) == 1 && SessionCheatValue(Cheat::InfiniteHealth) == 0);
+  std::array<int, ALN_CHEAT_COUNT> values = SavedOf(file);
+  CHECK(values[Index(Cheat::NoClip)] == 1 && values[Index(Cheat::MovementSpeed)] == 2);
+  {
+    aln::LauncherSettings settings(file);
+    const std::vector<std::string> arguments = SessionCheatArguments(settings);
+    CHECK(arguments.size() == 1 && arguments[0] == std::string(kSessionCheatArgument) + Info(Cheat::NoClip).key);
+    CHECK(settings.Save());
+  }
+  CHECK(ReadFile(file).find(Info(Cheat::NoClip).key) == std::string::npos);
+  runtime_cheats_set_online(0);
+  runtime_cheats_start(values.data(), values.size(), kAll);
+  CHECK(runtime_cheat_value(int(Cheat::NoClip)) == 1);
+
+  // Online Play from the settings or ALN_ONLINE: nothing reaches the game.
+  WriteFile(file, "online_enabled = 1\n");
+  {
+    const aln::LauncherSettings settings(file);
+    CHECK(SessionCheatArguments(settings).empty() && SavedOf(file)[Index(Cheat::NoClip)] == 0);
+  }
+  WriteFile(file, before);
+  SetEnv("ALN_ONLINE", "1");
+  CHECK(SavedOf(file)[Index(Cheat::NoClip)] == 0);
+  {
+    const aln::LauncherSettings settings(file);
+    CHECK(SessionCheatArguments(settings).empty());
+  }
+  SetEnv("ALN_ONLINE", nullptr);
+
+  // A new program start: nothing chosen, Off; the game process takes the launcher's argument only.
+  ClearSessionCheats();
+  CHECK(SavedOf(file)[Index(Cheat::NoClip)] == 0);
+  CHECK(!ApplySessionCheatArgument("--aln-session-cheat=cheat_movement_speed"));
+  CHECK(!ApplySessionCheatArgument("--aln-session-cheat="));
+  CHECK(!ApplySessionCheatArgument("--aln-session-cheats=cheat_no_clip"));
+  CHECK(SessionCheatValue(Cheat::NoClip) == 0);
+  aln_session_cheat_argument(nullptr);
+  aln_session_cheat_argument((std::string(kSessionCheatArgument) + Info(Cheat::NoClip).key).c_str());
+  CHECK(SessionCheatValue(Cheat::NoClip) == 1 && SavedOf(file)[Index(Cheat::NoClip)] == 1);
+  CHECK(std::string(kSessionCheatArgument) == ALN_SESSION_CHEAT_ARGUMENT);
+
+  // A stale argument of this process is never forwarded; the launcher adds the current choice itself.
+  const std::vector<std::string> forwarded = aln::GameProcessArguments(
+      {"--app0", "x", std::string(kSessionCheatArgument) + Info(Cheat::NoClip).key}, "");
+  for (const std::string& argument : forwarded) CHECK(argument.rfind(kSessionCheatArgument, 0) != 0);
+  CHECK(std::find(forwarded.begin(), forwarded.end(), "--app0") != forwarded.end());
+  ClearSessionCheats();
+  CHECK(ReadFile(file) == before);
+}
+
 void TestSessionNeverWrites(const fs::path& temp) {
   const fs::path file = temp / "session.ini";
   SetEnv("ALN_ONLINE", nullptr);
@@ -553,6 +629,15 @@ void TestSessionNeverWrites(const fs::path& temp) {
   runtime_cheats_start(values.data(), values.size(), kAll);
   CHECK(runtime_cheat_value(int(Cheat::MovementSpeed)) == 2);
   CHECK(runtime_cheat_value(int(Cheat::FastCooldowns)) == 0);
+
+  // ALN-NOCLIP: turned On for the session, never written, Off again after a restart even with a hand-edited line.
+  CHECK(runtime_cheat_change(int(Cheat::NoClip), 0) == 1 && runtime_cheat_value(int(Cheat::NoClip)) == 1);
+  CHECK(ReadFile(file) == before);
+  WriteFile(file, "cheat_no_clip = 1\ncheat_movement_speed = 2\n");
+  values = SavedOf(file);
+  CHECK(values[Index(Cheat::NoClip)] == 0);
+  runtime_cheats_start(values.data(), values.size(), kAll);
+  CHECK(runtime_cheat_value(int(Cheat::NoClip)) == 0 && runtime_cheat_value(int(Cheat::MovementSpeed)) == 2);
 }
 
 void TestLauncherOnlineClearsSaved(const fs::path& temp) {
@@ -563,14 +648,15 @@ void TestLauncherOnlineClearsSaved(const fs::path& temp) {
   CHECK(aln::OnlinePlayRequested(settings));
   CHECK(aln::TurnCheatsOff(settings));
   for (const CheatInfo& info : kCheats) {
-    CHECK(settings.Get(info.key, "?") == OffSaved(info.cheat));
+    if (Persisted(info.cheat)) CHECK(settings.Get(info.key, "?") == OffSaved(info.cheat));
   }
   CHECK(!aln::TurnCheatsOff(settings));
   CHECK(settings.Save());
   const aln::LauncherSettings reread(file);
   for (const CheatInfo& info : kCheats) {
-    CHECK(reread.Get(info.key, "?") == OffSaved(info.cheat));
+    if (Persisted(info.cheat)) CHECK(reread.Get(info.key, "?") == OffSaved(info.cheat));
   }
+  CHECK(SavedOf(file)[Index(Cheat::NoClip)] == 0);
 
   WriteFile(file, AllOnFile(false));
   SetEnv("ALN_ONLINE", "yes");
@@ -582,7 +668,7 @@ void TestLauncherOnlineClearsSaved(const fs::path& temp) {
   aln::LauncherSettings reset(file);
   reset.ResetToDefaults();
   for (const CheatInfo& info : kCheats) {
-    CHECK(reset.Get(info.key, "?") == OffSaved(info.cheat));
+    if (Persisted(info.cheat)) CHECK(reset.Get(info.key, "?") == OffSaved(info.cheat));
   }
 
   aln::net::OnlineConfig config;
@@ -706,13 +792,23 @@ void TestMenuModel() {
   CHECK(kMenuRowCount == kCheatCount + kActionCount);
   constexpr const char* row_labels[] = {"Infinite Health", "Infinite Ammo", "Infinite Rush", "Fast Cooldowns",
                                         "Add 10 Ability Points", "Level Up (+1 Level)", "Add XP Multiplier (+1x)",
-                                        "Movement Speed", "Damage Multiplier"};
+                                        "Damage Multiplier", "Movement Speed", "No Clip"};
+  CHECK(std::size(row_labels) == kMenuRowCount);
   for (size_t i = 0; i < kMenuRowCount; ++i) {
     CHECK(std::string(kMenuRows[i].label) == row_labels[i]);
     CHECK((kMenuRows[i].kind == RowKind::Action) == (i >= 4 && i <= 6));
   }
   CHECK(kMenuRows[4].action == Action::AddAbilityPoints && kMenuRows[5].action == Action::LevelUp &&
         kMenuRows[6].action == Action::AddXpMultiplier);
+  // Each cheat row keeps its own cheat; only the in-game order differs from kCheats, which the launcher keeps.
+  constexpr Cheat row_cheats[] = {Cheat::InfiniteHealth, Cheat::InfiniteAmmo, Cheat::InfiniteRush, Cheat::FastCooldowns,
+                                  Cheat::DamageMultiplier, Cheat::MovementSpeed, Cheat::NoClip};
+  for (size_t i = 0, c = 0; i < kMenuRowCount; ++i) {
+    if (kMenuRows[i].kind != RowKind::Cheat) continue;
+    CHECK(kMenuRows[i].cheat == row_cheats[c] && std::string(kMenuRows[i].label) == Info(row_cheats[c]).label);
+    ++c;
+  }
+  CHECK(kCheats[4].cheat == Cheat::MovementSpeed && kCheats[5].cheat == Cheat::DamageMultiplier);
   CHECK(std::string(ActionView(Action::AddXpMultiplier, false, kAll).state) == "Add");
   CHECK(ActionView(Action::AddXpMultiplier, true, kAll).state == nullptr);
   CHECK(std::string(ActionView(Action::AddXpMultiplier, false, kAllCheats).state) == "Unavailable");
@@ -739,6 +835,10 @@ void TestMenuModel() {
   CHECK(std::string(unavailable.state) == "Unavailable" && !unavailable.lit);
   const RowText locked = RowView(Cheat::MovementSpeed, 6, true, kAll);
   CHECK(locked.state == nullptr && !locked.lit);
+  const RowText no_clip = RowView(Cheat::NoClip, 1, false, kAll);
+  CHECK(std::string(no_clip.state) == "On" && no_clip.lit);
+  CHECK(std::string(RowView(Cheat::NoClip, 1, false, kAll & ~Bit(Cheat::NoClip)).state) == "Unavailable");
+  CHECK(RowView(Cheat::NoClip, 1, true, kAll).state == nullptr);
 
   // The panel follows the display's content scale a step down (0.75x), never under 1.25x, and shrinks to 45% of the
   // screen's width but not below 1x.
@@ -768,6 +868,18 @@ void TestMenuModel() {
   CHECK(overlay.find("aln::cheats::MenuScale(") != std::string::npos);
   CHECK(overlay.find("cheat_list.Resolve(") != std::string::npos);
   CHECK(overlay.find("aln::cheats::CloseHint(") != std::string::npos);
+  // No Clip shows only as its F10 row: no marker while playing; the FPS counter stays.
+  CHECK(overlay.find("NoClipIndicator") == std::string::npos && overlay.find("NO CLIP ON") == std::string::npos);
+  CHECK(ReadSource("src/aln_cheat_menu.h").find("NO CLIP ON") == std::string::npos);
+  CHECK(overlay.find("        FpsCounter();") != std::string::npos);
+  // The launcher's Cheats page draws every cheat, No Clip included, through DrawCheatRows (aln-launcher-ui-tests
+  // draws that function); the loader takes a session-only cheat only in the launcher's game process.
+  const std::string launcher = ReadSource("launcher/launcher.cpp");
+  CHECK(launcher.find("DrawCheatRows(ui, supported);") != std::string::npos);
+  CHECK(launcher.find("SessionCheatArguments(settings)") != std::string::npos);
+  const std::string loader = ReadSource("src/loader.c");
+  CHECK(loader.find("for (int i = 0; game_child && i < session_cheat_count; ++i) aln_session_cheat_argument(") !=
+        std::string::npos);
 }
 
 void TestOptionsPage() {
@@ -928,6 +1040,7 @@ int main(int argc, char** argv) {
   RunCoop();
   TestSavedSettingsAndOnline(temp);
   TestSessionNeverWrites(temp);
+  TestSessionCheatHandoff(temp);
   TestLauncherOnlineClearsSaved(temp);
   TestHotkey();
   TestMenuModel();

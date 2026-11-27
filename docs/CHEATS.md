@@ -13,6 +13,7 @@ Optional gameplay modifiers for offline and local play. Every cheat is **Off** b
 | Add XP Multiplier (+1x) | action (Add) | one press raises the game's own XP multiplier (the number next to LEVEL) by 1x |
 | Movement Speed | Off / 2x / 4x | local players' walking and running speed |
 | Damage Multiplier | Off / 2x / 4x / 6x / 10x / 100x | HP enemies lose to local players' hits |
+| No Clip | Off / On | Player 1 walks through walls and obstacles without falling; session only, never saved |
 
 The three actions are one-shot commands of the in-game menus (F10 and F1). They are not settings: nothing stays On,
 nothing is saved to the launcher, each press is carried out once, and a press the game has not used yet is dropped
@@ -20,13 +21,15 @@ when the menu closes.
 
 ## Local co-op
 
-- The six toggled rows apply to **every local human player** (`player_idx` 0 to 3, `is_local_player` true), each
+- The toggled rows except No Clip apply to **every local human player** (`player_idx` 0 to 3, `is_local_player` true), each
   evaluated on its own. Remote players, AI-driven players, enemies and any player the port cannot identify are never
   changed.
 - **Level Up** and **Add XP Multiplier** reach **every local human once** per press: the press makes a round over the
   local slots that ran recently, and each slot takes its turn on its own, in any order. A player at the level cap is
   handled without a level; a player who stops running is dropped; a slot whose multiplier cannot be raised stays
   pending until the menu closes. Each player keeps their own multiplier.
+- **No Clip** is **Player 1 only** (slot 0): the co-op camera and its leash follow every player, so a guest's free
+  movement is not reliable. Guests keep normal movement and collision.
 - **Add 10 Ability Points** is **Player 1 only** (slot 0): the shared menu does not know which player opened it. It
   waits if Player 1 is not a local human, and also adds the bonus to the talent menu's count, which does not say whose
   menu it is.
@@ -40,6 +43,7 @@ build's own files when the game starts.
 | --- | --- |
 | Infinite Health, Infinite Ammo, Infinite Rush, Fast Cooldowns, Add 10 Ability Points, Level Up, Movement Speed, Damage Multiplier | confirmed |
 | Add XP Multiplier (+1x) | not confirmed yet |
+| No Clip | not confirmed yet |
 
 ## How it works
 
@@ -77,7 +81,9 @@ What each row does:
     While an ability is "charging", the cheat fills it by 1/30 at each of the game's ready checks, about half a second
     in total. The game's own check then makes it ready. The active time of an ability is unchanged.
 - **Movement Speed**: the player's locomotion states scale their walking velocity by the game's own speed multiplier
-  (armor speed, boosts and slows). The cheat multiplies that value, so only horizontal locomotion changes.
+  (armor speed, boosts and slows). The cheat multiplies that value, which becomes both the animation's speed (`beh_vel`)
+  and the target velocity the locomotion gives the rigid body, so only horizontal locomotion changes. With No Clip On
+  the character is placed by free movement instead, and No Clip multiplies its own step by the same value.
 - **Add XP Multiplier (+1x)**: the game has its own XP multiplier, the number shown next to LEVEL and MISSION XP. It is
   the float `_money.pocket_multiplier` of the player: the HUD shows its integer part, and the XP award is scaled by the
   same integer. The game grows it continuously as you earn XP, clamps it at `_money.pocket_multiplier_max` (5 by
@@ -116,6 +122,97 @@ What each row does:
   - Mission XP is not inflated.
   - At the level cap, the press does nothing.
 
+## No Clip
+
+No Clip switches on the developers' own free-movement mode of the player machine (`wallhack`), which every build still
+has, dormant in release because its toggle only comes from the debug events. Only Player 1. The usual movement (left
+stick, or the movement keys) then moves a marker, and each frame the game casts its own ray from 100 units above to 100
+below the marker against the ground layers (layer 20) and puts the character, its animation, its scene and its rigid
+body at the first surface the ray hit.
+
+Left alone, that mode is a developer's fly-over tool (alienation_233): the marker moves at 10 units a second per unit of
+stick times a ramp that keeps growing while the stick is held, and the first surface from above is the top of whatever
+stands there, so the character lands on trains, crate stacks and walls. No Clip changes both at the game's own values:
+
+- **Speed:** at the marker store, the game's step is divided by its ramp and scaled from the base of 10 to the
+  character's own walking speed, so direction, stick strength and the game's frame time stay the game's. The player's
+  speed comes from its animations, not from a script value, so the port measures it from the character's normal
+  walking before No Clip is turned on (the fastest steady stretch, per unit of stick, only with Movement Speed Off).
+  Until the character has walked, the speed is the game's base without the ramp. Movement Speed multiplies that speed
+  (2x, 4x), from the next frame on when it changes; the log names the base, the multiplier and the result.
+- **Height:** at the ray's answer, the hit point's height becomes the character's own before the game places it there.
+  Ground within 0.4 units of that height is followed a little per step (stairs and slopes); anything higher (a train's
+  roof, a crate stack, a wall's top) or lower (a pit) keeps the height, so the character goes through obstacles and
+  over gaps instead of onto or into them. When the ray finds nothing at all (a hole into the void, past the edge of the
+  level), the game takes its own "no ground" path, which places nothing, and the marker goes back to the last spot.
+- **The game's own drop:** in 1.06 and KR, right after each placement free movement asks for a `fall_through` message
+  (the pit triggers send it) and on true teleports the body 10 units down. While No Clip moves Player 1 that drop is
+  skipped, so a pit crossed at the kept height does not pull the character under it (alienation_234). EU 1.00 has no
+  such branch. With No Clip Off the game's normal fall-through is untouched.
+
+The character's rigid body is never changed: it stays the dynamic body the game made, so floors, ramps and stairs keep
+holding it exactly as in normal play.
+
+The game's script loader walks the code once when it loads it and rewrites native calls of intrinsics in place. A trap
+byte over a longer instruction moved that walk: in every build it read the `wallhack` hash of the free-movement test as
+a native call and rewrote it (alienation_229: `09 47 47`), so that test failed and free movement never ran (alienation_220
+to alienation_229). Traps the loader would read differently are now written into the live code after it has run, on the
+first trap the game executes; the loader meets exactly the original calls. alienation_233 confirmed that free movement
+runs and the character follows the marker. Crossing at a kept height is not confirmed in game yet: inside an obstacle
+whose walls the physics sees, the solver may push the body out between two placements.
+
+The previous version made the rigid body keyframed to get through walls. A keyframed body gets no contact from static
+geometry, floors included, so the character sank under the ground while free movement still carried it sideways, and
+turned dynamic again it kept the speed it had gathered and fell through the map (alienation_223). Nothing of that is
+left.
+
+What it looks like:
+
+- **On:** walls and obstacles do not stop the character; it walks through them at its normal speed and height, visible,
+  with the camera following. There is no up or down. Stairs and slopes are followed; trains, crate stacks and walls are
+  crossed at the same height, never climbed; small gaps are crossed without falling. A hole into the void and the edge
+  of the level hold the character on the last ground. Its state shows only in its F10 and Options row.
+- **Off:** where the character has ground at its own height, normal movement and collision go on from there. Inside an
+  obstacle or over a gap, free movement first carries it back to the last spot where its body stood on such ground,
+  and lets go there. That spot (or, before any, the one where No Clip was turned on) is the safe position; a placement
+  the body was not found at a frame later never becomes one. Until the character has walked a step from where No Clip
+  went off, the port watches it: stuck (moving the stick without moving for 0.75 s), thrown out of geometry, or 3 units
+  below where it was, puts it back at the safe position through the game's own placement, and when the body cannot be
+  placed there, at the spot No Clip was turned on at. That counts only once the character stands at that spot's
+  height, and the spot is watched again before No Clip lets go. Standing still is not stuck. After two failed restores,
+  or if the game cannot place the character anywhere, free movement stays on there, the cheat shows On again and the
+  log says so.
+- **Under its height while On:** the body is read a physics step after each placement. With nothing under it (inside an
+  obstacle, over a gap) it ends that step a steady distance lower (alienation_235: 0.50 rising to 0.58, never more),
+  and the next placement puts it back: the crossing goes on. A push from the physics or a long frame (a save, a hitch)
+  is undone the same way. Only a body that keeps getting further under (0.5 units more than its least offset since it
+  went under, checked every 0.5 s) is falling; then the character goes back to the last spot that held it, whose ground
+  stops the fall.
+- **Dead or under scripted control** (vehicle, climbing, vaulting, grabbed, ragdoll, drop pod respawn, teleport): No
+  Clip is suspended without moving the character and comes back where the game puts the player.
+- **Level change, quit:** the next player machine starts without the mode; No Clip turns it on again there while the
+  cheat is On. No Clip changes no save code or format; reaching a checkpoint or objective through a wall counts as the
+  game normally counts it.
+- **Log lines**, only on changes: `No Clip enabled` / `disabled` / `rejected` (dead, scripted or no position yet);
+  `No Clip speed` (on enabling and when Movement Speed changes: the speed per unit of stick, the base and whether it
+  was measured, the multiplier); `No Clip movement active` once the character follows the marker, `No Clip movement
+  blocked` when it stays behind it for 2 s; `No Clip crossing` (first obstacle or gap of each On); `No Clip movement
+  held` (first time the ray found nothing); `No Clip: the game's fall-through drop was skipped` (first of each On);
+  `No Clip body offset steady` (once per On) and `No Clip falling` (back to the last safe ground), each with the held
+  height, the body's, its offsets at the start and now and whether there was ground at that height; `No Clip
+  height not held`; `No Clip off: returning to the last spot with ground` first; `No Clip safe position restored`,
+  `No Clip off: normal movement confirmed`, `No Clip safe-position recovery failed`.
+- **Snapshot**, once per On, right after `movement blocked`: one `No Clip snapshot` line. It counts, since No Clip went
+  on, what the game's free-movement handler did at its checkpoints, for Player 1's machine and for any machine: the
+  frames with `wallhack` set, each of the five instructions from right after the toggle branch to the block's own
+  `wallhack == true` test (`reserve`, `getv wallhack`, `true`, `eq`, the test) with the VM stack depth at the first
+  arrival and the first one never reached, the test true and false separately, marker stores and whether they moved
+  the marker, probes, hits and accepted placements; the checkpoints of one frame in order; the live bytes of those
+  instructions against the patched script. Then the stick, the marker, the last probe, the placement request on the
+  rigid body (read only), the character and the scene, and where the character stops. Checkpoints only watch: the
+  game's instruction runs unchanged. A checkpoint that counted nothing is reported as not observed
+  (`ENTRY_NOT_OBSERVED`), never as a false condition; `CONDITION_FALSE` needs the test to have run and been false.
+
 ## How they are set
 
 - **Launcher, Cheats page**: the saved defaults in `user/alienation.ini`:
@@ -123,8 +220,12 @@ What each row does:
   - `cheat_fast_cooldowns`, `cheat_movement_speed`, `cheat_damage_multiplier`
 
   A missing or invalid value is Off; a Movement Speed of 6 or 10 from an older version is Off. Lines of removed
-  cheats, such as `cheat_experience_multiplier`, are left in the file and ignored. The actions are not on the launcher
-  page.
+  cheats, such as `cheat_experience_multiplier`, are left in the file and ignored. The actions are not on the
+  launcher page.
+- **Launcher, Cheats page, No Clip** (last row): a choice for the game started from this launcher only. Play gives it
+  to the game (in the launcher's process, or as `--aln-session-cheat=` to the separate game process with Allow overlay
+  programs on). It is never read from or written to `alienation.ini`, never given under Online Play, and is Off again
+  at the next start of the program or of the game on its own.
 - **F10 in game**: the Cheats menu.
   - Up/Down (D-pad or left stick) selects a row.
   - Enter or A changes the selected row or runs its action.
@@ -153,10 +254,12 @@ Cheats are for offline and local play. Online Play is the launcher's **Online pl
 | Part | File |
 | --- | --- |
 | The cheat and action lists, choices, session layer, action requests and Online gate | `src/aln_cheats.h` |
+| No Clip's decisions: enabling, speed and height, leaving, safe position and recovery | `src/aln_noclip.h` |
+| The launcher's Cheats page rows and No Clip's session choice | `launcher/cheats_page.cpp`, `launcher/settings.cpp` |
 | The menu rows shared by F10 and the Options page | `src/aln_cheat_menu.h` |
 | The runtime state the menus and hooks read | `src/runtime_cheats.h`, `src/runtime_cheats.cpp` |
 | Saved values, Online clearing, launcher page | `launcher/settings.cpp`, `launcher/launcher.cpp` |
 | F10 menu and Options page | `gpu/shim/aln_overlay.cpp`, `gpu/shim/aln_options_menu.cpp` |
 | Bytecode verification, traps and the trap handler | `src/script_hook.h`, `src/script_hook.cpp` |
 | The interpreter table stub | `src/guest_hook.c` (`guest_hook_install_table_entry`) |
-| Tests (`tools\test.ps1`, section Cheats) | `tests/cheats_tests.cpp`, `tests/script_hook_tests.cpp`; the real files in `tests/patch_site_tests.py` |
+| Tests (`tools\test.ps1`, section Cheats; `-Filter ALN-NOCLIP` for No Clip) | `tests/cheats_tests.cpp`, `tests/script_hook_tests.cpp` (`--noclip`), `tests/launcher_ui_tests.cpp`; the real files in `tests/patch_site_tests.py` |

@@ -18,6 +18,7 @@
 #include <zlib.h>
 
 #include "aln_cheats.h"
+#include "aln_noclip.h"
 #include "exit_game_script.h"
 #include "guest_hook.h"
 #include "runtime_cheats.h"
@@ -49,6 +50,9 @@ constexpr unsigned kAddPoints = aln::cheats::Bit(aln::cheats::Action::AddAbility
 constexpr unsigned kLevelUp = aln::cheats::Bit(aln::cheats::Action::LevelUp);
 constexpr unsigned kDamage = aln::cheats::Bit(Cheat::DamageMultiplier);
 constexpr unsigned kScriptCheats = kHealth | kXp | kRush | kAmmo | kMove | kCooldowns | kAddPoints | kLevelUp | kDamage;
+constexpr unsigned kNoClip = aln::cheats::Bit(Cheat::NoClip);
+// The real build tables also carry No Clip, whose synthetic sites live in their own fixture.
+constexpr unsigned kRealCheats = kScriptCheats | kNoClip;
 
 constexpr uint32_t kStateMachine = 0x4d8a5b4cu, kHealthComponent = 0x6314b388u, kHitpoints = 0x8f3258f9u,
                    kRushTimer = 0x1e310d11u, kPlayerHash = 0x9126a399u, kName = 0x04e632adu,
@@ -109,6 +113,23 @@ constexpr uint32_t kRushSite = 5, kHealthSite = 13, kAbilitySite = 23, kMagazine
                    kLevelSite = 39, kMoveSite = 45, kPointsSite = 49, kGrenadeSite = 56, kTickSite = 60,
                    kMenuPointsSite = 64, kDamageSite = 75;
 
+// The game's script loader walk over `code` with the production length table: where it meets native calls.
+std::vector<uint32_t> LoaderCalls(const uint8_t* code, size_t size) {
+  const uint8_t* lengths = script_loader_lengths();
+  std::vector<uint32_t> calls;
+  for (size_t pc = 0; pc < size; pc += code[pc] < 0x40 ? lengths[code[pc]] : 1)
+    if (code[pc] == SCRIPT_LOADER_NATIVE_CALL) calls.push_back(uint32_t(pc));
+  return calls;
+}
+
+// The loader's rewrite as the game does it: each call it meets becomes an intrinsic's opcode and two filler bytes.
+void LoaderRewrite(uint8_t* code, size_t size, uint8_t intrinsic) {
+  for (const uint32_t at : LoaderCalls(code, size)) {
+    code[at] = intrinsic;
+    code[at + 1] = code[at + 2] = 0x47;
+  }
+}
+
 struct Fixture {
   std::vector<uint8_t> data;
   uint32_t code_base = 0;
@@ -125,7 +146,9 @@ Fixture MakeBytecode(std::vector<uint8_t> code, const char* player = "AN.Player.
                          "is_local_player", "player_idx", "_armor", "upgrade_level", "active_points", "passive_points",
                          "player_data", "stats", "cumulative_xp", "charging", "_money", "pocket_multiplier", "pocket_multiplier_max", "pocket_multiplier_is_max",
                          "use_pocket", "tag", "from",
-                         "min_hitpoints"};
+                         "min_hitpoints", "wallhack", "wallhack_marker_pos", "player_toggle_wallhack", "pos",
+                         "move_speed", "alive", "is_rushing", "in_vehicle", "is_climbing", "is_vaulting", "is_grabbed",
+                         "is_ragdolling", "drop_pod_respawning", "teleporting_in", "hit", "hit_pos", "rigidbody", "transform"};
   const uint32_t hashes[] = {0x11111111u, kPlayerHash, 0x101u,  0x102u,          0x103u,
                              0x104u,      0x105u,      kStateMachine, kHealthComponent, kHitpoints,
                              kRushTimer,  kName,       kCurrentCharges, kOwner, kCharges, kCurrentAmmo,
@@ -133,8 +156,11 @@ Fixture MakeBytecode(std::vector<uint8_t> code, const char* player = "AN.Player.
                              kLocalPlayer, kPlayerIdx, kArmor, kUpgradeLevel, kActivePoints, kPassivePoints,
                              kPlayerData, kStats, kCumulativeXp, kChargingHash, kMoney, kPocketMultiplier, kPocketMax, kPocketIsMax,
                              kUsePocket, kTag, kFrom,
-                             kMinHitpoints};
+                             kMinHitpoints, 0xebbe661fu, 0x9c194c7du, 0x68711060u, 0x4cf50319u,
+                             0x1e81309cu, 0xed0efa3bu, 0xcfca0096u, 0xcea366b1u, 0xfd0b21c8u, 0x4d7d5e2au, 0xc3b99de5u,
+                             0xcadd8266u, 0x209af17du, 0x1fb5927au, 0x42355e4eu, 0x5caa101au, 0xe969be1eu, 0x40e9eadcu};
   constexpr size_t kNames = std::size(names);
+  static_assert(std::size(hashes) == kNames);
   Fixture f;
   f.data.assign(0x80, 0);
   std::vector<uint32_t> offsets;
@@ -186,7 +212,7 @@ struct Sites {
              {SCRIPT_ACTION_XP_TICK, kTickSite, 0x00, 2, tick.c_str()},
              {SCRIPT_ACTION_POINTS_MENU, kMenuPointsSite, 0x06, 2, menu_points.c_str()},
              {SCRIPT_ACTION_DAMAGE_SCALE, kDamageSite, 0x14, 2, damage.c_str()}}};
-    build = {"TEST", 0, 0, 0, f.code_base, f.code_size, 1, rows.data(), rows.size(), 0, 0, 0, 0};
+    build = {"TEST", 0, 0, 0, f.code_base, f.code_size, 1, rows.data(), rows.size(), 0, 0, 0, 0, 0};
   }
 };
 
@@ -195,10 +221,10 @@ void TestBuildTables() {
     const ScriptBuild* build = script_hook_build(key);
     CHECK(build != nullptr);
     if (!build) continue;
-    CHECK(script_build_cheats(build) == kScriptCheats);
-    CHECK(aln::cheats::SupportedCheats(key) == kScriptCheats);
+    CHECK(script_build_cheats(build) == kRealCheats);
+    CHECK(aln::cheats::SupportedCheats(key) == kRealCheats);
     size_t health = 0, rush = 0, magazine = 0, move = 0, grenade = 0, ability = 0, tick = 0, level = 0,
-           points = 0, menu_points = 0, damage = 0;
+           points = 0, menu_points = 0, damage = 0, noclip_toggle = 0, noclip_place = 0;
     for (size_t i = 0; i < build->site_count; ++i) {
       const ScriptSite& site = build->sites[i];
       health += site.action == SCRIPT_ACTION_HEALTH_FLOOR;
@@ -212,13 +238,15 @@ void TestBuildTables() {
       points += site.action == SCRIPT_ACTION_POINTS_PLAYER;
       menu_points += site.action == SCRIPT_ACTION_POINTS_MENU;
       damage += site.action == SCRIPT_ACTION_DAMAGE_SCALE;
+      noclip_toggle += site.action == SCRIPT_ACTION_NOCLIP_TOGGLE;
+      noclip_place += site.action == SCRIPT_ACTION_NOCLIP_PLACE;
       CHECK(site.offset < build->code_size);
       CHECK(std::strlen(site.window) / 2 > site.before);
       for (size_t j = 0; j < i; ++j) CHECK(build->sites[j].offset != site.offset);
     }
     CHECK(health == 4 && rush == 4 && magazine == 4 && move == 1 && grenade == 1 && ability == 1 &&
           tick == 1 && level == 1 && points == 1 && menu_points == 1 &&
-          damage == 27);
+          damage == 27 && noclip_toggle == 2 && noclip_place == 1);
     CHECK(build->enemy_tag_const != 0);
     CHECK(build->charging_const != 0);
     CHECK(build->interpreter + 0x140 == build->dispatch && build->resolver != 0);
@@ -2026,11 +2054,22 @@ void TestRealBytecode() {
     uLongf size = block->dsize;
     CHECK(uncompress(data.data(), &size, compressed.data(), uLong(compressed.size())) == Z_OK && size == block->dsize);
     const char* why = "";
-    const unsigned verified = script_sites_verify(data.data(), data.size(), build, kScriptCheats, &why);
-    if (verified != kScriptCheats) std::printf("  %s: %s\n", key, why);
-    CHECK(verified == kScriptCheats);
-    CHECK(script_sites_apply(data.data(), data.size(), build, verified) == kScriptCheats);
-    for (size_t i = 0; i < build->site_count; ++i) CHECK(data[build->code_base + build->sites[i].offset] == SCRIPT_TRAP_OPCODE);
+    const unsigned verified = script_sites_verify(data.data(), data.size(), build, kRealCheats, &why);
+    if (verified != kRealCheats) std::printf("  %s: %s\n", key, why);
+    CHECK(verified == kRealCheats);
+    const std::vector<uint8_t> original(data.begin() + build->code_base, data.begin() + build->code_base + build->code_size);
+    CHECK(script_sites_apply(data.data(), data.size(), build, verified) == kRealCheats);
+    // The block the game loads: its loader meets exactly the original native calls; what would move that walk is
+    // trapped once the game runs its first trap (after loading), on the live code.
+    const uint8_t* loaded = data.data() + build->code_base;
+    CHECK(LoaderCalls(loaded, build->code_size) == LoaderCalls(original.data(), original.size()));
+    unsigned deferred = 0;
+    for (size_t i = 0; i < build->site_count; ++i) {
+      const uint8_t byte = loaded[build->sites[i].offset];
+      CHECK(byte == SCRIPT_TRAP_OPCODE || byte == build->sites[i].opcode);
+      deferred += byte != SCRIPT_TRAP_OPCODE;
+    }
+    CHECK(deferred == script_traps_deferred() && deferred > 0 && !script_traps_deferred_live());
     // The interpreter's addressing on the real block: code = block + [block + 0x14], r11 = the instruction. Every
     // trap resolves to its own site and resumes the replaced opcode; a byte inside it is no trap.
     std::array<uint8_t, 0x100> machine{};
@@ -2046,13 +2085,2619 @@ void TestRealBytecode() {
       regs.rbx = SCRIPT_TRAP_OPCODE;
       script_trap_handler(&regs);
       CHECK(regs.rbx == site.opcode);
+      // After a one-byte instruction the next byte is the next instruction, which may be a site of its own.
+      bool next_is_site = false;
+      for (size_t j = 0; j < build->site_count; ++j) next_is_site = next_is_site || build->sites[j].offset == site.offset + 1;
       regs.r11 += 1;
       script_trap_handler(&regs);
-      CHECK(regs.rbx == SCRIPT_TRAP_OPCODE);
+      CHECK(next_is_site || regs.rbx == SCRIPT_TRAP_OPCODE);
     }
-    std::printf("  %s: %zu script sites verified and trapped\n", key, build->site_count);
+    CHECK(script_traps_deferred_live());
+    for (size_t i = 0; i < build->site_count; ++i) CHECK(data[build->code_base + build->sites[i].offset] == SCRIPT_TRAP_OPCODE);
+    std::printf("  %s: %zu script sites verified and trapped, %u after the loader\n", key, build->site_count, deferred);
     script_traps_reset();
   }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// ALN-NOCLIP: No Clip switches the player machine's own free-movement handler (`wallhack`) and screens its ground probe.
+
+using aln::noclip::Vec3;
+
+constexpr uint32_t kWallhack = 0xebbe661fu, kWallhackMarker = 0x9c194c7du, kPos = 0x4cf50319u, kMoveSpeed = 0x1e81309cu,
+                   kAlive = 0xed0efa3bu, kIsRushing = 0xcfca0096u, kTransform = 0x40e9eadcu, kRigidbody = 0xe969be1eu,
+                   kHit = 0x42355e4eu, kHitPos = 0x5caa101au, kFreeMoveRamp = 0x97ac9451u;
+constexpr uint32_t kNoClipFlags[] = {0xcea366b1u, 0xfd0b21c8u, 0x4d7d5e2au, 0xc3b99de5u,
+                                     0xcadd8266u, 0x209af17du, 0x1fb5927au};
+constexpr uint64_t kVec3 = 0x1600000000000000ull;
+constexpr int64_t kFrameMs = 16;
+
+bool Near(const Vec3& a, const Vec3& b, float within = 0.01f) {
+  return std::fabs(a.x - b.x) <= within && std::fabs(a.y - b.y) <= within && std::fabs(a.z - b.z) <= within;
+}
+
+aln::noclip::Frame Standing(int64_t ms, Vec3 pos) {
+  aln::noclip::Frame f;
+  f.now_ms = ms;
+  f.machine = 7;
+  f.has_pos = true;
+  f.pos = pos;
+  return f;
+}
+
+aln::noclip::Probe GroundAt(Vec3 marker, Vec3 at, bool hit = true) {
+  aln::noclip::Probe p;
+  p.machine = 7;
+  p.hit = hit;
+  p.has_at = true;
+  p.at = at;
+  p.has_marker = true;
+  p.marker = marker;
+  return p;
+}
+
+// Off stays Off and silent; On toggles once and keeps the enable spot as the safe position. The marker is never pulled
+// back to the character: a body held up by a wall must not hold the marker with it.
+void TestNoClipControlBasics() {
+  using namespace aln::noclip;
+  Control c;
+  CHECK(c.idle() && c.phase() == Phase::Off && !c.has_safe() && !c.held());
+  Frame f = Standing(0, {1.0f, 0.0f, 1.0f});
+  bool quiet = true;
+  for (int i = 0; i < 200; ++i) {
+    f.now_ms += kFrameMs;
+    f.move_speed = float(i % 2);
+    const Decision d = c.Step(f);
+    quiet = quiet && !d.toggle && !d.place && !d.ignored && d.event == Event::None;
+  }
+  CHECK(quiet && c.idle());
+  f.wanted = true;
+  Decision d = c.Step(f);
+  CHECK(d.toggle && !d.place && d.event == Event::Enabled && c.phase() == Phase::Free);
+  CHECK(c.has_safe() && Near(c.safe(), {1.0f, 0.0f, 1.0f}) && c.height() == 0.0f);
+  f.free_mode = true;
+  f.has_marker = true;
+  f.marker = f.pos;
+  d = c.Step(f);
+  CHECK(!d.toggle && !d.place && d.event == Event::None);
+  f.marker = {13.0f, 0.0f, 1.0f};
+  d = c.Step(f);
+  CHECK(!d.place && !d.toggle);
+  f.has_marker = false;
+  d = c.Step(f);
+  CHECK(d.place && Near(d.at, {1.0f, 0.0f, 1.0f}));
+  f.has_marker = true;
+  f.marker = {std::nanf(""), 0.0f, 0.0f};
+  CHECK(c.Step(f).place);
+  f.marker = f.pos;
+
+  // Off again in open space: the character walks a step and the spot holds, with no placement.
+  f.wanted = false;
+  d = c.Step(f);
+  CHECK(d.toggle && d.event == Event::Disabled && c.phase() == Phase::Settling);
+  f.free_mode = false;
+  f.move_speed = 1.0f;
+  bool placed = false;
+  int confirmed = 0;
+  for (int i = 1; i <= 8; ++i) {
+    f.now_ms += kFrameMs;
+    f.pos.x = 1.0f + 0.2f * float(i);
+    d = c.Step(f);
+    placed = placed || d.place || d.toggle;
+    confirmed += d.event == Event::Confirmed;
+  }
+  CHECK(!placed && confirmed == 1 && c.idle());
+  CHECK(std::string(EventText(Event::Enabled)) == "No Clip enabled" &&
+        std::string(EventText(Event::Disabled)) == "No Clip disabled" &&
+        std::string(EventText(Event::Rejected)) == "No Clip rejected" &&
+        std::string(EventText(Event::Restored)) == "No Clip safe position restored" &&
+        std::string(EventText(Event::RecoveryFailed)).find("No Clip safe-position recovery failed") == 0 &&
+        std::string(EventText(Event::GroundRejected)).find("No Clip movement held: the ground probe found nothing") == 0 &&
+        std::string(EventText(Event::BelowGround)).find("No Clip height not held") == 0 &&
+        std::string(EventText(Event::Crossing)).find("keeps its height") != std::string::npos &&
+        std::string(EventText(Event::Returning)).find("No Clip off: returning") == 0 &&
+        std::string(EventText(Event::Confirmed)).find("normal movement confirmed") != std::string::npos &&
+        EventText(Event::None) == nullptr);
+  for (const Event event : {Event::MovementActive, Event::MovementBlocked}) CHECK(EventText(event) != nullptr);
+}
+
+// The ground probe's answer gives the placement its height. The game's ray reports the highest ground-layer surface from
+// 100 above the marker: a train's roof, a crate stack or a wall's top never lift the character (alienation_233), a pit
+// never drops it, and stairs and slopes are followed a little per unit of movement. Only nothing at all holds the marker.
+void TestNoClipControlGround() {
+  using namespace aln::noclip;
+  Control c;
+  Frame f = Standing(0, {1.0f, 2.0f, 1.0f});
+  f.wanted = true;
+  c.Step(f);
+  const auto ground = [&](float x, float surface) { return c.Ground(GroundAt({x, 2.0f, 1.0f}, {x, surface, 1.0f})); };
+  GroundDecision g = ground(1.1f, 2.0f);
+  CHECK(g.accept && g.set_height && g.height == 2.0f && !g.place && g.event == Event::None);
+  // A stair step up: followed by at most kFollowMin + kMaxSlope * the step's length per frame.
+  g = ground(1.2f, 2.25f);
+  CHECK(g.accept && std::fabs(g.height - (2.0f + kFollowMin + 0.1f * kMaxSlope)) < 1e-4f);
+  for (int i = 0; i < 4; ++i) g = ground(1.3f + 0.1f * float(i), 2.25f);
+  CHECK(g.height == 2.25f && c.height() == 2.25f);
+  // A train's roof, a crate stack and a wall's top above the marker: the character keeps its height under them.
+  bool kept = true;
+  int crossing = 0;
+  for (const float top : {2.25f + kStepUp + 0.05f, 3.4f, 5.25f, 22.0f}) {
+    g = ground(2.0f, top);
+    kept = kept && g.accept && g.set_height && g.height == 2.25f && !g.place;
+    crossing += g.event == Event::Crossing;
+  }
+  CHECK(kept && crossing == 1 && c.height() == 2.25f);
+  // A pit under the marker: the height is kept over it too.
+  g = ground(2.5f, -60.0f);
+  CHECK(g.accept && g.height == 2.25f && c.height() == 2.25f && g.event == Event::None);
+  // A slope down, gradually.
+  for (int i = 0; i < 20; ++i) g = ground(3.0f + 0.1f * float(i), 2.25f - 0.05f * float(i + 1));
+  CHECK(std::fabs(c.height() - 1.25f) < 1e-3f);
+  // Nothing at all under the marker (the edge of the level): the marker goes back to the last good spot.
+  g = c.Ground(GroundAt({9.0f, 1.25f, 1.0f}, {}, false));
+  CHECK(!g.accept && !g.set_height && g.place && Near(g.at, {4.9f, 1.25f, 1.0f}) && g.event == Event::GroundRejected);
+  CHECK(c.Ground(GroundAt({9.0f, 1.25f, 1.0f}, {}, false)).event == Event::None);
+  aln::noclip::Probe bad = GroundAt({4.0f, 2.0f, 1.0f}, {4.0f, 2.0f, 1.0f});
+  bad.has_at = false;
+  CHECK(!c.Ground(bad).accept);
+  bad = GroundAt({4.0f, 2.0f, 1.0f}, {std::nanf(""), 2.0f, 1.0f});
+  CHECK(!c.Ground(bad).accept);
+  // A probe without a readable marker still gets the held height, never a jump.
+  bad = GroundAt({4.0f, 2.0f, 1.0f}, {4.0f, 1.5f, 1.0f});
+  bad.has_marker = false;
+  g = c.Ground(bad);
+  CHECK(g.accept && std::fabs(g.height - (1.25f + kFollowMin)) < 1e-4f);
+  // Another machine of the slot, or No Clip not moving the character: the game's own answer stands.
+  aln::noclip::Probe other = GroundAt({5.0f, 2.0f, 1.0f}, {5.0f, -100.0f, 1.0f});
+  other.machine = 9;
+  g = c.Ground(other);
+  CHECK(g.accept && !g.set_height && !g.place && g.event == Event::None);
+  Control off;
+  g = off.Ground(GroundAt({5.0f, 2.0f, 1.0f}, {5.0f, -100.0f, 1.0f}));
+  CHECK(g.accept && !g.set_height);
+  // Turned On again: the held height is the character's own there, and crossing is reported again.
+  c.Reset();
+  f.pos = {1.0f, 30.0f, 1.0f};
+  c.Step(f);
+  CHECK(c.height() == 30.0f);
+  g = c.Ground(GroundAt({2.0f, 30.0f, 1.0f}, {2.0f, 2.0f, 1.0f}));
+  CHECK(g.event == Event::Crossing && g.height == 30.0f);
+}
+
+// The marker store: the game's step without its ramp, at the walking speed per unit of move_speed, at the held height.
+// The game's own step is 10 * delta_t * move_speed * ramp: alienation_233's speed.
+void TestNoClipControlSteer() {
+  using namespace aln::noclip;
+  Control c;
+  Frame f = Standing(0, {1.0f, 2.0f, 1.0f});
+  f.wanted = true;
+  f.walk_rate = 4.5f;
+  c.Step(f);
+  CHECK(c.rate() == 4.5f && c.measured());
+  const Vec3 stored{1.0f, 2.0f, 1.0f};
+  for (const float ramp : {1.0f, 1.7f, 3.3f}) {
+    for (const float stick : {0.5f, 1.0f, 2.0f}) {
+      const float dt = 1.0f / 60.0f;
+      const float game = 10.0f * dt * stick * ramp;
+      const Vec3 next = c.Steer(7, stored, {stored.x + 0.6f * game, 9.0f, stored.z + 0.8f * game}, ramp);
+      const float expected = 4.5f * stick * dt;
+      CHECK(std::fabs(Horizontal(next, stored) - expected) < 1e-5f && next.y == 2.0f);
+      CHECK(std::fabs((next.x - stored.x) * 0.8f - (next.z - stored.z) * 0.6f) < 1e-6f);
+    }
+  }
+  // Movement Speed's multiplier scales the distance itself, once, from the same base, at once in both directions.
+  for (const int multiplier : {1, 2, 4, 2, 1}) {
+    const float dt = 1.0f / 60.0f, game = 10.0f * dt * 1.0f * 2.0f;
+    const Vec3 next = c.Steer(7, stored, {stored.x + game, 2.0f, stored.z}, 2.0f, multiplier);
+    CHECK(std::fabs(Horizontal(next, stored) - 4.5f * dt * float(multiplier)) < 1e-5f);
+  }
+  CHECK(std::fabs(Horizontal(c.Steer(7, stored, {stored.x + 1.0f, 2.0f, stored.z}, 1.0f, 0), stored) - 0.45f) < 1e-5f);
+  const Vec3 fast = c.Steer(7, stored, {stored.x + 300.0f, 2.0f, stored.z}, 1.0f, 4);
+  CHECK(std::fabs(Horizontal(fast, stored) - 4.0f * 4.5f * kMaxMoveSpeed * kMaxStepSeconds) < 1e-3f);
+  // An unreadable ramp counts as the game's floor of 1; a hitch never steps further than kMaxStepSeconds of walking.
+  const Vec3 unread = c.Steer(7, stored, {stored.x + 10.0f / 60.0f, 2.0f, stored.z}, std::nanf(""));
+  CHECK(std::fabs(Horizontal(unread, stored) - 4.5f / 60.0f) < 1e-5f);
+  const Vec3 hitch = c.Steer(7, stored, {stored.x + 300.0f, 2.0f, stored.z}, 1.0f);
+  CHECK(std::fabs(Horizontal(hitch, stored) - 4.5f * kMaxMoveSpeed * kMaxStepSeconds) < 1e-4f);
+  // Another machine, or not moving freely: the game's marker as it is.
+  const Vec3 next{5.0f, 2.0f, 1.0f};
+  CHECK(Near(c.Steer(9, stored, next, 2.0f), next));
+  Control off;
+  CHECK(Near(off.Steer(7, stored, next, 2.0f), next));
+  // Nothing measured: the game's base without its ramp.
+  Control unmeasured;
+  f.walk_rate = 0.0f;
+  unmeasured.Step(f);
+  CHECK(!unmeasured.measured() && unmeasured.rate() == kFreeMoveBaseRate);
+  const Vec3 base = unmeasured.Steer(7, stored, {stored.x + 10.0f * 2.0f / 60.0f * 2.5f, 2.0f, stored.z}, 2.5f);
+  CHECK(std::fabs(Horizontal(base, stored) - 10.0f * 2.0f / 60.0f) < 1e-4f);
+  f.walk_rate = 2.0f * kFreeMoveBaseRate;
+  Control implausible;
+  implausible.Step(f);
+  CHECK(!implausible.measured() && implausible.rate() == kFreeMoveBaseRate);
+}
+
+// The walking speed: the fastest steady window of normal movement per unit of move_speed, at any frame rate; free
+// movement, rushing, a dead or scripted character, a light stick, hitches and teleports never count.
+void TestNoClipWalkRate() {
+  using namespace aln::noclip;
+  for (const float fps : {30.0f, 60.0f, 120.0f, 144.0f}) {
+    WalkRate w;
+    double now = 1000.0;
+    Vec3 pos{0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < int(fps * 2.0f); ++i) {
+      now += 1000.0 / fps;
+      pos.x += 5.0f * 1.5f / fps;
+      w.Observe(int64_t(now), true, pos, 1.5f);
+    }
+    CHECK(std::fabs(w.rate() - 5.0f) < 0.15f);
+  }
+  WalkRate w;
+  Vec3 pos{};
+  int64_t now = 0;
+  const auto run = [&](int frames, float speed, float stick, bool normal, float jump = 0.0f) {
+    for (int i = 0; i < frames; ++i) {
+      now += 16;
+      pos.x += speed * stick * 0.016f + (i == frames / 2 ? jump : 0.0f);
+      w.Observe(now, normal, pos, stick);
+    }
+  };
+  run(60, 30.0f, 1.0f, false);
+  run(60, 4.0f, 0.3f, true);
+  CHECK(w.rate() == 0.0f);
+  run(60, 3.0f, 1.0f, true);
+  CHECK(std::fabs(w.rate() - 3.0f) < 0.1f);
+  run(60, 1.0f, 1.0f, true);
+  CHECK(std::fabs(w.rate() - 3.0f) < 0.1f);
+  run(25, 3.0f, 1.0f, true, 6.0f);
+  CHECK(std::fabs(w.rate() - 3.0f) < 0.1f);
+  run(60, 40.0f, 1.0f, true);
+  CHECK(std::fabs(w.rate() - 3.0f) < 0.1f);
+  now += 500;
+  run(60, 3.5f, 1.0f, true);
+  CHECK(std::fabs(w.rate() - 3.5f) < 0.1f);
+}
+
+// Off where no ground holds the character at its height (inside a train, a crate stack or a wall, over a pit): free
+// movement first carries it back to the last spot the body was found holding on ground, then lets go there.
+void TestNoClipControlLeaveUnsupported() {
+  using namespace aln::noclip;
+  Control c;
+  Frame f = Standing(0, {0.0f, 2.0f, 1.0f});
+  f.wanted = true;
+  c.Step(f);
+  f.free_mode = f.has_marker = true;
+  for (int i = 1; i <= 10; ++i) {
+    f.now_ms += kFrameMs;
+    f.marker = {0.2f * float(i), 2.0f, 1.0f};
+    c.Ground(GroundAt(f.marker, {f.marker.x, 2.0f, 1.0f}));
+    f.pos = f.marker;
+    c.Step(f);
+  }
+  CHECK(Near(c.safe(), {2.0f, 2.0f, 1.0f}));
+  // Inside a train: placed under its roof.
+  for (int i = 11; i <= 20; ++i) {
+    f.now_ms += kFrameMs;
+    f.marker = {0.2f * float(i), 2.0f, 1.0f};
+    c.Ground(GroundAt(f.marker, {f.marker.x, 5.0f, 1.0f}));
+    f.pos = f.marker;
+    c.Step(f);
+  }
+  CHECK(Near(c.safe(), {2.0f, 2.0f, 1.0f}));
+  f.wanted = false;
+  Decision d = c.Step(f);
+  CHECK(!d.toggle && d.place && Near(d.at, {2.0f, 2.0f, 1.0f}) && d.event == Event::Returning &&
+        c.phase() == Phase::Recovering);
+  // The placement there gets the spot's own height, whatever the probe finds above it.
+  GroundDecision g = c.Ground(GroundAt({2.0f, 2.0f, 1.0f}, {2.0f, 5.0f, 1.0f}));
+  CHECK(g.accept && g.set_height && g.height == 2.0f);
+  f.now_ms += kFrameMs;
+  f.pos = {2.0f, 2.0f, 1.0f};
+  d = c.Step(f);
+  CHECK(d.toggle && d.event == Event::Disabled && c.phase() == Phase::Settling);
+  // Off on ground at the height: straight away, as before.
+  Control open;
+  Frame o = Standing(0, {0.0f, 0.0f, 0.0f});
+  o.wanted = true;
+  open.Step(o);
+  o.free_mode = o.has_marker = true;
+  o.marker = {0.3f, 0.0f, 0.0f};
+  open.Ground(GroundAt(o.marker, {0.3f, 0.0f, 0.0f}));
+  o.wanted = false;
+  d = open.Step(o);
+  CHECK(d.toggle && d.event == Event::Disabled && open.phase() == Phase::Settling);
+  // A placement the body was not found at (pushed out of a wall) never becomes the spot to return to.
+  Control pushed;
+  Frame q = Standing(0, {0.0f, 0.0f, 0.0f});
+  q.wanted = true;
+  pushed.Step(q);
+  q.free_mode = q.has_marker = true;
+  q.marker = {6.0f, 0.0f, 0.0f};
+  pushed.Ground(GroundAt(q.marker, {6.0f, 0.0f, 0.0f}));
+  q.pos = {4.0f, 0.0f, 0.0f};
+  pushed.Step(q);
+  CHECK(Near(pushed.safe(), {0.0f, 0.0f, 0.0f}));
+  // alienation_235: with nothing under it, the body is read a physics step after each placement a steady 0.50 to 0.58
+  // under the held height, for seconds, while the marker moves on. The next placement undoes it: the crossing goes on, the
+  // marker is never put back, and it is reported once per enable.
+  q.marker = {0.4f, 0.0f, 0.0f};
+  pushed.Ground(GroundAt(q.marker, {0.4f, 0.0f, 0.0f}));
+  q.pos = q.marker;
+  pushed.Step(q);
+  int reports = 0;
+  Correction steady;
+  for (int i = 0; i < 190; ++i) {
+    q.now_ms += kFrameMs;
+    q.marker.x += 0.09f;
+    pushed.Ground(GroundAt(q.marker, {q.marker.x, 5.0f, 0.0f}));
+    q.pos = {q.marker.x - 0.09f, -std::min(0.50f + 0.004f * float(i), 0.58f), 0.0f};
+    d = pushed.Step(q);
+    CHECK(!d.place && d.event != Event::BelowGround);
+    if (d.correction.report) {
+      ++reports;
+      steady = d.correction;
+    }
+  }
+  CHECK(reports == 1 && steady.kept && !steady.supported && std::fabs(steady.first - 0.504f) < 0.01f &&
+        steady.last <= 0.58f + 1e-4f && steady.ms >= kSagPersistMs && pushed.height() == 0.0f);
+  CHECK(Near(pushed.safe(), {0.4f, 0.0f, 0.0f}) && q.marker.x > 17.0f);
+  char line[384];
+  DescribeCorrection(steady, line, sizeof(line));
+  CHECK(std::string(line).find("No Clip body offset steady: held height 0.00, body -0.") == 0 &&
+        std::string(line).find("ground at that height no") != std::string::npos);
+  // A long frame (a save, a hitch) never counts.
+  q.now_ms += 400;
+  q.pos = {q.marker.x, -3.0f, 0.0f};
+  d = pushed.Step(q);
+  CHECK(!d.place && !d.correction.report);
+  // Further under from one frame to the next while placed every frame: a fall, back on the last safe ground.
+  int frames = 0;
+  d = {};
+  while (!d.place && frames < 100) {
+    q.now_ms += kFrameMs;
+    q.pos = {q.marker.x, -0.6f - 0.05f * float(frames), 0.0f};
+    d = pushed.Step(q);
+    ++frames;
+  }
+  CHECK(d.place && Near(d.at, {0.4f, 0.0f, 0.0f}) && d.event == Event::BelowGround && pushed.height() == 0.0f);
+  CHECK(frames * kFrameMs <= kSagPersistMs + 2 * kFrameMs);
+  CHECK(d.correction.report && !d.correction.kept && d.correction.last - d.correction.first > kSagGrowth &&
+        Near(d.correction.to, {0.4f, 0.0f, 0.0f}));
+  DescribeCorrection(d.correction, line, sizeof(line));
+  CHECK(std::string(line).find("No Clip falling: held height 0.00") == 0 &&
+        std::string(line).find("back to the last safe ground (0.40, 0.00, 0.00)") != std::string::npos);
+}
+
+// The game's own fall_through drop in free movement: skipped only for the slot's machine while No Clip moves it, and
+// reported once per enable.
+void TestNoClipControlFall() {
+  using namespace aln::noclip;
+  Control c;
+  CHECK(!c.SkipsFall(7));
+  Frame f = Standing(0, {1.0f, 0.0f, 1.0f});
+  f.wanted = true;
+  c.Step(f);
+  CHECK(c.SkipsFall(7) && !c.SkipsFall(9));
+  CHECK(c.FallSkipped() == Event::FallSkipped && c.FallSkipped() == Event::None);
+  f.free_mode = f.has_marker = true;
+  f.marker = f.pos;
+  f.wanted = false;
+  c.Step(f);
+  CHECK(c.phase() == Phase::Settling && !c.SkipsFall(7));
+  f.wanted = true;
+  f.free_mode = false;
+  c.Step(f);
+  CHECK(c.SkipsFall(7) && c.FallSkipped() == Event::FallSkipped);
+  CHECK(std::string(EventText(Event::FallSkipped)).find("fall-through drop was skipped") != std::string::npos);
+}
+
+// Leaves free movement at `left`, then runs `frames` frames of `motion`; returns the decisions' placements.
+struct Leave {
+  aln::noclip::Control c;
+  aln::noclip::Frame f;
+  Vec3 safe{1.0f, 0.0f, 1.0f};
+
+  explicit Leave(Vec3 left) {
+    f = Standing(1000, safe);
+    f.wanted = true;
+    c.Step(f);
+    f.free_mode = true;
+    f.has_marker = true;
+    f.pos = f.marker = left;
+    c.Step(f);
+    f.wanted = false;
+    c.Step(f);
+    f.free_mode = false;
+  }
+
+  aln::noclip::Decision Until(aln::noclip::Phase phase, int limit, int* frames = nullptr) {
+    aln::noclip::Decision d;
+    int n = 0;
+    while (c.phase() != phase && n < limit) {
+      f.now_ms += kFrameMs;
+      d = c.Step(f);
+      ++n;
+    }
+    if (frames) *frames = n;
+    return d;
+  }
+};
+
+// Each way out of a wall is caught while leaving; the recovery is the game's own placement at the safe spot, it counts
+// only with the character at the safe spot's height, and the restored spot is watched again before No Clip lets go.
+void TestNoClipControlRecovery() {
+  using namespace aln::noclip;
+  {
+    Leave l({5.0f, 0.0f, 1.0f});
+    CHECK(l.c.phase() == Phase::Settling);
+    l.f.move_speed = 1.0f;
+    int frames = 0;
+    Decision d = l.Until(Phase::Recovering, 200, &frames);
+    CHECK(l.c.phase() == Phase::Recovering && d.toggle && d.place && Near(d.at, l.safe));
+    CHECK(frames * kFrameMs >= kStuckMs && frames * kFrameMs <= kStuckMs + 3 * kFrameMs);
+    l.f.free_mode = true;
+    l.f.pos = l.safe;
+    d = l.c.Step(l.f);
+    CHECK(d.toggle && !d.place && d.event == Event::Restored && l.c.phase() == Phase::Settling);
+    l.f.free_mode = false;
+    int confirmed = 0;
+    for (int i = 1; i <= 8; ++i) {
+      l.f.now_ms += kFrameMs;
+      l.f.pos.x = l.safe.x + 0.2f * float(i);
+      confirmed += l.c.Step(l.f).event == Event::Confirmed;
+    }
+    CHECK(confirmed == 1 && l.c.idle());
+  }
+  {
+    // The alienation_223 shape: at the safe spot's x and z but far under its floor is not restored.
+    Leave l({5.0f, 0.0f, 1.0f});
+    l.f.pos = {5.0f, -2.0f - kFallDrop, 1.0f};
+    l.f.now_ms += kFrameMs;
+    l.c.Step(l.f);
+    CHECK(l.c.phase() == Phase::Recovering);
+    l.f.free_mode = true;
+    l.f.pos = {l.safe.x, l.safe.y - 40.0f, l.safe.z};
+    bool restored = false;
+    Decision d;
+    for (int i = 0; i < 10 && l.c.phase() == Phase::Recovering; ++i) {
+      l.f.now_ms += kFrameMs;
+      d = l.c.Step(l.f);
+      restored = restored || d.event == Event::Restored;
+    }
+    CHECK(!restored && d.event == Event::RecoveryFailed && d.place && Near(d.at, l.safe) && l.c.held());
+    CHECK(l.c.phase() == Phase::Free && l.c.height() == l.safe.y);
+  }
+  {
+    Leave l({5.0f, 0.0f, 1.0f});
+    l.f.now_ms += kFrameMs;
+    l.f.pos = {5.0f + kEjectStep + 0.5f, 0.0f, 1.0f};
+    const Decision d = l.c.Step(l.f);
+    CHECK(l.c.phase() == Phase::Recovering && d.place && Near(d.at, l.safe));
+  }
+  {
+    Leave l({5.0f, 0.0f, 1.0f});
+    l.f.now_ms += kFrameMs;
+    l.f.rushing = true;
+    l.f.pos = {5.0f + kEjectStep + 0.5f, 0.0f, 1.0f};
+    l.c.Step(l.f);
+    CHECK(l.c.phase() != Phase::Recovering);
+  }
+  {
+    // A dropped controller: no stick, no verdict; the spot is judged once the player moves again.
+    Leave l({5.0f, 0.0f, 1.0f});
+    bool acted = false;
+    for (int i = 0; i < 600; ++i) {
+      l.f.now_ms += kFrameMs;
+      const Decision d = l.c.Step(l.f);
+      acted = acted || d.toggle || d.place;
+    }
+    CHECK(!acted && l.c.phase() == Phase::Settling);
+    l.f.move_speed = 1.0f;
+    l.Until(Phase::Recovering, 60);
+    CHECK(l.c.phase() == Phase::Recovering);
+  }
+  {
+    Leave l({5.0f, 0.0f, 1.0f});
+    l.f.now_ms += kSettleLimitMs + 1;
+    l.c.Step(l.f);
+    CHECK(l.c.idle());
+  }
+  {
+    // Back On while leaving: free movement at once, and the spot reached through the wall never becomes the safe one.
+    Leave l({5.0f, 0.0f, 1.0f});
+    l.f.wanted = true;
+    const Decision d = l.c.Step(l.f);
+    CHECK(d.toggle && d.event == Event::Enabled && l.c.phase() == Phase::Free && Near(l.c.safe(), l.safe));
+  }
+  {
+    // A restored spot that fails again is recovered kRecoveries times; then free movement stays on there.
+    Leave l({5.0f, 0.0f, 1.0f});
+    l.f.move_speed = 1.0f;
+    int restored = 0;
+    Decision d;
+    for (int round = 0; round < 6 && !l.c.held(); ++round) {
+      for (int i = 0; i < 200 && l.c.phase() == Phase::Settling; ++i) {
+        l.f.now_ms += kFrameMs;
+        d = l.c.Step(l.f);
+      }
+      if (l.c.held()) break;
+      l.f.free_mode = true;
+      l.f.pos = l.safe;
+      d = l.c.Step(l.f);
+      restored += d.event == Event::Restored;
+      l.f.free_mode = false;
+    }
+    CHECK(restored == kRecoveries && l.c.held() && l.c.phase() == Phase::Free && d.event == Event::RecoveryFailed);
+  }
+}
+
+// The safe spot no longer holds the character: free movement stays on there and the cheat must show On again.
+void TestNoClipControlFailure() {
+  using namespace aln::noclip;
+  Leave l({5.0f, 0.0f, 1.0f});
+  l.f.move_speed = 1.0f;
+  l.Until(Phase::Recovering, 200);
+  l.f.free_mode = true;
+  Decision d;
+  int frames = 0;
+  while (l.c.phase() == Phase::Recovering && frames < 10) {
+    l.f.now_ms += kFrameMs;
+    d = l.c.Step(l.f);
+    ++frames;
+  }
+  CHECK(frames == kPlaceAttempts && d.event == Event::RecoveryFailed && !d.toggle && d.place && Near(d.at, l.safe));
+  CHECK(l.c.phase() == Phase::Free && l.c.held());
+  for (int i = 0; i < 30; ++i) {
+    l.f.now_ms += kFrameMs;
+    d = l.c.Step(l.f);
+    CHECK(!d.toggle && l.c.phase() == Phase::Free);
+  }
+  l.f.wanted = true;
+  l.c.Step(l.f);
+  CHECK(!l.c.held());
+  l.f.wanted = false;
+  d = l.c.Step(l.f);
+  CHECK(d.toggle && d.event == Event::Disabled);
+}
+
+// Dead or scripted: never enabled (one Rejected per request), left without recovery; back when control returns.
+void TestNoClipControlScripted() {
+  using namespace aln::noclip;
+  Control c;
+  Frame f = Standing(0, {2.0f, 0.0f, 2.0f});
+  f.wanted = true;
+  f.scripted = true;
+  int rejected = 0;
+  for (int i = 0; i < 50; ++i) {
+    f.now_ms += kFrameMs;
+    const Decision d = c.Step(f);
+    rejected += d.event == Event::Rejected;
+    CHECK(!d.toggle);
+  }
+  CHECK(rejected == 1 && c.idle());
+  f.scripted = false;
+  Decision d = c.Step(f);
+  CHECK(d.toggle && d.event == Event::Enabled);
+  f.free_mode = true;
+  f.has_marker = true;
+  f.marker = f.pos;
+  f.scripted = true;
+  d = c.Step(f);
+  CHECK(d.toggle && d.event == Event::None && c.idle() && !d.place);
+  f.free_mode = false;
+  f.pos = {40.0f, 0.0f, 40.0f};
+  d = c.Step(f);
+  CHECK(!d.toggle);
+  f.scripted = false;
+  d = c.Step(f);
+  CHECK(d.toggle && d.event == Event::Enabled && Near(c.safe(), {40.0f, 0.0f, 40.0f}));
+  f.wanted = false;
+  c.Step(f);
+  f.wanted = true;
+  f.scripted = true;
+  f.free_mode = false;
+  c.Reset();
+  CHECK(c.Step(f).event == Event::Rejected);
+}
+
+// One machine owns the slot; another (a second instance, or the next level's player) only after kOwnerStaleMs.
+void TestNoClipControlOwners() {
+  using namespace aln::noclip;
+  Control c;
+  Frame f = Standing(0, {3.0f, 0.0f, 3.0f});
+  f.wanted = true;
+  CHECK(c.Step(f).toggle);
+  Frame other = f;
+  other.machine = 9;
+  other.now_ms += kOwnerStaleMs;
+  const Decision ignored = c.Step(other);
+  CHECK(ignored.ignored && !ignored.toggle && c.phase() == Phase::Free);
+  other.now_ms = f.now_ms + kOwnerStaleMs + 1;
+  other.pos = {90.0f, 0.0f, 90.0f};
+  const Decision adopted = c.Step(other);
+  CHECK(!adopted.ignored && adopted.toggle && adopted.event == Event::Enabled && Near(c.safe(), {90.0f, 0.0f, 90.0f}));
+}
+
+// Coordinates the game could not have produced are never kept or used.
+void TestNoClipControlInvalid() {
+  using namespace aln::noclip;
+  for (const Vec3 bad : {Vec3{std::nanf(""), 0.0f, 0.0f}, Vec3{0.0f, INFINITY, 0.0f}, Vec3{2.0e6f, 0.0f, 0.0f}}) {
+    Control c;
+    Frame f = Standing(0, bad);
+    f.wanted = true;
+    const Decision d = c.Step(f);
+    CHECK(!d.toggle && d.event == Event::Rejected && !c.has_safe());
+  }
+  Control c;
+  Frame f = Standing(0, {});
+  f.has_pos = false;
+  f.wanted = true;
+  CHECK(c.Step(f).event == Event::Rejected);
+  Leave l({5.0f, 0.0f, 1.0f});
+  l.f.move_speed = 1.0f;
+  l.f.pos = {std::nanf(""), 0.0f, 0.0f};
+  for (int i = 0; i < 200; ++i) {
+    l.f.now_ms += kFrameMs;
+    l.c.Step(l.f);
+  }
+  CHECK(l.c.phase() == Phase::Settling);
+  CHECK(!Usable({std::nanf(""), 0, 0}) && !Usable({0, 0, -kWorldLimit}) && Usable({-100.0f, 3.0f, 900.0f}));
+}
+
+// One report that the character follows the marker on the ground, one that it stays behind (no action: the marker is
+// never pulled back), and one that it is below the ground, which also puts the marker back on the last good spot.
+void TestNoClipControlMovementReport() {
+  using namespace aln::noclip;
+  const auto enabled = [](Control& c) {
+    Frame f = Standing(0, {1.0f, 0.0f, 1.0f});
+    f.wanted = true;
+    c.Step(f);
+    f.free_mode = true;
+    f.has_marker = true;
+    f.marker = f.pos;
+    return f;
+  };
+  {
+    Control c;
+    Frame f = enabled(c);
+    int active = 0, other = 0;
+    for (int i = 1; i <= 40; ++i) {
+      f.now_ms += kFrameMs;
+      f.pos.x = f.marker.x = 1.0f + 0.25f * float(i);
+      const Decision d = c.Step(f);
+      active += d.event == Event::MovementActive;
+      other += d.event != Event::MovementActive && d.event != Event::None;
+    }
+    CHECK(active == 1 && other == 0);
+  }
+  {
+    Control c;
+    Frame f = enabled(c);
+    int blocked = 0, placed = 0, active = 0;
+    for (int i = 0; i < 400; ++i) {
+      f.now_ms += kFrameMs;
+      f.marker.x += 0.25f;
+      const Decision d = c.Step(f);
+      placed += d.place;
+      blocked += d.event == Event::MovementBlocked;
+      active += d.event == Event::MovementActive;
+    }
+    CHECK(blocked == 1 && placed == 0 && active == 0);
+  }
+  {
+    Control c;
+    Frame f = enabled(c);
+    int active = 0, below = 0;
+    Decision last;
+    for (int i = 1; i <= 40; ++i) {
+      f.now_ms += kFrameMs;
+      f.pos.x = f.marker.x = 1.0f + 0.25f * float(i);
+      f.pos.y = -0.5f * float(i);
+      const Decision d = c.Step(f);
+      active += d.event == Event::MovementActive;
+      below += d.event == Event::BelowGround;
+      if (d.event == Event::BelowGround) last = d;
+    }
+    CHECK(active == 0 && below == 1 && last.place && Near(last.at, {1.0f, 0.0f, 1.0f}));
+  }
+}
+
+void TestNoClipControlRepeated() {
+  using namespace aln::noclip;
+  Control c;
+  Frame f = Standing(0, {1.0f, 0.0f, 1.0f});
+  int toggles = 0, enabled = 0, disabled = 0;
+  for (int cycle = 0; cycle < 100; ++cycle) {
+    f.wanted = true;
+    Decision d = c.Step(f);
+    toggles += d.toggle;
+    enabled += d.event == Event::Enabled;
+    f.free_mode = true;
+    f.has_marker = true;
+    f.marker = f.pos;
+    c.Step(f);
+    f.wanted = false;
+    d = c.Step(f);
+    toggles += d.toggle;
+    disabled += d.event == Event::Disabled;
+    f.free_mode = false;
+    f.now_ms += kFrameMs;
+  }
+  CHECK(toggles == 200 && enabled == 100 && disabled == 100 && c.phase() == Phase::Settling && !c.held());
+  CHECK(Near(c.safe(), {1.0f, 0.0f, 1.0f}));
+}
+
+// The player's free-movement handler as the bytecode runs it in all three builds, a world, and the character's rigid
+// body. A model of what the game shows, not Havok:
+// - toggle branch: a true flips `wallhack` (on: the marker starts at the character);
+// - every frame the speed ramp becomes max(1, ramp * 0.995), or 1 with the stick at rest; with `wallhack` on it grows by
+//   move_speed * delta_t * 0.5 and the marker moves by to_3d_dir(move_dir) * 10 * delta_t * move_speed * ramp; the
+//   trapped `setv wallhack_marker_pos` stores it, the layer-20 ray from 100 above to 100 below finds the top ground-layer
+//   surface under it, and the trapped `jt` on `hit` picks the hit path (the body is placed at the result's hit_pos as
+//   the trap left it, keeping its velocity) or the game's own no-ground path (nothing placed);
+// - the body walks with the stick at kModelWalk per unit of move_speed (the game's animation-driven speed); floors hold
+//   it, walls and blocks stop it and push out what is inside them, nothing holds it in the air; a fall faster than a
+//   floor is thick goes through the floor;
+// - a body left KEYFRAMED (the request rigidbody_set_motion_type stores: wrapper + 0x12c, dirty bit 0x10 at + 0xc8)
+//   gets no contacts at all and keeps falling: alienation_223's character under the map.
+// The world along x: floor 0, a ramp to 5 (20-30), stairs of 0.25 to 8 (30-36), floor 8; a thick wall (4-16) on a layer
+// the ray does not see, the floor running under it; a ground-layer crate stack 1.2 high (38-40); a pit floor at -60
+// (44-46); a ground-layer train 3 high (50-52) and a wall 20 high (56-58); a hole (62-64); nothing from void_x on.
+const std::vector<uint8_t> kNoClipCode = {0x18, 0xd6, 0xa5, 0xfe, 0xdd, 0x10, 0x60, 0x10, 0x71, 0x68, 0x1c, 0x00, 0x00, 0x00,
+                                          0x00, 0x18, 0xd6, 0xa5, 0xfe, 0xdd, 0x10, 0x60, 0x10, 0x71, 0x68, 0x1d, 0x00, 0x00,
+                                          0x00, 0x00, 0x28, 0x22, 0x19, 0x7d, 0x4c, 0x19, 0x9c, 0x17, 0x72, 0xa9, 0x3a, 0xa5,
+                                          0x0b, 0x00, 0x11, 0x4e, 0x5e, 0x35, 0x42, 0x1c, 0x10, 0x00, 0x00, 0x00,
+                                          0x00, 0x02, 0x17, 0x1f, 0x66, 0xbe, 0xeb, 0x04, 0x2c, 0x1c, 0x20, 0x00, 0x00, 0x00,
+                                          0x08, 0x16, 0x14, 0x09, 0xa2, 0xad, 0x1d, 0x00, 0x1b, 0xc6, 0xc7, 0x1a, 0x00, 0x0e,
+                                          0x01, 0x1d, 0x25, 0xbf, 0x1d, 0x00};
+constexpr uint32_t kToggleMoving = 10, kToggleIdle = 25, kPlaceSite = 32, kGroundSite = 49, kResumeSite = 54,
+                   kGetvSite = 56, kTrueSite = 61, kEqSite = 62, kEntrySite = 63, kFallSite = 83;
+constexpr int32_t kKeyframed = 1, kDynamic = 2;
+constexpr uint32_t kBodyType = 0x2b;
+constexpr float kWallLo = 4.0f, kWallHi = 16.0f, kPitLo = 44.0f, kPitHi = 46.0f, kPitY = -60.0f;
+constexpr float kLowLo = 50.0f, kLowHi = 52.0f, kLowTop = 11.0f, kCliffLo = 56.0f, kCliffHi = 58.0f, kCliffTop = 28.0f;
+constexpr float kCrateLo = 38.0f, kCrateHi = 40.0f, kCrateTop = 9.2f;
+constexpr float kHoleLo = 62.0f, kHoleHi = 64.0f;
+constexpr float kModelWalk = 6.0f;
+// Gravity per frame at 60 Hz (9.8 m/s^2), in metres per frame.
+constexpr float kFloorThickness = 1.0f, kFallStep = 9.8f / 3600.0f, kBodyRadius = 0.5f;
+
+bool Within(float x, float lo, float hi) { return x > lo && x < hi; }
+
+float FloorY(float x) {
+  if (Within(x, kPitLo, kPitHi)) return kPitY;
+  if (x < 20.0f) return 0.0f;
+  if (x < 30.0f) return (x - 20.0f) * 0.5f;
+  if (x < 36.0f) return 5.0f + 0.25f * std::floor((x - 30.0f) * 2.0f);
+  return 8.0f;
+}
+
+// A ground-layer block at x: its top.
+bool Block(float x, float* top) {
+  if (Within(x, kCrateLo, kCrateHi)) return *top = kCrateTop, true;
+  if (Within(x, kLowLo, kLowHi)) return *top = kLowTop, true;
+  if (Within(x, kCliffLo, kCliffHi)) return *top = kCliffTop, true;
+  return false;
+}
+
+struct NoClipGame {
+  Fixture bytecode = MakeBytecode(kNoClipCode);
+  std::string moving = Hex(kNoClipCode, 0, 15), idle = Hex(kNoClipCode, 15, 30), place = Hex(kNoClipCode, 30, 42),
+              ground = Hex(kNoClipCode, 42, 54), entry = Hex(kNoClipCode, 54, 68), fall_window = Hex(kNoClipCode, 68, 88);
+  std::array<ScriptSite, 10> rows{};
+  ScriptBuild build{};
+  Table self, result;
+  std::array<uint8_t, 0x100> machine{};
+  std::array<uint64_t, 16> stack{};
+  std::array<uint64_t, 8> constants{};
+  std::array<uint8_t, 0x400> frame{};
+  std::array<uint8_t, 0x140> wrapper{};
+  GuestRegs regs{};
+  std::deque<std::array<float, 8>> vecs;
+  uint32_t handle = 0x101;
+  bool wallhack = false, alive = true, rushing = false, has_marker = false, valid_self = true, depenetrates = true;
+  bool sync_runs = true, has_view = false;
+  bool entry_passes = true, stops_before_store = false;  ///< the free-movement block's own test, and an abort in it
+  bool reaches_resume = true, reaches_test = true;        ///< execution goes on after the toggle branch, to the test
+  int stops_before_step = 0;                              ///< 1-3: execution ends before getv, true or eq
+  float walk_scale = 1.0f, wall_hi = kWallHi;  ///< walking against the marker's speed; how far the thick wall reaches
+  int motion_requests = 0;
+  std::array<float, 20> view_object{};
+  int32_t motion = kDynamic;
+  Vec3 pos{0.0f, 0.0f, 0.0f}, marker{};
+  float fall = 0.0f;  ///< the body's vertical speed, per frame
+  uint64_t pos_override = 0;
+  float move_speed = 0.0f, void_x = 70.0f;
+  float ramp = 1.0f, dt = 1.0f / 60.0f;
+  double elapsed_ms = 0.0;
+  uint64_t hit_pos = 0;  ///< the probe result's hit_pos, as the hit path reads it after the trap
+  // 1.06 and KR: after placing, free movement asks for a fall_through message (pit triggers) and on true teleports the body
+  // 10 units down.
+  bool fall_triggers = false, teleport = false;
+  int fall_asks = 0, drops = 0;
+  float kick = 0.0f;  ///< a solver correction pushing the body down once, after the next physics step
+  float terminal = 0.0f;  ///< > 0: with nothing holding it, the body moves this far down each step at once (a steady speed)
+  Seat seat = LocalSeat(0);
+  uint32_t machine_name = kPlayerHash;
+  std::vector<uint32_t> flags;
+  uint8_t last_opcode = 0;
+  int placements = 0, refused = 0;
+  bool unusable_marker = false;  ///< a placement ever stored a coordinate the game could not have produced
+  bool below_ground = false;     ///< the character was ever under the surface that holds it
+  bool above_ground = false;     ///< ... or higher than it while free movement placed it
+  float lowest = 0.0f;
+
+  explicit NoClipGame(bool apply = true) {
+    rows = {{{SCRIPT_ACTION_NOCLIP_TOGGLE, kToggleMoving, 0x1c, 10, moving.c_str()},
+             {SCRIPT_ACTION_NOCLIP_TOGGLE, kToggleIdle, 0x1d, 10, idle.c_str()},
+             {SCRIPT_ACTION_NOCLIP_PLACE, kPlaceSite, 0x19, 2, place.c_str()},
+             {SCRIPT_ACTION_NOCLIP_GROUND, kGroundSite, 0x1c, 7, ground.c_str()},
+             {SCRIPT_ACTION_NOCLIP_ENTRY, kEntrySite, 0x1c, 9, entry.c_str()},
+             {SCRIPT_ACTION_NOCLIP_RESUME, kResumeSite, 0x00, 0, entry.c_str()},
+             {SCRIPT_ACTION_NOCLIP_STEP, kGetvSite, 0x17, 2, entry.c_str()},
+             {SCRIPT_ACTION_NOCLIP_STEP, kTrueSite, 0x04, 7, entry.c_str()},
+             {SCRIPT_ACTION_NOCLIP_STEP, kEqSite, 0x2c, 8, entry.c_str()},
+             {SCRIPT_ACTION_NOCLIP_FALL, kFallSite, 0x1d, 15, fall_window.c_str()}}};
+    build = {"TEST", 0, 0, 0, bytecode.code_base, bytecode.code_size, 1, rows.data(), rows.size(), 0, 0, 0, 0, 0};
+    constants[1] = S(kPlayerHash);
+    const int32_t slot = 0;
+    std::memcpy(machine.data() + 0x90, &slot, 4);
+    const uint64_t base = reinterpret_cast<uint64_t>(stack.data());
+    std::memcpy(machine.data() + 0xa0, &base, 8);
+    const uint64_t constants_address = reinterpret_cast<uint64_t>(constants.data());
+    const uint64_t block = reinterpret_cast<uint64_t>(bytecode.data.data());
+    std::memcpy(frame.data() + frame.size() - 0x3d0, &constants_address, 8);
+    std::memcpy(frame.data() + frame.size() - 0x3c8, &block, 8);
+    regs.rbp = reinterpret_cast<uint64_t>(frame.data() + frame.size());
+    regs.r10 = reinterpret_cast<uint64_t>(machine.data());
+    if (apply) CHECK(script_sites_apply(bytecode.data.data(), bytecode.data.size(), &build, kNoClip) == kNoClip);
+  }
+
+  uint64_t Vec(const Vec3& v) {
+    std::array<float, 8>& object = vecs.emplace_back();
+    object[4] = v.x;
+    object[5] = v.y;
+    object[6] = v.z;
+    return kVec3 | reinterpret_cast<uint64_t>(object.data());
+  }
+
+  static Vec3 Read(uint64_t value) {
+    const float* object = reinterpret_cast<const float*>(value & 0x00ffffffffffffffull);
+    return {object[4], object[5], object[6]};
+  }
+
+  // The body is in the player's table: No Clip only reads it. Nothing but the game's own placement may ask anything of
+  // it (no motion type, no layer).
+  uint64_t Body() const { return (uint64_t(kBodyType) << 57) | (reinterpret_cast<uint64_t>(wrapper.data()) + 8); }
+  bool BodyUntouched() const {
+    return motion_requests == 0 && std::all_of(wrapper.begin() + 0x12c, wrapper.begin() + 0x130, [](uint8_t b) { return b == 0; }) &&
+           std::all_of(wrapper.begin() + 0xcc, wrapper.begin() + 0xd0, [](uint8_t b) { return b == 0; }) && !(wrapper[0xc8] & 0x11);
+  }
+  bool Pending() const { return (wrapper[0xc8] & 0x10) != 0; }
+
+  // rigidbody_set_transform as the native stores it: the matrix at +0xe0 (translation in its fourth row), bit 0x04.
+  void RequestPlacement(const Vec3& at) {
+    const float t[3] = {at.x, at.y, at.z};
+    std::memcpy(wrapper.data() + 0x110, t, sizeof(t));
+    wrapper[0xc8] = uint8_t(wrapper[0xc8] | 0x04);
+    wrapper[0x1b] = 1;
+    view_object[16] = at.x, view_object[17] = at.y, view_object[18] = at.z;
+    has_view = true;
+  }
+  uint64_t View() const { return (uint64_t(0xd) << 57) | reinterpret_cast<uint64_t>(view_object.data()); }
+
+  bool Ground(float x) const { return x < void_x && !Within(x, kHoleLo, kHoleHi); }
+
+  // What the layer-20 ray from 100 above to 100 below the marker hits first: ground-layer surfaces only.
+  bool ProbeTop(const Vec3& at, float* top) const {
+    if (!Ground(at.x)) return false;
+    if (!Block(at.x, top)) *top = FloorY(at.x);
+    return *top <= at.y + 100.0f && *top >= at.y - 100.0f;
+  }
+
+  // The top of what holds the body at x, or no support: a block it stands on, else the highest floor under its
+  // footprint.
+  bool Support(float x, float* top) const {
+    if (Block(x, top)) return true;
+    bool any = false;
+    for (const float at : {x - kBodyRadius, x, x + kBodyRadius}) {
+      if (!Ground(at)) continue;
+      *top = any ? std::max(*top, FloorY(at)) : FloorY(at);
+      any = true;
+    }
+    return any;
+  }
+
+  bool InSolid(const Vec3& p) const {
+    float top = 0.0f;
+    return (Within(p.x, kWallLo, wall_hi) && p.y < FloorY(p.x) + 10.0f) || (Block(p.x, &top) && p.y < top);
+  }
+
+  float NearerFace(float x) const {
+    for (const auto& [lo, hi] : {std::pair{kWallLo, wall_hi}, std::pair{kCrateLo, kCrateHi}, std::pair{kLowLo, kLowHi},
+                                 std::pair{kCliffLo, kCliffHi}})
+      if (Within(x, lo, hi)) return x - lo < hi - x ? lo : hi;
+    return x;
+  }
+
+  void Sync() {
+    std::vector<Entry> fields{{kStateMachine, 0, S(machine_name)},
+                              {kAlive, 0, alive ? kTrue : kFalse},
+                              {kWallhack, 0, wallhack ? kTrue : kFalse},
+                              {kPos, 0, pos_override ? pos_override : Vec(pos)},
+                              {kMoveSpeed, 0, F(move_speed)},
+                              {kFreeMoveRamp, 0, F(ramp)},
+                              {kIsRushing, 0, rushing ? kTrue : kFalse},
+                              {kRigidbody, 0, Body()}};
+    if (has_view) fields.push_back({kTransform, 0, View()});
+    if (seat.index) fields.push_back({kPlayerIdx, 0, seat.index});
+    if (seat.local) fields.push_back({kLocalPlayer, 0, seat.local});
+    if (has_marker) fields.push_back({kWallhackMarker, 0, Vec(marker)});
+    for (const uint32_t flag : flags) fields.push_back({flag, 0, kTrue});
+    std::sort(fields.begin(), fields.end(), [](const Entry& a, const Entry& b) { return a.hash < b.hash; });
+    self.Set(fields);
+    const uint64_t self_value = valid_self ? self.Value() : 0;
+    std::memcpy(machine.data() + 0x80, &self_value, 8);
+    std::memcpy(machine.data(), &handle, 4);
+  }
+
+  void Run(uint32_t site, size_t depth) {
+    const uint64_t top = reinterpret_cast<uint64_t>(stack.data() + depth);
+    std::memcpy(machine.data() + 0x98, &top, 8);
+    regs.r11 = reinterpret_cast<uint64_t>(bytecode.data.data() + bytecode.code_base + site);
+    regs.rbx = SCRIPT_TRAP_OPCODE;
+    script_trap_handler(&regs);
+    last_opcode = uint8_t(regs.rbx);
+  }
+
+  // The probe's branch with the raycast result below the `hit` bool; returns whether the game takes the hit path.
+  bool ProbeBranch(bool hit, const Vec3& at) {
+    Sync();
+    hit_pos = Vec(at);
+    result.Set({{kHit, 0, hit ? kTrue : kFalse}, {kHitPos, 0, hit_pos}});
+    stack[0] = result.Value();
+    stack[1] = hit ? kTrue : kFalse;
+    Run(kGroundSite, 2);
+    CHECK(last_opcode == 0x1c);
+    return stack[1] == kTrue;
+  }
+
+  void PhysicsStep(float dx, float dz) {
+    if ((wrapper[0xc8] & 0x04) && sync_runs) {
+      float t[3];
+      std::memcpy(t, wrapper.data() + 0x110, sizeof(t));
+      pos = {t[0], t[1], t[2]};
+      wrapper[0xc8] = uint8_t(wrapper[0xc8] & ~0x04);
+    }
+    if (Pending()) {
+      ++motion_requests;
+      std::memcpy(&motion, wrapper.data() + 0x12c, 4);
+      wrapper[0xc8] = uint8_t(wrapper[0xc8] & ~0x10);
+    }
+    dx *= walk_scale;
+    dz *= walk_scale;
+    if (motion == kKeyframed) {
+      fall -= kFallStep;
+      pos = {pos.x + dx, pos.y + fall, pos.z + dz};
+      return;
+    }
+    if (InSolid(pos)) {
+      if (depenetrates) pos.x = NearerFace(pos.x);
+    } else {
+      const Vec3 next{pos.x + dx, pos.y, pos.z + dz};
+      if (!InSolid(next)) pos = next;
+    }
+    float top = 0.0f;
+    const bool held = Support(pos.x, &top);
+    if (held && pos.y <= top && pos.y >= top - kFloorThickness) {
+      pos.y = top;
+      fall = 0.0f;
+      return;
+    }
+    fall = terminal > 0.0f ? -terminal : fall - kFallStep;
+    const float next = pos.y + fall;
+    if (held && pos.y > top && next <= top && next >= top - kFloorThickness) {
+      pos.y = top;
+      fall = 0.0f;
+      return;
+    }
+    pos.y = next;
+  }
+
+  // One frame of dt with the stick where normal walking moves the body by (dx, dz); returns the toggle branch's value
+  // after the trap.
+  uint64_t Frame(float dx = 0.0f, float dz = 0.0f, size_t depth = 1) {
+    const int64_t before = int64_t(elapsed_ms);
+    elapsed_ms += double(dt) * 1000.0;
+    g_now_ms += int64_t(elapsed_ms) - before;
+    const float stick = std::hypot(dx, dz);
+    move_speed = stick / (kModelWalk * dt);
+    ramp = move_speed <= 0.1f ? 1.0f : std::max(1.0f, ramp * 0.995f);
+    Sync();
+    stack[0] = kFalse;
+    const uint32_t site = move_speed > 0.1f ? kToggleMoving : kToggleIdle;
+    Run(site, depth);
+    CHECK(last_opcode == (site == kToggleMoving ? 0x1c : 0x1d));
+    const uint64_t branch = stack[0];
+    if (branch == kTrue) {
+      if (wallhack) {
+        wallhack = false;
+      } else {
+        marker = pos;
+        has_marker = true;
+        wallhack = true;
+      }
+    }
+    const bool tested = wallhack && reaches_resume && reaches_test && !stops_before_step;
+    if (wallhack && reaches_resume) {
+      Sync();
+      Run(kResumeSite, 0);
+      CHECK(last_opcode == 0x00);
+      const std::pair<uint32_t, uint8_t> steps[] = {{kGetvSite, 0x17}, {kTrueSite, 0x04}, {kEqSite, 0x2c}};
+      for (int i = 0; i < 3 && (!stops_before_step || i + 1 < stops_before_step); ++i) {
+        stack[i] = wallhack ? kTrue : kFalse;
+        Run(steps[i].first, size_t(i));
+        CHECK(last_opcode == steps[i].second);
+      }
+    }
+    if (tested) {
+      stack[0] = entry_passes ? kTrue : kFalse;
+      Run(kEntrySite, 1);
+      CHECK(last_opcode == 0x1c && stack[0] == (entry_passes ? kTrue : kFalse));
+    }
+    if (tested && entry_passes && !stops_before_store) {
+      ramp += move_speed * dt * 0.5f;
+      Sync();
+      const float step = stick > 0.0f ? 10.0f * dt * move_speed * ramp / stick : 0.0f;
+      const uint64_t next = Vec({marker.x + dx * step, marker.y, marker.z + dz * step});
+      stack[0] = next;
+      Run(kPlaceSite, 1);
+      CHECK(last_opcode == 0x19);
+      marker = Read(next);
+      unusable_marker = unusable_marker || !aln::noclip::Usable(marker);
+      float top = 0.0f;
+      const bool hit = ProbeTop(marker, &top);
+      const Vec3 at{marker.x, top, marker.z};
+      if (ProbeBranch(hit, hit ? at : marker)) {
+        RequestPlacement(Read(hit_pos));
+        ++placements;
+      } else {
+        refused += hit;
+      }
+      if (fall_triggers) {
+        const bool asked = Within(marker.x, kPitLo, kPitHi);
+        fall_asks += asked;
+        Sync();
+        stack[0] = asked ? kTrue : kFalse;
+        Run(kFallSite, 1);
+        CHECK(last_opcode == 0x1d);
+        teleport = stack[0] == kTrue;
+        drops += teleport;
+      }
+    }
+    PhysicsStep(dx, dz);
+    if (teleport) {
+      pos.y -= 10.0f;
+      fall = 0.0f;
+      teleport = false;
+    }
+    if (kick != 0.0f) {
+      pos.y -= kick;
+      kick = 0.0f;
+    }
+    float top = 0.0f;
+    if (Support(pos.x, &top)) {
+      below_ground = below_ground || pos.y < top - 0.01f;
+      above_ground = above_ground || (wallhack && pos.y > top + 0.01f);
+    }
+    lowest = std::min(lowest, pos.y);
+    return branch;
+  }
+
+  void Walk(float dx, int frames) {
+    for (int i = 0; i < frames; ++i) Frame(dx);
+  }
+
+  bool OnGround() const {
+    float top = 0.0f;
+    return const_cast<NoClipGame*>(this)->Support(pos.x, &top) && std::fabs(pos.y - top) < 0.01f;
+  }
+};
+
+// rigidbody_set_transform as each build has it, its type-global displacement open: from the production source, so the
+// synthetic image below is what script_body_verify checks in the real eboots.
+std::string TransformNativePattern() {
+  std::ifstream in(std::filesystem::path(ALN_SOURCE_DIR) / "src" / "script_hook.cpp", std::ios::binary);
+  const std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const size_t start = source.find("kTransformNativePattern[] =");
+  std::string pattern;
+  for (size_t at = source.find('"', start); at != std::string::npos && at < source.find(';', start); at = source.find('"', at + 1)) {
+    const size_t end = source.find('"', at + 1);
+    pattern += source.substr(at + 1, end - at - 1);
+    at = end;
+  }
+  return pattern;
+}
+
+constexpr uint32_t kTransformNative = 0x100, kBodyTypeGlobal = 0x600;
+
+std::vector<uint8_t>& TransformImage() {
+  static std::vector<uint8_t> image = [] {
+    std::vector<uint8_t> bytes(0x800, 0x90);
+    const std::string pattern = TransformNativePattern();
+    for (size_t i = 0; i + 1 < pattern.size(); i += 2)
+      bytes[kTransformNative + i / 2] = pattern[i] == '?' ? 0 : uint8_t(std::stoi(pattern.substr(i, 2), nullptr, 16));
+    const int32_t displacement = int32_t(kBodyTypeGlobal) - int32_t(kTransformNative + 0xd + 7);
+    std::memcpy(bytes.data() + kTransformNative + 0xd + 3, &displacement, 4);
+    std::memcpy(bytes.data() + kBodyTypeGlobal, &kBodyType, 4);
+    return bytes;
+  }();
+  return image;
+}
+
+bool VerifyBody() {
+  ScriptBuild build{};
+  build.transform_native = kTransformNative;
+  const char* why = "";
+  return script_body_verify(TransformImage().data(), TransformImage().size(), &build, &why) != 0;
+}
+
+aln::noclip::Flow NoClipFlow() {
+  int c[23] = {};
+  CHECK(script_noclip_flow(c, 23) == 23);
+  aln::noclip::Flow f;
+  f.frames = c[0], f.wallhack_on = c[1], f.after_toggle = c[2], f.any_after_toggle = c[3], f.entered = c[4];
+  f.skipped = c[5], f.any_tests = c[6], f.stores = c[7], f.moved = c[8], f.replaced = c[9], f.probes = c[10];
+  f.unreadable = c[11], f.hits = c[12], f.accepted = c[13];
+  for (int i = 0; i < aln::noclip::kSteps; ++i) f.steps[i] = c[14 + i];
+  f.test_unreadable = c[19], f.has_live = c[20] != 0, f.live_matches = c[21] != 0, f.trace_len = c[22];
+  return f;
+}
+
+void StartNoClip() {
+  script_traps_reset();
+  StartOnly(Cheat::InfiniteHealth, 0);
+  CHECK(VerifyBody());
+  runtime_cheats_set_supported(kRealCheats & script_owner_cheats());
+  runtime_cheats_set_clock(FakeNow);
+  g_now_ms = 100000;
+}
+
+void SetNoClip(bool on) {
+  if ((runtime_cheat_value(int(Cheat::NoClip)) != 0) != on) runtime_cheat_change(int(Cheat::NoClip), 0);
+  CHECK((runtime_cheat_value(int(Cheat::NoClip)) != 0) == on);
+}
+
+// The model itself: the game's own free movement (cheat Off, nothing of No Clip involved) with the body made KEYFRAMED,
+// which is what the previous No Clip requested. The body gets no floor and sinks under the map while free movement still
+// carries it sideways, and dynamic again it keeps falling: alienation_223. The tests below would catch that.
+void TestNoClipModelKeyframedSinks() {
+  StartNoClip();
+  NoClipGame game;
+  game.pos = {-10.0f, 0.0f, 0.0f};
+  game.wallhack = game.has_marker = true;
+  game.marker = game.pos;
+  const auto request = [&](int32_t motion) {
+    std::memcpy(game.wrapper.data() + 0x12c, &motion, 4);
+    game.wrapper[0xc8] = 0x10;
+  };
+  request(kKeyframed);
+  for (int i = 0; i < 1200; ++i) game.Frame(i % 400 < 200 ? 0.1f : -0.1f);
+  CHECK(game.motion == kKeyframed && game.below_ground && game.pos.y < -3.0f && game.placements == 1200);
+  CHECK(game.motion_requests == 1 && !game.BodyUntouched());
+  CHECK(script_noclip_phase() == 0);
+  game.wallhack = false;
+  request(kDynamic);
+  game.Walk(0.0f, 60);
+  CHECK(game.motion == kDynamic && game.pos.y < -100.0f);
+}
+
+// Without No Clip the wall holds and the floor holds; with it, the character crosses the wall both ways on the floor
+// under it, the stick moves the character itself, and the body is never touched.
+void TestNoClipHandlerThroughWall() {
+  StartNoClip();
+  NoClipGame game;
+  for (int i = 0; i < 100; ++i) CHECK(game.Frame(0.1f) == kFalse);
+  CHECK(!game.wallhack && game.pos.x <= kWallLo && game.pos.x > kWallLo - 0.2f && script_noclip_phase() == 0);
+  CHECK(game.OnGround() && !game.below_ground && game.BodyUntouched());
+  game.Walk(-0.1f, 25);
+  SetNoClip(true);
+  CHECK(game.Frame() == kTrue && game.wallhack);
+  float previous = game.pos.x;
+  int moved = 0;
+  for (int i = 0; i < 8; ++i) {
+    game.Frame(0.25f);
+    moved += game.pos.x > previous + 0.2f;
+    previous = game.pos.x;
+  }
+  CHECK(moved == 8);
+  game.Walk(0.25f, 80);
+  CHECK(game.wallhack && game.pos.x > kWallHi + 1.0f && game.OnGround());
+  game.Walk(-0.25f, 100);
+  CHECK(game.pos.x < kWallLo - 1.0f && game.OnGround());
+  game.Walk(0.25f, 100);
+  CHECK(game.pos.x > kWallHi + 1.0f && game.OnGround());
+  CHECK(!game.below_ground && !game.above_ground && game.lowest == 0.0f && game.refused == 0);
+  const aln::noclip::Flow flow = NoClipFlow();
+  // Every frame after the enabling one runs the whole block: entry, a moving marker, the probe and the placement.
+  CHECK(flow.wallhack_on + 1 == flow.frames && flow.after_toggle == flow.entered && flow.any_tests == flow.entered);
+  CHECK(flow.steps[0] == flow.after_toggle && flow.steps[1] == flow.steps[0] && flow.steps[2] == flow.steps[0] &&
+        flow.steps[3] == flow.steps[0] && flow.steps[4] == flow.steps[0] && flow.has_live && flow.live_matches &&
+        flow.trace_len == 6 && flow.test_unreadable == 0);
+  CHECK(flow.frames >= 280 && flow.entered + 1 >= flow.frames && flow.skipped == 0 && flow.stores == flow.entered &&
+        flow.moved + 2 >= flow.stores && flow.probes == flow.stores && flow.hits == flow.probes &&
+        flow.accepted == flow.hits && flow.unreadable == 0 && game.placements == flow.accepted);
+  SetNoClip(false);
+  CHECK(game.Frame() == kTrue && !game.wallhack);
+  const float left_at = game.pos.x;
+  game.Walk(0.2f, 10);
+  CHECK(game.pos.x > left_at + 1.5f && game.OnGround() && script_noclip_phase() == 0);
+  game.Walk(-0.2f, 60);
+  CHECK(game.pos.x >= kWallHi && !game.unusable_marker && !game.below_ground && game.BodyUntouched());
+}
+
+// The ground: up a ramp and stairs the character stands on the ground under it, never above (no flight) or below (no
+// fall). Then a crate stack 1.2 high, a pit, a train 3 high and a wall 20 high, all on the ray's ground layers: crossed
+// at the character's own height, never climbed (alienation_233: on the train, the crates and the walls) and never
+// dropped into. A hole and the edge of the level, where the ray finds nothing, hold the character on the last ground with
+// the marker kept there, so walking back works at once.
+void TestNoClipHandlerGround() {
+  StartNoClip();
+  NoClipGame game;
+  game.pos = {17.0f, 0.0f, 0.0f};
+  SetNoClip(true);
+  game.Frame();
+  bool on_ground = true;
+  for (int i = 0; i < 200 && game.pos.x < 37.0f; ++i) {
+    game.Frame(0.25f);
+    on_ground = on_ground && game.OnGround();
+  }
+  CHECK(on_ground && game.pos.x >= 37.0f && game.pos.y == 8.0f && !game.above_ground && !game.below_ground);
+  float highest = game.pos.y, lowest = game.pos.y;
+  int crossing_frames = 0;
+  for (int i = 0; i < 200 && game.pos.x < kHoleLo - 1.0f; ++i) {
+    game.Frame(0.25f);
+    highest = std::max(highest, game.pos.y);
+    lowest = std::min(lowest, game.pos.y);
+    float top = 0.0f;
+    crossing_frames += Block(game.marker.x, &top) || Within(game.marker.x, kPitLo, kPitHi);
+  }
+  CHECK(game.wallhack && game.pos.x >= kHoleLo - 1.0f && crossing_frames > 10);
+  CHECK(highest <= 8.0f + 0.01f && lowest > 8.0f - aln::noclip::kSagLimit && game.refused == 0);
+  const auto hold = [&](float lo, int frames) {
+    bool held = true;
+    for (int i = 0; i < frames; ++i) {
+      game.Frame(0.15f);
+      held = held && game.pos.x <= lo + kBodyRadius && game.pos.y > 8.0f - 0.01f;
+    }
+    return held && aln::noclip::Horizontal(game.marker, game.pos) < 0.7f;
+  };
+  CHECK(hold(kHoleLo, 40));
+  game.Walk(-0.25f, 4);
+  CHECK(game.pos.x < kHoleLo - 0.9f && game.pos.y == 8.0f);
+  SetNoClip(false);
+  game.Frame();
+  CHECK(!game.unusable_marker && game.lowest > -1.0f && game.BodyUntouched());
+  {
+    NoClipGame edge;
+    edge.pos = {66.0f, 8.0f, 0.0f};
+    SetNoClip(true);
+    edge.Frame();
+    bool held = true;
+    for (int i = 0; i < 200; ++i) {
+      edge.Frame(0.3f);
+      // At most two steps past the last accepted ground: the one taken on the no-ground frame and the next.
+      held = held && edge.pos.x <= edge.void_x + 2 * 0.5f + 0.01f && edge.pos.y > 8.0f - 0.01f;
+    }
+    CHECK(held && edge.pos.x > edge.void_x - 1.0f && !edge.below_ground);
+    CHECK(aln::noclip::Horizontal(edge.marker, edge.pos) < 0.9f);
+    SetNoClip(false);
+    edge.Frame();
+  }
+}
+
+// alienation_233: free movement ran at the handler's own 10 * move_speed per second times a ramp that keeps growing
+// while the stick is held. No Clip moves at the speed the character walks, measured from its normal walking, at every
+// stick strength and frame rate; with nothing measured, at the handler's base without the ramp, steady.
+void TestNoClipHandlerSpeed() {
+  for (const float fps : {30.0f, 60.0f, 120.0f}) {
+    for (const float move_speed : {0.5f, 1.0f, 2.0f}) {
+      StartNoClip();
+      NoClipGame game;
+      game.dt = 1.0f / fps;
+      game.pos = {-60.0f, 0.0f, 0.0f};
+      const float walking = move_speed * kModelWalk, step = walking * game.dt;
+      game.Walk(step, int(fps));
+      CHECK(std::fabs(game.pos.x - (-60.0f + walking)) < 0.05f);
+      SetNoClip(true);
+      game.Frame();
+      const float start = game.pos.x;
+      game.Walk(step, int(fps) * 2);
+      const float speed = (game.pos.x - start) / 2.0f;
+      CHECK(game.wallhack && std::fabs(speed - walking) < 0.03f * walking && game.OnGround());
+      SetNoClip(false);
+      game.Frame();
+    }
+  }
+  StartNoClip();
+  NoClipGame fresh;
+  fresh.pos = {-60.0f, 0.0f, 0.0f};
+  SetNoClip(true);
+  fresh.Frame();
+  const float step = kModelWalk / 60.0f;
+  const float start = fresh.pos.x;
+  fresh.Walk(step, 60);
+  const float first = fresh.pos.x - start;
+  fresh.Walk(step, 60);
+  const float second = fresh.pos.x - start - first;
+  CHECK(std::fabs(first - aln::noclip::kFreeMoveBaseRate) < 0.3f && std::fabs(second - first) < 0.02f * first);
+  SetNoClip(false);
+  fresh.Frame();
+}
+
+// Off inside a crate stack, over a pit, inside a train or inside a wall: free movement first goes back to the last spot
+// the body held on ground at its height, and lets go there; normal walking works at once and nothing ends under the map.
+void TestNoClipHandlerOffInsideObstacle() {
+  StartNoClip();
+  for (const auto& [lo, hi] : {std::pair{kCrateLo, kCrateHi}, std::pair{kPitLo, kPitHi}, std::pair{kLowLo, kLowHi},
+                               std::pair{kCliffLo, kCliffHi}}) {
+    NoClipGame game;
+    game.pos = {36.5f, 8.0f, 0.0f};
+    SetNoClip(true);
+    game.Frame();
+    for (int i = 0; i < 600 && game.marker.x < (lo + hi) / 2.0f; ++i) game.Frame(0.1f);
+    CHECK(game.wallhack && game.marker.x > lo && game.marker.x < hi);
+    SetNoClip(false);
+    for (int i = 0; i < 10 && game.wallhack; ++i) game.Frame();
+    CHECK(!game.wallhack && game.pos.x < lo && game.pos.x > lo - 1.0f && game.pos.y == 8.0f && game.OnGround());
+    CHECK(!game.InSolid(game.pos) && runtime_cheat_value(int(Cheat::NoClip)) == 0);
+    game.Walk(-0.1f, 15);
+    CHECK(script_noclip_phase() == 0 && game.OnGround() && game.lowest > -1.0f && game.BodyUntouched());
+  }
+}
+
+// alienation_234 (1.06): crossing a pit trigger in free movement, the game's own fall_through branch teleported the body
+// 10 units under the height No Clip had just placed it at, and No Clip took that for a fall and threw the character back
+// to the last ground. Its drop is skipped while No Clip moves the character; a solver push down while crossing a train is
+// undone by the next placement. The marker never goes back, the crossing goes on, nothing ends under the map.
+void TestNoClipHandlerReturns234() {
+  StartNoClip();
+  {
+    NoClipGame game;
+    game.fall_triggers = true;
+    game.pos = {40.5f, 8.0f, 0.0f};
+    SetNoClip(true);
+    game.Frame();
+    float previous = game.marker.x, lowest = game.pos.y;
+    bool backwards = false;
+    for (int i = 0; i < 80 && game.pos.x < kPitHi + 2.0f; ++i) {
+      game.Frame(0.15f);
+      backwards = backwards || game.marker.x < previous - 0.3f;
+      previous = game.marker.x;
+      lowest = std::min(lowest, game.pos.y);
+    }
+    CHECK(!backwards && game.pos.x >= kPitHi + 2.0f && game.pos.y == 8.0f && lowest > 7.0f);
+    CHECK(game.fall_asks > 0 && game.drops == 0 && script_noclip_phase() == int(aln::noclip::Phase::Free));
+    // Off on the floor past the pit: straight away, where the character is.
+    const float left = game.pos.x;
+    SetNoClip(false);
+    game.Frame();
+    CHECK(!game.wallhack && std::fabs(game.pos.x - left) < 0.5f && game.BodyUntouched());
+  }
+  {
+    NoClipGame game;
+    game.pos = {47.5f, 8.0f, 0.0f};
+    SetNoClip(true);
+    game.Frame();
+    float previous = game.marker.x;
+    bool backwards = false, kicked = false;
+    for (int i = 0; i < 120 && game.pos.x < kLowHi + 2.0f; ++i) {
+      if (!kicked && game.marker.x > (kLowLo + kLowHi) / 2.0f) kicked = true, game.kick = 0.8f;
+      game.Frame(0.15f);
+      backwards = backwards || game.marker.x < previous - 0.3f;
+      previous = game.marker.x;
+    }
+    CHECK(kicked && !backwards && game.pos.x >= kLowHi + 2.0f && game.pos.y == 8.0f && game.OnGround());
+    SetNoClip(false);
+    game.Frame();
+    CHECK(!game.wallhack && game.BodyUntouched());
+  }
+  {
+    // A drop that goes on (the game's placement no longer applied) is a real fall: back on the last ground in time.
+    NoClipGame game;
+    game.pos = {40.5f, 8.0f, 0.0f};
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(0.15f, 10);
+    const Vec3 before = game.pos;
+    game.sync_runs = false;
+    game.pos.y = 8.0f - 3.0f;
+    float lowest = game.pos.y;
+    for (int i = 0; i < 45; ++i) {
+      game.Frame();
+      lowest = std::min(lowest, game.pos.y);
+    }
+    CHECK(game.pos.y < 5.0f);
+    game.sync_runs = true;
+    game.Walk(0.0f, 3);
+    CHECK(game.OnGround() && game.pos.y == 8.0f && game.pos.x <= before.x + 0.5f && lowest > 0.0f);
+    SetNoClip(false);
+    game.Frame();
+  }
+}
+
+// alienation_234: Movement Speed 2x and 4x sped up the legs (the locomotion's behaviour velocity) while No Clip's marker
+// kept the walking speed. No Clip's distance per second follows the multiplier from the walking speed measured at 1x, at
+// once in both directions, steady (no ramp), at any frame rate and stick strength; walking at 2x or 4x is never measured.
+void SetMoveSpeed(int multiplier) {
+  for (int i = 0; i < 8 && std::max(runtime_cheat_value(int(Cheat::MovementSpeed)), 1) != multiplier; ++i)
+    runtime_cheat_change(int(Cheat::MovementSpeed), 0);
+  CHECK(std::max(runtime_cheat_value(int(Cheat::MovementSpeed)), 1) == multiplier);
+}
+
+void TestNoClipMovementSpeed() {
+  for (const float fps : {30.0f, 60.0f, 120.0f}) {
+    for (const float move_speed : {0.5f, 2.0f}) {
+      StartNoClip();
+      SetMoveSpeed(1);
+      NoClipGame game;
+      game.dt = 1.0f / fps;
+      game.pos = {-80.0f, 0.0f, 0.0f};
+      const float walking = move_speed * kModelWalk, step = walking * game.dt;
+      game.Walk(step, int(fps));
+      SetNoClip(true);
+      game.Frame();
+      game.Frame(step);
+      for (const int multiplier : {1, 2, 4, 2, 1, 4}) {
+        SetMoveSpeed(multiplier);
+        const float start = game.pos.x;
+        const int frames = int(fps / 4.0f);
+        game.Walk(step, frames);
+        const float speed = (game.pos.x - start) / (float(frames) * game.dt);
+        CHECK(std::fabs(speed - walking * float(multiplier)) < 0.04f * walking * float(multiplier));
+      }
+      SetNoClip(false);
+      game.Frame();
+      SetMoveSpeed(1);
+    }
+  }
+  {
+    // Steady at 4x for 3 s: no growth; then Off at 4x and On again: the same speed, nothing kept from before.
+    StartNoClip();
+    SetMoveSpeed(1);
+    NoClipGame game;
+    game.pos = {-200.0f, 0.0f, 0.0f};
+    game.Walk(0.1f, 60);
+    SetMoveSpeed(4);
+    SetNoClip(true);
+    game.Frame();
+    std::vector<float> seconds;
+    for (int s = 0; s < 3; ++s) {
+      const float start = game.pos.x;
+      game.Walk(0.1f, 60);
+      seconds.push_back(game.pos.x - start);
+    }
+    CHECK(std::fabs(seconds[0] - 24.0f) < 0.5f && std::fabs(seconds[2] - seconds[0]) < 0.01f * seconds[0]);
+    SetNoClip(false);
+    game.Frame();
+    game.Walk(0.0f, 5);
+    SetNoClip(true);
+    game.Frame();
+    const float start = game.pos.x;
+    game.Walk(0.1f, 60);
+    CHECK(std::fabs(game.pos.x - start - 24.0f) < 0.5f);
+    SetMoveSpeed(1);
+    const float slow = game.pos.x;
+    game.Walk(0.1f, 60);
+    CHECK(std::fabs(game.pos.x - slow - 6.0f) < 0.2f);
+    SetNoClip(false);
+    game.Frame();
+  }
+  {
+    // Walking measured at 1x stays the base: walking four times as fast with 4x on is not taken for it.
+    StartNoClip();
+    SetMoveSpeed(1);
+    NoClipGame game;
+    game.pos = {-80.0f, 0.0f, 0.0f};
+    game.Walk(0.1f, 60);
+    SetMoveSpeed(4);
+    game.walk_scale = 1.5f;
+    game.Walk(0.1f, 60);
+    game.walk_scale = 1.0f;
+    SetNoClip(true);
+    game.Frame();
+    const float start = game.pos.x;
+    game.Walk(0.1f, 60);
+    CHECK(std::fabs(game.pos.x - start - 24.0f) < 0.5f);
+    SetNoClip(false);
+    game.Frame();
+    SetMoveSpeed(1);
+  }
+}
+
+// alienation_235: crossing with nothing under the body, the body moved 0.50 to 0.58 down in each physics step after the
+// placement, read that far under the held height frame after frame for seconds while the crossing went on. No Clip took
+// 500 ms of it for a fall and threw the character back to the last safe ground, again and again. A steady distance is
+// one step of a steady speed that the next placement undoes; only a body getting further under is a fall.
+void TestNoClipHandlerSteadyOffset235() {
+  StartNoClip();
+  for (const int multiplier : {1, 2, 4}) {
+    SetMoveSpeed(multiplier);
+    NoClipGame game;
+    game.terminal = 0.58f;
+    game.pos = {kPitLo, 8.0f, 0.0f};
+    SetNoClip(true);
+    game.Frame();
+    // A slow walk keeps the body over the middle of the pit, where nothing holds it, for about 3 s; then past it.
+    const float stick = 0.0035f / float(multiplier);
+    float previous = game.marker.x, lowest = game.pos.y;
+    bool backwards = false;
+    int under = 0;
+    for (int i = 0; i < 800 && game.pos.x < kPitHi + 1.0f; ++i) {
+      game.Frame(game.marker.x < kPitHi ? stick : 0.15f);
+      backwards = backwards || game.marker.x < previous - 0.3f;
+      previous = game.marker.x;
+      lowest = std::min(lowest, game.pos.y);
+      under += game.pos.y < 8.0f - aln::noclip::kSagLimit;
+    }
+    CHECK(under * 1000 / 60 >= 2500 && !backwards && game.pos.x >= kPitHi + 1.0f && game.pos.y == 8.0f);
+    CHECK(lowest > 8.0f - 0.6f && game.wallhack && script_noclip_phase() == int(aln::noclip::Phase::Free));
+    SetNoClip(false);
+    game.Frame();
+    CHECK(!game.wallhack && game.OnGround() && game.BodyUntouched());
+  }
+  SetMoveSpeed(1);
+  {
+    // Off over the pit with the body at that steady offset: back first to the last ground that held it, then let go.
+    NoClipGame game;
+    game.terminal = 0.58f;
+    game.pos = {42.5f, 8.0f, 0.0f};
+    SetNoClip(true);
+    game.Frame();
+    for (int i = 0; i < 200 && game.marker.x < (kPitLo + kPitHi) / 2.0f; ++i) game.Frame(0.01f);
+    CHECK(game.pos.y < 8.0f - aln::noclip::kSagLimit);
+    SetNoClip(false);
+    for (int i = 0; i < 10 && game.wallhack; ++i) game.Frame();
+    CHECK(!game.wallhack && game.pos.x < kPitLo && game.pos.y == 8.0f && game.OnGround());
+    game.Walk(-0.1f, 15);
+    CHECK(script_noclip_phase() == 0 && game.OnGround());
+  }
+}
+
+// Off inside a wall the ray does not see (its floor runs under it, so the spots in it look like ground): the solver throws
+// the character out, or it cannot move. It is placed back on the last spot that held it, and when that spot is in the
+// wall too, on the one No Clip was turned on at, at that floor's height, then watched again. If even that spot does not
+// hold, No Clip stays on.
+void TestNoClipHandlerRecovery() {
+  StartNoClip();
+  for (const bool depenetrates : {true, false}) {
+    NoClipGame game;
+    game.pos = {1.0f, 0.0f, 3.0f};
+    game.depenetrates = false;
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(0.15f, 40);
+    CHECK(game.InSolid(game.pos) && game.pos.x > 10.0f);
+    game.depenetrates = depenetrates;
+    SetNoClip(false);
+    game.Frame();
+    CHECK(!game.wallhack);
+    bool at_origin = false;
+    for (int i = 0; i < 300 && script_noclip_phase() != 0; ++i) {
+      game.Frame(0.2f);
+      at_origin = at_origin || (game.wallhack && Near(game.pos, {1.0f, 0.0f, 3.0f}, 0.25f));
+    }
+    CHECK(at_origin && !game.wallhack && script_noclip_phase() == 0 && runtime_cheat_value(int(Cheat::NoClip)) == 0);
+    CHECK(game.pos.x > 1.5f && game.pos.x < kWallLo && !game.InSolid(game.pos) && game.OnGround());
+    CHECK(!game.below_ground && game.lowest == 0.0f && game.BodyUntouched());
+  }
+  {
+    // The safe spot's ground is gone (the probe finds none there): the character is never let go in the wall.
+    NoClipGame game;
+    game.depenetrates = false;
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(0.15f, 30);
+    SetNoClip(false);
+    game.Frame();
+    game.void_x = -100.0f;
+    for (int i = 0; i < 120 && runtime_cheat_value(int(Cheat::NoClip)) == 0; ++i) game.Frame(0.2f);
+    CHECK(runtime_cheat_value(int(Cheat::NoClip)) == 1 && game.wallhack);
+    CHECK(script_noclip_phase() == int(aln::noclip::Phase::Free));
+    game.void_x = 70.0f;
+    game.Walk(0.15f, 120);
+    CHECK(game.pos.x > kWallHi && game.wallhack && game.OnGround());
+    SetNoClip(false);
+    game.Frame();
+    CHECK(!game.wallhack && game.BodyUntouched());
+  }
+  {
+    // Stopping on purpose is not being stuck: no stick, no verdict, no placement.
+    NoClipGame game;
+    game.depenetrates = false;
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(0.15f, 30);
+    SetNoClip(false);
+    game.Frame();
+    const Vec3 left = game.pos;
+    for (int i = 0; i < 600; ++i) game.Frame();
+    CHECK(!game.wallhack && Near(game.pos, left) && script_noclip_phase() == int(aln::noclip::Phase::Settling));
+  }
+}
+
+// alienation_223 step by step: On, walking, Off, walking. The character stays on the ground the whole time, the body is
+// never switched (so it cannot come back keyframed during a recovery), and nothing is "restored" under the floor.
+void TestNoClipHandlerAlienation223() {
+  StartNoClip();
+  NoClipGame game;
+  game.pos = {-20.0f, 0.0f, 0.0f};
+  SetNoClip(true);
+  game.Frame();
+  for (int i = 0; i < 180; ++i) game.Frame(i % 60 < 40 ? 0.2f : -0.1f, 0.05f);
+  CHECK(game.OnGround() && game.lowest == 0.0f && game.BodyUntouched() && game.placements > 150);
+  SetNoClip(false);
+  game.Frame();
+  std::vector<int> phases;
+  for (int i = 0; i < 120; ++i) {
+    game.Frame(0.1f, 0.05f);
+    if (phases.empty() || phases.back() != script_noclip_phase()) phases.push_back(script_noclip_phase());
+  }
+  CHECK((phases == std::vector<int>{int(aln::noclip::Phase::Settling), 0}));
+  CHECK(game.OnGround() && !game.below_ground && game.lowest == 0.0f && game.BodyUntouched() && !game.wallhack);
+}
+
+// A character pushed under the ground while free movement runs (by anything the game does) is put back on the last
+// accepted ground at once.
+void TestNoClipHandlerBelowGround() {
+  StartNoClip();
+  NoClipGame game;
+  game.pos = {-20.0f, 0.0f, 0.0f};
+  SetNoClip(true);
+  game.Frame();
+  game.Walk(0.25f, 8);
+  game.pos.y = -12.0f;
+  game.Frame(0.25f);
+  game.Frame(0.25f);
+  CHECK(game.OnGround() && game.pos.y == 0.0f && game.wallhack);
+  SetNoClip(false);
+  game.Frame();
+}
+
+void TestNoClipHandlerRepeated() {
+  StartNoClip();
+  NoClipGame game;
+  game.pos = {2.0f, 0.0f, 2.0f};
+  bool follows = true;
+  for (int cycle = 0; cycle < 50; ++cycle) {
+    SetNoClip(true);
+    game.Frame(cycle % 3 ? 0.0f : 0.03f);
+    follows = follows && game.wallhack;
+    SetNoClip(false);
+    game.Frame();
+    follows = follows && !game.wallhack;
+  }
+  CHECK(follows && game.OnGround() && game.BodyUntouched() && !game.below_ground && game.pos.x < kWallLo);
+  game.Walk(0.0f, 5);
+  // Each moving enable frame: the marker's base step 10 * 0.3 / 60, then the walk of 0.03.
+  CHECK(Near(game.pos, {2.0f + 17 * 0.08f, 0.0f, 2.0f}, 0.15f));
+}
+
+// Death and every scripted state hand control back to the game; free movement comes back where the game put the
+// player. The body stays the game's throughout.
+void TestNoClipHandlerLifetime() {
+  StartNoClip();
+  {
+    NoClipGame game;
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(0.25f, 10);
+    game.alive = false;
+    game.Frame();
+    CHECK(!game.wallhack && script_noclip_phase() == 0);
+    for (int i = 0; i < 20; ++i) CHECK(game.Frame() == kFalse);
+    game.pos = {50.0f, 11.0f, 50.0f};
+    game.alive = true;
+    game.Frame();
+    CHECK(game.wallhack && Near(game.marker, {50.0f, 11.0f, 50.0f}) && game.BodyUntouched());
+    SetNoClip(false);
+    game.Frame();
+  }
+  for (const uint32_t flag : kNoClipFlags) {
+    NoClipGame game;
+    SetNoClip(true);
+    game.Frame();
+    game.flags = {flag};
+    game.Frame();
+    CHECK(!game.wallhack);
+    game.Walk(0.1f, 5);
+    CHECK(!game.wallhack);
+    game.flags.clear();
+    game.Frame();
+    CHECK(game.wallhack && game.BodyUntouched());
+    SetNoClip(false);
+    game.Frame();
+  }
+  {
+    // Level change: the next player machine takes No Clip over once the old one is gone; a second machine of the slot
+    // while the first still runs is left alone, its ground probe included.
+    NoClipGame game;
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(0.25f, 4);
+    NoClipGame twin(false);
+    twin.handle = 0x303;
+    CHECK(twin.Frame() == kFalse && !twin.wallhack);
+    twin.wallhack = twin.has_marker = true;
+    twin.marker = {1.0f, 0.0f, 0.0f};
+    CHECK(twin.ProbeBranch(true, {1.0f, -80.0f, 0.0f}));
+    NoClipGame next(false);
+    next.handle = 0x202;
+    next.pos = {-30.0f, 0.0f, 12.0f};
+    g_now_ms += aln::noclip::kOwnerStaleMs;
+    CHECK(next.Frame() == kTrue && next.wallhack && Near(next.marker, {-30.0f, 0.0f, 12.0f}));
+    CHECK(game.Frame() == kFalse);
+    SetNoClip(false);
+    next.Frame();
+    CHECK(!next.wallhack && game.BodyUntouched() && next.BodyUntouched() && twin.BodyUntouched());
+  }
+}
+
+// Only Player 1's own machine: never a co-op guest, a remote or unknown player, another machine, a broken self or a
+// short stack.
+void TestNoClipHandlerOwnership() {
+  StartNoClip();
+  SetNoClip(true);
+  const Seat seats[] = {LocalSeat(1), LocalSeat(3), NonLocalSeat(0), {0, kTrue}, {I(0), 0}, {I(9), kTrue}};
+  for (const Seat& seat : seats) {
+    NoClipGame game;
+    game.seat = seat;
+    bool untouched = true;
+    for (int i = 0; i < 5; ++i) untouched = untouched && game.Frame(0.25f) == kFalse;
+    CHECK(untouched && !game.wallhack && game.pos.x <= kWallLo && game.BodyUntouched());
+  }
+  {
+    NoClipGame enemy;
+    enemy.machine_name = 0x22222222u;
+    CHECK(enemy.Frame() == kFalse && !enemy.wallhack);
+  }
+  {
+    NoClipGame broken;
+    broken.valid_self = false;
+    CHECK(broken.Frame() == kFalse && !broken.wallhack);
+  }
+  {
+    NoClipGame shallow;
+    CHECK(shallow.Frame(0.0f, 0.0f, 0) == kFalse && !shallow.wallhack);
+  }
+  SetNoClip(false);
+}
+
+// Positions the game could not have stored are refused; the marker trap only moves a vec3 of the slot's machine; the
+// probe trap only reads a bool on top and refuses a hit whose point it cannot read.
+void TestNoClipHandlerInvalid() {
+  StartNoClip();
+  SetNoClip(true);
+  for (const uint64_t bad : {I(3), F(1.0f), kTrue, kVec3}) {
+    NoClipGame game;
+    game.pos_override = bad;
+    for (int i = 0; i < 3; ++i) CHECK(game.Frame() == kFalse);
+    CHECK(!game.wallhack && game.BodyUntouched());
+  }
+  {
+    NoClipGame game;
+    game.pos = {std::nanf(""), 0.0f, 0.0f};
+    CHECK(game.Frame() == kFalse && !game.wallhack);
+    game.pos = {1.0f, 0.0f, 1.0f};
+    CHECK(game.Frame() == kTrue && game.wallhack);
+    game.stack[0] = F(2.0f);
+    game.Run(kPlaceSite, 1);
+    CHECK(game.stack[0] == F(2.0f) && game.last_opcode == 0x19);
+    game.stack[0] = game.result.Value();
+    game.stack[1] = F(1.0f);
+    game.Run(kGroundSite, 2);
+    CHECK(game.stack[1] == F(1.0f) && game.last_opcode == 0x1c);
+    game.stack[1] = kTrue;
+    game.Run(kGroundSite, 1);
+    CHECK(game.stack[1] == kTrue);
+    game.stack[0] = F(3.0f);
+    game.stack[1] = kTrue;
+    game.Run(kGroundSite, 2);
+    CHECK(game.stack[1] == kFalse);
+    CHECK(!game.ProbeBranch(true, {std::nanf(""), 0.0f, 1.0f}));
+    CHECK(game.ProbeBranch(true, {1.0f, 0.5f, 1.0f}));
+  }
+  SetNoClip(false);
+  {
+    NoClipGame game;
+    const uint64_t marker = game.Vec({7.0f, 1.0f, 7.0f});
+    game.Sync();
+    game.stack[0] = marker;
+    game.Run(kPlaceSite, 1);
+    CHECK(Near(NoClipGame::Read(marker), {7.0f, 1.0f, 7.0f}));
+    CHECK(game.ProbeBranch(true, {7.0f, -90.0f, 7.0f}));
+  }
+}
+
+// Online Play: no hook runs and No Clip cannot be turned on; turning Online on drops it.
+void TestNoClipOnline() {
+  StartNoClip();
+  SetNoClip(true);
+  runtime_cheats_set_online(1);
+  CHECK(runtime_cheat_value(int(Cheat::NoClip)) == 0 && runtime_cheat_change(int(Cheat::NoClip), 0) == 0);
+  CHECK(!runtime_cheats_hooks_wanted("CUSA00062-1.06"));
+  NoClipGame game;
+  for (int i = 0; i < 5; ++i) CHECK(game.Frame(0.25f) == kFalse);
+  CHECK(!game.wallhack && game.BodyUntouched() && game.pos.x <= kWallLo);
+  runtime_cheats_set_online(0);
+  CHECK(runtime_cheat_value(int(Cheat::NoClip)) == 0 && runtime_cheats_hooks_wanted("CUSA00062-1.06"));
+}
+
+// The build tables: two toggle branches, one marker store and one ground probe branch per build; a build without them
+// keeps No Clip Off.
+void TestNoClipTables() {
+  for (const char* key : {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"}) {
+    const ScriptBuild* build = script_hook_build(key);
+    CHECK(build && (script_build_cheats(build) & kNoClip) && (aln::cheats::SupportedCheats(key) & kNoClip));
+    if (!build) continue;
+    int toggles = 0, places = 0, grounds = 0, entries = 0;
+    for (size_t i = 0; i < build->site_count; ++i) {
+      toggles += build->sites[i].action == SCRIPT_ACTION_NOCLIP_TOGGLE;
+      places += build->sites[i].action == SCRIPT_ACTION_NOCLIP_PLACE;
+      grounds += build->sites[i].action == SCRIPT_ACTION_NOCLIP_GROUND;
+      entries += build->sites[i].action == SCRIPT_ACTION_NOCLIP_ENTRY;
+    }
+    CHECK(toggles == 2 && places == 1 && grounds == 1 && entries == 1);
+    int resumes = 0;
+    for (size_t i = 0; i < build->site_count; ++i) resumes += build->sites[i].action == SCRIPT_ACTION_NOCLIP_RESUME;
+    CHECK(resumes == 1 && script_site_cheat_bit(SCRIPT_ACTION_NOCLIP_RESUME) == kNoClip &&
+          script_site_cheat_bit(SCRIPT_ACTION_NOCLIP_STEP) == kNoClip);
+  }
+  CHECK(script_site_cheat_bit(SCRIPT_ACTION_NOCLIP_TOGGLE) == kNoClip &&
+        script_site_cheat_bit(SCRIPT_ACTION_NOCLIP_PLACE) == kNoClip &&
+        script_site_cheat_bit(SCRIPT_ACTION_NOCLIP_GROUND) == kNoClip &&
+        script_site_cheat_bit(SCRIPT_ACTION_NOCLIP_ENTRY) == kNoClip);
+  CHECK((script_owner_cheats() & kNoClip) != 0);
+  CHECK(aln::cheats::SupportedCheats("CUSA99999-9.99") == 0 && script_hook_build("CUSA99999-9.99") == nullptr);
+  {
+    Fixture f = MakeBytecode(kNoClipCode);
+    NoClipGame game;
+    CHECK(script_sites_verify(f.data.data(), f.data.size(), &game.build, kNoClip, &why_sink()) == kNoClip);
+    for (const size_t at : {size_t(7), size_t(45)}) {
+      std::vector<uint8_t> changed = kNoClipCode;
+      changed[at] ^= 0xff;
+      Fixture g = MakeBytecode(changed);
+      CHECK(script_sites_verify(g.data.data(), g.data.size(), &game.build, kNoClip, &why_sink()) == 0);
+      CHECK(script_sites_apply(g.data.data(), g.data.size(), &game.build, kNoClip) == 0);
+      CHECK(g.data[g.code_base + kToggleMoving] == 0x1c && g.data[g.code_base + kGroundSite] == 0x1c);
+    }
+  }
+  StartNoClip();
+  runtime_cheats_set_supported(kRealCheats & ~kNoClip);
+  CHECK(runtime_cheat_change(int(Cheat::NoClip), 0) == 0 && runtime_cheat_value(int(Cheat::NoClip)) == 0);
+  script_traps_reset();
+}
+
+// The real handler of each prepared build: the traps sit on the debug toggle branches, the marker store and the ground
+// probe's `hit` branch of the player's `wallhack` handler, whose toggle captures the marker at `transform`, whose probe
+// is a layer-20 raycast_instant, whose hit path sets the behaviour character, the scene and the rigid body, and whose
+// no-ground path (the one No Clip takes when it refuses the ground) sets none of them.
+std::string ImportName(const std::vector<uint8_t>& data, uint16_t index) {
+  uint32_t header[10];
+  std::memcpy(header, data.data(), sizeof(header));
+  if (index >= header[4]) return {};
+  uint16_t name;
+  std::memcpy(&name, data.data() + header[3] + 4u * index, 2);
+  uint32_t offset;
+  std::memcpy(&offset, data.data() + header[8] + 8u * name + 4, 4);
+  return reinterpret_cast<const char*>(data.data() + offset);
+}
+
+size_t InstructionLength(uint8_t op) {
+  if (op >= 0x75) return 0;
+  for (int two : {0x00, 0x06, 0x0a, 0x0b, 0x0d, 0x0e, 0x0f, 0x3c, 0x3d, 0x3e, 0x3f})
+    if (op == two) return 2;
+  if (op == 0x08 || op == 0x0c || op == 0x1f || op >= 0x48) return 3;
+  for (int five : {0x05, 0x07, 0x09, 0x10, 0x11, 0x12, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x34,
+                   0x35})
+    if (op == five) return 5;
+  return 1;
+}
+
+uint32_t U32(const uint8_t* at) {
+  uint32_t value;
+  std::memcpy(&value, at, 4);
+  return value;
+}
+
+int32_t S32(const uint8_t* at) { return int32_t(U32(at)); }
+
+bool LoadRealBlock(const char* key, std::vector<uint8_t>& data) {
+  const std::filesystem::path stream = std::filesystem::path(ALN_SOURCE_DIR) / "game" / "prepared" / key / "stream.dat";
+  const ExitGameScriptSite* block = exit_game_script_site(key);
+  if (!block || !std::filesystem::exists(stream)) return false;
+  std::ifstream in(stream, std::ios::binary);
+  in.seekg(std::streamoff(block->block + EXIT_GAME_BLOCK_HEADER));
+  std::vector<uint8_t> compressed(block->zsize);
+  in.read(reinterpret_cast<char*>(compressed.data()), std::streamsize(compressed.size()));
+  data.assign(block->dsize, 0);
+  uLongf size = block->dsize;
+  return uncompress(data.data(), &size, compressed.data(), uLong(compressed.size())) == Z_OK && size == block->dsize;
+}
+
+std::vector<const ScriptSite*> NoClipSites(const ScriptBuild& build) {
+  std::vector<const ScriptSite*> mine;
+  for (size_t i = 0; i < build.site_count; ++i)
+    if (script_site_cheat_bit(build.sites[i].action) == kNoClip) mine.push_back(&build.sites[i]);
+  return mine;
+}
+
+void TestNoClipRealHandler() {
+  for (const char* key : {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"}) {
+    std::vector<uint8_t> data;
+    const ScriptBuild* build = script_hook_build(key);
+    if (!build || !LoadRealBlock(key, data)) {
+      std::printf("  skipped the real No Clip handler of %s: not prepared\n", key);
+      continue;
+    }
+    CHECK(script_sites_verify(data.data(), data.size(), build, kNoClip, &why_sink()) == kNoClip);
+    const uint8_t* code = data.data() + build->code_base;
+    std::vector<const ScriptSite*> toggles, places, grounds, entries, resumes;
+    for (size_t i = 0; i < build->site_count; ++i) {
+      if (build->sites[i].action == SCRIPT_ACTION_NOCLIP_RESUME) resumes.push_back(&build->sites[i]);
+      if (build->sites[i].action == SCRIPT_ACTION_NOCLIP_ENTRY) entries.push_back(&build->sites[i]);
+      if (build->sites[i].action == SCRIPT_ACTION_NOCLIP_TOGGLE) toggles.push_back(&build->sites[i]);
+      if (build->sites[i].action == SCRIPT_ACTION_NOCLIP_PLACE) places.push_back(&build->sites[i]);
+      if (build->sites[i].action == SCRIPT_ACTION_NOCLIP_GROUND) grounds.push_back(&build->sites[i]);
+    }
+    CHECK(toggles.size() == 2 && places.size() == 1 && grounds.size() == 1);
+    if (toggles.size() != 2 || places.size() != 1 || grounds.size() != 1) continue;
+    const ScriptSite* moving = toggles[0]->opcode == 0x1c ? toggles[0] : toggles[1];
+    const ScriptSite* idle = toggles[0]->opcode == 0x1d ? toggles[0] : toggles[1];
+    CHECK(moving->opcode == 0x1c && idle->opcode == 0x1d);
+    for (const ScriptSite* site : toggles) {
+      const uint8_t* at = code + site->offset;
+      CHECK(at[-10] == 0x18 && U32(at - 9) == 0xddfea5d6u && at[-5] == 0x10 && U32(at - 4) == 0x68711060u);
+    }
+    // Both branches reach the one toggle: `wallhack == true` ? clear it : marker = mtx_offset(transform), set it.
+    const uint32_t toggle = uint32_t(S32(code + moving->offset + 1));
+    const uint8_t* after_idle = code + idle->offset + 5;
+    CHECK(after_idle[0] == 0x1b && uint32_t(S32(after_idle + 1)) == toggle);
+    const uint8_t* t = code + toggle;
+    CHECK(t[0] == 0x00 && t[2] == 0x17 && U32(t + 3) == kWallhack && t[7] == 0x04 && t[8] == 0x2c && t[9] == 0x1d &&
+          t[14] == 0x1b);
+    const uint8_t* on = code + S32(t + 10);
+    const uint8_t* off = code + S32(t + 15);
+    CHECK(on[2] == 0x17 && U32(on + 3) == kTransform && on[7] == 0x1f);
+    uint16_t import;
+    std::memcpy(&import, on + 8, 2);
+    CHECK(ImportName(data, import) == "mtx_offset");
+    CHECK(on[10] == 0x19 && U32(on + 11) == kWallhackMarker && on[15] == 0x04 && on[16] == 0x19 && U32(on + 17) == kWallhack);
+    CHECK(off[2] == 0x03 && off[3] == 0x19 && U32(off + 4) == kWallhack);
+    // The toggle's way on ends at the free-movement block's own test, `wallhack == true`, which jumps into the block.
+    CHECK(entries.size() == 1 && resumes.size() == 1);
+    if (entries.size() != 1 || resumes.size() != 1) continue;
+    CHECK(resumes[0]->offset == moving->offset + 5 && resumes[0]->offset + 9 == entries[0]->offset &&
+          code[resumes[0]->offset] == 0x00);
+    std::vector<std::pair<uint32_t, uint8_t>> steps;
+    for (size_t i = 0; i < build->site_count; ++i)
+      if (build->sites[i].action == SCRIPT_ACTION_NOCLIP_STEP) steps.push_back({build->sites[i].offset, build->sites[i].opcode});
+    std::sort(steps.begin(), steps.end());
+    const uint32_t r = resumes[0]->offset;
+    CHECK((steps == std::vector<std::pair<uint32_t, uint8_t>>{{r + 2, 0x17}, {r + 7, 0x04}, {r + 8, 0x2c}}));
+    for (const auto& [offset, opcode] : steps) CHECK(code[offset] == opcode);
+    const uint32_t entry_site = entries[0]->offset;
+    const uint8_t* e = code + entry_site;
+    CHECK(e[0] == 0x1c && e[-7] == 0x17 && U32(e - 6) == kWallhack && e[-2] == 0x04 && e[-1] == 0x2c);
+    CHECK(uint32_t(S32(on + 22)) == entry_site - 9 && uint32_t(S32(e + 1)) > entry_site &&
+          uint32_t(S32(e + 1)) < places[0]->offset);
+    // The marker store follows the stick's step and leads to the ground probe and its `jt` on `hit`.
+    const uint32_t place = places[0]->offset;
+    CHECK(code[place] == 0x19 && U32(code + place + 1) == kWallhackMarker && code[place - 1] == 0x22);
+    // The step No Clip rescales: marker + to_3d_dir(move_dir) * 10 * delta_t * move_speed * ramp, the ramp grown by
+    // move_speed * delta_t * 0.5 just before; then the ray from marker + up * 100 to marker - up * 100.
+    const auto call = [&](uint32_t at, const char* name) {
+      uint16_t index;
+      std::memcpy(&index, code + at + 1, 2);
+      return code[at] == 0x1f && ImportName(data, index) == name;
+    };
+    const uint32_t step = place - 59;
+    CHECK(code[step] == 0x17 && U32(code + step + 1) == kFreeMoveRamp && code[step + 5] == 0x17 &&
+          U32(code + step + 6) == kMoveSpeed && call(step + 10, "delta_t") && code[step + 13] == 0x28 &&
+          code[step + 14] == 0x05 && U32(code + step + 15) == 0x3f000000u && code[step + 19] == 0x28 &&
+          code[step + 20] == 0x22 && code[step + 21] == 0x19 && U32(code + step + 22) == kFreeMoveRamp);
+    const uint32_t marker = step + 26;
+    CHECK(code[marker] == 0x17 && U32(code + marker + 1) == kWallhackMarker && code[marker + 5] == 0x17 &&
+          call(marker + 10, "to_3d_dir") && code[marker + 13] == 0x06 &&
+          code[marker + 14] == uint8_t(aln::noclip::kFreeMoveBaseRate) && code[marker + 15] == 0x28 &&
+          call(marker + 16, "delta_t") && code[marker + 19] == 0x28 && code[marker + 20] == 0x17 &&
+          U32(code + marker + 21) == kMoveSpeed && code[marker + 25] == 0x28 && code[marker + 26] == 0x17 &&
+          U32(code + marker + 27) == kFreeMoveRamp && code[marker + 31] == 0x28 && marker + 32 == place - 1);
+    const uint32_t ray = place + 15;
+    CHECK(code[ray] == 0x17 && U32(code + ray + 1) == kWallhackMarker && call(ray + 5, "vec3_up") &&
+          code[ray + 8] == 0x06 && code[ray + 9] == 100 && code[ray + 11] == 0x22 && call(ray + 17, "vec3_up") &&
+          code[ray + 20] == 0x06 && code[ray + 21] == 100 && code[ray + 23] == 0x2a);
+    // Linear code from `pc` to the next jump, return or call-return push: its native calls, and whether the probe's
+    // layer is 20.
+    const auto scan = [&](uint32_t pc, std::vector<std::string>& calls, bool& layer20, uint32_t& branch) {
+      for (uint32_t n = 0; n < 60; ++n) {
+        const uint8_t op = code[pc];
+        if (op == 0x1f) {
+          uint16_t index;
+          std::memcpy(&index, code + pc + 1, 2);
+          calls.push_back(ImportName(data, index));
+        }
+        layer20 = layer20 || (op == 0x06 && code[pc + 1] == 20 && code[pc + 2] == 0x0b && code[pc + 4] == 0x14 &&
+                              U32(code + pc + 5) == 0x2fe1a0d2u);
+        if (op == 0x11 && U32(code + pc + 1) == kHit && code[pc + 5] == 0x1c) {
+          branch = pc + 5;
+          return;
+        }
+        if (op == 0x38 || op == 0x1b || op == 0x09 || !InstructionLength(op)) return;
+        pc += uint32_t(InstructionLength(op));
+      }
+    };
+    std::vector<std::string> probe, hit, miss;
+    bool layer20 = false, unused = false;
+    uint32_t branch = UINT32_MAX, none = UINT32_MAX;
+    scan(place, probe, layer20, branch);
+    CHECK(branch == grounds[0]->offset && layer20 && std::count(probe.begin(), probe.end(), "raycast_instant") == 1);
+    if (branch != grounds[0]->offset) continue;
+    CHECK(code[branch - 7] == 0x0b && code[branch - 6] == 0x00);
+    scan(uint32_t(S32(code + branch + 1)), hit, unused, none);
+    scan(branch + 5, miss, unused, none);
+    const std::vector<std::string> setters = {"havok_behavior_character_set_mtx", "scene_set_transform",
+                                              "rigidbody_set_transform"};
+    std::vector<std::string> found;
+    for (const std::string& call : hit)
+      if (std::find(setters.begin(), setters.end(), call) != setters.end()) found.push_back(call);
+    CHECK(found == setters);
+    for (const std::string& call : miss)
+      CHECK(std::find(setters.begin(), setters.end(), call) == setters.end() && call != "rigidbody_set_transform_teleport");
+    // 1.06 and KR: both free-movement paths return to the handler's own fall_through branch, whose true teleports the
+    // body 10 units down (alienation_234); EU 1.00 has no such branch.
+    std::vector<const ScriptSite*> falls;
+    for (size_t i = 0; i < build->site_count; ++i)
+      if (build->sites[i].action == SCRIPT_ACTION_NOCLIP_FALL) falls.push_back(&build->sites[i]);
+    CHECK(falls.size() == (std::string(key) == "CUSA00062-1.00" ? 0u : 1u));
+    for (const ScriptSite* fall : falls) {
+      const uint32_t f = fall->offset;
+      int returns = 0;
+      for (uint32_t pc = 0; pc + 5 <= build->code_size; ++pc) returns += code[pc] == 0x09 && U32(code + pc + 1) == f - 2;
+      CHECK(code[f] == 0x1d && code[f - 2] == 0x0e && code[f - 12] == 0x09 && returns == 2 && code[f + 5] == 0x1b);
+      const uint8_t* drop = code + S32(code + f + 6);
+      uint16_t teleport;
+      std::memcpy(&teleport, drop + 23, 2);
+      CHECK(drop[2] == 0x17 && U32(drop + 3) == kRigidbody && drop[7] == 0x17 && U32(drop + 8) == kTransform &&
+            drop[12] == 0x06 && drop[13] == 0 && drop[14] == 0x06 && int8_t(drop[15]) == -10 && drop[16] == 0x06 &&
+            drop[21] == 0x28 && drop[22] == 0x1f && ImportName(data, teleport) == "rigidbody_set_transform_teleport");
+    }
+    // The handler (`reserve 1; testv wallhack`) is a registered entry of the player machine.
+    const uint8_t entry_bytes[] = {0x00, 0x01, 0x16, 0x1f, 0x66, 0xbe, 0xeb};
+    uint32_t entry = UINT32_MAX;
+    for (uint32_t pc = moving->offset; pc > moving->offset - 0x80 && entry == UINT32_MAX; --pc)
+      if (!std::memcmp(code + pc, entry_bytes, sizeof(entry_bytes))) entry = pc;
+    CHECK(entry != UINT32_MAX);
+    int records = 0;
+    for (size_t at = 0; at + 24 <= data.size(); at += 4)
+      records += U32(data.data() + at) == entry && U32(data.data() + at + 20) == 0xffffu;
+    CHECK(records >= 1);
+    // No other site shares a byte with the No Clip traps or their windows.
+    for (size_t i = 0; i < build->site_count; ++i) {
+      const ScriptSite& other = build->sites[i];
+      if (script_site_cheat_bit(other.action) == kNoClip) continue;
+      const uint32_t begin = other.offset - other.before, end = begin + uint32_t(std::strlen(other.window) / 2);
+      for (const ScriptSite* mine : NoClipSites(*build)) {
+        const uint32_t mine_begin = mine->offset - mine->before, mine_end = mine_begin + uint32_t(std::strlen(mine->window) / 2);
+        CHECK(other.offset != mine->offset && (mine->offset < begin || mine->offset >= end) &&
+              (other.offset < mine_begin || other.offset >= mine_end));
+      }
+    }
+    // alienation_229: in the loaded block the loader's walk stays on the real instructions, so the free-movement test's
+    // `getv wallhack` keeps its operand; the getv, true, eq and jt sequence is intact; then every site is trapped live.
+    const std::vector<uint8_t> original(code, code + build->code_size);
+    CHECK(script_sites_apply(data.data(), data.size(), build, kNoClip) == kNoClip);
+    CHECK(LoaderCalls(code, build->code_size) == LoaderCalls(original.data(), original.size()));
+    std::vector<uint8_t> loaded(code, code + build->code_size);
+    LoaderRewrite(loaded.data(), loaded.size(), 0x09);
+    std::vector<uint8_t> expected = original;
+    LoaderRewrite(expected.data(), expected.size(), 0x09);
+    const uint32_t test = resumes[0]->offset;
+    for (uint32_t at = test; at < test + 14; ++at)
+      CHECK(loaded[at] == expected[at] || (loaded[at] == SCRIPT_TRAP_OPCODE && original[at] == expected[at]));
+    CHECK(loaded[test + 2] != 0x17 || U32(loaded.data() + test + 3) == kWallhack);
+    CHECK(U32(expected.data() + test + 3) == kWallhack && expected[test + 7] == 0x04 && expected[test + 8] == 0x2c &&
+          expected[test + 9] == 0x1c);
+    GuestRegs regs{};
+    std::array<uint8_t, 0x400> frame{};
+    std::array<uint8_t, 0x100> machine{};
+    const uint64_t block_address = reinterpret_cast<uint64_t>(data.data());
+    std::memcpy(frame.data() + frame.size() - 0x3c8, &block_address, 8);
+    regs.rbp = reinterpret_cast<uint64_t>(frame.data() + frame.size());
+    regs.r10 = reinterpret_cast<uint64_t>(machine.data());
+    regs.r11 = reinterpret_cast<uint64_t>(code + test);
+    script_trap_handler(&regs);
+    CHECK(regs.rbx == 0x00 && script_traps_deferred_live());
+    CHECK(code[moving->offset] == SCRIPT_TRAP_OPCODE && code[idle->offset] == SCRIPT_TRAP_OPCODE &&
+          code[place] == SCRIPT_TRAP_OPCODE && code[branch] == SCRIPT_TRAP_OPCODE &&
+          code[entry_site] == SCRIPT_TRAP_OPCODE && code[resumes[0]->offset] == SCRIPT_TRAP_OPCODE);
+    for (const ScriptSite* fall : falls) CHECK(code[fall->offset] == SCRIPT_TRAP_OPCODE);
+    std::printf("  %s: No Clip toggle %#x/%#x, marker %#x, ground %#x, handler %#x\n", key, moving->offset, idle->offset,
+                place, branch, entry);
+    script_traps_reset();
+  }
+}
+
+// Movement Speed with No Clip Off, in each prepared build: the trapped speed multiplier is returned to the locomotion,
+// which writes beh_vel = map_range(move_speed, 0, 2, 0, multiplier product), and the player's target velocity is
+// to_3d_dir(move_dir) * beh_vel, handed to the routine that calls rigidbody_set_vel. The multiplier therefore scales the
+// body's velocity, not only the animation; how far the body then goes is the game's physics (tested by hand).
+void TestMoveSpeedReachesVelocity() {
+  constexpr uint32_t kBehVel = 0x50f14888u, kMoveDir = 0xa5689c34u;
+  for (const char* key : {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"}) {
+    std::vector<uint8_t> data;
+    const ScriptBuild* build = script_hook_build(key);
+    if (!build || !LoadRealBlock(key, data)) {
+      std::printf("  skipped the real Movement Speed path of %s: not prepared\n", key);
+      continue;
+    }
+    const uint8_t* code = data.data() + build->code_base;
+    const auto call = [&](uint32_t at, const char* name) {
+      uint16_t index;
+      std::memcpy(&index, code + at + 1, 2);
+      return code[at] == 0x1f && ImportName(data, index) == name;
+    };
+    uint32_t site = UINT32_MAX;
+    for (size_t i = 0; i < build->site_count; ++i)
+      if (build->sites[i].action == SCRIPT_ACTION_MOVE_SPEED) site = build->sites[i].offset;
+    CHECK(site != UINT32_MAX);
+    if (site == UINT32_MAX) continue;
+    uint32_t function = site;
+    while (function > site - 0x80 && !(code[function] == 0x00 && code[function + 2] == 0x0d && code[function + 4] == 0x11 &&
+                                       U32(code + function + 5) == kArmor))
+      --function;
+    int speeds = 0, velocities = 0;
+    for (uint32_t pc = 0; pc + 40 < build->code_size; ++pc) {
+      if (code[pc] == 0x1b && U32(code + pc + 1) == function) {
+        for (uint32_t at = pc + 5; at < pc + 0x60; ++at)
+          speeds += call(at, "map_range") && code[at + 3] == 0x19 && U32(code + at + 4) == kBehVel;
+      }
+      if (call(pc, "to_3d_dir") && code[pc - 5] == 0x17 && U32(code + pc - 4) == kMoveDir && code[pc + 3] == 0x17 &&
+          U32(code + pc + 4) == kBehVel && code[pc + 8] == 0x28 && code[pc + 9] == 0x23 && code[pc + 10] == 0x1b) {
+        const uint8_t* to = code + U32(code + pc + 11);
+        for (int i = 0; i < 0x20; ++i)
+          if (to[i] == 0x1b) {
+            const uint8_t* routine = code + U32(to + i + 1);
+            for (int j = 0; j < 0x180; ++j) velocities += call(uint32_t(routine - code) + j, "rigidbody_set_vel") ? 1 : 0;
+            break;
+          }
+      }
+    }
+    CHECK(code[function + 4] == 0x11 && speeds >= 1 && velocities >= 1);
+    std::printf("  %s: Movement Speed %#x in the speed function %#x: beh_vel from it %d, velocity uses %d\n", key, site,
+                function, speeds, velocities);
+  }
+}
+
+// The snapshot's verdict for each place the character can stop following the marker, and its one log line: only what
+// the counts show (no count at a checkpoint is never a condition).
+void TestNoClipSnapshotStages() {
+  using namespace aln::noclip;
+  Sample s;
+  s.stick = 1.0f;
+  s.marker = {9.0f, 0.0f, 1.0f};
+  s.flow.frames = s.flow.wallhack_on = 10;
+  CHECK(Classify(s) == Stage::HookUnverified);
+  s.flow.hooks = true;
+  CHECK(Classify(s) == Stage::NotObserved);
+  s.flow.any_after_toggle = 10;
+  CHECK(Classify(s) == Stage::OtherInstance);
+  s.flow.after_toggle = 10;
+  CHECK(Classify(s) == Stage::TestNotReached);
+  s.flow.skipped = 10;
+  CHECK(Classify(s) == Stage::ConditionFalse);
+  s.flow.skipped = 0;
+  s.flow.entered = 10;
+  CHECK(Classify(s) == Stage::BlockAborted);
+  s.flow.stores = 10;
+  CHECK(Classify(s) == Stage::MarkerNotUpdated);
+  s.flow.moved = 10;
+  CHECK(Classify(s) == Stage::ProbeNotReached);
+  s.flow.probes = 10;
+  s.flow.unreadable = 10;
+  CHECK(Classify(s) == Stage::ProbeUnreadable);
+  s.flow.unreadable = 0;
+  CHECK(Classify(s) == Stage::NoProbe);
+  s.probed = true;
+  CHECK(Classify(s) == Stage::NoGround);
+  s.hit = true;
+  s.ground = {9.0f, 0.0f, 1.0f};
+  CHECK(Classify(s) == Stage::Refused);
+  s.accepted = true;
+  CHECK(Classify(s) == Stage::Unreadable);
+  s.body_read = true;
+  s.request = {2.0f, 0.0f, 1.0f};
+  CHECK(Classify(s) == Stage::NotRequested);
+  s.request = s.ground;
+  s.pending = true;
+  CHECK(Classify(s) == Stage::NotApplied);
+  s.pending = false;
+  CHECK(Classify(s) == Stage::MovedBack);
+  s.has_body = true;
+  s.body = {9.5f, 0.0f, 1.0f};
+  CHECK(Classify(s) == Stage::Following);
+  s.body = {4.0f, 0.0f, 1.0f};
+  s.has_view = true;
+  s.view = s.ground;
+  s.flow.owner = 0x101;
+  s.flow.any_tests = 10;
+  s.flow.hits = s.flow.accepted = 10;
+  char line[1024];
+  CHECK(Describe(s, line, sizeof(line)) > 0);
+  const std::string text(line);
+  CHECK(text.find("No Clip snapshot: checkpoints trapped, machine 0x101 (other 0); frames 10 with wallhack set 10, after "
+                  "the toggle branch 10 (any machine 10), block test true 10 false 0 (any machine 10), marker stores 10 "
+                  "moved 10 by No Clip 0, probes 10 unreadable 0 hits 10 accepted 10; stick 1.00, marker (9.00, 0.00, "
+                  "1.00), last probe ground (9.00, 0.00, 1.00) accepted, body request (9.00, 0.00, 1.00) applied") == 0);
+  CHECK(text.find("; steps: reserve 2 0 (depth 0), getv wallhack 0 (depth 0), true 0 (depth 0), eq 0 (depth 0), jt (the "
+                  "block's test) 0 (depth 0); first missed none; frame 2 trace []; live bytes unread (-); stops at: the "
+                  "request was applied, then the physics step moved the body away from it") != std::string::npos);
+  // The first instruction never reached is named; executed bytes that are not the patched script come first.
+  Sample steps;
+  steps.flow.hooks = true;
+  steps.flow.frames = steps.flow.wallhack_on = steps.flow.after_toggle = 10;
+  steps.flow.steps[0] = steps.flow.steps[1] = 10;
+  CHECK(FirstMissedStep(steps.flow) == 2 && Classify(steps) == Stage::StepNotReached);
+  CHECK(Describe(steps, line, sizeof(line)) > 0 && std::string(line).find("first missed true;") != std::string::npos);
+  steps.flow.has_live = true;
+  CHECK(Classify(steps) == Stage::LiveBytesDiffer);
+  steps.flow.live_matches = true;
+  steps.flow.live[0] = 0x44;
+  CHECK(Classify(steps) == Stage::StepNotReached);
+  CHECK(Describe(steps, line, sizeof(line)) > 0 &&
+        std::string(line).find("live bytes 4400000000000000000000000000 (as patched)") != std::string::npos);
+  for (int stage = 0; stage <= int(Stage::ProbeUnreadable); ++stage) CHECK(*StageText(Stage(stage)) != '\0');
+  for (const Stage stage : {Stage::NotObserved, Stage::OtherInstance, Stage::TestNotReached})
+    CHECK(std::string(StageText(stage)).find("ENTRY_NOT_OBSERVED") == 0);
+
+  // One sample, right after "movement blocked", once per enable.
+  Control c;
+  Frame f = Standing(0, {1.0f, 0.0f, 1.0f});
+  f.wanted = true;
+  c.Step(f);
+  f.free_mode = f.has_marker = true;
+  f.marker = f.pos;
+  int samples = 0, blocked = 0;
+  for (int i = 0; i < 400; ++i) {
+    f.now_ms += kFrameMs;
+    f.marker.x += 0.25f;
+    blocked += c.Step(f).event == Event::MovementBlocked;
+    if (c.sampling()) samples += c.TakeSample() > 0;
+  }
+  CHECK(blocked == 1 && samples == 1 && !c.sampling() && c.TakeSample() == 0);
+}
+
+// alienation_225: No Clip on, the stick held, the marker never moves and nothing is probed or placed. The snapshot names
+// the free-movement block's own test, or the block stopping before its marker store; a working block counts every step.
+void TestNoClipHandlerSnapshot225() {
+  StartNoClip();
+  {
+    NoClipGame game;
+    game.pos = {-60.0f, 0.0f, 0.0f};
+    game.entry_passes = false;
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(0.25f, 300);
+    const aln::noclip::Flow flow = NoClipFlow();
+    CHECK(game.wallhack && game.placements == 0 && flow.entered == 0 && flow.skipped > 250 && flow.stores == 0 &&
+          flow.probes == 0 && game.pos.x > -60.0f + 50.0f);
+    CHECK(script_noclip_snapshot_stage() == int(aln::noclip::Stage::ConditionFalse));
+    SetNoClip(false);
+    game.Frame();
+  }
+  {
+    NoClipGame game;
+    game.pos = {-60.0f, 0.0f, 0.0f};
+    game.stops_before_store = true;
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(0.25f, 300);
+    const aln::noclip::Flow flow = NoClipFlow();
+    CHECK(game.placements == 0 && flow.entered > 250 && flow.stores == 0 && flow.probes == 0);
+    CHECK(script_noclip_snapshot_stage() == int(aln::noclip::Stage::BlockAborted));
+    SetNoClip(false);
+    game.Frame();
+  }
+  {
+    // Another machine of the slot never counts.
+    NoClipGame game;
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(0.25f, 3);
+    const aln::noclip::Flow before = NoClipFlow();
+    NoClipGame twin(false);
+    twin.handle = 0x303;
+    twin.wallhack = twin.has_marker = true;
+    twin.Frame(0.25f);
+    const aln::noclip::Flow after = NoClipFlow();
+    CHECK(after.entered == before.entered && after.stores == before.stores && after.probes == before.probes);
+    SetNoClip(false);
+    game.Frame();
+  }
+}
+
+// alienation_224: free movement on, the marker runs ahead and the character does not follow. The snapshot names where
+// it stops: a solid that keeps pushing the placed body back (its near face stays the nearest), or a placement request
+// the physics sync never applies. Open ground with a working placement takes no snapshot.
+void TestNoClipHandlerSnapshot224() {
+  StartNoClip();
+  {
+    NoClipGame game;
+    game.pos = {-30.0f, 0.0f, 0.0f};
+    game.walk_scale = 0.5f;
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(0.15f, 290);
+    CHECK(script_noclip_snapshot_stage() == -1 && game.OnGround() && game.pos.x > -30.0f + 70.0f);
+    SetNoClip(false);
+    game.Frame();
+  }
+  {
+    NoClipGame game;
+    game.pos = {1.0f, 0.0f, 0.0f};
+    game.wall_hi = 200.0f;
+    game.walk_scale = 0.5f;
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(0.15f, 300);
+    CHECK(game.pos.x <= kWallLo && game.BodyUntouched());
+    CHECK(script_noclip_snapshot_stage() == int(aln::noclip::Stage::MovedBack));
+    SetNoClip(false);
+    game.Frame();
+  }
+  {
+    NoClipGame game;
+    game.pos = {-60.0f, 0.0f, 0.0f};
+    game.sync_runs = false;
+    game.walk_scale = 0.5f;
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(0.15f, 300);
+    CHECK(game.pos.x < -60.0f + 0.5f * 0.15f * 301 + 0.1f && game.OnGround());
+    CHECK(script_noclip_snapshot_stage() == int(aln::noclip::Stage::NotApplied));
+    SetNoClip(false);
+    game.Frame();
+  }
+  {
+    // Without the verified native the snapshot still names everything up to the body.
+    NoClipGame game;
+    game.pos = {1.0f, 0.0f, 0.0f};
+    game.wall_hi = 200.0f;
+    game.walk_scale = 0.5f;
+    script_body_reset();
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(0.15f, 300);
+    CHECK(script_noclip_snapshot_stage() == int(aln::noclip::Stage::Unreadable));
+    SetNoClip(false);
+    game.Frame();
+    CHECK(VerifyBody());
+  }
+}
+
+// The snapshot's native: exact, at the build's offset, its type global inside the image; anything else leaves the
+// snapshot without the body (No Clip itself stays available).
+void TestNoClipBodyNative() {
+  for (const char* key : {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"}) {
+    const ScriptBuild* build = script_hook_build(key);
+    CHECK(build && build->transform_native != 0);
+  }
+  ScriptBuild build{};
+  const char* why = "";
+  CHECK(script_body_verify(TransformImage().data(), TransformImage().size(), &build, &why) == 0);
+  build.transform_native = kTransformNative + 1;
+  CHECK(script_body_verify(TransformImage().data(), TransformImage().size(), &build, &why) == 0);
+  CHECK(std::string(why) == "rigidbody_set_transform differs");
+  std::vector<uint8_t> image = TransformImage();
+  image[kTransformNative + 0xc4] ^= 0xff;
+  build.transform_native = kTransformNative;
+  CHECK(script_body_verify(image.data(), image.size(), &build, &why) == 0);
+  image = TransformImage();
+  const int32_t outside = 0x7fff0000;
+  std::memcpy(image.data() + kTransformNative + 0xd + 3, &outside, 4);
+  CHECK(script_body_verify(image.data(), image.size(), &build, &why) == 0);
+  CHECK(script_body_verify(nullptr, 0, nullptr, &why) == 0);
+  CHECK((script_owner_cheats() & kNoClip) != 0);
+  CHECK(VerifyBody());
+}
+
+// alienation_226: frames counted, the block's test counted neither true nor false. That is an unobserved checkpoint,
+// never a false condition: the snapshot says where execution was last seen, which machine ran the checkpoints, and
+// whether they are trapped at all.
+void TestNoClipHandlerSnapshot226() {
+  StartNoClip();
+  const auto run = [](NoClipGame& game) {
+    game.pos = {-60.0f, 0.0f, 0.0f};
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(0.25f, 300);
+    return NoClipFlow();
+  };
+  {
+    NoClipGame game;
+    game.reaches_resume = false;
+    const aln::noclip::Flow flow = run(game);
+    CHECK(flow.frames > 250 && flow.wallhack_on + 1 == flow.frames && flow.after_toggle == 0 && flow.entered == 0 &&
+          flow.skipped == 0 && flow.any_after_toggle == 0 && flow.any_tests == 0);
+    CHECK(script_noclip_snapshot_stage() == int(aln::noclip::Stage::NotObserved));
+    CHECK(script_noclip_snapshot_stage() != int(aln::noclip::Stage::ConditionFalse));
+    SetNoClip(false);
+    game.Frame();
+  }
+  {
+    NoClipGame game;
+    game.reaches_test = false;
+    const aln::noclip::Flow flow = run(game);
+    CHECK(flow.after_toggle > 250 && flow.entered == 0 && flow.skipped == 0);
+    CHECK(script_noclip_snapshot_stage() == int(aln::noclip::Stage::StepNotReached) && flow.after_toggle > 250);
+    SetNoClip(false);
+    game.Frame();
+  }
+  {
+    // A false test that really ran counts it.
+    NoClipGame game;
+    game.entry_passes = false;
+    const aln::noclip::Flow flow = run(game);
+    CHECK(flow.skipped > 250 && flow.entered == 0 && flow.after_toggle == flow.skipped);
+    CHECK(script_noclip_snapshot_stage() == int(aln::noclip::Stage::ConditionFalse));
+    SetNoClip(false);
+    game.Frame();
+  }
+  {
+    // The checkpoints run on another machine of the slot only: reported as such, with that machine.
+    NoClipGame game;
+    game.reaches_resume = false;
+    NoClipGame twin(false);
+    twin.handle = 0x303;
+    twin.wallhack = twin.has_marker = true;
+    game.pos = {-60.0f, 0.0f, 0.0f};
+    SetNoClip(true);
+    game.Frame();
+    for (int i = 0; i < 300; ++i) {
+      game.Frame(0.25f);
+      twin.Frame(0.25f);
+    }
+    const aln::noclip::Flow flow = NoClipFlow();
+    CHECK(flow.after_toggle == 0 && flow.entered == 0 && flow.any_after_toggle > 250);
+    CHECK(script_noclip_snapshot_stage() == int(aln::noclip::Stage::OtherInstance));
+    SetNoClip(false);
+    game.Frame();
+  }
+  {
+    // Without the checkpoints in the trapped script nothing about the block is claimed.
+    NoClipGame game(false);
+    game.rows[4] = game.rows[0];
+    game.rows[5] = game.rows[1];
+    CHECK(script_sites_apply(game.bytecode.data.data(), game.bytecode.data.size(), &game.build, kNoClip) == kNoClip);
+    game.reaches_resume = false;
+    run(game);
+    CHECK(script_noclip_snapshot_stage() == int(aln::noclip::Stage::HookUnverified));
+    SetNoClip(false);
+    game.Frame();
+  }
+}
+
+// alienation_227: the checkpoints only watch. At each one the trap hands the interpreter its original opcode with every
+// register and the VM stack untouched, so the instruction runs and advances the PC itself; and a checkpoint counts its
+// own arrival before reading anything, so a short stack can never hide that it ran.
+void TestNoClipCheckpointsOnlyWatch() {
+  StartNoClip();
+  NoClipGame game;
+  SetNoClip(true);
+  game.Frame();
+  game.Walk(0.25f, 3);
+  const std::pair<uint32_t, uint8_t> sites[] = {{kResumeSite, 0x00}, {kGetvSite, 0x17}, {kTrueSite, 0x04},
+                                                {kEqSite, 0x2c},      {kEntrySite, 0x1c}};
+  for (const bool on : {true, false}) {
+    SetNoClip(on);
+    for (const auto& [site, opcode] : sites) {
+      game.Sync();
+      for (size_t i = 0; i < game.stack.size(); ++i) game.stack[i] = 0x5a5a000000000000ull + i;
+      const auto stack = game.stack;
+      const auto machine = game.machine;
+      game.regs.rax = 0x1111, game.regs.rcx = 0x2222, game.regs.rdx = 0x3333, game.regs.rsi = 0x4444;
+      game.regs.rdi = 0x5555, game.regs.r8 = 0x6666, game.regs.r9 = 0x7777, game.regs.r12 = 0xffffffffull;
+      game.regs.r13 = 0x8888, game.regs.r14 = reinterpret_cast<uint64_t>(game.bytecode.data.data() + game.bytecode.code_base + site + 1);
+      game.regs.r15 = 0x9999;
+      const GuestRegs before = game.regs;
+      game.Run(site, 2);
+      const GuestRegs after = game.regs;
+      CHECK(after.rbx == opcode && after.skip == before.skip && after.rflags == before.rflags &&
+            std::memcmp(after.xmm, before.xmm, sizeof(after.xmm)) == 0);
+      CHECK(after.r10 == before.r10 && after.r11 == reinterpret_cast<uint64_t>(game.bytecode.data.data() + game.bytecode.code_base + site) &&
+            after.r14 == before.r14 && after.rbp == before.rbp && after.rax == before.rax && after.rcx == before.rcx &&
+            after.rdx == before.rdx && after.rsi == before.rsi && after.rdi == before.rdi && after.r8 == before.r8 &&
+            after.r9 == before.r9 && after.r12 == before.r12 && after.r13 == before.r13 && after.r15 == before.r15);
+      CHECK(game.stack == stack && game.machine == machine);
+    }
+  }
+  SetNoClip(true);
+  game.Frame();
+  // Execution that ends inside the test's instructions names the first one it never reached.
+  for (int stop = 1; stop <= 3; ++stop) {
+    NoClipGame stopped;
+    stopped.pos = {-60.0f, 0.0f, 0.0f};
+    stopped.stops_before_step = stop;
+    SetNoClip(false);
+    stopped.Frame();
+    SetNoClip(true);
+    stopped.Frame();
+    stopped.Walk(0.25f, 300);
+    const aln::noclip::Flow flow = NoClipFlow();
+    CHECK(aln::noclip::FirstMissedStep(flow) == stop && flow.steps[stop - 1] > 250 && flow.steps[stop] == 0 &&
+          flow.entered == 0 && flow.skipped == 0 && flow.has_live && flow.live_matches);
+    CHECK(script_noclip_snapshot_stage() == int(aln::noclip::Stage::StepNotReached));
+    SetNoClip(false);
+    stopped.Frame();
+  }
+  game.Sync();
+  SetNoClip(true);
+  game.Frame();
+  {
+    // The block's test with nothing on the stack still counts as reached.
+    const aln::noclip::Flow before = NoClipFlow();
+    game.Sync();
+    game.Run(kEntrySite, 0);
+    const aln::noclip::Flow after = NoClipFlow();
+    CHECK(after.steps[4] == before.steps[4] + 1 && after.any_tests == before.any_tests + 1 &&
+          after.test_unreadable == before.test_unreadable + 1 && after.entered == before.entered &&
+          after.skipped == before.skipped);
+  }
+  SetNoClip(false);
+  game.Frame();
+}
+
+void RunNoClip() {
+  TestNoClipControlBasics();
+  TestNoClipControlGround();
+  TestNoClipControlSteer();
+  TestNoClipWalkRate();
+  TestNoClipControlLeaveUnsupported();
+  TestNoClipControlFall();
+  TestNoClipControlRecovery();
+  TestNoClipControlFailure();
+  TestNoClipControlScripted();
+  TestNoClipControlOwners();
+  TestNoClipControlInvalid();
+  TestNoClipControlRepeated();
+  TestNoClipControlMovementReport();
+  TestNoClipModelKeyframedSinks();
+  TestNoClipHandlerThroughWall();
+  TestNoClipHandlerGround();
+  TestNoClipHandlerSpeed();
+  TestNoClipHandlerOffInsideObstacle();
+  TestNoClipHandlerReturns234();
+  TestNoClipHandlerSteadyOffset235();
+  TestNoClipMovementSpeed();
+  TestNoClipHandlerRecovery();
+  TestNoClipHandlerAlienation223();
+  TestNoClipHandlerBelowGround();
+  TestNoClipHandlerRepeated();
+  TestNoClipHandlerLifetime();
+  TestNoClipHandlerOwnership();
+  TestNoClipHandlerInvalid();
+  TestNoClipOnline();
+  TestNoClipSnapshotStages();
+  TestNoClipHandlerSnapshot224();
+  TestNoClipHandlerSnapshot225();
+  TestNoClipHandlerSnapshot226();
+  TestNoClipCheckpointsOnlyWatch();
+  TestNoClipBodyNative();
+  TestNoClipTables();
+  TestNoClipRealHandler();
+  TestMoveSpeedReachesVelocity();
+  runtime_cheats_set_clock(nullptr);
+  runtime_cheats_set_online(0);
 }
 
 } // namespace
@@ -2081,6 +4726,11 @@ int main(int argc, char** argv) {
     std::printf("local co-op: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
   }
+  if (argc > 1 && std::strcmp(argv[1], "--noclip") == 0) {
+    RunNoClip();
+    std::printf("No Clip: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+  }
   TestBuildTables();
   TestVerify();
   TestApply();
@@ -2097,6 +4747,7 @@ int main(int argc, char** argv) {
   TestHandlerAbilityPoints();
   TestHandlerDamage();
   RunCoop();
+  RunNoClip();
   TestTableStub();
   TestRealBytecode();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);

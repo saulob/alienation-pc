@@ -33,11 +33,18 @@ struct MenuRow {
 
 inline constexpr size_t kMenuRowCount = kCheatCount + kActionCount;
 
-// Every cheat in kCheats order, each followed by the actions listed after it.
+// The in-game menus' order; the launcher keeps kCheats order.
+inline constexpr Cheat kMenuCheatOrder[] = {Cheat::InfiniteHealth, Cheat::InfiniteAmmo,     Cheat::InfiniteRush,
+                                            Cheat::FastCooldowns,  Cheat::DamageMultiplier, Cheat::MovementSpeed,
+                                            Cheat::NoClip};
+static_assert(std::size(kMenuCheatOrder) == kCheatCount);
+
+// Every cheat in kMenuCheatOrder, each followed by the actions listed after it.
 constexpr std::array<MenuRow, kMenuRowCount> MakeMenuRows() {
     std::array<MenuRow, kMenuRowCount> rows{};
     size_t next = 0;
-    for (const CheatInfo& info : kCheats) {
+    for (const Cheat cheat : kMenuCheatOrder) {
+        const CheatInfo& info = Info(cheat);
         rows[next++] = {RowKind::Cheat, info.cheat, Action{}, info.label};
         for (const ActionInfo& action : kActions) {
             if (action.after == info.cheat) {

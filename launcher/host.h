@@ -13,10 +13,12 @@
 #include "frame_pacer.h"
 #include "launcher_renderer.h"
 #include "placement.h"
+#include "startup_timing.h"
 
 struct SDL_Renderer;
 struct SDL_Texture;
 struct SDL_Window;
+union SDL_Event;
 
 namespace aln {
 
@@ -52,6 +54,11 @@ public:
     // Handles the window's events (F11 switches the launcher's own fullscreen) and sleeps until the next frame is due, at
     // most 60 per second; a hidden window is not limited. False once the window was closed.
     bool WaitForFrame();
+    // Of the last WaitForFrame, the time spent handling window events rather than waiting for the frame's turn.
+    int64_t LastEventsNs() const { return events_ns_; }
+    bool Focused() const;
+    // Receives the first input events of each kind; nullptr stops it.
+    void TraceInput(launcher::InteractionTrace* trace) { trace_ = trace; }
 
     // Between these two the caller draws the launcher with ImGui. A capture path saves the frame as a PNG.
     void BeginFrame();
@@ -78,6 +85,7 @@ private:
     bool Fail(StartupFailure failure, const std::string& detail);
     void ReleaseWindow();
     bool PumpEvents();
+    void NoteInput(const SDL_Event& event, bool imgui);
     void UpdateMinimumSize();
     bool Minimized() const;
     void ConfigureVsync();
@@ -105,6 +113,8 @@ private:
     LoopMonitor monitor_;
     std::string renderer_name_;
     int64_t frame_begin_ns_ = 0;
+    int64_t events_ns_ = 0;
+    launcher::InteractionTrace* trace_ = nullptr;
 };
 
 } // namespace aln

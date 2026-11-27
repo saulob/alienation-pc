@@ -170,6 +170,8 @@ the Controls page, and the F1 Options menu has the same page. The cheats are:
   use of the last one raises the game's own XP multiplier (shown next to LEVEL) by 1x
 - Movement Speed (Off / 2x / 4x)
 - Damage Multiplier (Off / 2x / 4x / 6x / 10x / 100x)
+- No Clip (Off / On): Player 1 walks through walls and obstacles without falling; chosen for one session (launcher
+  or in game), never saved
 
 All settings are **Off** by default. The launcher saves the settings, not the actions; F10 changes last only for the
 running session. They are

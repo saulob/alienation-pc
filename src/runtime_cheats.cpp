@@ -189,6 +189,10 @@ extern "C" void runtime_cheats_set_clock(int64_t (*now_ms)(void)) {
     g_clock.store(now_ms, std::memory_order_relaxed);
 }
 
+extern "C" int64_t runtime_cheats_now_ms(void) {
+    return NowMs();
+}
+
 extern "C" void runtime_cheat_clear_actions(void) {
     g_actions.Clear();
     g_level_round.Clear();

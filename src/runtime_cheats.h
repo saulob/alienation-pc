@@ -46,8 +46,9 @@ void runtime_cheat_observe_slot(int slot);
 unsigned runtime_cheat_action_slots(int action);
 int runtime_cheat_action_pending_slot(int action, int slot);
 int runtime_cheat_take_action_slot(int action, int slot);
-/* Replaces the clock of the stale-slot rule (tests). */
+/* Replaces the clock of the stale-slot rule and No Clip (tests). */
 void runtime_cheats_set_clock(int64_t (*now_ms)(void));
+int64_t runtime_cheats_now_ms(void);
 
 /* Whether a gameplay cheat may change a player machine of this aln::cheats::UnitKind: only a local human, never under
  * Online Play. Every game hook asks here; nothing else decides who is local. */

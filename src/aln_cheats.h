@@ -19,8 +19,9 @@ enum class Cheat : uint8_t {
     FastCooldowns,
     MovementSpeed,
     DamageMultiplier,
+    NoClip,
 };
-inline constexpr size_t kCheatCount = 6;
+inline constexpr size_t kCheatCount = 7;
 
 constexpr size_t Index(Cheat cheat) {
     return static_cast<size_t>(cheat);
@@ -48,6 +49,7 @@ struct CheatInfo {
     const char* label;
     const char* help;
     std::span<const Choice> choices;
+    bool session_only = false; ///< F10 / Options only: never read from or written to alienation.ini
 
     bool toggle() const { return choices.data() == kOffOn; }
 };
@@ -64,6 +66,7 @@ inline constexpr CheatInfo kCheats[] = {
      kMovementSpeedChoices},
     {Cheat::DamageMultiplier, "cheat_damage_multiplier", "Damage Multiplier",
      "Multiplies the damage local players deal to enemies", kMultiplierChoices},
+    {Cheat::NoClip, "cheat_no_clip", "No Clip", "Walk through walls and obstacles without falling", kOffOn, true},
 };
 static_assert(std::size(kCheats) == kCheatCount);
 
@@ -83,6 +86,10 @@ constexpr const CheatInfo& Info(Cheat cheat) {
 
 constexpr int OffValue(Cheat cheat) {
     return Info(cheat).choices[0].value;
+}
+
+constexpr bool Persisted(Cheat cheat) {
+    return !Info(cheat).session_only;
 }
 
 constexpr const char* OffSaved(Cheat cheat) {
@@ -108,8 +115,11 @@ constexpr int Listed(Cheat cheat, int value) {
 }
 
 // A saved text as a value: anything that is not one of the cheat's choices is Off. A toggle also takes the spellings
-// the launcher's boolean settings accept.
+// the launcher's boolean settings accept. A session-only cheat always starts Off.
 constexpr int ValueFromSaved(Cheat cheat, std::string_view saved) {
+    if (!Persisted(cheat)) {
+        return OffValue(cheat);
+    }
     for (const Choice& choice : Info(cheat).choices) {
         if (saved == choice.saved) {
             return choice.value;
@@ -376,7 +386,7 @@ constexpr const char* kSupportedBuilds[] = {"CUSA00062-1.00", "CUSA00062-1.06", 
 
 constexpr uint32_t kHookedEverywhere = Bit(Cheat::InfiniteHealth) | Bit(Cheat::InfiniteAmmo) | Bit(Cheat::InfiniteRush) |
                                        Bit(Cheat::FastCooldowns) | Bit(Cheat::MovementSpeed) |
-                                       Bit(Cheat::DamageMultiplier) | Bit(Action::AddAbilityPoints) |
+                                       Bit(Cheat::DamageMultiplier) | Bit(Cheat::NoClip) | Bit(Action::AddAbilityPoints) |
                                        Bit(Action::LevelUp) | Bit(Action::AddXpMultiplier);
 
 constexpr uint32_t SupportedCheats(std::string_view build) {
@@ -392,5 +402,20 @@ inline constexpr char kLauncherHelp[] =
     "Press F10 while playing to open the Cheats menu. Changes made there apply only to the current session. Meant for "
     "offline and local play.";
 inline constexpr char kOnlineLockoutText[] = "Cheats are disabled while Online Play is enabled";
+inline constexpr char kSessionOnlyNote[] =
+    "Only for the game started from this launcher: never saved, Off again the next time";
+// The launcher gives a separate game process its session-only cheats as `--aln-session-cheat=<key>`; the game takes
+// the argument only together with --aln-game (ALN_SESSION_CHEAT_ARGUMENT in launcher/aln_launcher.h is the same text).
+inline constexpr char kSessionCheatArgument[] = "--aln-session-cheat=";
+
+constexpr bool SessionOnlyCheatsAreToggles() {
+    for (const CheatInfo& info : kCheats) {
+        if (info.session_only && (info.choices.data() != kOffOn || info.choices[0].value != 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(SessionOnlyCheatsAreToggles());
 
 } // namespace aln::cheats

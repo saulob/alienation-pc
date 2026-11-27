@@ -78,8 +78,13 @@ int aln_asian_menu_buttons(const char *settings_file);
 
 /* The saved cheat values in aln_cheats.h order, Off for a missing or invalid line. Online Play in the settings or
  * ALN_ONLINE makes every value Off. */
-#define ALN_CHEAT_COUNT 6
+#define ALN_CHEAT_COUNT 7
 void aln_saved_cheats(const char *settings_file, int *values, size_t count);
+/* The game process started by the launcher: a --aln-session-cheat=<key> argument turns that session-only cheat On for
+ * aln_saved_cheats. Anything else is ignored. */
+#define ALN_SESSION_CHEAT_ARGUMENT "--aln-session-cheat="
+#define ALN_SESSION_CHEAT_ARGUMENTS_MAX 4
+void aln_session_cheat_argument(const char *argument);
 
 /* What the loader decided for this run: the parts of the "Settings:" log lines the settings file alone does not say. */
 typedef struct AlnRunSettings {

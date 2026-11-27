@@ -22,8 +22,10 @@
 namespace aln {
 namespace {
 
+// A session-only cheat goes to the game process only as the launcher chose it this time.
 bool ChoosesLauncher(const std::string& argument) {
-    return argument == "--launcher" || argument.rfind("--aln-skip-launcher", 0) == 0 || argument == kGameProcessArgument;
+    return argument == "--launcher" || argument.rfind("--aln-skip-launcher", 0) == 0 || argument == kGameProcessArgument ||
+           argument.rfind(ALN_SESSION_CHEAT_ARGUMENT, 0) == 0;
 }
 
 #ifdef _WIN32

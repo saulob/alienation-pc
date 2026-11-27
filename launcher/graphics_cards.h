@@ -2,12 +2,16 @@
 // saved choice is left as it is.
 #pragma once
 
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <optional>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "aln_gpu_probe.h"
@@ -25,8 +29,7 @@ struct GraphicsCards {
 
 inline constexpr char kGpuProbeMarker[] = "gpu_probe.pending";
 
-// The probe runs on the UI thread and freezes the window while it does, so it waits until the shown launcher has drawn
-// a few complete frames.
+// The probe waits until the shown launcher has drawn a few complete frames, so driver loading never competes with them.
 inline constexpr int kProbeAfterFrames = 3;
 inline constexpr double kProbeAfterSeconds = 0.5;
 inline bool GraphicsProbeDue(int frames_shown, double seconds_shown) {
@@ -69,6 +72,51 @@ inline GraphicsCards DetectGraphicsCards(bool skip, bool retry, const std::files
     cards.names = AlnGraphics::GpuChoices(names);
     return cards;
 }
+
+// One detection off the UI thread: a driver that takes seconds to load must not stop the window from drawing and
+// taking clicks. Wait() before the game starts, which shares the probe's Vulkan dispatcher.
+class GraphicsDetection {
+public:
+    GraphicsDetection() = default;
+    GraphicsDetection(const GraphicsDetection&) = delete;
+    GraphicsDetection& operator=(const GraphicsDetection&) = delete;
+    ~GraphicsDetection() { Wait(); }
+
+    // False while the previous one is still running or not taken yet.
+    bool Start(std::function<GraphicsCards()> detect) {
+        if (thread_.joinable()) {
+            return false;
+        }
+        done_.store(false, std::memory_order_relaxed);
+        thread_ = std::thread([this, detect = std::move(detect)] {
+            result_ = detect();
+            done_.store(true, std::memory_order_release);
+        });
+        return true;
+    }
+
+    bool Busy() const { return thread_.joinable(); }
+
+    // The result once, when the detection has finished; never blocks.
+    std::optional<GraphicsCards> Take() {
+        if (!thread_.joinable() || !done_.load(std::memory_order_acquire)) {
+            return std::nullopt;
+        }
+        thread_.join();
+        return std::move(result_);
+    }
+
+    void Wait() {
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+private:
+    std::thread thread_;
+    std::atomic<bool> done_{false};
+    GraphicsCards result_;
+};
 
 // What the Graphics card row shows when there is no card to choose; empty when there are cards.
 inline const char* GraphicsCardsProblem(const GraphicsCards& cards) {

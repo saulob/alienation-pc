@@ -6,7 +6,9 @@
 #include <map>
 #include <span>
 #include <string>
+#include <cstdint>
 #include <string_view>
+#include <vector>
 
 #include "aln_frame_rate_choice.h"
 #include "controller_prompts.h"
@@ -14,6 +16,10 @@
 #include "trg/settings.h"
 
 struct AlnRunSettings;
+
+namespace aln::cheats {
+enum class Cheat : uint8_t;
+}
 
 namespace aln {
 
@@ -132,6 +138,16 @@ bool LauncherWanted(bool game_ready, bool show_setting, bool shift_held, bool sk
 bool OnlinePlayRequested(const LauncherSettings& settings);
 // Online Play keeps every saved cheat Off. True when a setting changed (pending until Save).
 bool TurnCheatsOff(trg::SettingsStore& settings);
+
+// The session-only cheats (No Clip): chosen on the launcher's Cheats page, kept in this process only, given to the game
+// when Play starts it. Off at every start of the program.
+int SessionCheatValue(cheats::Cheat cheat);
+void SetSessionCheatValue(cheats::Cheat cheat, int value);
+void ClearSessionCheats();
+// The arguments that give a separate game process the session-only cheats that are On; none under Online Play.
+std::vector<std::string> SessionCheatArguments(const LauncherSettings& settings);
+// A `--aln-session-cheat=<key>` argument turns that session-only cheat On; false for anything else.
+bool ApplySessionCheatArgument(std::string_view argument);
 
 // The "Settings:" lines of the run log (aln_log_settings_summary).
 std::string SettingsSummary(const LauncherSettings& settings, const GameBuild* build, const AlnRunSettings* run);

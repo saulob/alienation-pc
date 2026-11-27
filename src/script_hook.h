@@ -28,6 +28,13 @@ typedef enum {
     SCRIPT_ACTION_POINTS_PLAYER,    /* the player's unused ability point count starts with the session bonus */
     SCRIPT_ACTION_POINTS_MENU,      /* the talent menu's copy of that count */
     SCRIPT_ACTION_DAMAGE_SCALE,     /* setf hitpoints of an enemy's health step: a local player's hit removes N times */
+    SCRIPT_ACTION_NOCLIP_TOGGLE,    /* the player's free-movement toggle test: No Clip switches the game's own mode */
+    SCRIPT_ACTION_NOCLIP_PLACE,     /* setv wallhack_marker_pos: where free movement places the player this frame */
+    SCRIPT_ACTION_NOCLIP_GROUND,    /* the free-movement ground probe's `hit` branch: only ground near the character's */
+    SCRIPT_ACTION_NOCLIP_ENTRY,     /* the free-movement block's `wallhack == true` branch: counted, never changed */
+    SCRIPT_ACTION_NOCLIP_RESUME,    /* the first instruction after the toggle branch: counted, never changed */
+    SCRIPT_ACTION_NOCLIP_STEP,      /* the instructions between it and the block's test: counted, never changed */
+    SCRIPT_ACTION_NOCLIP_FALL,      /* free movement's fall_through branch (1.06, KR): its drop skipped while No Clip moves */
 } ScriptAction;
 
 typedef struct {
@@ -48,6 +55,7 @@ typedef struct {
     uint32_t interpreter, resolver;         /* eboot image offsets */
     uint16_t charging_const;                /* constant of the ability state "charging" */
     uint16_t enemy_tag_const;               /* constant of the enemy tag "alien" */
+    uint32_t transform_native;              /* eboot image offset of the rigidbody_set_transform native */
 } ScriptBuild;
 
 typedef enum {
@@ -81,6 +89,8 @@ unsigned script_sites_verify(const uint8_t *bytecode, size_t size, const ScriptB
  * traps of the handler. Returns the cheats trapped. */
 unsigned script_sites_apply(uint8_t *bytecode, size_t size, const ScriptBuild *build, unsigned cheats);
 unsigned script_traps_active(void);
+/* No Clip's phase for Player 1 (an aln::noclip::Phase); 0 is Off. */
+int script_noclip_phase(void);
 /* The cheats the verified interpreter supports: those that follow `owner` need the resolver to have verified. */
 unsigned script_owner_cheats(void);
 /* Whether owner checks may run: script_hook_install sets it from script_resolver_verify. */
@@ -97,6 +107,25 @@ void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs);
 /* Checks the game's machine reference resolver and the interpreter context it reads; the cheats that follow
  * `owner` need it. */
 int script_resolver_verify(const uint8_t *image, uint64_t size, const ScriptBuild *build, const char **why);
+
+/* Checks the game's rigidbody_set_transform native and remembers the rigid body type it accepts (a global of `image`,
+ * read at run time), so No Clip's snapshots can read the placement request it stores. Read only; No Clip works without. */
+int script_body_verify(const uint8_t *image, uint64_t size, const ScriptBuild *build, const char **why);
+void script_body_reset(void);
+/* The game's script loader walks the code once at load with these instruction lengths (64 opcodes; any other opcode
+ * is one byte) and rewrites each native call of an intrinsic in place. */
+const uint8_t *script_loader_lengths(void);
+#define SCRIPT_LOADER_NATIVE_CALL 0x1f
+/* How many trapped sites wait for the first trap the game runs (they would move the loader's walk), and whether they
+ * are in the live code yet. */
+unsigned script_traps_deferred(void);
+int script_traps_deferred_live(void);
+
+/* The stage the last No Clip snapshot named (an aln::noclip::Stage), or -1 before any. */
+int script_noclip_snapshot_stage(void);
+/* No Clip's flow counts since it went on: aln::noclip::Flow's ints from frames to accepted, the five steps,
+ * test_unreadable, has_live, live_matches and trace_len; returns how many were written. */
+int script_noclip_flow(int *counts, int count);
 
 /* Finds the interpreter's dispatch, the machine resolver and the interpreter context by the fingerprints the two verify
  * functions check; only the eboot fields of *build are set. 1 with the candidate; 0 with *why otherwise. Reads only. */

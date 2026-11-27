@@ -30,6 +30,7 @@
 #include "addon_install.h"
 #include "aln_accent.h"
 #include "aln_cheats.h"
+#include "cheats_page.h"
 #include "aln_png.h"
 #include "aln_displays.h"
 #include "aln_graphics.h"
@@ -58,6 +59,7 @@
 #include "recomplauncher.h"
 #include "settings.h"
 #include "shift_key.h"
+#include "startup_timing.h"
 #include "trophy_page.h"
 #include "update_config.h"
 #include "updater/update_platform.h"
@@ -277,11 +279,14 @@ bool SeparateGameProcess(const AlnLauncherConfig& config, const LauncherSettings
     return config.game_process && SeparateGameProcessWanted(settings.GetBool(kAllowOverlayProgramsKey, false));
 }
 
-// The saved settings are final here: the game process reads them from the same file.
-bool StartGameProcess(const AlnLauncherConfig& config, std::string& error) {
+// The saved settings are final here: the game process reads them from the same file, the session-only cheats from
+// its arguments.
+bool StartGameProcess(const AlnLauncherConfig& config, const LauncherSettings& settings, std::string& error) {
     Log("starting overlay-compatible game process");
-    const std::vector<std::string> arguments =
+    std::vector<std::string> arguments =
         GameProcessArguments(trg::update::CurrentProcessArguments(), config.log_file ? config.log_file : "");
+    const std::vector<std::string> session = SessionCheatArguments(settings);
+    arguments.insert(arguments.end(), session.begin(), session.end());
     if (!CreateGameProcess(trg::update::CurrentExecutablePath(), arguments, error)) {
         Log("could not start the game process: %s", error.c_str());
         return false;
@@ -310,20 +315,25 @@ public:
         if (!host_.Open(options)) {
             return false;
         }
-        const uint64_t opened_ms = SDL_GetTicks();
         aln_startup_phase("launcher loading pages");
+        aln::launcher::StartupSteps steps(SDL_GetTicks());
         displays_ = ListDisplays();
+        steps.Done("displays", SDL_GetTicks());
         if (!FinishInterruptedRemovals(RootsOf(paths_))) {
             Log("an interrupted update removal could not be finished yet");
         }
+        steps.Done("removals", SDL_GetTicks());
         placement_ = PlacementTracker(host_.Restored());
         fonts_ = trg::LoadSystemFonts(trg::layout::kTextBody);
+        steps.Done("fonts", SDL_GetTicks());
         sponsor_icon_ = LoadSponsorIcon(host_);
         if (LoadLauncherImage("header-art.png", header_art_image_)) {
             header_art_aspect_ = float(header_art_image_.width) / float(header_art_image_.height);
         }
+        steps.Done("images", SDL_GetTicks());
         dlc_page_ = std::make_unique<DlcPage>();
         RefreshDlc();
+        steps.Done("dlc", SDL_GetTicks());
         trophy_page_ = std::make_unique<TrophyPage>(host_, UserDir());
         online_page_ = std::make_unique<OnlinePage>(UserDir());
         incident_page_ = std::make_unique<IncidentPage>(IncidentPlaces());
@@ -332,17 +342,20 @@ public:
             net::apply_environment(online);
             incident_page_->CheckReports(online);
         }
+        steps.Done("pages", SDL_GetTicks());
         trg::SetTranslator(&TranslateLauncherText);
         launcher_ = std::make_unique<trg::Launcher>(MakeConfig());
+        steps.Done("layout", SDL_GetTicks());
         if (RecompLauncherManagesUpdates()) {
             Log("updates: installed by RecompLauncher, the built-in updater is off");
         } else {
             updater_ = std::make_unique<trg::update::UpdateController>(MakeUpdateConfig(InstallDir()));
             updater_->StartCheck();
         }
+        steps.Done("updater", SDL_GetTicks());
 
         const uint64_t loaded_ms = SDL_GetTicks();
-        Log("pages ready in %llu ms", static_cast<unsigned long long>(loaded_ms - opened_ms));
+        Log("%s", steps.Line().c_str());
         aln_startup_phase("launcher first frame");
         outcome = Outcome::kRunning;
         host_.BeginFrame();
@@ -353,29 +366,62 @@ public:
         Log("shown, first frame in %llu ms", static_cast<unsigned long long>(SDL_GetTicks() - loaded_ms));
         aln_startup_phase("launcher running");
         if (host_.Request().software_recovery()) {
-            DetectGraphics(false);
+            StartGraphicsDetection(false);
         } else {
             Log("startup: vulkan probe pending");
         }
 
         const double shown_at = ImGui::GetTime();
         int frames_shown = 0;
+        aln::launcher::InteractionTrace trace(SDL_GetTicks(), host_.Focused());
+        host_.TraceInput(&trace);
+        int shown_page = launcher_->page();
+        bool released = false;
         while (outcome == Outcome::kRunning) {
+            const uint64_t waiting = SDL_GetTicks();
             if (!host_.WaitForFrame()) {
                 outcome = Outcome::kQuit;
                 break;
             }
+            const uint64_t building = SDL_GetTicks();
+            const uint64_t events = std::min<uint64_t>(uint64_t(host_.LastEventsNs()) / 1000000, building - waiting);
             host_.BeginFrame();
             outcome = Frame();
-            host_.EndFrame(LauncherTheme().bg);
-            if (cards_.state == GraphicsCards::State::kNotAsked &&
-                GraphicsProbeDue(++frames_shown, ImGui::GetTime() - shown_at)) {
-                DetectGraphics(false);
-            } else if (graphics_retry_) {
-                graphics_retry_ = false;
-                DetectGraphics(true);
+            if (!released && ImGui::GetIO().MouseReleased[ImGuiMouseButton_Left]) {
+                released = true;
+                const ImVec2 mouse = ImGui::GetIO().MousePos;
+                trace.Release(building, mouse.x, mouse.y, ImGui::IsAnyItemHovered(), play_.starting(),
+                              ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel));
             }
+            const uint64_t presenting = SDL_GetTicks();
+            host_.EndFrame(LauncherTheme().bg);
+            const uint64_t presented = SDL_GetTicks();
+            if (launcher_->page() != shown_page) {
+                shown_page = launcher_->page();
+                LogTrace(trace.PageShown(presented, SidebarPageName(shown_page)));
+            }
+            if (cards_.state == GraphicsCards::State::kNotAsked && !graphics_detection_.Busy() &&
+                GraphicsProbeDue(++frames_shown, ImGui::GetTime() - shown_at)) {
+                StartGraphicsDetection(false);
+            } else if (graphics_retry_ && !graphics_detection_.Busy()) {
+                graphics_retry_ = false;
+                StartGraphicsDetection(true);
+            }
+            if (std::optional<GraphicsCards> cards = graphics_detection_.Take()) {
+                ShowGraphicsCards(std::move(*cards));
+            }
+            const uint64_t ended = SDL_GetTicks();
+            LogTrace(trace.Frame(ended, {{"events", events},
+                                         {"frame pacing", building - waiting - events},
+                                         {"build", presenting - building},
+                                         {"present", presented - presenting},
+                                         {"after frame", ended - presented}}));
         }
+        host_.TraceInput(nullptr);
+        for (const std::string& line : trace.Close(SDL_GetTicks())) {
+            LogTrace(line);
+        }
+        graphics_detection_.Wait();
         aln_startup_phase("launcher loop ended");
         if (!skip_finish_save_) {
             SavePlacement(placement_.Flush());
@@ -416,7 +462,7 @@ private:
             }
             SavePlacement(placement_.Flush());
             std::string error;
-            if (StartGameProcess(config_, error)) {
+            if (StartGameProcess(config_, settings_, error)) {
                 skip_finish_save_ = true;
                 game_process_started_ = true;
                 return Outcome::kPlay;
@@ -589,17 +635,41 @@ private:
         }
     }
 
-    // On the UI thread, between frames: the Vulkan loader and its dispatcher are not shared with another thread.
-    void DetectGraphics(bool retry) {
-        const char* phase = aln_startup_phase_current();
-        aln_startup_phase("launcher graphics card detection");
-        cards_ = DetectGraphicsCards(host_.Request().software_recovery(), retry, UserDir() / kGpuProbeMarker,
-                                     [] { Log("startup: vulkan probe starting"); std::fflush(stdout); },
-                                     [] {
-                                         AlnGpuProbe probe;
-                                         aln_gpu_probe(&probe);
-                                         return probe;
-                                     });
+    static void LogTrace(const std::string& line) {
+        if (!line.empty()) {
+            Log("%s", line.c_str());
+        }
+    }
+
+    std::string SidebarPageName(int page) const {
+        const std::vector<trg::Page>& pages = launcher_->config().pages;
+        return page >= 0 && size_t(page) < pages.size() ? pages[size_t(page)].name : std::to_string(page);
+    }
+
+    // Until the result is taken, the Graphics card row says it is detecting. Nothing else in the launcher uses Vulkan,
+    // and Play's own check shares the probe's lock.
+    void StartGraphicsDetection(bool retry) {
+        cards_ = GraphicsCards{};
+        graphics_detection_.Start([skip = host_.Request().software_recovery(), retry, marker = UserDir() / kGpuProbeMarker] {
+            const char* phase = aln_startup_phase_current();
+            aln_startup_phase("launcher graphics card detection");
+            GraphicsCards cards = DetectGraphicsCards(skip, retry, marker,
+                                                      [] {
+                                                          std::printf("Launcher: startup: vulkan probe starting\n");
+                                                          std::fflush(stdout);
+                                                      },
+                                                      [] {
+                                                          AlnGpuProbe probe;
+                                                          aln_gpu_probe(&probe);
+                                                          return probe;
+                                                      });
+            aln_startup_phase(phase);
+            return cards;
+        });
+    }
+
+    void ShowGraphicsCards(GraphicsCards cards) {
+        cards_ = std::move(cards);
         gpu_names_ = cards_.names;
         switch (cards_.state) {
         case GraphicsCards::State::kSkipped: Log("startup: vulkan probe skipped, software recovery mode"); break;
@@ -612,7 +682,6 @@ private:
             break;
         case GraphicsCards::State::kNotAsked: break;
         }
-        aln_startup_phase(phase);
     }
 
     void NormalizeGraphicsCard() {
@@ -1365,19 +1434,7 @@ private:
                            : "Cheats are available once a supported game build is installed.");
             ui.Spacer(4);
         }
-        for (const cheats::CheatInfo& cheat : cheats::kCheats) {
-            ImGui::BeginDisabled((supported & cheats::Bit(cheat.cheat)) == 0);
-            if (cheat.toggle()) {
-                ui.Toggle(cheat.label, cheat.help, cheat.key, false, "Off", "On");
-            } else {
-                std::vector<trg::Option> choices;
-                for (const cheats::Choice& choice : cheat.choices) {
-                    choices.push_back({choice.saved, choice.label});
-                }
-                ui.Combo(cheat.label, cheat.help, cheat.key, cheats::OffSaved(cheat.cheat), choices);
-            }
-            ImGui::EndDisabled();
-        }
+        DrawCheatRows(ui, supported);
         ui.EndRows();
     }
 
@@ -1577,6 +1634,7 @@ private:
     std::vector<Display> displays_;
     std::vector<std::string> gpu_names_;
     GraphicsCards cards_;
+    GraphicsDetection graphics_detection_;
     bool graphics_retry_ = false;
     trg::Fonts fonts_;
     std::unique_ptr<trg::Launcher> launcher_;
@@ -1654,7 +1712,7 @@ AlnLauncherResult PlayOrExplain(const AlnLauncherConfig& config, const LauncherS
         return ALN_LAUNCHER_PLAY;
     }
     std::string error;
-    if (StartGameProcess(config, error)) {
+    if (StartGameProcess(config, settings, error)) {
         return ALN_LAUNCHER_GAME_STARTED;
     }
     return ExplainInWindow(config, "Launcher", "Could not start the game.", TrValue(error).c_str());

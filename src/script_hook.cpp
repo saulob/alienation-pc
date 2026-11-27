@@ -7,11 +7,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "aln_cheats.h"
+#include "aln_noclip.h"
 #include "runtime_cheats.h"
 
 namespace {
@@ -55,6 +57,28 @@ constexpr uint32_t kTagHash = 0x39f744e4u;
 constexpr uint32_t kFromHash = 0xba6db29cu;
 constexpr uint32_t kMinHitpointsHash = 0xfae020e2u;
 constexpr char kEnemyTag[] = "alien";
+constexpr uint32_t kWallhackHash = 0xebbe661fu;
+constexpr uint32_t kWallhackMarkerHash = 0x9c194c7du;
+// The free-movement speed ramp (unnamed in the string table): read where the marker store's verified window reads it.
+constexpr uint32_t kFreeMoveRampHash = 0x97ac9451u;
+constexpr uint32_t kToggleWallhackHash = 0x68711060u;
+constexpr uint32_t kPosHash = 0x4cf50319u;
+constexpr uint32_t kMoveSpeedHash = 0x1e81309cu;
+constexpr uint32_t kAliveHash = 0xed0efa3bu;
+constexpr uint32_t kIsRushingHash = 0xcfca0096u;
+constexpr uint32_t kHitHash = 0x42355e4eu;
+constexpr uint32_t kHitPosHash = 0x5caa101au;
+constexpr uint32_t kRigidbodyHash = 0xe969be1eu;
+constexpr uint32_t kTransformHash = 0x40e9eadcu;
+constexpr uint32_t kScriptedFlags[] = {
+    0xcea366b1u, // in_vehicle
+    0xfd0b21c8u, // is_climbing
+    0x4d7d5e2au, // is_vaulting
+    0xc3b99de5u, // is_grabbed
+    0xcadd8266u, // is_ragdolling
+    0x209af17du, // drop_pod_respawning
+    0x1fb5927au, // teleporting_in
+};
 
 constexpr struct {
     uint32_t hash;
@@ -87,7 +111,25 @@ constexpr struct {
                {kUsePocketHash, "use_pocket"},
                {kTagHash, "tag"},
                {kFromHash, "from"},
-               {kMinHitpointsHash, "min_hitpoints"}};
+               {kMinHitpointsHash, "min_hitpoints"},
+               {kWallhackHash, "wallhack"},
+               {kWallhackMarkerHash, "wallhack_marker_pos"},
+               {kToggleWallhackHash, "player_toggle_wallhack"},
+               {kPosHash, "pos"},
+               {kMoveSpeedHash, "move_speed"},
+               {kAliveHash, "alive"},
+               {kIsRushingHash, "is_rushing"},
+               {kScriptedFlags[0], "in_vehicle"},
+               {kScriptedFlags[1], "is_climbing"},
+               {kScriptedFlags[2], "is_vaulting"},
+               {kScriptedFlags[3], "is_grabbed"},
+               {kScriptedFlags[4], "is_ragdolling"},
+               {kScriptedFlags[5], "drop_pod_respawning"},
+               {kScriptedFlags[6], "teleporting_in"},
+               {kHitHash, "hit"},
+               {kHitPosHash, "hit_pos"},
+               {kRigidbodyHash, "rigidbody"},
+               {kTransformHash, "transform"}};
 
 constexpr ScriptSite kEu100Sites[] = {
     {SCRIPT_ACTION_HEALTH_FLOOR, 0x16fb6fu, 0x14, 48, "fb16000002010b010c02021e00051788b314630b0011f958328f0b03220b0111e220e0fa0b02117f08b79e1faf000b0114f958328f17dc5b"},
@@ -136,6 +178,15 @@ constexpr ScriptSite kEu100Sites[] = {
     {SCRIPT_ACTION_DAMAGE_SCALE, 0x6b5a09u, 0x14, 0, "14f958328f0b050b101400a297901851451d3412f65adf0e06002f1c315b6b00"},
     {SCRIPT_ACTION_DAMAGE_SCALE, 0x6d0aa2u, 0x14, 0, "14f958328f0b050b101400a297901851451d3412f65adf0e06002f1cca0b6d00"},
     {SCRIPT_ACTION_DAMAGE_SCALE, 0x710461u, 0x14, 0, "14f958328f0b050b101400a297901851451d3412f65adf0e06002f1c89057100"},
+    {SCRIPT_ACTION_NOCLIP_TOGGLE, 0x19c6c7u, 0x1c, 10, "18d6a5fedd10601071681cd5c71900"},
+    {SCRIPT_ACTION_NOCLIP_TOGGLE, 0x19c7feu, 0x1d, 10, "18d6a5fedd10601071681dccc61900"},
+    {SCRIPT_ACTION_NOCLIP_PLACE, 0x19c718u, 0x19, 10, "811e28175194ac972822197d4c199c1772a93aa511deb6d6d5"},
+    {SCRIPT_ACTION_NOCLIP_GROUND, 0x19c753u, 0x1c, 7, "0b00114e5e35421c59c71900"},
+    {SCRIPT_ACTION_NOCLIP_ENTRY, 0x19c6d5u, 0x1c, 9, "0002171f66beeb042c1cdbc61900"},
+    {SCRIPT_ACTION_NOCLIP_RESUME, 0x19c6ccu, 0x00, 0, "0002171f66beeb042c1cdbc61900"},
+    {SCRIPT_ACTION_NOCLIP_STEP, 0x19c6ceu, 0x17, 2, "0002171f66beeb042c1cdbc61900"},
+    {SCRIPT_ACTION_NOCLIP_STEP, 0x19c6d3u, 0x04, 7, "0002171f66beeb042c1cdbc61900"},
+    {SCRIPT_ACTION_NOCLIP_STEP, 0x19c6d4u, 0x2c, 8, "0002171f66beeb042c1cdbc61900"},
 };
 constexpr ScriptSite kEu106Sites[] = {
     {SCRIPT_ACTION_HEALTH_FLOOR, 0x1ac29bu, 0x14, 48, "c21a000002010b010c02021e00051788b314630b0011f958328f0b03220b0111e220e0fa0b02117f08b79e1fb0000b0114f958328f17dc5b"},
@@ -184,6 +235,16 @@ constexpr ScriptSite kEu106Sites[] = {
     {SCRIPT_ACTION_DAMAGE_SCALE, 0x5308eau, 0x14, 0, "14f958328f0b050b101400a297901851451d3412f65adf0e06002f1c120a5300"},
     {SCRIPT_ACTION_DAMAGE_SCALE, 0x54d7f0u, 0x14, 0, "14f958328f0b050b101400a297901851451d3412f65adf0e06002f1c18d95400"},
     {SCRIPT_ACTION_DAMAGE_SCALE, 0x59306du, 0x14, 0, "14f958328f0b050b101400a297901851451d3412f65adf0e06002f1c95315900"},
+    {SCRIPT_ACTION_NOCLIP_TOGGLE, 0x1dac79u, 0x1c, 10, "18d6a5fedd10601071681cdfad1d00"},
+    {SCRIPT_ACTION_NOCLIP_TOGGLE, 0x1dae08u, 0x1d, 10, "18d6a5fedd10601071681d7eac1d00"},
+    {SCRIPT_ACTION_NOCLIP_PLACE, 0x1dacf2u, 0x19, 10, "811e28175194ac972822197d4c199c1772a93aa511deb6d6d5"},
+    {SCRIPT_ACTION_NOCLIP_GROUND, 0x1dad2du, 0x1c, 7, "0b00114e5e35421c41ad1d00"},
+    {SCRIPT_ACTION_NOCLIP_ENTRY, 0x1dac87u, 0x1c, 9, "0002171f66beeb042c1cb5ac1d00"},
+    {SCRIPT_ACTION_NOCLIP_RESUME, 0x1dac7eu, 0x00, 0, "0002171f66beeb042c1cb5ac1d00"},
+    {SCRIPT_ACTION_NOCLIP_STEP, 0x1dac80u, 0x17, 2, "0002171f66beeb042c1cb5ac1d00"},
+    {SCRIPT_ACTION_NOCLIP_STEP, 0x1dac85u, 0x04, 7, "0002171f66beeb042c1cb5ac1d00"},
+    {SCRIPT_ACTION_NOCLIP_STEP, 0x1dac86u, 0x2c, 8, "0002171f66beeb042c1cb5ac1d00"},
+    {SCRIPT_ACTION_NOCLIP_FALL, 0x1dada4u, 0x1d, 15, "08161409a2ad1d001bc6c71a000e011d25bf1d00"},
 };
 constexpr ScriptSite kKr100Sites[] = {
     {SCRIPT_ACTION_HEALTH_FLOOR, 0x179fddu, 0x14, 48, "9f17000002010b010c02021e00051788b314630b0011f958328f0b03220b0111e220e0fa0b02117f08b79e1fb0000b0114f958328f17dc5b"},
@@ -232,15 +293,25 @@ constexpr ScriptSite kKr100Sites[] = {
     {SCRIPT_ACTION_DAMAGE_SCALE, 0x6c6d6du, 0x14, 0, "14f958328f0b050b101400a297901851451d3412f65adf0e06002f1c956e6c00"},
     {SCRIPT_ACTION_DAMAGE_SCALE, 0x6e2e25u, 0x14, 0, "14f958328f0b050b101400a297901851451d3412f65adf0e06002f1c4d2f6e00"},
     {SCRIPT_ACTION_DAMAGE_SCALE, 0x723b6au, 0x14, 0, "14f958328f0b050b101400a297901851451d3412f65adf0e06002f1c923c7200"},
+    {SCRIPT_ACTION_NOCLIP_TOGGLE, 0x1a7443u, 0x1c, 10, "18d6a5fedd10601071681ca9751a00"},
+    {SCRIPT_ACTION_NOCLIP_TOGGLE, 0x1a75d2u, 0x1d, 10, "18d6a5fedd10601071681d48741a00"},
+    {SCRIPT_ACTION_NOCLIP_PLACE, 0x1a74bcu, 0x19, 10, "811e28175194ac972822197d4c199c1772a93aa511deb6d6d5"},
+    {SCRIPT_ACTION_NOCLIP_GROUND, 0x1a74f7u, 0x1c, 7, "0b00114e5e35421c0b751a00"},
+    {SCRIPT_ACTION_NOCLIP_ENTRY, 0x1a7451u, 0x1c, 9, "0002171f66beeb042c1c7f741a00"},
+    {SCRIPT_ACTION_NOCLIP_RESUME, 0x1a7448u, 0x00, 0, "0002171f66beeb042c1c7f741a00"},
+    {SCRIPT_ACTION_NOCLIP_STEP, 0x1a744au, 0x17, 2, "0002171f66beeb042c1c7f741a00"},
+    {SCRIPT_ACTION_NOCLIP_STEP, 0x1a744fu, 0x04, 7, "0002171f66beeb042c1c7f741a00"},
+    {SCRIPT_ACTION_NOCLIP_STEP, 0x1a7450u, 0x2c, 8, "0002171f66beeb042c1c7f741a00"},
+    {SCRIPT_ACTION_NOCLIP_FALL, 0x1a756eu, 0x1d, 15, "08c213096c751a001b08a517000e011d33861a00"},
 };
 
 constexpr ScriptBuild kBuilds[] = {
     {"CUSA00062-1.00", 0x2b7700u, 0x2bba74u, 0x2b92cbu, 0xf0602u, 0x72a324u, 529, kEu100Sites, std::size(kEu100Sites),
-     0x2b75c0u, 0x1ad730u, 4833, 19},
+     0x2b75c0u, 0x1ad730u, 4833, 19, 0x916e0u},
     {"CUSA00062-1.06", 0x2bc960u, 0x2c0cd4u, 0x2be52bu, 0xf87c7u, 0x5ae0c6u, 569, kEu106Sites, std::size(kEu106Sites),
-     0x2bc820u, 0x1b0760u, 4959, 19},
+     0x2bc820u, 0x1b0760u, 4959, 19, 0x91980u},
     {"CUSA04430-1.00", 0x2b8d00u, 0x2bd074u, 0x2ba8cbu, 0xf1b48u, 0x73d7b3u, 531, kKr100Sites, std::size(kKr100Sites),
-     0x2b8bc0u, 0x1ae340u, 4876, 19},
+     0x2b8bc0u, 0x1ae340u, 4876, 19, 0x91700u},
 };
 
 // Instruction lengths of the Stated interpreter; 0 is an opcode the interpreter rejects.
@@ -334,9 +405,62 @@ struct Trap {
     uint32_t offset;
     uint8_t opcode;
     ScriptAction action;
+    bool deferred;  ///< not in the stream: written into the live code after the game's loader has walked it
 };
 
 std::vector<Trap> g_traps;
+std::mutex g_deferred_mutex;
+std::atomic<uint64_t> g_deferred_code{0};
+unsigned g_deferred_count = 0;
+
+constexpr uint8_t kLoaderLengths[0x40] = {2, 1, 1, 1, 1, 5, 2, 5, 3, 5, 2, 2, 3, 2, 2, 2, 5, 5, 5, 1, 5, 5,
+                                          5, 5, 5, 5, 5, 5, 5, 5, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                                          1, 1, 1, 1, 1, 1, 1, 1, 5, 5, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2};
+constexpr int kLoaderResyncSteps = 256;
+
+size_t LoaderLength(uint8_t op) {
+    return op < std::size(kLoaderLengths) ? kLoaderLengths[op] : 1;
+}
+
+std::vector<bool> LoaderStarts(const uint8_t *code, size_t size) {
+    std::vector<bool> starts(size, false);
+    for (size_t pc = 0; pc < size; pc += LoaderLength(code[pc])) starts[pc] = true;
+    return starts;
+}
+
+// The loader meets the same native calls in `patched` as in `original` from `from` (a start of its walk) until both
+// walks stand on the same instruction again.
+bool LoaderNeutral(const uint8_t *original, const uint8_t *patched, size_t size, size_t from) {
+    std::vector<size_t> before, after;
+    size_t a = from, b = from;
+    for (int step = 0; step < kLoaderResyncSteps; ++step) {
+        if (step && a == b) return before == after;
+        if (a <= b && a < size) {
+            if (original[a] == SCRIPT_LOADER_NATIVE_CALL) before.push_back(a);
+            a += LoaderLength(original[a]);
+        } else if (b < size) {
+            if (patched[b] == SCRIPT_LOADER_NATIVE_CALL) after.push_back(b);
+            b += LoaderLength(patched[b]);
+        } else {
+            return a >= size && before == after;
+        }
+    }
+    return false;
+}
+
+// The first trap the game runs after loading a block puts the deferred ones into that block's code.
+void InstallDeferred(uint64_t code) {
+    std::lock_guard<std::mutex> lock(g_deferred_mutex);
+    if (g_deferred_code.load(std::memory_order_relaxed) == code) return;
+    unsigned written = 0;
+    for (const Trap &t : g_traps) {
+        if (!t.deferred) continue;
+        uint8_t *at = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(code + t.offset));
+        if (*at == t.opcode) *at = SCRIPT_TRAP_OPCODE, ++written;
+    }
+    g_deferred_code.store(code, std::memory_order_relaxed);
+    if (written) std::printf("Cheats: %u script sites trapped after the game's script loader\n", written);
+}
 bool g_resolver_ready = false;
 unsigned g_active = 0;
 uint16_t g_player_const = 0;
@@ -464,6 +588,8 @@ uint64_t NumberLike(uint64_t original, double number) {
 
 struct VmContext {
     uint64_t machine, self, top, base;
+    uint64_t pc;       ///< the trapped instruction
+    uint32_t offset;   ///< ... from the start of the code
     uint64_t constants;
     uint64_t resolver_context;
 };
@@ -874,6 +1000,425 @@ Outcome MagazineKeep(const VmContext &vm) {
     return KeepNotLower(vm, FieldSlot(TableOf(target), kCurrentAmmoHash));
 }
 
+// A vec3 value: x, y and z floats from +0x10, as the game's natives read them.
+constexpr uint64_t kVec3Type = 0x1600000000000000ull;
+constexpr uint64_t kVec3XOffset = 0x10;
+
+bool ReadVec3(uint64_t value, aln::noclip::Vec3 *out) {
+    const uint64_t at = value & kPointerMask;
+    if ((value & kTypeMask) != kVec3Type || !at) return false;
+    out->x = Load<float>(at + kVec3XOffset);
+    out->y = Load<float>(at + kVec3XOffset + 4);
+    out->z = Load<float>(at + kVec3XOffset + 8);
+    return true;
+}
+
+bool VecField(uint64_t table, uint32_t hash, aln::noclip::Vec3 *out) {
+    const uint64_t slot = FieldSlot(table, hash);
+    return slot && ReadVec3(Load<uint64_t>(slot), out);
+}
+
+void WriteVec3(uint64_t value, const aln::noclip::Vec3 &v) {
+    const uint64_t at = value & kPointerMask;
+    Store<float>(at + kVec3XOffset, v.x);
+    Store<float>(at + kVec3XOffset + 4, v.y);
+    Store<float>(at + kVec3XOffset + 8, v.z);
+}
+
+float NumberField(uint64_t table, uint32_t hash) {
+    const uint64_t slot = FieldSlot(table, hash);
+    return slot && IsNumber(Load<uint64_t>(slot)) ? float(NumberOf(Load<uint64_t>(slot))) : std::nanf("");
+}
+
+bool FlagSet(uint64_t table, uint32_t hash) {
+    const uint64_t slot = FieldSlot(table, hash);
+    return slot && Load<uint64_t>(slot) == kTrue;
+}
+
+// The placement request rigidbody_set_transform stores in the body's wrapper (the value's payload - 8): the matrix at
+// +0xe0 (translation in its fourth row) and dirty bit 0x04 at +0xc8 until the physics sync applies it.
+constexpr uint64_t kBodyRequestTranslation = 0x110, kBodyDirtyOffset = 0xc8;
+constexpr uint8_t kBodyTransformDirty = 0x04;
+constexpr uint64_t kBodyValueError = 0x0100000000000000ull;
+constexpr uint64_t kMatrixTag = 0xd, kMatrixTranslation = 0x40;
+const uint32_t *g_body_type = nullptr;
+
+uint64_t BodyWrapper(uint64_t value) {
+    const uint32_t type = g_body_type ? *g_body_type : 0;
+    const uint64_t payload = value & kPointerMask;
+    if (!type || uint32_t(value >> 57) != type || (value & kBodyValueError) || payload < 8) return 0;
+    return payload - 8;
+}
+
+bool ReadTranslation(uint64_t at, aln::noclip::Vec3 *out) {
+    out->x = Load<float>(at);
+    out->y = Load<float>(at + 4);
+    out->z = Load<float>(at + 8);
+    return aln::noclip::Usable(*out);
+}
+
+bool MatrixField(uint64_t table, uint32_t hash, aln::noclip::Vec3 *out) {
+    const uint64_t slot = FieldSlot(table, hash);
+    const uint64_t value = slot ? Load<uint64_t>(slot) : 0;
+    return value >> 57 == kMatrixTag && (value & kPointerMask) && ReadTranslation((value & kPointerMask) + kMatrixTranslation, out);
+}
+
+struct NoClipState {
+    std::mutex mutex;
+    aln::noclip::Control control;
+    aln::noclip::WalkRate walk;
+    int multiplier = 0;  ///< Movement Speed's multiplier in the last logged No Clip speed; 0 while not moving freely
+    bool place = false;
+    uint32_t place_machine = 0;
+    aln::noclip::Vec3 at;
+    bool probed = false, hit = false, accepted = false;  ///< the last ground probe, until the next frame's sample
+    aln::noclip::Vec3 ground;
+    int stage = -1;
+    aln::noclip::Flow flow;
+};
+
+NoClipState g_noclip;
+// Set while the controller is not idle or a placement waits: with No Clip Off the traps return at once.
+std::atomic<bool> g_noclip_busy{false};
+
+// The free-movement traps count only Player 1's own machine while No Clip moves it.
+bool CountsFlow(const VmContext &vm) {
+    return g_noclip.control.owner() == Load<uint32_t>(vm.machine) && !g_noclip.control.idle();
+}
+
+void Trace(const VmContext &vm) {
+    aln::noclip::Flow &f = g_noclip.flow;
+    if (f.frames == aln::noclip::kTraceFrame && f.trace_len < aln::noclip::kTraceLength) f.trace[f.trace_len++] = vm.offset;
+}
+
+// A checkpoint ran: Player 1's count, or the first other machine that ran it.
+bool CountCheckpoint(const VmContext &vm, int &any) {
+    if (g_noclip.control.idle()) return false;
+    ++any;
+    if (CountsFlow(vm)) {
+        Trace(vm);
+        return true;
+    }
+    if (!g_noclip.flow.other) g_noclip.flow.other = Load<uint32_t>(vm.machine);
+    return false;
+}
+
+// Player 1's arrival at step `index` of the test's instructions (0 the instruction after the toggle branch, 4 the test).
+void CountStep(const VmContext &vm, int index) {
+    aln::noclip::Flow &f = g_noclip.flow;
+    if (f.steps[index]++ == 0) f.depth[index] = vm.top >= vm.base ? int((vm.top - vm.base) / 8) : -1;
+}
+
+const char *g_live_window = nullptr;
+
+// The live bytes from the instruction after the toggle branch to the end of the test, against the prepared script with
+// each installed trap byte: a script the game rewrote, or another copy, shows here.
+void ReadLive(const VmContext &vm) {
+    aln::noclip::Flow &f = g_noclip.flow;
+    if (f.has_live || !g_live_window) return;
+    f.has_live = true;
+    f.live_matches = true;
+    for (size_t i = 0; i < aln::noclip::kLiveBytes && 2 * i + 1 < std::strlen(g_live_window); ++i) {
+        f.live[i] = Load<uint8_t>(vm.pc + i);
+        uint8_t expected = uint8_t(HexValue(g_live_window[2 * i]) << 4 | HexValue(g_live_window[2 * i + 1]));
+        for (const Trap &t : g_traps)
+            if (t.offset == vm.offset + i) expected = SCRIPT_TRAP_OPCODE;
+        f.live_matches = f.live_matches && f.live[i] == expected;
+    }
+}
+
+bool TrapInstalled(ScriptAction action) {
+    return std::any_of(g_traps.begin(), g_traps.end(), [action](const Trap &t) { return t.action == action; });
+}
+
+void SampleBody(const VmContext &vm, aln::noclip::Sample &s) {
+    const uint64_t slot = FieldSlot(vm.self, kRigidbodyHash);
+    const uint64_t wrapper = slot ? BodyWrapper(Load<uint64_t>(slot)) : 0;
+    s.body_read = wrapper && ReadTranslation(wrapper + kBodyRequestTranslation, &s.request);
+    s.pending = s.body_read && (Load<uint8_t>(wrapper + kBodyDirtyOffset) & kBodyTransformDirty);
+    s.has_view = MatrixField(vm.self, kTransformHash, &s.view);
+}
+
+void UpdateNoClipBusy() {
+    g_noclip_busy.store(!g_noclip.control.idle() || g_noclip.place, std::memory_order_relaxed);
+}
+
+void QueuePlacement(bool place, uint32_t machine, const aln::noclip::Vec3 &at) {
+    if (!place) return;
+    g_noclip.place = true;
+    g_noclip.place_machine = machine;
+    g_noclip.at = at;
+}
+
+aln::noclip::Frame ObserveNoClip(const VmContext &vm, bool wanted) {
+    aln::noclip::Frame f;
+    f.now_ms = runtime_cheats_now_ms();
+    f.machine = Load<uint32_t>(vm.machine);
+    f.wanted = wanted;
+    f.free_mode = FlagSet(vm.self, kWallhackHash);
+    f.scripted = !FlagSet(vm.self, kAliveHash);
+    for (const uint32_t flag : kScriptedFlags) f.scripted = f.scripted || FlagSet(vm.self, flag);
+    f.has_pos = VecField(vm.self, kPosHash, &f.pos);
+    f.has_marker = VecField(vm.self, kWallhackMarkerHash, &f.marker);
+    const float speed = NumberField(vm.self, kMoveSpeedHash);
+    f.move_speed = std::isfinite(speed) ? speed : 0.0f;
+    f.rushing = FlagSet(vm.self, kIsRushingHash);
+    return f;
+}
+
+// Player 1 moving under the game's own control: the walking speed free movement is steered at. Caller holds the lock.
+int MovementSpeedMultiplier() {
+    return std::max(runtime_cheat_value(int(Cheat::MovementSpeed)), 1);
+}
+
+// Measured at 1x only: Movement Speed's own speed must not become the base it multiplies.
+void LearnWalk(const aln::noclip::Frame &f) {
+    const bool normal = f.has_pos && !f.scripted && !f.free_mode && !f.rushing && MovementSpeedMultiplier() == 1;
+    g_noclip.walk.Observe(f.now_ms, normal, f.pos, f.move_speed);
+}
+
+bool PlayerOne(const VmContext &vm) {
+    const Seat seat = SelfSeat(vm);
+    return seat.kind != aln::cheats::UnitKind::Other && runtime_cheat_unit_applies(int(seat.kind)) &&
+           seat.slot == aln::noclip::kSlot;
+}
+
+// The branch after the debug toggle test (its bool on top): true runs the game's own toggle, which captures the marker
+// at the character on the way in and only clears the flag on the way out.
+Outcome NoClipToggle(const VmContext &vm) {
+    const bool wanted = runtime_cheat_value(int(Cheat::NoClip)) != 0;
+    if (!wanted && !g_noclip_busy.load(std::memory_order_relaxed)) {
+        if ((runtime_cheats_supported() & aln::cheats::Bit(Cheat::NoClip)) && !runtime_cheats_online_locked() && PlayerOne(vm)) {
+            const aln::noclip::Frame frame = ObserveNoClip(vm, false);
+            std::lock_guard<std::mutex> lock(g_noclip.mutex);
+            LearnWalk(frame);
+        }
+        return Outcome::CheatOff;
+    }
+    if (vm.top < vm.base + 8) return Outcome::Stack;
+    const Seat seat = SelfSeat(vm);
+    if (seat.kind == aln::cheats::UnitKind::Other) return Outcome::NotPlayer;
+    if (!runtime_cheat_unit_applies(int(seat.kind)) || seat.slot != aln::noclip::kSlot) return Outcome::NotLocalHuman;
+    if ((Load<uint64_t>(vm.top - 8) & kTypeMask) != kBoolType) return Outcome::WrongTarget;
+    aln::noclip::Frame frame = ObserveNoClip(vm, wanted);
+    aln::noclip::Decision decision;
+    aln::noclip::Sample sample;
+    int sample_index = 0;
+    float rate = 0.0f;
+    bool measured = false, speed_changed = false;
+    const int multiplier = MovementSpeedMultiplier();
+    {
+        std::lock_guard<std::mutex> lock(g_noclip.mutex);
+        LearnWalk(frame);
+        frame.walk_rate = g_noclip.walk.rate();
+        decision = g_noclip.control.Step(frame);
+        rate = g_noclip.control.rate();
+        measured = g_noclip.control.measured();
+        const bool moving = !decision.ignored && g_noclip.control.phase() == aln::noclip::Phase::Free;
+        speed_changed = moving && (decision.event == aln::noclip::Event::Enabled || multiplier != g_noclip.multiplier);
+        g_noclip.multiplier = moving ? multiplier : 0;
+        if (decision.event == aln::noclip::Event::Enabled) g_noclip.flow = {};
+        if (!decision.ignored && g_noclip.control.phase() == aln::noclip::Phase::Free) {
+            ++g_noclip.flow.frames;
+            g_noclip.flow.wallhack_on += frame.free_mode;
+            g_noclip.flow.owner = frame.machine;
+            Trace(vm);
+        }
+        if (!decision.ignored) {
+            // The ground probe's hold from the last frame stands while free movement goes on; nothing carries over.
+            if (decision.place || g_noclip.control.phase() != aln::noclip::Phase::Free) g_noclip.place = false;
+            QueuePlacement(decision.place, frame.machine, decision.at);
+            if (g_noclip.control.sampling()) {
+                sample_index = g_noclip.control.TakeSample();
+                sample.flow = g_noclip.flow;
+                sample.flow.hooks = TrapInstalled(SCRIPT_ACTION_NOCLIP_RESUME) && TrapInstalled(SCRIPT_ACTION_NOCLIP_ENTRY);
+                sample.probed = g_noclip.probed;
+                sample.hit = g_noclip.hit;
+                sample.accepted = g_noclip.accepted;
+                sample.ground = g_noclip.ground;
+            }
+            g_noclip.probed = false;
+        }
+        UpdateNoClipBusy();
+    }
+    if (decision.ignored) return Outcome::Unchanged;
+    Store<uint64_t>(vm.top - 8, decision.toggle ? kTrue : kFalse);
+    if (const char *text = aln::noclip::EventText(decision.event)) std::printf("Cheats: %s\n", text);
+    if (speed_changed)
+        std::printf("Cheats: No Clip speed %.2f per unit of stick: base %.2f (%s) x Movement Speed %dx\n",
+                    rate * float(multiplier), rate,
+                    measured ? "the character's measured walking speed" : "no walking measured yet: the free-movement base",
+                    multiplier);
+    if (decision.correction.report) {
+        char line[384];
+        aln::noclip::DescribeCorrection(decision.correction, line, sizeof(line));
+        std::printf("Cheats: %s\n", line);
+    }
+    if (sample_index) {
+        sample.stick = frame.move_speed;
+        sample.marker = frame.marker;
+        sample.has_body = frame.has_pos;
+        sample.body = frame.pos;
+        SampleBody(vm, sample);
+        char line[1536];
+        aln::noclip::Describe(sample, line, sizeof(line));
+        std::printf("Cheats: %s\n", line);
+        std::lock_guard<std::mutex> lock(g_noclip.mutex);
+        g_noclip.stage = int(aln::noclip::Classify(sample));
+    }
+    if (decision.event == aln::noclip::Event::RecoveryFailed && !wanted) runtime_cheat_change(int(Cheat::NoClip), 1);
+    return decision.toggle || decision.place ? Outcome::Applied : Outcome::Unchanged;
+}
+
+// The marker the movement is about to store (a fresh vec3 on top): a pending placement moves it, otherwise No Clip steers
+// the game's step; the game's own ground probe and transform updates follow from there.
+Outcome NoClipPlace(const VmContext &vm) {
+    if (!g_noclip_busy.load(std::memory_order_relaxed)) return Outcome::CheatOff;
+    if (vm.top < vm.base + 8) return Outcome::Stack;
+    const uint64_t value = Load<uint64_t>(vm.top - 8);
+    if ((value & kTypeMask) != kVec3Type || !(value & kPointerMask)) return Outcome::WrongTarget;
+    aln::noclip::Vec3 next, stored;
+    const bool read = ReadVec3(value, &next) && VecField(vm.self, kWallhackMarkerHash, &stored);
+    const bool moved = !read || std::fabs(next.x - stored.x) + std::fabs(next.y - stored.y) + std::fabs(next.z - stored.z) > 1.0e-4f;
+    const uint32_t machine = Load<uint32_t>(vm.machine);
+    aln::noclip::Vec3 at;
+    {
+        std::lock_guard<std::mutex> lock(g_noclip.mutex);
+        const bool counted = CountsFlow(vm);
+        if (counted) {
+            ++g_noclip.flow.stores;
+            g_noclip.flow.moved += moved;
+        }
+        if (g_noclip.place && g_noclip.place_machine == machine) {
+            at = g_noclip.at;
+            g_noclip.place = false;
+            g_noclip.flow.replaced += counted;
+            UpdateNoClipBusy();
+        } else if (read && counted && g_noclip.control.phase() == aln::noclip::Phase::Free) {
+            at = g_noclip.control.Steer(machine, stored, next, NumberField(vm.self, kFreeMoveRampHash),
+                                        MovementSpeedMultiplier());
+        } else {
+            return Outcome::Unchanged;
+        }
+    }
+    if (!aln::noclip::Usable(at)) return Outcome::NotNumber;
+    WriteVec3(value, at);
+    return Outcome::Applied;
+}
+
+// The probe's `jt` on `hit` (the bool on top, the raycast result below it). The hit path places the character at the
+// result's hit_pos, so its height becomes the held one here; a false takes the game's own "no ground" path, which places
+// nothing this frame, and the next step starts from the last accepted marker.
+Outcome NoClipGround(const VmContext &vm) {
+    if (!g_noclip_busy.load(std::memory_order_relaxed)) return Outcome::CheatOff;
+    const uint64_t hit = vm.top >= vm.base + 16 ? Load<uint64_t>(vm.top - 8) : 0;
+    {
+        std::lock_guard<std::mutex> lock(g_noclip.mutex);
+        if (CountsFlow(vm)) {
+            ++g_noclip.flow.probes;
+            g_noclip.flow.unreadable += (hit & kTypeMask) != kBoolType;
+        }
+    }
+    if (vm.top < vm.base + 16) return Outcome::Stack;
+    if ((hit & kTypeMask) != kBoolType) return Outcome::WrongTarget;
+    aln::noclip::Probe probe;
+    probe.machine = Load<uint32_t>(vm.machine);
+    probe.hit = hit == kTrue;
+    probe.has_at = VecField(TableOf(Load<uint64_t>(vm.top - 16)), kHitPosHash, &probe.at);
+    probe.has_marker = VecField(vm.self, kWallhackMarkerHash, &probe.marker);
+    aln::noclip::GroundDecision decision;
+    {
+        std::lock_guard<std::mutex> lock(g_noclip.mutex);
+        decision = g_noclip.control.Ground(probe);
+        if (decision.set_height && probe.hit && probe.has_at) {
+            const uint64_t slot = FieldSlot(TableOf(Load<uint64_t>(vm.top - 16)), kHitPosHash);
+            WriteVec3(Load<uint64_t>(slot), {probe.at.x, decision.height, probe.at.z});
+        }
+        QueuePlacement(decision.place, probe.machine, decision.at);
+        g_noclip.probed = true;
+        g_noclip.hit = probe.hit && probe.has_at;
+        g_noclip.accepted = decision.accept;
+        g_noclip.ground = probe.at;
+        if (CountsFlow(vm)) {
+            g_noclip.flow.hits += probe.hit;
+            g_noclip.flow.accepted += probe.hit && decision.accept;
+        }
+        UpdateNoClipBusy();
+    }
+    if (const char *text = aln::noclip::EventText(decision.event)) std::printf("Cheats: %s\n", text);
+    if (decision.accept || !probe.hit) return decision.place || decision.set_height ? Outcome::Applied : Outcome::Unchanged;
+    Store<uint64_t>(vm.top - 8, kFalse);
+    return Outcome::Applied;
+}
+
+// Free movement's own fall_through branch (1.06, KR; the message query's answer on top): true teleports the body 10 units
+// down. Skipped while No Clip moves Player 1, so a pit trigger crossed at the held height does not drop the character.
+Outcome NoClipFall(const VmContext &vm) {
+    if (!g_noclip_busy.load(std::memory_order_relaxed)) return Outcome::CheatOff;
+    if (vm.top < vm.base + 8) return Outcome::Stack;
+    const uint64_t drop = Load<uint64_t>(vm.top - 8);
+    if ((drop & kTypeMask) != kBoolType) return Outcome::WrongTarget;
+    aln::noclip::Event event = aln::noclip::Event::None;
+    {
+        std::lock_guard<std::mutex> lock(g_noclip.mutex);
+        if (drop != kTrue || !g_noclip.control.SkipsFall(Load<uint32_t>(vm.machine))) return Outcome::Unchanged;
+        event = g_noclip.control.FallSkipped();
+    }
+    Store<uint64_t>(vm.top - 8, kFalse);
+    if (const char *text = aln::noclip::EventText(event)) std::printf("Cheats: %s\n", text);
+    return Outcome::Applied;
+}
+
+// The block's `wallhack == true` branch (the bool on top): read only, so the snapshot can tell whether the free-movement
+// block runs at all.
+Outcome NoClipEntry(const VmContext &vm) {
+    if (!g_noclip_busy.load(std::memory_order_relaxed)) return Outcome::CheatOff;
+    std::lock_guard<std::mutex> lock(g_noclip.mutex);
+    if (!CountCheckpoint(vm, g_noclip.flow.any_tests)) return Outcome::Unchanged;
+    CountStep(vm, 4);
+    const uint64_t taken = vm.top >= vm.base + 8 ? Load<uint64_t>(vm.top - 8) : 0;
+    if (taken == kTrue) ++g_noclip.flow.entered;
+    else if (taken == kFalse) ++g_noclip.flow.skipped;
+    else ++g_noclip.flow.test_unreadable;
+    return Outcome::Unchanged;
+}
+
+// The first instruction after the toggle branch (`reserve`, nothing on the stack to read): counted only.
+Outcome NoClipResume(const VmContext &vm) {
+    if (!g_noclip_busy.load(std::memory_order_relaxed)) return Outcome::CheatOff;
+    std::lock_guard<std::mutex> lock(g_noclip.mutex);
+    if (CountCheckpoint(vm, g_noclip.flow.any_after_toggle)) {
+        ++g_noclip.flow.after_toggle;
+        CountStep(vm, 0);
+        ReadLive(vm);
+    }
+    return Outcome::Unchanged;
+}
+
+// getv, true and eq between the instruction after the toggle branch and the test: counted only.
+Outcome NoClipStep(const VmContext &vm) {
+    if (!g_noclip_busy.load(std::memory_order_relaxed)) return Outcome::CheatOff;
+    std::lock_guard<std::mutex> lock(g_noclip.mutex);
+    int unused = 0;
+    if (!CountCheckpoint(vm, unused)) return Outcome::Unchanged;
+    for (const Trap &t : g_traps)
+        if (t.action == SCRIPT_ACTION_NOCLIP_RESUME && vm.offset > t.offset && vm.offset - t.offset <= 8)
+            CountStep(vm, vm.offset - t.offset == 2 ? 1 : vm.offset - t.offset == 7 ? 2 : 3);
+    return Outcome::Unchanged;
+}
+
+void ResetNoClip() {
+    std::lock_guard<std::mutex> lock(g_noclip.mutex);
+    g_noclip.control.Reset();
+    g_noclip.walk = {};
+    g_noclip.multiplier = 0;
+    g_noclip.place = false;
+    g_noclip.probed = false;
+    g_noclip.stage = -1;
+    g_noclip.flow = {};
+    UpdateNoClipBusy();
+}
+
 } // namespace
 
 extern "C" const ScriptBuild *script_hook_build(const char *build) {
@@ -897,6 +1442,13 @@ extern "C" unsigned script_site_cheat_bit(ScriptAction action) {
     case SCRIPT_ACTION_LEVEL_CHECK: return aln::cheats::Bit(aln::cheats::Action::LevelUp);
     case SCRIPT_ACTION_POINTS_PLAYER:
     case SCRIPT_ACTION_POINTS_MENU: return aln::cheats::Bit(aln::cheats::Action::AddAbilityPoints);
+    case SCRIPT_ACTION_NOCLIP_TOGGLE:
+    case SCRIPT_ACTION_NOCLIP_PLACE:
+    case SCRIPT_ACTION_NOCLIP_GROUND:
+    case SCRIPT_ACTION_NOCLIP_ENTRY:
+    case SCRIPT_ACTION_NOCLIP_RESUME:
+    case SCRIPT_ACTION_NOCLIP_STEP:
+    case SCRIPT_ACTION_NOCLIP_FALL: return aln::cheats::Bit(Cheat::NoClip);
     }
     return 0;
 }
@@ -953,12 +1505,29 @@ extern "C" unsigned script_sites_apply(uint8_t *bytecode, size_t size, const Scr
     }
     for (size_t i = 0; i < build->site_count; ++i) {
         const ScriptSite &site = build->sites[i];
-        if (!(cheats & script_site_cheat_bit(site.action))) continue;
-        code[site.offset] = SCRIPT_TRAP_OPCODE;
-        g_traps.push_back({site.offset, site.opcode, site.action});
+        if (cheats & script_site_cheat_bit(site.action)) g_traps.push_back({site.offset, site.opcode, site.action, false});
     }
     std::sort(g_traps.begin(), g_traps.end(), [](const Trap &a, const Trap &b) { return a.offset < b.offset; });
+    // A trap the loader's walk would read differently waits for the live code; the others go into the stream.
+    const std::vector<uint8_t> original(code, code + build->code_size);
+    const std::vector<bool> walk = LoaderStarts(original.data(), original.size());
+    for (size_t i = 0; i < g_traps.size(); ++i) {
+        Trap &t = g_traps[i];
+        code[t.offset] = SCRIPT_TRAP_OPCODE;
+        bool neutral = walk[t.offset] && LoaderNeutral(original.data(), code, original.size(), t.offset);
+        for (size_t j = i; neutral && j-- > 0 && t.offset - g_traps[j].offset <= kLoaderResyncSteps;)
+            if (!g_traps[j].deferred) neutral = LoaderNeutral(original.data(), code, original.size(), g_traps[j].offset);
+        t.deferred = !neutral;
+        if (t.deferred) {
+            code[t.offset] = t.opcode;
+            ++g_deferred_count;
+        }
+    }
     g_player_const = build->player_const;
+    g_live_window = nullptr;
+    for (size_t i = 0; i < build->site_count; ++i)
+        if (build->sites[i].action == SCRIPT_ACTION_NOCLIP_RESUME && (cheats & aln::cheats::Bit(Cheat::NoClip)))
+            g_live_window = build->sites[i].window;
     g_charging_const = build->charging_const;
     g_enemy_tag_const = build->enemy_tag_const;
     g_active = cheats;
@@ -966,7 +1535,9 @@ extern "C" unsigned script_sites_apply(uint8_t *bytecode, size_t size, const Scr
 }
 
 extern "C" unsigned script_owner_cheats(void) {
-    return g_resolver_ready ? ~0u : ~aln::cheats::Bit(Cheat::InfiniteAmmo);
+    unsigned cheats = ~0u;
+    if (!g_resolver_ready) cheats &= ~aln::cheats::Bit(Cheat::InfiniteAmmo);
+    return cheats;
 }
 
 extern "C" void script_resolver_set_verified(int verified) {
@@ -979,7 +1550,44 @@ extern "C" unsigned script_traps_active(void) {
 
 extern "C" void script_traps_reset(void) {
     g_traps.clear();
+    g_deferred_count = 0;
+    g_deferred_code.store(0, std::memory_order_relaxed);
     g_active = 0;
+    ResetNoClip();
+}
+
+extern "C" const uint8_t *script_loader_lengths(void) {
+    return kLoaderLengths;
+}
+
+extern "C" unsigned script_traps_deferred(void) {
+    return g_deferred_count;
+}
+
+extern "C" int script_traps_deferred_live(void) {
+    return g_deferred_count && g_deferred_code.load(std::memory_order_relaxed) != 0;
+}
+
+extern "C" int script_noclip_snapshot_stage(void) {
+    std::lock_guard<std::mutex> lock(g_noclip.mutex);
+    return g_noclip.stage;
+}
+
+extern "C" int script_noclip_flow(int *counts, int count) {
+    std::lock_guard<std::mutex> lock(g_noclip.mutex);
+    const aln::noclip::Flow &f = g_noclip.flow;
+    const int all[] = {f.frames,   f.wallhack_on, f.after_toggle, f.any_after_toggle, f.entered,         f.skipped,
+                       f.any_tests, f.stores,     f.moved,        f.replaced,         f.probes,          f.unreadable,
+                       f.hits,     f.accepted,    f.steps[0],     f.steps[1],         f.steps[2],        f.steps[3],
+                       f.steps[4], f.test_unreadable, f.has_live, f.live_matches,     f.trace_len};
+    int written = 0;
+    for (; counts && written < count && written < int(std::size(all)); ++written) counts[written] = all[written];
+    return written;
+}
+
+extern "C" int script_noclip_phase(void) {
+    std::lock_guard<std::mutex> lock(g_noclip.mutex);
+    return int(g_noclip.control.phase());
 }
 
 namespace {
@@ -998,6 +1606,14 @@ constexpr uint32_t kContextSetup = 0x95;
 constexpr char kContextSetupBytes[] =
     "48899d10ffffff4c89ad18ffffffc5fa118520ffffff488b83c80000008a401c888524ffffff488b7b40488b07ff50184d89fa4889852"
     "8ffffff4c899530ffffffc78550ffffff00000000498d92a0000000418b0248899518fcffff898560ffffff";
+// rigidbody_set_transform with its type-global displacement left open; the same function in every supported build.
+constexpr char kTransformNativePattern[] =
+    "554889e54157415653504989fe488d0d????????498b4628488b004889c248c1ea393b110f85ca00000049bfffffffffffffff004889c131db"
+    "4c21f974074883c1f84889cb498d4f014885c10f85ab000000488b7b404885ff7408488b07ff5008eb0c488b4350482b434848c1e80285c074"
+    "66498b4628488b40084889c148c1e9394883f90d0f85850000004c21f8c5f8284010c5f8284820c5f8285030c5f8285840c5f82983e0000000"
+    "c5f8298bf0000000c5f8299300010000c5f8299b10010000808bc800000004c6431b014883c408";
+// The native's type check reads the rigid body type through `lea rcx, [rip + global]` at this offset.
+constexpr uint32_t kTransformNativeTypeLea = 0xd;
 constexpr uint32_t kGetFieldResolverCall = 0x1c;
 constexpr uint32_t kHelperSearch = 0x5000;
 
@@ -1018,6 +1634,25 @@ int64_t TableTarget(const uint8_t *image, uint32_t table, uint32_t opcode) {
 }
 
 } // namespace
+
+extern "C" int script_body_verify(const uint8_t *image, uint64_t size, const ScriptBuild *build, const char **why) {
+    const char *scratch;
+    if (!why) why = &scratch;
+    g_body_type = nullptr;
+    if (!build || !build->transform_native) return *why = "not a supported build", 0;
+    if (!PatternAt(image, size, build->transform_native, kTransformNativePattern))
+        return *why = "rigidbody_set_transform differs", 0;
+    int32_t displacement;
+    std::memcpy(&displacement, image + build->transform_native + kTransformNativeTypeLea + 3, 4);
+    const int64_t global = int64_t(build->transform_native) + kTransformNativeTypeLea + 7 + displacement;
+    if (global < 0 || uint64_t(global) + 4 > size) return *why = "the rigid body type leaves the image", 0;
+    g_body_type = reinterpret_cast<const uint32_t *>(image + global);
+    return 1;
+}
+
+extern "C" void script_body_reset(void) {
+    g_body_type = nullptr;
+}
 
 extern "C" int script_interpreter_verify(const uint8_t *image, uint64_t size, const ScriptBuild *build, const char **why) {
     const char *scratch;
@@ -1131,6 +1766,13 @@ Outcome Apply(ScriptAction action, const VmContext &vm) {
     case SCRIPT_ACTION_LEVEL_CHECK: return LevelCheck(vm);
     case SCRIPT_ACTION_POINTS_PLAYER: return PointsStart(vm, 24, true);
     case SCRIPT_ACTION_POINTS_MENU: return PointsStart(vm, 40, false);
+    case SCRIPT_ACTION_NOCLIP_TOGGLE: return NoClipToggle(vm);
+    case SCRIPT_ACTION_NOCLIP_PLACE: return NoClipPlace(vm);
+    case SCRIPT_ACTION_NOCLIP_GROUND: return NoClipGround(vm);
+    case SCRIPT_ACTION_NOCLIP_ENTRY: return NoClipEntry(vm);
+    case SCRIPT_ACTION_NOCLIP_RESUME: return NoClipResume(vm);
+    case SCRIPT_ACTION_NOCLIP_STEP: return NoClipStep(vm);
+    case SCRIPT_ACTION_NOCLIP_FALL: return NoClipFall(vm);
     }
     return Outcome::Unchanged;
 }
@@ -1154,6 +1796,7 @@ extern "C" int script_hook_install(uint8_t *image, uint64_t size, const char *bu
     std::printf("Cheats: script interpreter verified, trap opcode 0x%02x hooked\n", SCRIPT_TRAP_OPCODE);
     script_resolver_set_verified(script_resolver_verify(image, size, build, &why));
     if (!g_resolver_ready) std::printf("Cheats: weapon owner checks unavailable: %s\n", why);
+    if (!script_body_verify(image, size, build, &why)) std::printf("Cheats: No Clip snapshots without the rigid body: %s\n", why);
     return 1;
 }
 
@@ -1168,8 +1811,11 @@ extern "C" void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs) {
                                        [](const Trap &t, uint64_t value) { return t.offset < value; });
     if (!code || regs->r11 < code || trap == g_traps.end() || trap->offset != offset) return;
     regs->rbx = trap->opcode;
+    if (g_deferred_count && g_deferred_code.load(std::memory_order_relaxed) != code) InstallDeferred(code);
     VmContext vm{};
     vm.machine = regs->r10;
+    vm.pc = regs->r11;
+    vm.offset = uint32_t(offset);
     vm.self = SelfTable(vm.machine);
     vm.top = Load<uint64_t>(vm.machine + kMachineStackTopOffset);
     vm.base = Load<uint64_t>(vm.machine + kMachineStackBaseOffset);

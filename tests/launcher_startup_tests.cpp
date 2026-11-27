@@ -1,13 +1,18 @@
 // The launcher opens without Vulkan: the Vulkan probe on scripted systems, the graphics card list and its crash marker,
 // the probe's delay after the window is shown, the saved card, and the launcher renderer option's path through the
 // arguments. No window, no SDL, no Vulkan and no game; tools/test-linux-launcher.sh compiles and runs it on Linux too.
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "startup_timing.h"
 #include "aln_graphics.h"
 #include "aln_vulkan_probe.h"
 #include "game_process.h"
@@ -34,6 +39,14 @@ int g_failures = 0;
 
 bool Contains(const std::string& text, const std::string& part) {
     return text.find(part) != std::string::npos;
+}
+
+size_t Count(const std::string& text, const std::string& part) {
+    size_t count = 0;
+    for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) {
+        ++count;
+    }
+    return count;
 }
 
 std::string ReadAll(const fs::path& path) {
@@ -367,11 +380,20 @@ void TestStartupSources(const fs::path& source) {
     const size_t due = run.find("GraphicsProbeDue(++frames_shown, ImGui::GetTime() - shown_at)");
     CHECK(opened != std::string::npos && opened < shown && shown < loop && loop < drawn && drawn < due &&
           due != std::string::npos);
-    CHECK(run.find("DetectGraphics(") > shown && run.find("gpu_names_ =") == std::string::npos);
+    CHECK(run.find("StartGraphicsDetection(") > shown && run.find("gpu_names_ =") == std::string::npos);
     CHECK(app.find("aln_gpu_names") == std::string::npos && app.find("ListGpuNames") == std::string::npos);
-    const std::string detect = Between(app, "void DetectGraphics(bool retry) {", "void NormalizeGraphicsCard() {");
+    // The marker and the probe run only inside the detection's thread; the loop takes the result without waiting, and
+    // the thread has finished before the launcher hands Vulkan to the game.
+    const std::string detect = Between(app, "void StartGraphicsDetection(bool retry) {", "void ShowGraphicsCards(");
     CHECK(Contains(detect, "host_.Request().software_recovery()") && Contains(detect, "UserDir() / kGpuProbeMarker") &&
-          Contains(detect, "aln_gpu_probe(&probe);"));
+          detect.find("graphics_detection_.Start(") < detect.find("DetectGraphicsCards(") &&
+          detect.find("DetectGraphicsCards(") < detect.find("aln_gpu_probe(&probe);"));
+    CHECK(Count(app, "DetectGraphicsCards(") == 1 && Count(app, "aln_gpu_probe(") == 1);
+    const size_t taken = run.find("graphics_detection_.Take()", loop);
+    const size_t waited = run.find("graphics_detection_.Wait();");
+    CHECK(taken != std::string::npos && waited > taken && waited < run.find("aln_startup_phase(\"launcher loop ended\");") &&
+          waited < run.find("host_.Close();"));
+    CHECK(run.find("graphics_detection_.Busy()", loop) < run.find("GraphicsProbeDue(", loop));
     const std::string normalize = Between(app, "void NormalizeGraphicsCard() {", "void TrackPlacement()");
     CHECK(Contains(normalize, "if (found >= 0 && gpu_names_[found] != current) {"));
     const std::string combo = Between(app, "void GraphicsCardCombo() {", "void MonitorCombo()");
@@ -405,6 +427,127 @@ void TestStartupSources(const fs::path& source) {
 
 } // namespace
 
+// The startup line names each step's time.
+void TestStartupSteps() {
+    aln::launcher::StartupSteps steps(1000);
+    steps.Done("displays", 1002);
+    steps.Done("fonts", 1010);
+    steps.Done("updater", 4915);
+    CHECK(steps.Total() == 3915);
+    CHECK(steps.Line() == "pages ready in 3915 ms: displays 2, fonts 8, updater 3905");
+    CHECK(aln::launcher::StartupSteps(5).Line() == "pages ready in 0 ms");
+}
+
+// The window shows, then the UI thread stops presenting for about 2 s while clicks queue; they are
+// applied in a burst afterwards. The trace names the gap between arriving and handling, the click and the block.
+void TestInteractionTrace() {
+    using aln::launcher::InputEvent;
+    aln::launcher::InteractionTrace stalled(1000, false);
+    stalled.Event(InputEvent::kMotion, 1300, 1300, true);
+    stalled.Event(InputEvent::kMotion, 1400, 1400, true);
+    for (uint64_t end = 1016; end <= 1500; end += 16) {
+        CHECK(stalled.Frame(end, {{"events", 0}, {"frame pacing", 14}, {"build", 1}, {"present", 1}}).empty());
+    }
+    stalled.Event(InputEvent::kButtonDown, 1900, 3700, true);
+    stalled.Event(InputEvent::kButtonUp, 1950, 3716, true);
+    stalled.Event(InputEvent::kFocus, 2000, 3700, false);
+    CHECK(stalled.Frame(3700, {{"events", 2}, {"frame pacing", 0}, {"build", 1}, {"present", 3}, {"after frame", 2190}}).empty());
+    stalled.Release(3716, 120.6f, 641.2f, true, false, false);
+    stalled.Release(5000, 0.0f, 0.0f, false, true, true);
+    CHECK(stalled.PageShown(3733, "Controls") ==
+          "input after showing (ms): focus 1000 (handled 2700), motion 300, down 900 (handled 2700), up 950 (handled 2716), "
+          "key none, pad none; release 2716 at 120,641 on an item; page Controls shown 2733");
+    CHECK(stalled.PageShown(4000, "DLC").empty() && !stalled.Done());
+    std::vector<std::string> closing = stalled.Close(9000);
+    CHECK(closing.size() == 1 && closing[0] == "startup: longest UI block 2204 ms at 496 ms after showing (after frame 2190 ms), "
+                                               "32 frames in 8000 ms");
+    CHECK(stalled.Done() && stalled.Close(9500).empty());
+
+    // A quiet opening that lasts the settle time: one block line from the loop, then only the input line on closing.
+    aln::launcher::InteractionTrace quiet(0, true);
+    int lines = 0;
+    for (uint64_t end = 16; end < aln::launcher::InteractionTrace::kSettleMs + 100; end += 16) {
+        if (!quiet.Frame(end, {{"build", 1}, {"present", 15}}).empty()) ++lines;
+    }
+    CHECK(lines == 1);
+    closing = quiet.Close(20000);
+    CHECK(closing.size() == 1 && closing[0] == "input after showing (ms): focus 0, motion none, down none, up none, key none, "
+                                               "pad none; no page change");
+
+    // Keyboard and gamepad count as first input; an event ImGui did not take is named; later firsts are kept.
+    aln::launcher::InteractionTrace keys(0, true);
+    keys.Event(InputEvent::kKey, 40, 41, true);
+    keys.Event(InputEvent::kKey, 90, 90, true);
+    keys.Event(InputEvent::kGamepad, 60, 60, false);
+    keys.Release(70, 5.0f, 6.0f, false, true, true);
+    CHECK(keys.PageShown(100, "DLC") == "input after showing (ms): focus 0, motion none, down none, up none, key 40 (handled 41), "
+                                        "pad 60 not in imgui; release 70 at 5,6 on no item, disabled, popup open; page DLC shown 100");
+}
+
+// One sidebar click while the graphics cards are being detected: true when the page changed before detection ended.
+// `start` begins the detection with the given job and returns at once or, as a probe on the UI thread does, after it.
+bool ClickAppliedDuringDetection(const std::function<void(std::function<GraphicsCards()>)>& start,
+                                 const std::function<bool()>& finished) {
+    std::atomic<int> page{0};
+    std::atomic<bool> saw_click{false};
+    start([&] {
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+        while (page.load() == 0 && std::chrono::steady_clock::now() < give_up) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        saw_click = page.load() != 0;
+        GraphicsCards cards;
+        cards.state = GraphicsCards::State::kProbed;
+        cards.names = {"Card"};
+        return cards;
+    });
+    page = 7;  // the UI thread's next frame applies the queued click
+    for (int frame = 0; !finished() && frame < 2000; ++frame) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return saw_click;
+}
+
+void TestDetectionKeepsTheWindowResponsive() {
+    GraphicsCards before;
+    const bool old_way = ClickAppliedDuringDetection([&](std::function<GraphicsCards()> job) { before = job(); },
+                                                     [] { return true; });
+    CHECK(!old_way && before.names.size() == 1);
+
+    GraphicsDetection detection;
+    std::optional<GraphicsCards> taken;
+    const bool new_way = ClickAppliedDuringDetection(
+        [&](std::function<GraphicsCards()> job) {
+            CHECK(detection.Start(std::move(job)) && detection.Busy());
+            CHECK(!detection.Start([] { return GraphicsCards{}; }));
+        },
+        [&] { return (taken = detection.Take()).has_value(); });
+    CHECK(new_way && taken && taken->state == GraphicsCards::State::kProbed && taken->names == std::vector<std::string>{"Card"});
+    CHECK(!detection.Busy() && !detection.Take());
+
+    // Another detection after the first one was taken; Wait and the destructor join a running one.
+    std::atomic<bool> release{false};
+    CHECK(detection.Start([&] {
+        while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return GraphicsCards{};
+    }));
+    CHECK(!detection.Take() && detection.Busy());
+    release = true;
+    detection.Wait();
+    CHECK(!detection.Busy() && !detection.Take());
+    {
+        GraphicsDetection closing;
+        std::atomic<bool> ran{false};
+        CHECK(closing.Start([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            ran = true;
+            return GraphicsCards{};
+        }));
+        closing.Wait();
+        CHECK(ran.load());
+    }
+}
+
 int main() {
     const fs::path source(ALN_SOURCE_DIR);
     TestVulkanProbe();
@@ -413,6 +556,9 @@ int main() {
     TestSavedCard();
     TestRendererOption();
     TestStartupSources(source);
+    TestStartupSteps();
+    TestInteractionTrace();
+    TestDetectionKeepsTheWindowResponsive();
     std::printf("%d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

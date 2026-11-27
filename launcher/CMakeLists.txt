@@ -84,7 +84,7 @@ add_custom_command(OUTPUT ${ALN_PAGE_ICON_SOURCE}
     COMMENT "Embedding the page icons")
 target_sources(aln_launcher_core PRIVATE ${ALN_PAGE_ICON_SOURCE})
 
-add_library(aln_launcher STATIC dlc_page.cpp host.cpp incident_page.cpp launcher.cpp my_reports.cpp online_page.cpp package_browser.cpp problem_dialog.cpp shift_key.cpp text_field.cpp trophy_page.cpp update_config.cpp
+add_library(aln_launcher STATIC cheats_page.cpp dlc_page.cpp host.cpp incident_page.cpp launcher.cpp my_reports.cpp online_page.cpp package_browser.cpp problem_dialog.cpp shift_key.cpp text_field.cpp trophy_page.cpp update_config.cpp
     updater/github_release.cpp updater/json.cpp updater/sha256.cpp updater/third_party/miniz/miniz.c
     updater/update_controller.cpp updater/update_job.cpp updater/update_paths.cpp updater/update_platform.cpp
     updater/update_ui.cpp updater/update_zip.cpp updater/version.cpp)
@@ -200,9 +200,11 @@ target_include_directories(trg_launcher_headless PUBLIC ${IMGUI_DIR})
 target_compile_definitions(trg_launcher_headless PRIVATE _CRT_SECURE_NO_WARNINGS PUBLIC IMGUI_ENABLE_TEST_ENGINE)
 target_link_libraries(trg_launcher_headless PUBLIC trg_core)
 set_target_properties(trg_launcher_headless PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-add_executable(aln-launcher-ui-tests EXCLUDE_FROM_ALL ../tests/launcher_ui_tests.cpp text_field.cpp incident_page.cpp my_reports.cpp)
+add_executable(aln-launcher-ui-tests EXCLUDE_FROM_ALL ../tests/launcher_ui_tests.cpp text_field.cpp incident_page.cpp my_reports.cpp
+    cheats_page.cpp)
 target_compile_definitions(aln-launcher-ui-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(aln-launcher-ui-tests PRIVATE aln_launcher_core trg_launcher_headless)
+target_include_directories(aln-launcher-ui-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/shim)
 set_target_properties(aln-launcher-ui-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-launcher-ui-tests PRIVATE -Wall -Wextra)
 
