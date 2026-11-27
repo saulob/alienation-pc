@@ -17,6 +17,7 @@
 #include <sys/resource.h>
 #endif
 #include "common/assert.h"
+#include "aln_fault_mark.h"
 #include "aln_frame_pacing.h"
 #include "aln_flip_stall.h"
 #include "aln_frame_report.h"
@@ -152,6 +153,7 @@ VideoOutDriver::VideoOutDriver(u32 width, u32 height) {
     swap_thread = std::jthread([&](std::stop_token token) { SwapThread(token); });
     present_thread = std::jthread([&](std::stop_token token) { PresentThread(token); });
     aln_boot_diag_set_gpu_probe(&AlnStallProbe::Probe);
+    AlnFaultMark::Install(&runtime_thread_fault_enter, &runtime_thread_fault_leave);
     flip_stall_driver.store(this, std::memory_order_release);
     aln_boot_diag_set_videoout_probe(&FlipStallProbe);
 }

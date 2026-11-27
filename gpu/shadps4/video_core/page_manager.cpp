@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <boost/container/small_vector.hpp>
+#include "aln_fault_mark.h"
 #include "aln_toggles.h"
 #include "common/assert.h"
 #include "common/debug.h"
@@ -73,7 +74,9 @@ struct PageManager::Impl {
         if (is_gpu_thread) {
             AlnStats::gpu_signal_faults.fetch_add(1, std::memory_order_relaxed);
         }
-        if (Common::IsWriteError(context)) {
+        const bool write = Common::IsWriteError(context);
+        const AlnFaultMark::Scope marked{addr, write};
+        if (write) {
             AlnStats::Timer timer{AlnStats::t_write_faults};
             return rasterizer->OnWriteFault(addr, is_gpu_thread);
         } else {

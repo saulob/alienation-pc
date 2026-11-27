@@ -59,7 +59,10 @@ typedef struct GuestThread {
     void *wake_first, *wake_second;
     const char *wait_point;
     uintptr_t wait_object;
-    uint64_t wait_since_ms;
+    uint64_t wait_since_ms, running_since_ms;
+    uintptr_t fault_address;
+    uint64_t fault_since_ms;
+    int fault_write, fault_depth;
 #ifdef _WIN32
     aln_jmp_buf exit_jump; /* no SEH unwinding through guest frames */
 #else
@@ -363,8 +366,23 @@ void runtime_thread_note_wait(const char *point,uintptr_t object) {
     if (point) {
         __atomic_store_n(&t->wait_object,object,__ATOMIC_RELAXED);
         __atomic_store_n(&t->wait_since_ms,monotonic_ms(),__ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&t->running_since_ms,monotonic_ms(),__ATOMIC_RELAXED);
     }
     __atomic_store_n(&t->wait_point,point,__ATOMIC_RELEASE);
+}
+/* Runs inside the fault handler: atomics and the clock only. Nested faults keep the outer one. */
+void runtime_thread_fault_enter(uintptr_t address,int write) {
+    GuestThread *t=current;
+    if (!t || !__atomic_load_n(&track_waits,__ATOMIC_ACQUIRE) || t->fault_depth++) return;
+    __atomic_store_n(&t->fault_address,address,__ATOMIC_RELAXED);
+    __atomic_store_n(&t->fault_write,write,__ATOMIC_RELAXED);
+    __atomic_store_n(&t->fault_since_ms,monotonic_ms(),__ATOMIC_RELEASE);
+}
+void runtime_thread_fault_leave(void) {
+    GuestThread *t=current;
+    if (!t || !t->fault_depth || --t->fault_depth) return;
+    __atomic_store_n(&t->fault_since_ms,0,__ATOMIC_RELEASE);
 }
 /* sceKernelWaitEqueue is served by the GPU library, which cannot record waits itself: the stall snapshot names a guest
  * thread blocked in it (flip, vblank and GPU end-of-pipe events). */
@@ -445,6 +463,7 @@ static void *host_start(void *p) {
     GuestThread *t=p;
     attach(t);
     set_host_name(t->name);
+    if (__atomic_load_n(&track_waits,__ATOMIC_ACQUIRE)) __atomic_store_n(&t->running_since_ms,monotonic_ms(),__ATOMIC_RELAXED);
     if (!exit_setjmp(t)) t->result=t->entry(t->argument);
     runtime_thread_keys_cleanup();
     pthread_mutex_lock(&lock); t->finished=1; ++exited;
@@ -646,33 +665,80 @@ void runtime_thread_report(void) {
     pthread_mutex_unlock(&lock);
 }
 #define DIAG_THREADS 192
-/* Copies under the registry lock and prints after it; gives up rather than wait on a lock a stuck thread may hold. */
+#define DIAG_FINISHED_NAMES 8
+typedef struct {
+    char name[32];
+    const char *point;
+    uintptr_t object, fault_address;
+    uint64_t since, running_since, fault_since;
+    int host, fault_write;
+} DiagRow;
+static unsigned long long age_ms(uint64_t now,uint64_t since) { return now>=since ? now-since : 0; }
+static void print_row(const DiagRow *r,uint64_t now) {
+    char fault[96]="";
+    if (r->fault_since)
+        snprintf(fault,sizeof(fault),"%s GPU memory %s fault (0x%llx) for %llu ms",r->point ? ", in a" : " in a",
+                 r->fault_write ? "write" : "read",(unsigned long long)r->fault_address,age_ms(now,r->fault_since));
+    printf("BootDiag:   '%s'%s",r->name,r->host ? " (host)" : "");
+    if (r->point) printf(" in %s (0x%llx) for %llu ms%s\n",r->point,(unsigned long long)r->object,age_ms(now,r->since),fault);
+    else if (r->fault_since) printf("%s\n",fault);
+    else if (r->running_since) printf(" running or in an untracked call for %llu ms since its last recorded wait\n",age_ms(now,r->running_since));
+    else puts(" running or in an untracked call");
+}
+/* Copies under the registry lock and prints after it; gives up rather than wait on a lock a stuck thread may hold.
+ * Finished threads are summed up by name: a long session's save threads would otherwise push the oldest live
+ * threads (main, the job workers) out of the list. */
 void runtime_thread_diag_dump(void) {
-    static struct { char name[32]; const char *point; uintptr_t object; uint64_t since; int finished, host; } rows[DIAG_THREADS];
+    static DiagRow rows[DIAG_THREADS];
+    static struct { char name[32]; size_t count; } names[DIAG_FINISHED_NAMES];
     static pthread_mutex_t rows_lock=PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&rows_lock);
     int locked=0;
     for (int attempt=0;attempt<50 && !(locked=!pthread_mutex_trylock(&lock));++attempt) host_sleep(2000000);
     if (!locked) { pthread_mutex_unlock(&rows_lock); puts("BootDiag: thread registry busy, no thread list"); return; }
-    size_t count=0, total=0;
-    for (GuestThread *t=threads;t;t=t->next,++total) {
-        if (count==DIAG_THREADS) continue;
-        memcpy(rows[count].name,t->name,sizeof(rows[count].name));
-        rows[count].name[sizeof(rows[count].name)-1]=0;
-        rows[count].point=__atomic_load_n(&t->wait_point,__ATOMIC_ACQUIRE);
-        rows[count].object=__atomic_load_n(&t->wait_object,__ATOMIC_RELAXED);
-        rows[count].since=__atomic_load_n(&t->wait_since_ms,__ATOMIC_RELAXED);
-        rows[count].finished=t->finished; rows[count].host=t->host_owned;
-        ++count;
+    size_t live=0, listed=0, finished=0, released=0, named=0, unnamed=0;
+    for (GuestThread *t=threads;t;t=t->next) {
+        if (t->finished) {
+            ++finished;
+            if (t->joined || t->detached) ++released;
+            size_t i=0;
+            while (i<named && strncmp(names[i].name,t->name,sizeof(names[i].name)-1)) ++i;
+            if (i==named && named<DIAG_FINISHED_NAMES) {
+                memcpy(names[i].name,t->name,sizeof(names[i].name)-1);
+                names[i].name[sizeof(names[i].name)-1]=0;
+                names[named++].count=0;
+            }
+            if (i<named) ++names[i].count; else ++unnamed;
+            continue;
+        }
+        ++live;
+        if (listed==DIAG_THREADS) continue;
+        DiagRow *r=&rows[listed++];
+        memcpy(r->name,t->name,sizeof(r->name));
+        r->name[sizeof(r->name)-1]=0;
+        r->point=__atomic_load_n(&t->wait_point,__ATOMIC_ACQUIRE);
+        r->object=__atomic_load_n(&t->wait_object,__ATOMIC_RELAXED);
+        r->since=__atomic_load_n(&t->wait_since_ms,__ATOMIC_RELAXED);
+        r->running_since=__atomic_load_n(&t->running_since_ms,__ATOMIC_RELAXED);
+        r->fault_since=__atomic_load_n(&t->fault_since_ms,__ATOMIC_ACQUIRE);
+        r->fault_address=__atomic_load_n(&t->fault_address,__ATOMIC_RELAXED);
+        r->fault_write=__atomic_load_n(&t->fault_write,__ATOMIC_RELAXED);
+        r->host=t->host_owned;
     }
     pthread_mutex_unlock(&lock);
     const uint64_t now=monotonic_ms();
-    printf("BootDiag: %zu threads (%zu listed); a wait is shown only where the runtime records it\n",total,count);
-    for (size_t i=0;i<count;++i) {
-        if (rows[i].finished) { printf("BootDiag:   '%s' finished\n",rows[i].name); continue; }
-        if (!rows[i].point) { printf("BootDiag:   '%s'%s running or in an untracked call\n",rows[i].name,rows[i].host ? " (host)" : ""); continue; }
-        printf("BootDiag:   '%s'%s in %s (0x%llx) for %llu ms\n",rows[i].name,rows[i].host ? " (host)" : "",rows[i].point,
-               (unsigned long long)rows[i].object,(unsigned long long)(now>=rows[i].since ? now-rows[i].since : 0));
+    printf("BootDiag: %zu threads: %zu live (%zu listed), %zu finished; a wait is shown only where the runtime records it\n",
+           live+finished,live,listed,finished);
+    for (size_t i=0;i<listed;++i) print_row(&rows[i],now);
+    if (finished) {
+        char line[640];
+        size_t used=(size_t)snprintf(line,sizeof(line),"BootDiag:   finished:");
+        for (size_t i=0;i<named && used<sizeof(line);++i)
+            used+=(size_t)snprintf(line+used,sizeof(line)-used," %zu '%s',",names[i].count,names[i].name);
+        if (unnamed && used<sizeof(line)) used+=(size_t)snprintf(line+used,sizeof(line)-used," %zu under other names,",unnamed);
+        if (used<sizeof(line))
+            snprintf(line+used,sizeof(line)-used," %zu joined or detached, %zu neither",released,finished-released);
+        puts(line);
     }
     pthread_mutex_unlock(&rows_lock);
 }

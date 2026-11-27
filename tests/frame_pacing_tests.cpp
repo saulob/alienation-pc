@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "aln_fault_mark.h"
 #include "aln_flip_stall.h"
 #include "aln_frame_pacing.h"
 #include "aln_frame_report.h"
@@ -1670,6 +1671,41 @@ void Test8ewf87Wiring() {
                   "runtime_thread_set_equeue_timeout_hook(aln_boot_diag_flips, report_equeue_timeout);"));
 }
 
+// ALN-EXMWMN: a guest thread inside the GPU cache's fault handler is marked for the stall snapshot, once per fault,
+// and the hooks are installed only by the VideoOut driver; without them the scope does nothing.
+std::vector<std::pair<std::uintptr_t, int>> fault_enters;
+int fault_leaves;
+void FakeFaultEnter(std::uintptr_t address, int write) { fault_enters.emplace_back(address, write); }
+void FakeFaultLeave() { ++fault_leaves; }
+
+void TestExmwmnFaultMark() {
+    AlnFaultMark::Install(nullptr, nullptr);
+    { const AlnFaultMark::Scope unmarked{0x10f6001000, true}; }
+    CHECK(fault_enters.empty() && fault_leaves == 0);
+    AlnFaultMark::Install(&FakeFaultEnter, &FakeFaultLeave);
+    {
+        const AlnFaultMark::Scope read{0x10f6001000, false};
+        CHECK(fault_enters.size() == 1 && fault_enters[0] == std::make_pair(std::uintptr_t{0x10f6001000}, 0));
+        CHECK(fault_leaves == 0);
+        { const AlnFaultMark::Scope write{0x10f6002008, true}; }
+        CHECK(fault_enters.size() == 2 && fault_enters[1].second == 1 && fault_leaves == 1);
+    }
+    CHECK(fault_leaves == 2);
+    AlnFaultMark::Install(&FakeFaultEnter, nullptr);
+    { const AlnFaultMark::Scope half{0x1000, true}; }
+    CHECK(fault_enters.size() == 2 && fault_leaves == 2);
+    AlnFaultMark::Install(nullptr, nullptr);
+
+    const std::string pages = ReadSource("gpu/shadps4/video_core/page_manager.cpp");
+    CHECK(InOrder(pages, "static bool GuestFaultSignalHandler(", "const AlnFaultMark::Scope marked{addr, write};"));
+    CHECK(InOrder(pages, "const AlnFaultMark::Scope marked{addr, write};", "return rasterizer->OnWriteFault(addr, is_gpu_thread);"));
+    CHECK(InOrder(pages, "const AlnFaultMark::Scope marked{addr, write};", "return rasterizer->ReadMemory(addr, 8, is_gpu_thread);"));
+    CHECK(InOrder(pages, "PageManager::PageManager(", "impl = std::make_unique<SignalImpl>(rasterizer_);"));
+    const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
+    CHECK(InOrder(driver, "aln_boot_diag_set_gpu_probe(&AlnStallProbe::Probe);",
+                  "AlnFaultMark::Install(&runtime_thread_fault_enter, &runtime_thread_fault_leave);"));
+}
+
 } // namespace
 
 int main() {
@@ -1728,6 +1764,7 @@ int main() {
     Test8ewf87RepeatsStayInsideTheInterval();
     Test8ewf87FlipStallLine();
     Test8ewf87Wiring();
+    TestExmwmnFaultMark();
     if (g_failures) {
         std::printf("%d check(s) failed\n", g_failures);
         return 1;

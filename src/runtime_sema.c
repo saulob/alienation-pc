@@ -12,6 +12,7 @@
 typedef struct Waiter {
     int32_t need, result;
     int done;
+    uint64_t since_ms;
     pthread_cond_t event;
     struct Waiter *next;
 } Waiter;
@@ -20,6 +21,7 @@ typedef struct Sema {
     int32_t count, initial, maximum;
     unsigned active;
     int deleted;
+    uint64_t last_signal_ms, last_acquire_ms;
     Waiter *first;
     struct Sema *next;
 } Sema;
@@ -46,6 +48,17 @@ static uint64_t now_ns(void) {
     if (clock_gettime(WAIT_CLOCK,&t)) { perror("clock_gettime"); runtime_exit(1); }
     return (uint64_t)t.tv_sec*1000000000+(uint64_t)t.tv_nsec;
 }
+/* Stall snapshot timestamps, kept only while the boot diagnostic tracks waits; 0 = none recorded. */
+static uint64_t diag_ms(void) {
+    if (!runtime_thread_tracking_waits()) return 0;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    return (uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000;
+}
+static void stamp(uint64_t *field) {
+    const uint64_t ms=diag_ms();
+    if (ms) *field=ms;
+}
 static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
                               int32_t initial,int32_t maximum,const void *options) {
     if (!out || !name || attr>2 || initial<0 || maximum<=0 || initial>maximum) return ERR(22);
@@ -67,7 +80,7 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
     int cancelled=0;
     if (!s) result=ERR(3);
     else if (need<=0 || need>s->maximum) result=ERR(22);
-    else if (s->count>=need) { s->count-=need; ++acquired; }
+    else if (s->count>=need) { s->count-=need; ++acquired; stamp(&s->last_acquire_ms); }
     else if (!block) result=ERR(16);
     else if (timeout && !*timeout) { result=ERR(60); ++timed_out; }
     else {
@@ -76,7 +89,7 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
         static int trace=-1;
         if (trace<0) trace=getenv("ALN_TRACE_SEMA")!=NULL;
         if (trace) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
-        Waiter w={.need=need};
+        Waiter w={.need=need,.since_ms=diag_ms()};
         pthread_condattr_t attr;
         host_check(pthread_condattr_init(&attr));
         host_check(pthread_condattr_setclock(&attr,WAIT_CLOCK));
@@ -106,7 +119,7 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
         }
         runtime_thread_note_wait(NULL,0);
         result=w.result;
-        if (!result) ++acquired;
+        if (!result) { ++acquired; stamp(&s->last_acquire_ms); }
         if (timeout) {
             uint64_t now=now_ns();
             *timeout=result ? 0 : (uint32_t)(now>=deadline ? 0 : (deadline-now)/1000);
@@ -128,6 +141,7 @@ static ABI int32_t sem_signal(uint32_t id,int32_t count) {
     else if (count<=0 || count>s->maximum-s->count) result=ERR(22);
     else {
         s->count+=count; ++signaled;
+        stamp(&s->last_signal_ms);
         Waiter **p=&s->first;
         while (*p) {
             Waiter *w=*p;
@@ -181,9 +195,13 @@ unsigned runtime_sema_waiters(uint32_t id) {
     pthread_mutex_unlock(&lock);
     return n;
 }
+static void describe_age(char *out,size_t size,const char *what,uint64_t now,uint64_t since) {
+    if (!since) snprintf(out,size,"no %s recorded",what);
+    else snprintf(out,size,"last %s %llu ms ago",what,(unsigned long long)(now>=since ? now-since : 0));
+}
 void runtime_sema_diag_dump(void) {
     enum { ROWS=64 };
-    struct { uint32_t id; int32_t count, maximum, need; unsigned waiters; } rows[ROWS];
+    struct { uint32_t id; int32_t count, maximum, need; unsigned waiters; uint64_t waiting_since, signal, acquire; } rows[ROWS];
     int locked=0;
     for (int attempt=0;attempt<50 && !(locked=!pthread_mutex_trylock(&lock));++attempt) {
         const struct timespec pause={0,2000000};
@@ -196,13 +214,25 @@ void runtime_sema_diag_dump(void) {
         unsigned n=0;
         for (Waiter *w=s->first;w;w=w->next) ++n;
         rows[count].id=s->id; rows[count].count=s->count; rows[count].maximum=s->maximum;
-        rows[count].need=s->first->need; rows[count].waiters=n; ++count;
+        rows[count].need=s->first->need; rows[count].waiters=n;
+        rows[count].waiting_since=s->first->since_ms;
+        rows[count].signal=s->last_signal_ms; rows[count].acquire=s->last_acquire_ms; ++count;
     }
     pthread_mutex_unlock(&lock);
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    const uint64_t now=(uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000;
     printf("BootDiag: %zu semaphores with waiters\n",count);
-    for (size_t i=0;i<count;++i)
-        printf("BootDiag:   semaphore %u: count %d/%d, %u waiting, first needs %d\n",rows[i].id,rows[i].count,
-               rows[i].maximum,rows[i].waiters,rows[i].need);
+    for (size_t i=0;i<count;++i) {
+        char waited[48]="", signal[48], acquire[48];
+        if (rows[i].waiting_since)
+            snprintf(waited,sizeof(waited)," for %llu ms",
+                     (unsigned long long)(now>=rows[i].waiting_since ? now-rows[i].waiting_since : 0));
+        describe_age(signal,sizeof(signal),"signal",now,rows[i].signal);
+        describe_age(acquire,sizeof(acquire),"acquire",now,rows[i].acquire);
+        printf("BootDiag:   semaphore %u: count %d/%d, %u waiting, first needs %d%s; %s, %s\n",rows[i].id,rows[i].count,
+               rows[i].maximum,rows[i].waiters,rows[i].need,waited,signal,acquire);
+    }
 }
 uintptr_t runtime_sema_resolve(const char *name) {
     if (!strcmp(name,"188x57JYp0g#libkernel")) return (uintptr_t)sem_create;

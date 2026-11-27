@@ -336,6 +336,19 @@ if (WIN32)
 else()
     target_link_libraries(aln-thread-cancel-tests PRIVATE aln_launcher alngpu SDL3::SDL3 Freetype::Freetype ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS} m)
 endif()
+# ALN-EXMWMN: the report's render script wait chain on the production threads and semaphores (tools/test.ps1).
+add_executable(aln-guest-wait-chain-tests EXCLUDE_FROM_ALL tests/guest_wait_chain_tests.c ${ALN_RUNTIME_SOURCES}
+    $<$<BOOL:${WIN32}>:src/compat_win.c src/runtime_log.c> $<$<NOT:$<BOOL:${WIN32}>>:src/runtime_log_posix.c>)
+target_include_directories(aln-guest-wait-chain-tests PRIVATE src launcher ${CMAKE_BINARY_DIR}/generated)
+set_target_properties(aln-guest-wait-chain-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-guest-wait-chain-tests PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror -fno-omit-frame-pointer>)
+target_compile_definitions(aln-guest-wait-chain-tests PRIVATE ALN_GUEST_WAIT_DIAG_LOG="${CMAKE_BINARY_DIR}/guest-wait-chain-diag.txt")
+if (WIN32)
+    target_compile_definitions(aln-guest-wait-chain-tests PRIVATE _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000007)
+    target_link_libraries(aln-guest-wait-chain-tests PRIVATE aln_launcher alngpu SDL3::SDL3 Freetype::Freetype ZLIB::ZLIB onecore bcrypt ws2_32 -pthread)
+else()
+    target_link_libraries(aln-guest-wait-chain-tests PRIVATE aln_launcher alngpu SDL3::SDL3 Freetype::Freetype ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS} m)
+endif()
 
 # Focused tests of the GPU tiling parameters and macro-tiled addresses (tools/test.ps1); not part of the default build.
 add_executable(aln-tiling-tests EXCLUDE_FROM_ALL tests/tiling_tests.cpp)
