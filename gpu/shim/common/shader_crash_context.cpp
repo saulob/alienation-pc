@@ -32,6 +32,7 @@ void SetBuildIdentity(std::string identity) {
 Scope::Scope(std::string hw_stage, std::string sw_stage, u64 hash, u64 pipeline) {
     GpuTrace::Record(GpuTrace::Event::ShaderCompile, hash, GpuTrace::Tag(hw_stage.c_str()),
                      pipeline);
+    GpuTrace::NoteShaderTranslated();
     state = State{true, std::move(hw_stage), std::move(sw_stage), hash, pipeline, "decode", {}};
 }
 

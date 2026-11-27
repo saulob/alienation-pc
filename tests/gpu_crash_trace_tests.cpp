@@ -1,8 +1,10 @@
 // GPU crash trace and geometry output tests: the OutputVertices bound of a translated geometry shader, and the
 // bounded GPU operation trace printed on device loss. No Vulkan device, window or game files.
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <thread>
@@ -16,6 +18,7 @@
 
 #include "aln_vk_layers.h"
 #include "common/assert.h"
+#include "common/gpu_address_map.h"
 #include "common/gpu_trace.h"
 #include "log_line.h"
 #include "shader_recompiler/backend/spirv/geometry_output.h"
@@ -674,6 +677,10 @@ int ReportShapeChild(const std::string& path) {
         return 2;
     }
     SetSubgroups(32, 8, 32, false);
+    SetCacheState("warm (store reused)");
+    SetCacheSummary("pipeline binaries at startup: 176 hits, 0 compiled, 0 rejected, 0 cache errors");
+    NoteShaderRestored();
+    NoteShaderRestored();
     enum Job : int { Idle, DrawSubmit, PresentSubmit, PresentWait, Exit };
     std::atomic<int> job{Idle};
     std::atomic<u64> job_tick{};
@@ -722,6 +729,9 @@ int ReportShapeChild(const std::string& path) {
         Record(Event::BlockingWait, tick, tick - 1, u64(Timeline::Draw));
         SetCompletedTick(Timeline::Draw, tick);
     }
+    NoteShaders(PipelineKind::Compute, 0x4e7a822e);
+    NoteDmaShader(0x4e7a822e);
+    NoteShaders(PipelineKind::Compute, 0xdf38e2c4);
     run(DrawSubmit, 1019599);
     Record(Event::Submit, 1019600, 0, 0, u64(Timeline::Draw) << 32);
     SetSubmittedTick(Timeline::Draw, 1019600);
@@ -755,6 +765,15 @@ void ReportShapeIsTimedAndBounded(const char* self, const std::string& path) {
     CHECK(Count(text, "GPU trace: Vulkan device lost") == 1);
     CHECK(text.find("GPU trace: compute subgroups width chosen by the driver, 8 to 32 lanes (default 32, shaders "
                     "lowered for 32)\n") != std::string::npos);
+    // ALN-JBAVZY: the store state of the run and where its shaders came from; the unfinished tick names its
+    // raw device-address readers apart from the other shaders.
+    CHECK(text.find("GPU trace: shader cache warm (store reused); 0 shaders translated this session, 2 restored "
+                    "from disk; pipeline binaries at startup: 176 hits, 0 compiled, 0 rejected, 0 cache errors\n") !=
+          std::string::npos);
+    CHECK(text.find("tick 1019599 was not completed; it recorded 2 pipelines (2 compute, 0 graphics), 0 dispatches\n"
+                    "GPU trace:   cs 0x4e7a822e 0xdf38e2c4\n"
+                    "GPU trace:   raw device-address reads in 0x4e7a822e\n") != std::string::npos);
+    CHECK(Count(text, "raw device-address reads in") == 1);
     // No draw tick completed for the whole failed wait: the hang shape, as opposed to an immediate fault.
     const double stalled = MsAfter(text, "draw timeline: last submitted tick 1019601, last completed tick 1019598, "
                                          "reached ");
@@ -783,6 +802,135 @@ void ReportShapeIsTimedAndBounded(const char* self, const std::string& path) {
     CHECK(lost_line != std::string::npos && text.find(" -0.", lost_line) < lost);
     // The report's trace took 512 event lines; the 64 KiB report tail must keep the startup lines.
     CHECK(text.size() < 9 * 1024);
+}
+
+std::string Where(u64 address, u64 precision = 0x1000) {
+    char text[400];
+    Common::GpuAddressMap::Describe(address, precision, text, sizeof(text));
+    return text;
+}
+
+bool Has(const std::string& text, const std::string& needle) {
+    return text.find(needle) != std::string::npos;
+}
+
+// ALN-JBAVZY: the AMD driver reported an invalid read at 0x100003000 (precision 0x1000). The buffers' device
+// address ranges, recorded at creation and destruction, place such an address; nothing is guessed when none fits.
+void FaultAddressesArePlaced() {
+    using namespace Common::GpuAddressMap;
+    using Common::GpuTrace::SetSubmittedTick;
+    using Common::GpuTrace::Timeline;
+    CHECK(Where(0x100003000) == "no buffer device addresses recorded");
+    CHECK(IsDataAddressType(1) && IsDataAddressType(2) && IsDataAddressType(3));
+    CHECK(!IsDataAddressType(0) && !IsDataAddressType(4) && !IsDataAddressType(5) && !IsDataAddressType(6));
+
+    SetSubmittedTick(Timeline::Draw, 500);
+    Register(0x100000000, 0x10000, 0x10f6000000, "Sparse");
+    CHECK(Where(0x100003000) == "inside Sparse #1 [0x100000000, +0x10000) at +0x3000 (guest 0x10f6003000), alive "
+                                "since draw tick 500");
+    CHECK(Has(Where(0x100003456), "at +0x3000 (guest 0x10f6003000)"));
+    CHECK(Has(Where(0x100000000, 1), "at +0 (guest 0x10f6000000)"));
+    CHECK(Where(0x100010000) == "0 bytes past the end of Sparse #1 [0x100000000, +0x10000)");
+    CHECK(Has(Where(0x100014000), "0x4000 bytes past the end of Sparse #1"));
+    const std::string outside = Where(0x700000000);
+    CHECK(Has(outside, "outside every recorded buffer (images and driver memory have no recorded address)"));
+    CHECK(Has(outside, "nearest below Sparse #1 [0x100000000, +0x10000) ends 0x5ffff0000 before"));
+    CHECK(Has(Where(0x80000000), "nearest above Sparse #1 [0x100000000, +0x10000) starts 0x80000000 after"));
+
+    Register(0x200000000, 0x2000, 0, "Staging");
+    SetSubmittedTick(Timeline::Draw, 600);
+    Retire(0x200000000);
+    CHECK(Where(0x200001000) == "inside destroyed Staging #2 [0x200000000, +0x2000) at +0x1000, created at draw "
+                                "tick 500, destroyed at draw tick 600");
+    Retire(0x200000000);
+    Retire(0x123456000);
+    Register(0x200000000, 0x4000, 0, "DeviceLocal");
+    const std::string reused = Where(0x200001000);
+    CHECK(Has(reused, "inside DeviceLocal #3 [0x200000000, +0x4000) at +0x1000, alive since draw tick 600; "
+                      "earlier inside destroyed Staging #2"));
+
+    Register(0x300000000, 0x10000, 0, "One");
+    Register(0x300008000, 0x10000, 0, "Two");
+    const std::string both = Where(0x300009000);
+    CHECK(Has(both, "inside One #4") && Has(both, "; also inside Two #5"));
+
+    char tiny[16];
+    Describe(0x100003000, 0x1000, tiny, sizeof(tiny));
+    CHECK(std::strlen(tiny) == sizeof(tiny) - 1);
+    const auto counts = Snapshot();
+    CHECK(counts.alive == 4 && counts.retired == 1 && counts.overwritten_alive == 0);
+}
+
+// Registration only happens when a buffer is created or destroyed; a fault report reads without a lock while
+// other threads keep creating buffers, and the map never grows past its capacity.
+void AddressMapStaysBoundedUnderConcurrency() {
+    using namespace Common::GpuAddressMap;
+    std::atomic<bool> done{false};
+    std::thread churn([&] {
+        u64 i = 0;
+        while (!done.load(std::memory_order_relaxed)) {
+            const u64 address = 0x9000000000 + (i % 64) * 0x10000;
+            Register(address, 0x10000, 0, "Churn");
+            Retire(address);
+            ++i;
+        }
+    });
+    bool terminated = true;
+    for (int i = 0; i < 2000; ++i) {
+        char text[400];
+        text[sizeof(text) - 1] = 'x';
+        Describe(0x9000000000 + u64(i % 64) * 0x10000 + 0x100, 0x1000, text, sizeof(text));
+        terminated &= std::strlen(text) < sizeof(text);
+    }
+    done.store(true, std::memory_order_relaxed);
+    churn.join();
+    CHECK(terminated);
+    for (u64 i = 0; i < Capacity + 100; ++i) {
+        Register(0xA000000000 + i * 0x10000, 0x10000, 0, "Fill");
+    }
+    const auto counts = Snapshot();
+    CHECK(counts.alive + counts.retired <= Capacity);
+    CHECK(counts.overwritten_alive >= 100);
+    CHECK(Has(Where(0xA000000000 + (Capacity + 99) * 0x10000), "inside Fill"));
+    CHECK(Where(0x100003000).size() < 400);
+}
+
+// The trace's per-pipeline notes run once per pipeline and submission; registration once per buffer.
+void InstrumentationCost() {
+    using namespace Common::GpuTrace;
+    using Clock = std::chrono::steady_clock;
+    constexpr int Rounds = 200000;
+    const auto ns = [](Clock::duration d, int n) {
+        return double(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()) / n;
+    };
+    auto start = Clock::now();
+    for (int i = 0; i < Rounds; ++i) {
+        NoteShaders(PipelineKind::Compute, u64(i));
+    }
+    const double note = ns(Clock::now() - start, Rounds);
+    start = Clock::now();
+    for (int i = 0; i < Rounds; ++i) {
+        NoteShaders(PipelineKind::Compute, u64(i));
+        NoteDmaShader(u64(i));
+    }
+    const double note_dma = ns(Clock::now() - start, Rounds);
+    start = Clock::now();
+    for (int i = 0; i < 20000; ++i) {
+        Common::GpuAddressMap::Register(0xB000000000 + u64(i % 32) * 0x10000, 0x10000, 0, "Bench");
+        Common::GpuAddressMap::Retire(0xB000000000 + u64(i % 32) * 0x10000);
+    }
+    const double lifetime = ns(Clock::now() - start, 20000);
+    start = Clock::now();
+    for (int i = 0; i < 1000; ++i) {
+        (void)Where(0x100003000);
+    }
+    const double describe = ns(Clock::now() - start, 1000);
+    SetSubmittedTick(Timeline::Draw, 700);
+    std::printf("cost: pipeline note %.1f ns, with a DMA note %.1f ns; buffer create+destroy record %.0f ns; "
+                "fault placement %.0f ns\n",
+                note, note_dma, lifetime, describe);
+    CHECK(lifetime < 100000.0);
+    CHECK(describe < 5000000.0);
 }
 
 void SubgroupSummaries() {
@@ -979,6 +1127,9 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string{argv[1]} == "--report-transition-child") {
         return ReportTransitionChild(transition_path);
     }
+    FaultAddressesArePlaced();
+    AddressMapStaysBoundedUnderConcurrency();
+    InstrumentationCost();
     RingBoundsMaxVertOut();
     MaxVertOutWhenRingIsLarger();
     MaxVertOutWithoutRingLayout();

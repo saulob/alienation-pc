@@ -231,6 +231,21 @@ inline std::string_view ToString(StoreVerdict verdict) {
     return "unknown";
 }
 
+/// The store state at startup, as the crash trace reports it.
+inline std::string CacheStateText(StoreAction action, StoreVerdict verdict) {
+    switch (action) {
+    case StoreAction::Reuse:
+        return "warm (store reused)";
+    case StoreAction::Create:
+        return "cold (new store)";
+    case StoreAction::Rebuild:
+        break;
+    }
+    return std::string{"cold (rebuilt: "} +
+           std::string{verdict != StoreVerdict::Reuse ? ToString(verdict) : "shader profile changed"} +
+           ")";
+}
+
 /// Driver-dependent: recorded after a pipeline failed while the warm-up built in parallel.
 struct WarmupPolicy {
     GpuIdentity gpu{};

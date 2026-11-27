@@ -14,6 +14,7 @@
 #include <fstream>
 #include <map>
 #include "common/elf_info.h"
+#include "common/gpu_trace.h"
 #include "common/hash.h"
 #include "common/serdes.h"
 #include "common/scope_exit.h"
@@ -498,6 +499,13 @@ void ReportPipelineBinaryCache() {
                 static_cast<unsigned long long>(binary_errors.load()),
                 binary_restore_ns.load() / 1e6 / std::max(u64{1}, binary_restore_calls.load()),
                 binary_compile_ns.load() / 1e6 / std::max(u64{1}, binary_compile_calls.load()));
+    char summary[160];
+    std::snprintf(summary, sizeof(summary),
+                  "pipeline binaries at startup: %llu hits, %llu compiled, %llu rejected, %llu cache errors",
+                  static_cast<unsigned long long>(hits), static_cast<unsigned long long>(misses),
+                  static_cast<unsigned long long>(binary_rejected.load()),
+                  static_cast<unsigned long long>(binary_errors.load()));
+    Common::GpuTrace::SetCacheSummary(summary);
 }
 
 vk::ResultValue<vk::UniquePipeline> CreateCachedGraphicsPipeline(
@@ -851,6 +859,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
     if (new_program) {
         module = CompileSPV(spv, instance.GetDevice());
+        Common::GpuTrace::NoteShaderRestored();
         it_pgm.value() = std::move(program);
     } else {
         const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
@@ -869,6 +878,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             module = it->module;
         } else {
             module = CompileSPV(spv, instance.GetDevice());
+            Common::GpuTrace::NoteShaderRestored();
         }
     }
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx, spv_hash);
@@ -930,6 +940,7 @@ bool PipelineCache::TryLoadProgramFromDisk(u64 pgm_hash) {
         program_cache.emplace(pgm_hash, std::move(program));
     }
     on_demand_shader_restores.fetch_add(1, std::memory_order_relaxed);
+    Common::GpuTrace::NoteShaderRestored();
     return true;
 }
 
@@ -968,6 +979,7 @@ bool PipelineCache::TryLoadPermutationFromDisk(Program& program, u64 pgm_hash, s
         program.InsertPermut(module, std::move(spec), perm_idx, spv_hash);
     }
     on_demand_shader_restores.fetch_add(1, std::memory_order_relaxed);
+    Common::GpuTrace::NoteShaderRestored();
     return true;
 }
 
@@ -996,6 +1008,7 @@ void PipelineCache::LoadBinaryIndex() {
 bool PipelineCache::CheckCacheProfile() {
     cache_reusable = false;
     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
+        Common::GpuTrace::SetCacheState("disabled");
         return false;
     }
 
@@ -1017,6 +1030,7 @@ bool PipelineCache::CheckCacheProfile() {
     const bool reusable = verdict == StoreVerdict::Reuse && profile_match;
     const auto action =
         DecideStoreAction(verdict, !profile_data.empty(), profile_match, !reusable && db.IsEmpty());
+    Common::GpuTrace::SetCacheState(CacheStateText(action, verdict).c_str());
     if (action == StoreAction::Reuse) {
         cache_reusable = true;
         LoadBinaryIndex();

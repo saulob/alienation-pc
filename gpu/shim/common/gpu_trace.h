@@ -42,6 +42,19 @@ void Record(Event event, u64 a = 0, u64 b = 0, u64 c = 0, u64 d = 0) noexcept;
 // generation; a draw-timeline SetSubmittedTick keeps the set under that tick and starts a new one.
 u64 ShaderGeneration() noexcept;
 void NoteShaders(PipelineKind kind, u64 first, u64 second = 0, u64 third = 0) noexcept;
+// A shader of the submission being built that reads guest memory through raw device addresses
+// (the BDA page table): the only reads robustness does not bound.
+void NoteDmaShader(u64 hash) noexcept;
+// Distinct raw-address readers of the draw ticks not completed and of the submission being built.
+u32 UnfinishedDmaShaders(u64* out, u32 capacity) noexcept;
+
+// Shader store state for the trace: whether it was reused, and the session's translations and
+// restores from disk.
+void SetCacheState(const char* state) noexcept;
+void SetCacheSummary(const char* summary) noexcept;
+void NoteShaderTranslated() noexcept;
+void NoteShaderRestored() noexcept;
+void CacheLine(char* out, size_t size) noexcept;
 
 // Records a heap crossing its budget in either direction; true the first time that heap goes over.
 bool NoteHeapBudget(u32 heap, u64 used, u64 budget) noexcept;
@@ -51,6 +64,7 @@ u32 CurrentThreadId() noexcept;
 void ThreadName(u32 tid, char* out, size_t size) noexcept;
 
 void SetSubmittedTick(Timeline timeline, u64 tick) noexcept;
+u64 SubmittedTick(Timeline timeline) noexcept;
 void SetCompletedTick(Timeline timeline, u64 tick) noexcept;
 void SetPendingWork(u64 pending_operations, u64 queued_record_chunks) noexcept;
 // Recording owner thread at the last submission, how often ownership changed, and how many

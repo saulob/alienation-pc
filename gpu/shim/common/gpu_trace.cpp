@@ -80,6 +80,7 @@ constexpr u32 ComputePerSet = 256;
 constexpr u32 GraphicsPerSet = 64;
 constexpr u32 GraphicsPrinted = 16;
 constexpr u32 DispatchesPerSet = 32;
+constexpr u32 DmaPerSet = 16;
 constexpr u32 KeptSets = 4;
 constexpr u32 TrackedHeaps = 16;
 
@@ -100,9 +101,14 @@ struct ShaderSet {
     std::array<std::atomic<u64>, ComputePerSet> compute{};
     std::array<GraphicsUse, GraphicsPerSet> graphics{};
     std::array<DispatchUse, DispatchesPerSet> dispatches{};
+    std::atomic<u32> dma_count{};
+    std::array<std::atomic<u64>, DmaPerSet> dma{};
 };
 
 ShaderSet recording_set;
+char cache_state[96];
+char cache_summary[256];
+std::atomic<u64> shaders_translated{}, shaders_restored{};
 std::array<ShaderSet, KeptSets> submitted_sets;
 std::atomic<u64> shader_generation{1};
 std::array<std::atomic<bool>, TrackedHeaps> heap_over{};
@@ -130,13 +136,19 @@ void KeepRecordedShaders(u64 tick) noexcept {
         CopyRelaxed(set.dispatches[i].cs, recording_set.dispatches[i].cs);
         CopyRelaxed(set.dispatches[i].groups, recording_set.dispatches[i].groups);
     }
+    const u32 dma = recording_set.dma_count.load(std::memory_order_relaxed);
+    for (u32 i = 0; i < std::min(dma, DmaPerSet); ++i) {
+        CopyRelaxed(set.dma[i], recording_set.dma[i]);
+    }
     set.compute_count.store(compute, std::memory_order_relaxed);
     set.graphics_count.store(graphics, std::memory_order_relaxed);
+    set.dma_count.store(dma, std::memory_order_relaxed);
     CopyRelaxed(set.dispatch_count, recording_set.dispatch_count);
     set.tick.store(tick, std::memory_order_release);
     recording_set.compute_count.store(0, std::memory_order_relaxed);
     recording_set.graphics_count.store(0, std::memory_order_relaxed);
     recording_set.dispatch_count.store(0, std::memory_order_relaxed);
+    recording_set.dma_count.store(0, std::memory_order_relaxed);
     shader_generation.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -176,6 +188,19 @@ void PrintShaderSet(const ShaderSet& set) noexcept {
     }
     if (graphics > graphics_shown) {
         aln_log_linef(stderr, "GPU trace:   and %u more graphics pipelines", graphics - graphics_shown);
+    }
+    const u32 dma = set.dma_count.load(std::memory_order_relaxed);
+    if (dma) {
+        char line[256];
+        int used = std::snprintf(line, sizeof(line), "GPU trace:   raw device-address reads in");
+        for (u32 i = 0; i < std::min(dma, DmaPerSet); ++i) {
+            used += std::snprintf(line + used, sizeof(line) - size_t(used), " %#010llx",
+                                  (unsigned long long)set.dma[i].load(std::memory_order_relaxed));
+        }
+        if (dma > DmaPerSet) {
+            std::snprintf(line + used, sizeof(line) - size_t(used), " and %u more", dma - DmaPerSet);
+        }
+        aln_log_line(stderr, line);
     }
     const u64 dispatches = set.dispatch_count.load(std::memory_order_relaxed);
     if (dispatches == 0) {
@@ -566,6 +591,60 @@ void NoteShaders(PipelineKind kind, u64 first, u64 second, u64 third) noexcept {
     use.ps.store(third, std::memory_order_relaxed);
 }
 
+void NoteDmaShader(u64 hash) noexcept {
+    const u32 index = recording_set.dma_count.fetch_add(1, std::memory_order_relaxed);
+    if (index < DmaPerSet) {
+        recording_set.dma[index].store(hash, std::memory_order_relaxed);
+    }
+}
+
+u32 UnfinishedDmaShaders(u64* out, u32 capacity) noexcept {
+    const u64 submitted = submitted_ticks[u32(Timeline::Draw)].load(std::memory_order_relaxed);
+    const u64 completed = completed_ticks[u32(Timeline::Draw)].load(std::memory_order_relaxed);
+    u32 found = 0;
+    const auto add = [&](const ShaderSet& set) {
+        const u32 count = std::min(set.dma_count.load(std::memory_order_relaxed), DmaPerSet);
+        for (u32 i = 0; i < count && found < capacity; ++i) {
+            const u64 hash = set.dma[i].load(std::memory_order_relaxed);
+            if (std::find(out, out + found, hash) == out + found) {
+                out[found++] = hash;
+            }
+        }
+    };
+    for (const ShaderSet& set : submitted_sets) {
+        const u64 tick = set.tick.load(std::memory_order_acquire);
+        if (tick > completed && tick <= submitted) {
+            add(set);
+        }
+    }
+    add(recording_set);
+    return found;
+}
+
+void SetCacheState(const char* state) noexcept {
+    CopyBounded(cache_state, sizeof(cache_state), state);
+}
+
+void SetCacheSummary(const char* summary) noexcept {
+    CopyBounded(cache_summary, sizeof(cache_summary), summary);
+}
+
+void NoteShaderTranslated() noexcept {
+    shaders_translated.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteShaderRestored() noexcept {
+    shaders_restored.fetch_add(1, std::memory_order_relaxed);
+}
+
+void CacheLine(char* out, size_t size) noexcept {
+    std::snprintf(out, size, "shader cache %s; %llu shaders translated this session, %llu restored from disk%s%s",
+                  cache_state[0] ? cache_state : "state unknown",
+                  (unsigned long long)shaders_translated.load(std::memory_order_relaxed),
+                  (unsigned long long)shaders_restored.load(std::memory_order_relaxed),
+                  cache_summary[0] ? "; " : "", cache_summary);
+}
+
 bool NoteHeapBudget(u32 heap, u64 used, u64 budget) noexcept {
     if (heap >= TrackedHeaps || budget == 0) {
         return false;
@@ -615,6 +694,10 @@ void SetSubmittedTick(Timeline timeline, u64 tick) noexcept {
         KeepRecordedShaders(tick);
     }
     submitted_ticks[u32(timeline)].store(tick, std::memory_order_relaxed);
+}
+
+u64 SubmittedTick(Timeline timeline) noexcept {
+    return submitted_ticks[u32(timeline)].load(std::memory_order_relaxed);
 }
 
 void SetCompletedTick(Timeline timeline, u64 tick) noexcept {
@@ -729,6 +812,9 @@ void Dump(const char* reason) noexcept {
     char subgroups[160];
     SubgroupSummary(subgroups, sizeof(subgroups));
     aln_log_linef(stderr, "GPU trace: compute subgroups %s", subgroups);
+    char cache[512];
+    CacheLine(cache, sizeof(cache));
+    aln_log_linef(stderr, "GPU trace: %s", cache);
     aln_log_linef(stderr, "GPU trace: Vulkan layers %s",
                   layer_summary[0] ? layer_summary : "unknown");
     aln_log_linef(stderr, "GPU trace: Vulkan dispatch %s",

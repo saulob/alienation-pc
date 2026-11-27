@@ -5,6 +5,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/gpu_address_map.h"
 #include "common/gpu_trace.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -92,6 +93,7 @@ UniqueBuffer::~UniqueBuffer() {
 }
 
 void UniqueBuffer::Destroy() {
+    Common::GpuAddressMap::Retire(bda_addr);
     if (allocation) {
         vmaDestroyBuffer(allocator, buffer, allocation);
     } else if (buffer) {
@@ -177,6 +179,12 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
         Vulkan::SetObjectName(device, Handle(), debug_name);
     } else {
         Vulkan::SetObjectName(device, Handle(), "Buffer {:#x}:{:#x}", cpu_addr, size_bytes);
+    }
+    {
+        char label[32]{};
+        const std::string_view name = debug_name.empty() ? BufferTypeName(mem_type) : debug_name;
+        name.copy(label, std::min(name.size(), sizeof(label) - 1));
+        Common::GpuAddressMap::Register(buffer.bda_addr, size_bytes, cpu_addr, label);
     }
 
     if (mem_type != MemoryType::Sparse) {

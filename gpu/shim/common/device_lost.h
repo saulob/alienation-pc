@@ -157,6 +157,7 @@ private:
     void BuildRootLine();
     void BuildSummary();
     void PrintFault();
+    void PrintFaultCandidates();
 
     Hooks hooks;
     std::atomic<void (*)(FaultInfo&)> query_fault;

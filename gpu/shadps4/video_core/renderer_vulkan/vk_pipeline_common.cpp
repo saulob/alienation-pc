@@ -37,6 +37,9 @@ void Pipeline::TraceUse(u64 groups) const {
         SetLastDispatch(cs, groups);
         if (note) {
             NoteShaders(PipelineKind::Compute, cs);
+            if (const auto* info = stages[u32(Shader::SwStage::Compute)]; info && info->uses_dma) {
+                NoteDmaShader(cs);
+            }
         }
         if (first) {
             Record(Event::PipelineFirstUse, u64(PipelineKind::Compute), cs, groups);
@@ -49,6 +52,11 @@ void Pipeline::TraceUse(u64 groups) const {
     SetLastGraphics(vs, gs, ps);
     if (note) {
         NoteShaders(PipelineKind::Graphics, vs, gs, ps);
+        for (const auto* info : stages) {
+            if (info && info->uses_dma) {
+                NoteDmaShader(info->pgm_hash);
+            }
+        }
     }
     if (first) {
         Record(Event::PipelineFirstUse, u64(PipelineKind::Graphics), vs, gs, ps);

@@ -635,6 +635,28 @@ void TestCompatibleIdentityIsReused() {
     CHECK(DecodeStoreIdentity(stored) == identity);
 }
 
+// ALN-JBAVZY: the first run after installation fills an empty store (cold); every later run of the same build,
+// profile and cache format reuses it (warm), also after a restart. The crash trace names which one a run was.
+std::string StateAtStartup(const Bytes& stored_identity, bool profile_present, bool profile_match, bool empty) {
+    const auto verdict = CheckStore(stored_identity, Identity("CUSA00062", "1.06"));
+    return CacheStateText(DecideStoreAction(verdict, profile_present, profile_match,
+                                            empty && !(verdict == StoreVerdict::Reuse && profile_match)),
+                          verdict);
+}
+
+void TestCacheStateOfFirstAndLaterRuns() {
+    const Bytes stored = EncodeStoreIdentity(Identity("CUSA00062", "1.06"));
+    CHECK(StateAtStartup({}, false, false, true) == "cold (new store)");
+    CHECK(StateAtStartup(stored, true, true, false) == "warm (store reused)");
+    CHECK(StateAtStartup(stored, true, false, false) == "cold (rebuilt: shader profile changed)");
+    CHECK(StateAtStartup(EncodeStoreIdentity(Identity("CUSA00062", "1.00")), true, true, false) ==
+          "cold (rebuilt: written by another game build or cache format)");
+    Bytes corrupt = stored;
+    corrupt[0] ^= 1;
+    CHECK(StateAtStartup(corrupt, true, true, false) == "cold (rebuilt: corrupt identity record)");
+    CHECK(StateAtStartup({}, true, false, false) == "cold (rebuilt: no identity record)");
+}
+
 void TestEachBuildAndFormatHasItsOwnIdentity() {
     const StoreIdentity builds[] = {Identity("CUSA00062", "1.00"), Identity("CUSA00062", "1.06"),
                                     Identity("CUSA04430", "1.00"), Identity("CUSA00062", "")};
@@ -1468,6 +1490,7 @@ int main() {
     TestStopAbandonsTheQueueWithoutHanging();
     TestCompatibleIdentityIsReused();
     TestEachBuildAndFormatHasItsOwnIdentity();
+    TestCacheStateOfFirstAndLaterRuns();
     TestCorruptIdentityRebuilds();
     TestDriverChangeKeepsTheStore();
     TestParallelFailureRecordsSerialOnlyForThatGpuAndDriver();

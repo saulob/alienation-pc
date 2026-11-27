@@ -18,6 +18,7 @@
 
 #include "common/assert.h"
 #include "common/device_lost.h"
+#include "common/gpu_address_map.h"
 #include "common/gpu_trace.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -452,6 +453,75 @@ void FaultQueryFailureIsReported() {
     LoseDevice(no_query);
     CHECK(rec.shutdowns == 1);
     CHECK(Has(rec.summary, "device fault not queried"));
+}
+
+// ALN-JBAVZY (RX 5700 XT): the loss was first met by vkQueueSubmit of draw tick 17072, with an invalid read at
+// 0x100003000 (precision 0x1000) and draw ticks 17070 to 17072 unfinished. The data address is placed among the
+// recorded buffer ranges once, an instruction pointer is not, and the raw device-address readers of the unfinished
+// ticks are named as candidates.
+void SubmitLossPlacesTheFaultAddress() {
+    using namespace Common;
+    using GpuTrace::Timeline;
+    ResetRecorder();
+    GpuTrace::SetCompletedTick(Timeline::Draw, 17069);
+    GpuTrace::NoteShaders(GpuTrace::PipelineKind::Compute, 0x4e7a822e);
+    GpuTrace::NoteDmaShader(0x4e7a822e);
+    GpuTrace::NoteShaders(GpuTrace::PipelineKind::Compute, 0x529bbe32);
+    GpuTrace::SetSubmittedTick(Timeline::Draw, 17070);
+    GpuTrace::SetSubmittedTick(Timeline::Draw, 17071);
+    GpuTrace::SetSubmittedTick(Timeline::Draw, 17072);
+    GpuAddressMap::Register(0x100000000, 0x80000000, 0x10f6000000, "Sparse");
+    rec.fault.status = FaultStatus::Captured;
+    std::snprintf(rec.fault.description, sizeof(rec.fault.description), "GPU fault");
+    rec.fault.address_count = 2;
+    rec.fault.addresses[0] = {1, 0x100003000, 0x1000};
+    rec.fault.addresses[1] = {6, 0x100003000, 0x100};
+    Monitor monitor{TestHooks};
+    CHECK(CallSite(monitor, Operation::QueueSubmit, DeviceLostResult) == Outcome::Stopped);
+    CHECK(Has(rec.output, "GPU device lost: first detected in vkQueueSubmit ("));
+    CHECK(Has(rec.output, "Device fault: invalid read at 0x100003000 (precision 0x1000)\n"
+                          "Device fault:   as a buffer device address: inside Sparse #"));
+    CHECK(Has(rec.output, " at +0x3000 (guest 0x10f6003000), alive since draw tick "));
+    CHECK(Count(rec.output, "as a buffer device address") == 1);
+    CHECK(Has(rec.output, "Device fault: instruction pointer fault at 0x100003000 (precision 0x100)\n"));
+    CHECK(Has(rec.output, "raw device-address readers in the unfinished ticks (candidates, not proven): 0x4e7a822e\n"));
+    CHECK(!Has(rec.output, "0x529bbe32"));
+    CHECK(rec.captures == 1 && rec.shutdowns == 1 && rec.fault_queries == 1);
+    CHECK(CallSite(monitor, Operation::QueuePresent, DeviceLostResult) == Outcome::Parked);
+    CHECK(CallSite(monitor, Operation::AcquireNextImage, DeviceLostResult) == Outcome::Parked);
+    CHECK(rec.captures == 1 && rec.shutdowns == 1 && rec.fault_queries == 1);
+    CHECK(Count(rec.output, "as a buffer device address") == 1);
+
+    // Nothing recorded fits and no unfinished tick reads through raw addresses: both are said, nothing invented.
+    ResetRecorder();
+    GpuTrace::SetCompletedTick(Timeline::Draw, 17072);
+    GpuTrace::NoteShaders(GpuTrace::PipelineKind::Compute, 0x13e00ef4);
+    GpuTrace::SetSubmittedTick(Timeline::Draw, 17073);
+    rec.fault.status = FaultStatus::Captured;
+    rec.fault.address_count = 1;
+    rec.fault.addresses[0] = {1, 0x7f0000000000, 0x1000};
+    Monitor other{TestHooks};
+    CHECK(CallSite(other, Operation::QueueSubmit, DeviceLostResult) == Outcome::Stopped);
+    CHECK(Has(rec.output, "as a buffer device address: outside every recorded buffer"));
+    CHECK(Has(rec.output, "no shader of the unfinished ticks reads through raw device addresses"));
+
+    // The most the fault section can print: eight data addresses, each next to several buffers.
+    ResetRecorder();
+    for (u64 i = 0; i < 8; ++i) {
+        GpuAddressMap::Register(0x200000000 + i * 0x1000, 0x2000, 0x1100000000, "A buffer with a long name");
+    }
+    rec.fault.status = FaultStatus::Captured;
+    std::snprintf(rec.fault.description, sizeof(rec.fault.description), "%s", std::string(255, 'd').c_str());
+    rec.fault.address_count = 12;
+    for (u32 i = 0; i < MaxFaultAddresses; ++i) {
+        rec.fault.addresses[i] = {1 + i % 3, u64{0x200001000} + i * 0x1000, 0x1000};
+    }
+    Monitor bounded{TestHooks};
+    CHECK(CallSite(bounded, Operation::QueueSubmit, DeviceLostResult) == Outcome::Stopped);
+    const size_t fault_section = rec.output.size() - rec.output.find("Device fault:");
+    CHECK(Count(rec.output, "as a buffer device address") == MaxFaultAddresses);
+    CHECK(fault_section < 6 * 1024);
+    std::printf("fault section of the largest report: %zu bytes\n", fault_section);
 }
 
 // Mutation G: the crash report's reason is the root cause with the device and its fault.
@@ -968,6 +1038,7 @@ int main(int argc, char** argv) {
     FaultQueriedOnce();
     FaultQueryFailureIsReported();
     CrashReportCarriesTheRootCause();
+    SubmitLossPlacesTheFaultAddress();
     SecondaryReportsAreBounded();
     ConcurrentReportsWaitForTheOwner();
     WorkersObserveTheLoss();

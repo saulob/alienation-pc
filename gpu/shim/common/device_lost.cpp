@@ -8,6 +8,7 @@
 #include <ctime>
 #include <thread>
 #include "common/device_lost.h"
+#include "common/gpu_address_map.h"
 #include "log_line.h"
 
 namespace Common::DeviceLost {
@@ -156,12 +157,23 @@ void Monitor::PrintFault() {
     }
     std::snprintf(line, sizeof(line), "Device fault: %s", fault.description[0] ? fault.description : "(no description)");
     Print(line);
+    bool data_address = false;
     for (u32 i = 0; i < std::min(fault.address_count, MaxFaultAddresses); ++i) {
         const auto& address = fault.addresses[i];
         std::snprintf(line, sizeof(line), "Device fault: %s at %#llx (precision %#llx)",
                       FaultAddressTypeName(address.type), (unsigned long long)address.address,
                       (unsigned long long)address.precision);
         Print(line);
+        if (GpuAddressMap::IsDataAddressType(address.type)) {
+            data_address = true;
+            char where[400];
+            GpuAddressMap::Describe(address.address, address.precision, where, sizeof(where));
+            std::snprintf(line, sizeof(line), "Device fault:   as a buffer device address: %s", where);
+            Print(line);
+        }
+    }
+    if (data_address) {
+        PrintFaultCandidates();
     }
     if (fault.address_count > MaxFaultAddresses) {
         std::snprintf(line, sizeof(line), "Device fault: and %u more addresses", fault.address_count - MaxFaultAddresses);
@@ -178,6 +190,28 @@ void Monitor::PrintFault() {
                       (unsigned long long)fault.vendor_binary_size);
         Print(line);
     }
+}
+
+void Monitor::PrintFaultCandidates() {
+    char line[512];
+    const auto counts = GpuAddressMap::Snapshot();
+    u64 readers[8];
+    const u32 found = GpuTrace::UnfinishedDmaShaders(readers, 8);
+    int used = std::snprintf(line, sizeof(line),
+                             "Device fault: %u live and %u destroyed buffers recorded%s; ", counts.alive,
+                             counts.retired, counts.overwritten_alive ? " (some live ones overwritten)" : "");
+    if (found == 0) {
+        std::snprintf(line + used, sizeof(line) - size_t(used),
+                      "no shader of the unfinished ticks reads through raw device addresses");
+    } else {
+        used += std::snprintf(line + used, sizeof(line) - size_t(used),
+                              "raw device-address readers in the unfinished ticks (candidates, not proven):");
+        for (u32 i = 0; i < found && used > 0 && size_t(used) < sizeof(line); ++i) {
+            used += std::snprintf(line + used, sizeof(line) - size_t(used), " %#010llx",
+                                  (unsigned long long)readers[i]);
+        }
+    }
+    Print(line);
 }
 
 void Monitor::QueryFaultOnce() {
