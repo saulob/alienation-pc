@@ -3,6 +3,8 @@
 #include <filesystem>
 #include <string>
 
+#include "game_files.h"
+
 namespace aln {
 
 // Empty strings ask for the default.
@@ -28,5 +30,15 @@ struct Paths {
 // for an executable in build\cmake\<toolchain>\bin, the repository's game\prepared\<build>, build\image\<build>, user
 // and build\logs. <build> is the active build's folder (ActiveBuildPaths).
 Paths ResolvePaths(const PathRequest& request, const std::filesystem::path& exe_dir);
+
+// The game\prepared and game\image folders ResolvePaths uses for this folder.
+GameRoots DefaultGameRoots(const std::filesystem::path& exe_dir);
+
+bool ExecutableDirectory(std::filesystem::path& dir);
+
+// The folder ResolvePaths lays game, user and logs out in: RecompLauncher's data folder when it started the program
+// (launcher/recomplauncher.h); on Linux ALN_PORTABLE_DIR or the AppImage's folder; else the executable's folder. Empty,
+// with the reason in `error`, when RecompLauncher named a folder that cannot be used.
+std::filesystem::path DataRoot(const std::filesystem::path& exe_dir, std::string& error);
 
 } // namespace aln

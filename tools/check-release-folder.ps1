@@ -22,6 +22,9 @@ param(
 
 $root = $script:RepoRoot
 $RootFiles = @('alienation.exe', 'trg-updater.exe', 'README.txt', 'LICENSE.txt')
+# RecompLauncher reads its manifest next to alienation.exe: the only JSON file a release may hold, and optional
+# (tools\package.ps1 -RecompLauncherManifest).
+$RecompManifest = 'recomplauncher.json'
 $AssetFiles = @('assets\launcher\header-art.png', 'assets\launcher\sponsor-heart.png')
 $RequiredLicenses = @('licenses\THIRD-PARTY-LICENSES.txt', 'licenses\MSYS2-PACKAGES.txt', 'licenses\NotoSansTC\LICENSE-NotoSansTC.txt')
 # The licence folders of what alienation.exe has compiled in or loads.
@@ -119,14 +122,16 @@ function Test-ReleaseFolder([string]$Dir) {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $problems.Add("reparse point: $relative") }
         if ($ForbiddenNames -contains $item.Name -or $ForbiddenWindowsNames -contains $item.Name) { $problems.Add("forbidden name: $relative") }
         foreach ($pattern in $ForbiddenPatterns) {
-            if ($item.Name -like $pattern -and -not ($parts[0] -eq 'licenses' -and $LicenseTextPatterns -contains $pattern)) {
+            $manifest = $relative -ceq $RecompManifest -and -not $item.PSIsContainer
+            if ($item.Name -like $pattern -and -not $manifest -and -not ($parts[0] -eq 'licenses' -and $LicenseTextPatterns -contains $pattern)) {
                 $problems.Add("forbidden file type: $relative")
             }
         }
         if ($parts.Count -eq 1) {
             if ($item.PSIsContainer) {
                 if ($item.Name -notin @('licenses', 'assets')) { $problems.Add("unexpected folder: $relative") }
-            } elseif ($RootFiles -notcontains $item.Name -and -not $dlls.Contains($item.Name.ToLowerInvariant())) {
+            } elseif ($RootFiles -notcontains $item.Name -and $item.Name -cne $RecompManifest -and
+                -not $dlls.Contains($item.Name.ToLowerInvariant())) {
                 $problems.Add("unexpected file: $relative")
             }
         } elseif ($parts[0] -eq 'assets') {
@@ -160,6 +165,11 @@ function Test-ReleaseFolder([string]$Dir) {
     }
     foreach ($leaf in $RootFiles + $RequiredLicenses + $AssetFiles) {
         if (-not (Test-Path -LiteralPath (Join-Path $base $leaf) -PathType Leaf)) { $problems.Add("missing: $leaf") }
+    }
+    $manifestPath = Join-Path $base $RecompManifest
+    if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        try { $format = (Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).format } catch { $format = $null }
+        if ($format -ne 1) { $problems.Add("not a format 1 RecompLauncher manifest: $RecompManifest") }
     }
     foreach ($folder in $RequiredLicenseFolders) {
         if (-not (Get-ChildItem -LiteralPath (Join-Path $base "licenses\$folder") -File -ErrorAction SilentlyContinue)) { $problems.Add("missing licence: licenses\$folder") }

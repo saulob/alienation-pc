@@ -83,7 +83,9 @@ check_appdir() { # dir [the AppImage file, whose runtime is an ELF too]
         [[ $name =~ $forbidden_names ]] && problem "forbidden name: $rel"
         [[ $name =~ $glibc_parts ]] && problem "glibc must come from the player's system: $rel"
         [[ -f $item && ! -L $item ]] && files+=("$item")
-        if [[ $rel != usr/share/licenses/* && $rel != usr/share/doc/* && -f $item && $name =~ $forbidden_patterns ]]; then
+        # RecompLauncher reads /recomplauncher.json from the AppImage: the one JSON file it may hold.
+        if [[ $rel != usr/share/licenses/* && $rel != usr/share/doc/* && $rel != recomplauncher.json && -f $item &&
+              $name =~ $forbidden_patterns ]]; then
             problem "forbidden file type: $rel"
         fi
         if [[ -f $item && ! -L $item ]]; then
@@ -94,6 +96,10 @@ check_appdir() { # dir [the AppImage file, whose runtime is an ELF too]
             done
         fi
     done < <(find "$dir" -mindepth 1 -print0)
+    [[ -f $dir/recomplauncher.json && ! -L $dir/recomplauncher.json ]] ||
+        problem 'recomplauncher.json is not a regular file at the AppDir root'
+    grep -Eq '"format"[[:space:]]*:[[:space:]]*1[[:space:]]*[,}]' "$dir/recomplauncher.json" 2>/dev/null ||
+        problem 'recomplauncher.json is not format 1'
     for leaf in AppRun "$desktop_file" "usr/share/applications/$desktop_file" "$metainfo" alienation-pc.png \
                 usr/share/icons/hicolor/256x256/apps/alienation-pc.png usr/bin/alienation \
                 usr/bin/assets/launcher/header-art.png usr/bin/assets/launcher/sponsor-heart.png \
@@ -229,7 +235,7 @@ patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "$appdir/usr/bin/alienation"
 echo "Bundled: $(cd "$appdir/usr/lib" && ls -- *.so* | tr '\n' ' ')"
 echo "Fallback: $(cd "$appdir/usr/lib/compat" && ls -- *.so* | tr '\n' ' ')"
 
-step 'Staging AppRun, desktop entry, icon, licences and README'
+step 'Staging AppRun, desktop entry, icon, licences, README and recomplauncher.json'
 glibcxx_need=$(objdump -T "$appdir/usr/bin/alienation" "$appdir"/usr/lib/*.so* | grep -o 'GLIBCXX_3\.4\.[0-9]*' |
                sed 's/.*\.//' | sort -n | tail -1)
 gcc_need=$(objdump -T "$appdir/usr/bin/alienation" "$appdir"/usr/lib/*.so* | grep -o 'GCC_[0-9][0-9.]*' |
@@ -250,6 +256,7 @@ if command -v appstreamcli >/dev/null; then
     appstreamcli validate --no-net "$appdir/$metainfo" || die "$metainfo does not validate"
 fi
 sed "s/@VERSION@/$version/" packaging/README-linux.txt > "$appdir/usr/share/doc/AlienationPC/README.txt"
+install -m644 recomplauncher.json "$appdir/recomplauncher.json"
 
 licenses=$appdir/usr/share/licenses/AlienationPC
 install -m644 LICENSE "$licenses/LICENSE.txt"

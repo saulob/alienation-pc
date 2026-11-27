@@ -103,6 +103,11 @@ int aln_resume_game_process(void);
  * until it succeeds, so a driver installed meanwhile is found. */
 int aln_check_vulkan(char *cause, size_t cause_size, char *advice, size_t advice_size);
 
+/* RecompLauncher's setup step: argv[1] is --aln-prepare, then --game=PATH [--update=PATH]. Installs with the launcher's
+ * installer into RECOMPLAUNCHER_DATA, without a window and without starting the game; returns the exit code
+ * (launcher/recomplauncher.h). */
+int aln_recomplauncher_prepare(int argc, char **argv);
+
 /* Builds boot.bin, content.bin and image.json in `out` from the prepared game folder `app0` (UTF-8 paths). 0 on
  * success; otherwise 1 and the reason in `error`. */
 int aln_build_boot_image(const char *app0, const char *out, char *error, size_t error_size);

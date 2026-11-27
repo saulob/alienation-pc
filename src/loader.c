@@ -532,6 +532,7 @@ int main(int argc, char **argv) {
         printf("Boot image written to %s\n", argv[3]);
         return 0;
     }
+    if (argc >= 2 && !strcmp(argv[1], "--aln-prepare")) return aln_recomplauncher_prepare(argc, argv);
 #ifndef _WIN32
     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
        non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits. */

@@ -126,7 +126,7 @@ bool ExtractZip(const std::filesystem::path& archive, const std::filesystem::pat
       error = "The update archive contains an unsafe path (" + reason + ").";
       return false;
     }
-    if (IsProtectedRelativePath(normalized)) {
+    if (IsProtectedRelativePath(normalized) && !IsReleaseManifest(normalized, true)) {
       error = "The update archive contains a protected path: " + normalized + ".";
       return false;
     }

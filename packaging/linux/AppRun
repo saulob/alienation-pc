@@ -1,6 +1,6 @@
 #!/bin/sh
 # AppImage entry point. The AppImage's own mount is read-only: the loader keeps game/, user/ and logs/ in the folder
-# that holds the AppImage file (launcher/paths.cpp; ALN_PORTABLE_DIR overrides it).
+# that holds the AppImage file (launcher/paths.cpp; RECOMPLAUNCHER_DATA or ALN_PORTABLE_DIR overrides it).
 here=$(dirname -- "$(readlink -f -- "$0")")
 
 # The bundled libraries are found through the executable's RPATH. libstdc++ and libgcc_s only come along as a

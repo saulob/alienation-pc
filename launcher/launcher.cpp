@@ -55,6 +55,7 @@
 #include "online_settings.h"
 #include "online_view.h"
 #include "problem_dialog.h"
+#include "recomplauncher.h"
 #include "settings.h"
 #include "shift_key.h"
 #include "trophy_page.h"
@@ -342,8 +343,12 @@ public:
         }
         trg::SetTranslator(&TranslateLauncherText);
         launcher_ = std::make_unique<trg::Launcher>(MakeConfig());
-        updater_ = std::make_unique<trg::update::UpdateController>(MakeUpdateConfig(InstallDir()));
-        updater_->StartCheck();
+        if (RecompLauncherManagesUpdates()) {
+            Log("updates: installed by RecompLauncher, the built-in updater is off");
+        } else {
+            updater_ = std::make_unique<trg::update::UpdateController>(MakeUpdateConfig(InstallDir()));
+            updater_->StartCheck();
+        }
 
         const uint64_t loaded_ms = SDL_GetTicks();
         Log("pages ready in %llu ms", static_cast<unsigned long long>(loaded_ms - opened_ms));
@@ -436,7 +441,7 @@ private:
         ImGui::BeginDisabled(play_.starting());
         const trg::Result result = launcher_->Frame();
         ImGui::EndDisabled();
-        if (result == trg::Result::kNone && !play_.starting()) {
+        if (updater_ && result == trg::Result::kNone && !play_.starting()) {
             if (HandleUpdateAction(
                     trg::update::DrawUpdateBanner(updater_->snapshot(), launcher_->config().theme, fonts_))) {
                 return Outcome::kQuit;

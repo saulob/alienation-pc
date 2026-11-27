@@ -1,0 +1,469 @@
+// ALN-ISSUE15: RecompLauncher's data folder, its setup step through the production installer, the settings it writes and
+// its ownership of release updates. Synthetic folders and packages in a temporary folder this test owns; no window, no
+// game files, no network.
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <random>
+#include <fstream>
+#include <iterator>
+#include <regex>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+#include "aln_frame_rate.h"
+#include "aln_launcher.h"
+#include "game_files.h"
+#include "install_fixtures.h"
+#include "online_settings.h"
+#include "paths.h"
+#include "recomplauncher.h"
+#include "settings.h"
+#include "utf8.h"
+
+using namespace aln;
+using namespace install_fixtures;
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                                 \
+    do {                                                            \
+        ++g_checks;                                                 \
+        if (!(cond)) {                                              \
+            ++g_failures;                                           \
+            std::printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); \
+        }                                                           \
+    } while (0)
+
+void SetEnv(const char* name, const fs::path& value) {
+#ifdef _WIN32
+    SetEnvironmentVariableW(fs::path(name).wstring().c_str(), value.wstring().c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+void UnsetEnv(const char* name) {
+#ifdef _WIN32
+    SetEnvironmentVariableW(fs::path(name).wstring().c_str(), nullptr);
+#else
+    unsetenv(name);
+#endif
+}
+
+void ClearEnvironment() {
+    for (const char* name : {"RECOMPLAUNCHER", "RECOMPLAUNCHER_DATA", "ALN_PORTABLE_DIR", "APPIMAGE", "ALN_GAME_BUILD"}) {
+        UnsetEnv(name);
+    }
+}
+
+bool Contains(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+
+std::string SourceFile(const char* relative) { return Read(fs::path(ALN_SOURCE_DIR) / relative); }
+
+std::vector<std::string> Lines(const std::string& text) {
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start < text.size()) {
+        const size_t end = text.find('\n', start);
+        lines.push_back(text.substr(start, end == std::string::npos ? std::string::npos : end - start));
+        start = end == std::string::npos ? text.size() : end + 1;
+    }
+    return lines;
+}
+
+// A destructive test only ever works under the system temporary folder, never in a link that leaves it.
+fs::path MakeScratch() {
+    const fs::path temp = fs::weakly_canonical(fs::temp_directory_path());
+    const fs::path scratch = temp / ("aln-recomplauncher-tests-" + std::to_string(std::rand()));
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    fs::create_directories(scratch);
+    const fs::path real = fs::weakly_canonical(scratch);
+    const fs::path relative = real.lexically_relative(temp);
+    if (!scratch.is_absolute() || relative.empty() || *relative.begin() == ".." || fs::is_symlink(scratch)) {
+        std::printf("unsafe scratch folder %s\n", Utf8(scratch).c_str());
+        std::exit(2);
+    }
+    return real;
+}
+
+void TestDataRootValidation(const fs::path& scratch) {
+    std::printf("data root validation\n");
+    const fs::path release = scratch / "release";
+    const fs::path data = release / "recompdata";
+    fs::create_directories(data);
+    fs::create_directories(release / "x");
+    Write(scratch / "a-file", "x");
+
+    RecompLauncherData found = RecompLauncherDataOf("1", data, release);
+    CHECK(found.requested && found.error.empty() && found.root == data);
+    CHECK(RecompLauncherDataOf("1", release / "x" / ".." / "recompdata", release).root == data);
+    CHECK(!RecompLauncherDataOf("", data, release).requested);
+    CHECK(!RecompLauncherDataOf("0", data, release).requested);
+    CHECK(!RecompLauncherDataOf("true", data, release).requested);
+    CHECK(!RecompLauncherDataOf("1", fs::path(), release).requested);
+
+    const auto refused = [&](const fs::path& path, const char* why) {
+        const RecompLauncherData result = RecompLauncherDataOf("1", path, release);
+        return result.requested && result.root.empty() && Contains(result.error, why) &&
+               Contains(result.error, "RECOMPLAUNCHER_DATA");
+    };
+    CHECK(refused("recompdata", "absolute"));
+    CHECK(refused(scratch / "missing", "existing folder"));
+    CHECK(refused(scratch / "a-file", "existing folder"));
+    CHECK(refused(release, "program's folder"));
+    CHECK(refused(scratch, "program's folder"));
+#ifndef _WIN32
+    std::error_code ec;
+    fs::create_directory_symlink(release, scratch / "link-to-release", ec);
+    CHECK(!ec && refused(scratch / "link-to-release", "program's folder"));
+#endif
+}
+
+void TestResolvedFolders(const fs::path& scratch) {
+    std::printf("resolved folders\n");
+    ClearEnvironment();
+    fs::path exe_dir;
+    CHECK(ExecutableDirectory(exe_dir));
+    const Paths native = ResolvePaths({}, exe_dir);
+    std::string error;
+    CHECK(DataRoot(exe_dir, error) == exe_dir && error.empty());
+    AlnPaths out{};
+    const AlnPathRequest none{};
+    CHECK(aln_resolve_paths(&none, &out) == 1);
+    CHECK(PathFromUtf8(out.user_dir) == native.user_dir && PathFromUtf8(out.logs_dir) == native.logs_dir);
+    CHECK(PathFromUtf8(out.app0) == native.app0);
+
+    // RECOMPLAUNCHER_DATA alone, or RECOMPLAUNCHER without it, is no RecompLauncher start.
+    const fs::path data = scratch / "install" / "recompdata";
+    fs::create_directories(data);
+    SetEnv("RECOMPLAUNCHER_DATA", data);
+    CHECK(aln_resolve_paths(&none, &out) == 1 && PathFromUtf8(out.user_dir) == native.user_dir);
+    UnsetEnv("RECOMPLAUNCHER_DATA");
+    SetEnv("RECOMPLAUNCHER", "1");
+    CHECK(aln_resolve_paths(&none, &out) == 1 && PathFromUtf8(out.user_dir) == native.user_dir);
+
+    SetEnv("RECOMPLAUNCHER_DATA", data);
+#ifndef _WIN32
+    SetEnv("ALN_PORTABLE_DIR", scratch / "portable");
+#endif
+    out = {};
+    CHECK(aln_resolve_paths(&none, &out) == 1);
+    CHECK(PathFromUtf8(out.user_dir) == data / "user");
+    CHECK(PathFromUtf8(out.logs_dir) == data / "logs");
+    CHECK(PathFromUtf8(out.app0).parent_path() == data / "game" / "prepared");
+    CHECK(PathFromUtf8(out.image_dir).parent_path() == data / "game" / "image");
+    CHECK(DefaultGameRoots(data).prepared == data / "game" / "prepared");
+    CHECK(DefaultGameRoots(data).image == data / "game" / "image");
+    CHECK(!fs::exists(data / "user") && !fs::exists(data / "game"));
+    // Explicit folders still win, as for any start.
+    const AlnPathRequest explicit_user{nullptr, nullptr, nullptr, "elsewhere-user", nullptr};
+    CHECK(aln_resolve_paths(&explicit_user, &out) == 1 && std::string(out.user_dir) == "elsewhere-user");
+
+    // A folder RecompLauncher names but that cannot be used stops the start; no other folder is used instead.
+    SetEnv("RECOMPLAUNCHER_DATA", scratch / "absent");
+    out = {};
+    CHECK(aln_resolve_paths(&none, &out) == 0);
+    CHECK(Contains(out.error, "RECOMPLAUNCHER_DATA") && out.user_dir[0] == '\0');
+    CHECK(DataRoot(exe_dir, error).empty() && Contains(error, "existing folder"));
+    ClearEnvironment();
+    CHECK(aln_resolve_paths(&none, &out) == 1 && PathFromUtf8(out.user_dir) == native.user_dir);
+}
+
+void TestUpdaterOwnership() {
+    std::printf("updater ownership\n");
+    ClearEnvironment();
+    CHECK(!RecompLauncherManagesUpdates());
+    SetEnv("RECOMPLAUNCHER", "0");
+    CHECK(!RecompLauncherManagesUpdates());
+    SetEnv("RECOMPLAUNCHER", "1");
+    CHECK(RecompLauncherManagesUpdates());
+    ClearEnvironment();
+
+    const std::string launcher = SourceFile("launcher/launcher.cpp");
+    const size_t gate = launcher.find("if (RecompLauncherManagesUpdates()) {");
+    const size_t created = launcher.find("std::make_unique<trg::update::UpdateController>");
+    const size_t otherwise = launcher.find("} else {", gate);
+    CHECK(gate != std::string::npos && created != std::string::npos && gate < otherwise && otherwise < created);
+    CHECK(launcher.find("std::make_unique<trg::update::UpdateController>", created + 1) == std::string::npos);
+    CHECK(Contains(launcher, "if (updater_ && result == trg::Result::kNone"));
+    CHECK(launcher.find("updater_->StartCheck();") > otherwise);
+}
+
+void TestPrepareArguments(const fs::path& scratch) {
+    std::printf("prepare arguments\n");
+    const std::string game = Utf8(scratch / "Alienation.pkg"), update = Utf8(scratch / "update.pkg");
+    PrepareRequest request;
+    const auto parse = [&](std::vector<std::string> args) { return ParsePrepareArguments(args, request); };
+    CHECK(parse({"--game=" + game}).empty() && request.game == PathFromUtf8(game) && request.update.empty());
+    CHECK(parse({"--game=" + game, "--update=" + update}).empty() && request.update == PathFromUtf8(update));
+    CHECK(parse({"--game", game, "--update", update}).empty() && request.game == PathFromUtf8(game));
+    CHECK(Contains(parse({}), "required"));
+    CHECK(Contains(parse({"--update=" + update}), "required"));
+    CHECK(Contains(parse({"--game=Alienation.pkg"}), "absolute"));
+    CHECK(Contains(parse({"--game="}), "absolute"));
+    CHECK(Contains(parse({"--game=" + game, "--game=" + update}), "twice"));
+    CHECK(Contains(parse({"--game=" + game, "--launcher"}), "unknown"));
+    CHECK(Contains(parse({"--gamex=" + game}), "unknown"));
+    CHECK(Contains(parse({"--game"}), "unknown"));
+
+    const std::string loader = SourceFile("src/loader.c");
+    const size_t prepare = loader.find("if (argc >= 2 && !strcmp(argv[1], \"--aln-prepare\")) return aln_recomplauncher_prepare");
+    CHECK(prepare != std::string::npos && prepare < loader.find("runtime_memory_reserve();") &&
+          prepare < loader.find("aln_launcher_run(&launcher)"));
+}
+
+struct Prepared {
+    int exit_code = -1;
+    std::vector<std::string> lines;
+};
+
+Prepared Prepare(const fs::path& scratch, const PrepareRequest& request, const GameRoots& roots,
+                 std::span<const GameBuild> builds, bool cancel = false) {
+    const fs::path log = scratch / "prepare-output.txt";
+    std::FILE* out = std::fopen(Utf8(log).c_str(), "w+b");
+    Prepared result;
+    if (!out) {
+        CHECK(out != nullptr);
+        return result;
+    }
+    result.exit_code = RunPrepare(request, roots, [cancel] { return cancel; }, out, builds);
+    std::fclose(out);
+    result.lines = Lines(Read(log));
+    fs::remove(log);
+    return result;
+}
+
+// Progress lines RecompLauncher can show: "progress <0-1> <text>", never going back, and few of them.
+bool WellFormedProgress(const Prepared& prepared) {
+    static const std::regex line("^progress (0\\.[0-9]{2}|1\\.00) .*$");
+    double last = 0.0;
+    int count = 0;
+    for (const std::string& text : prepared.lines) {
+        if (text.rfind("progress ", 0) != 0) {
+            continue;
+        }
+        if (!std::regex_match(text, line)) {
+            return false;
+        }
+        const double value = std::stod(text.substr(9));
+        if (value < last) {
+            return false;
+        }
+        last = value;
+        ++count;
+    }
+    return count > 0 && count < 400;
+}
+
+void TestPrepare(const fs::path& scratch) {
+    std::printf("headless preparation\n");
+    const TestBuilds test;
+    const auto builds = test.span();
+    const GameBuild& base = builds[0];
+    const GameBuild& update = builds[1];
+    const fs::path release = scratch / "prepare" / "release";
+    const fs::path data = release / "recompdata";
+    const GameRoots roots = DefaultGameRoots(data);
+    const fs::path copies = scratch / "prepare" / "copies";
+    Write(release / "alienation.exe", "program");
+    Write(data / "user" / "savedata" / "1" / "CUSA99999" / "SAVE0000" / "data.bin", "save");
+    const auto release_files = [&] {
+        std::set<std::string> names;
+        for (fs::directory_iterator it(release), end; it != end; ++it) names.insert(Utf8(it->path().filename()));
+        return names;
+    };
+    const std::set<std::string> release_before = release_files();
+    const auto user_before = Tree(data / "user");
+
+    // A base folder that is already the active installation: nothing is copied, the game stays as it is.
+    WritePrepared(roots, base);
+    MakeActive(roots, base, 1);
+    WriteGameFolder(copies / "base", base);
+    auto prepared_before = Tree(roots.prepared);
+    Prepared run = Prepare(scratch, {copies / "base", {}}, roots, builds);
+    CHECK(run.exit_code == kPrepareOk && WellFormedProgress(run));
+    CHECK(!run.lines.empty() && run.lines.back() == "progress 1.00 Already installed");
+    CHECK(Tree(roots.prepared) == prepared_before && LastPreparedBuild(roots, builds) == &base);
+
+    // Base and the optional update: both prepared already, the update ends active.
+    WritePrepared(roots, update);
+    MakeActive(roots, update, 2);
+    MakeActive(roots, base, 3);
+    WriteSfoOnlyPackage(copies / "update.pkg", FinishedSfo(update));
+    run = Prepare(scratch, {copies / "base", copies / "update.pkg"}, roots, builds);
+    CHECK(run.exit_code == kPrepareOk && WellFormedProgress(run));
+    CHECK(LastPreparedBuild(roots, builds) == &update);
+    CHECK(!run.lines.empty() && run.lines.back() == "progress 1.00 Already installed");
+    CHECK(std::any_of(run.lines.begin(), run.lines.end(), [](const std::string& l) { return Contains(l, "progress 0.5"); }));
+
+    // The complete package (as an extracted folder) of an installed build only activates it.
+    MakeActive(roots, base, 4);
+    WriteGameFolder(copies / "complete", update);
+    Write(copies / "complete" / "sce_sys" / "param.sfo", PackageSfo(kTestTitle, kTestContent, "gd", "01.00", "01.06"));
+    run = Prepare(scratch, {copies / "complete", {}}, roots, builds);
+    CHECK(run.exit_code == kPrepareOk && LastPreparedBuild(roots, builds) == &update);
+
+    // Rejected copies change nothing and say why on the last line.
+    prepared_before = Tree(roots.prepared);
+    const auto image_before = Tree(roots.image);
+    const auto rejected = [&](const PrepareRequest& request, int code, const char* last) {
+        const Prepared r = Prepare(scratch, request, roots, builds);
+        const bool ok = r.exit_code == code && !r.lines.empty() && r.lines.back().rfind(last, 0) == 0;
+        if (!ok) {
+            std::printf("    exit %d, last line: %s\n", r.exit_code, r.lines.empty() ? "" : r.lines.back().c_str());
+        }
+        return ok && Tree(roots.prepared) == prepared_before && Tree(roots.image) == image_before &&
+               LastPreparedBuild(roots, builds) == &update && !AnyStaging(roots.prepared) && !AnyStaging(roots.image);
+    };
+    Write(copies / "garbage.pkg", std::string(0x2000, 'x'));
+    Write(copies / "not-a-game" / "readme.txt", "x");
+    WriteSfoOnlyPackage(copies / "usa.pkg",
+                        PackageSfo("CUSA04181", "UP9000-CUSA04181_00-ALIENATIONGAMEUS", "gd", "01.00", "01.00"));
+    WriteSfoOnlyPackage(copies / "base.pkg", FinishedSfo(base));
+    CHECK(rejected({copies / "update.pkg", {}}, kPrepareRejected, "Game not installed: This is an update package"));
+    CHECK(rejected({copies / "garbage.pkg", {}}, kPrepareRejected, "Game not installed: Not a PS4 package"));
+    CHECK(rejected({copies / "absent.pkg", {}}, kPrepareRejected, "Game not installed: Not a PS4 package"));
+    CHECK(rejected({copies / "not-a-game", {}}, kPrepareRejected, "Game not installed: Not a game folder"));
+    CHECK(rejected({copies / "usa.pkg", {}}, kPrepareRejected, "Game not installed: Wrong game"));
+    // A supported title ID with an unknown executable is never accepted.
+    WriteGameFolder(copies / "unknown-eboot", base);
+    Write(copies / "unknown-eboot" / "eboot.bin", "some other executable");
+    CHECK(rejected({copies / "unknown-eboot", {}}, kPrepareRejected, "Game not installed:"));
+
+    // A refused update leaves the game the first step made ready: the base, never a mix of the two copies.
+    const auto update_refused = [&](const fs::path& file, const char* last) {
+        MakeActive(roots, update, 5);
+        const Prepared r = Prepare(scratch, {copies / "base", file}, roots, builds);
+        return r.exit_code == kPrepareRejected && !r.lines.empty() && r.lines.back().rfind(last, 0) == 0 &&
+               LastPreparedBuild(roots, builds) == &base && Tree(roots.image) == image_before &&
+               !AnyStaging(roots.prepared);
+    };
+    CHECK(update_refused(copies / "base.pkg", "Update not installed: This is the base game package"));
+    CHECK(update_refused(copies / "usa.pkg", "Update not installed: Wrong game"));
+    MakeActive(roots, update, 6);
+
+    // A copy that must be installed and fails, or is cancelled, leaves the installed builds exactly as they were.
+    WriteGameFolder(copies / "base-again", base);
+    fs::remove_all(roots.prepared / base.folder);
+    fs::remove_all(roots.image / base.folder);
+    prepared_before = Tree(roots.prepared);
+    run = Prepare(scratch, {copies / "base-again", {}}, roots, builds);
+    CHECK(run.exit_code == kPrepareFailed && WellFormedProgress(run));
+    CHECK(!run.lines.empty() && run.lines.back().rfind("Game not installed:", 0) == 0);
+    CHECK(Tree(roots.prepared) == prepared_before && !AnyStaging(roots.prepared) && !AnyStaging(roots.image));
+    run = Prepare(scratch, {copies / "base-again", {}}, roots, builds, true);
+    CHECK(run.exit_code == kPrepareCancelled);
+    CHECK(!run.lines.empty() && run.lines.back().rfind("Game cancelled: Installation cancelled", 0) == 0);
+    CHECK(Tree(roots.prepared) == prepared_before && !AnyStaging(roots.prepared) && !AnyStaging(roots.image));
+    CHECK(LastPreparedBuild(roots, builds) == &update);
+
+    // Game data stays in the data folder: the release folder and the saves are untouched.
+    CHECK(release_files() == release_before);
+    CHECK(Tree(data / "user") == user_before);
+}
+
+// The settings recomplauncher.json offers: real alienation.ini keys and values, the launcher's defaults, nothing private.
+void TestManifestSettings() {
+    std::printf("manifest settings\n");
+    const std::string manifest = SourceFile("recomplauncher.json");
+    std::set<std::string> keys;
+    std::set<std::pair<std::string, std::string>> choices;
+    static const std::regex set_pair("\"set\": \\{ \"([a-z_]+)\": \"([^\"]*)\" \\}");
+    for (std::sregex_iterator it(manifest.begin(), manifest.end(), set_pair), end; it != end; ++it) {
+        keys.insert((*it)[1]);
+        choices.insert({(*it)[1], (*it)[2]});
+        CHECK(IsValidSetting((*it)[1].str(), (*it)[2].str()));
+    }
+    CHECK(keys == std::set<std::string>({"display_mode", "render_resolution", "aspect_ratio", "vsync", "frame_rate",
+                                         "gameplay_frame_rate", "controller_prompts", "skip_intro"}));
+    for (const std::string& key : keys) {
+        bool managed = false;
+        for (const ManagedSetting& setting : ManagedSettings()) {
+            managed = managed || setting.key == key;
+        }
+        CHECK(managed && !IsOnlineSetting(key) && !IsLauncherPlacementSetting(key));
+    }
+    static const std::regex default_pair("\"defaults\": \\{ \"([a-z_]+)\": \"([^\"]*)\" \\}");
+    size_t defaults = 0;
+    for (std::sregex_iterator it(manifest.begin(), manifest.end(), default_pair), end; it != end; ++it, ++defaults) {
+        for (const ManagedSetting& setting : ManagedSettings()) {
+            if (setting.key == (*it)[1].str()) {
+                CHECK(setting.default_value == (*it)[2].str());
+            }
+        }
+        CHECK(choices.count({(*it)[1], (*it)[2]}) == 1);
+    }
+    CHECK(defaults == keys.size());
+    CHECK(choices.count({"gameplay_frame_rate", "30"}) && choices.count({"gameplay_frame_rate", "60"}));
+    CHECK(std::string(kDefaultGameplayFrameRate) == "30");
+    CHECK(Contains(manifest, "\"label\": \"30 FPS (Original)\", \"set\": { \"gameplay_frame_rate\": \"30\" }"));
+    CHECK(Contains(manifest, "\"label\": \"60 FPS (Enhanced)\", \"set\": { \"gameplay_frame_rate\": \"60\" }"));
+    CHECK(!Contains(manifest, "60 FPS (Original)"));
+    for (const char* fps : {"30", "60", "90", "120", "144", "165", "240", "0"}) {
+        CHECK(choices.count({"frame_rate", fps}) == 1);
+    }
+}
+
+// RecompLauncher edits alienation.ini line by line: the game and the launcher read its values, unrelated lines survive,
+// and a launcher save keeps what RecompLauncher wrote.
+void TestSettingsRoundTrip(const fs::path& scratch) {
+    std::printf("settings round trip\n");
+    const fs::path file = scratch / "settings" / "alienation.ini";
+    CHECK(aln_gameplay_frame_rate(Utf8(file).c_str()) == ALN_GAMEPLAY_FPS_ORIGINAL);
+    Write(file, "# Alienation user settings\nonline_name = Someone\n# a comment of the player\nfsr1 = 1\n"
+                "gameplay_frame_rate=60\nframe_rate=120\nskip_intro=1\ncontroller_prompts=xbox\n");
+    CHECK(aln_gameplay_frame_rate(Utf8(file).c_str()) == ALN_GAMEPLAY_FPS_ENHANCED);
+    CHECK(aln_skip_intro(Utf8(file).c_str()) == 1);
+    LauncherSettings settings(file);
+    CHECK(settings.Get(kFrameRateKey, "60") == "120");
+    CHECK(settings.Get(kControllerPromptsKey, kDefaultControllerPrompts) == "xbox");
+    settings.Set(kVSyncKey, "0");
+    CHECK(settings.Save());
+    const std::string saved = Read(file);
+    for (const char* line : {"online_name = Someone", "# a comment of the player", "fsr1 = 1", "gameplay_frame_rate=60",
+                             "frame_rate=120", "skip_intro=1", "controller_prompts=xbox", "vsync = 0"}) {
+        CHECK(Contains(saved, line));
+    }
+    CHECK(aln_gameplay_frame_rate(Utf8(file).c_str()) == ALN_GAMEPLAY_FPS_ENHANCED);
+    Write(file, "gameplay_frame_rate=120\n");
+    CHECK(aln_gameplay_frame_rate(Utf8(file).c_str()) == ALN_GAMEPLAY_FPS_ORIGINAL);
+}
+
+} // namespace
+
+int main() {
+    std::srand(unsigned(std::random_device{}()));
+    const fs::path scratch = MakeScratch();
+    TestDataRootValidation(scratch);
+    TestResolvedFolders(scratch);
+    TestUpdaterOwnership();
+    TestPrepareArguments(scratch);
+    TestPrepare(scratch);
+    TestManifestSettings();
+    TestSettingsRoundTrip(scratch);
+    ClearEnvironment();
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    std::printf("%d checks, %d failures\n", g_checks, g_failures);
+    std::printf("%s\n", g_failures ? "FAILED" : "RecompLauncher tests passed");
+    return g_failures ? 1 : 0;
+}

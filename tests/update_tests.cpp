@@ -302,6 +302,27 @@ void TestZipAndStaging() {
   std::filesystem::path two_root;
   CHECK(!ResolveStagingRoot(two_staging, {"alienation.exe"}, two_root, error));
 
+  // ALN-ISSUE15: a release with recomplauncher.json next to alienation.exe stages and installs; one elsewhere does not.
+  const std::filesystem::path manifest_archive = temp.path / "manifest.zip";
+  WriteFile(manifest_archive, MakeZip({{"AlienationPC-v0.7.0-windows-x64/alienation.exe", "launcher"},
+                                       {"AlienationPC-v0.7.0-windows-x64/recomplauncher.json", "{\"format\": 1}"}}));
+  const std::filesystem::path manifest_staging = temp.path / "manifest-staging";
+  CHECK(ExtractZip(manifest_archive, manifest_staging, {}, error));
+  std::filesystem::path manifest_root;
+  CHECK(ResolveStagingRoot(manifest_staging, {"alienation.exe"}, manifest_root, error));
+  CHECK(ValidateStaging(manifest_root, {"alienation.exe"}, error));
+  const std::vector<std::string> manifest_files = ListStagingFiles(manifest_root, error);
+  CHECK(std::find(manifest_files.begin(), manifest_files.end(), "recomplauncher.json") != manifest_files.end());
+  WriteFile(manifest_root / "assets" / "recomplauncher.json", "{}");
+  CHECK(!ValidateStaging(manifest_root, {"alienation.exe"}, error));
+  for (const char* name : {"AlienationPC-v0.7.0-windows-x64/assets/recomplauncher.json",
+                           "AlienationPC-v0.7.0-windows-x64/settings.json", "user/recomplauncher.json"}) {
+    const std::filesystem::path other_staging = temp.path / "manifest-other-staging";
+    std::filesystem::remove_all(other_staging);
+    WriteFile(manifest_archive, MakeZip({{"AlienationPC-v0.7.0-windows-x64/alienation.exe", "launcher"}, {name, "{}"}}));
+    CHECK(!ExtractZip(manifest_archive, other_staging, {}, error));
+  }
+
   const std::filesystem::path dot_archive = temp.path / "dot.zip";
   WriteFile(dot_archive, MakeZip({{"./alienation.exe", "launcher"}}));
   const std::filesystem::path dot_staging = temp.path / "dot-staging";
@@ -533,6 +554,20 @@ void TestPaths() {
   CHECK(IsProtectedRelativePath("screenshots/a.png"));
   CHECK(IsProtectedRelativePath("alienation.ini"));
   CHECK(IsProtectedRelativePath("keys.json"));
+  // ALN-ISSUE15: RecompLauncher's manifest at the release root is the one JSON file a release may carry.
+  CHECK(!IsProtectedRelativePath("recomplauncher.json"));
+  CHECK(IsReleaseManifest("recomplauncher.json"));
+  CHECK(IsReleaseManifest("AlienationPC-v0.7.0-windows-x64/recomplauncher.json", true));
+  CHECK(!IsReleaseManifest("AlienationPC-v0.7.0-windows-x64/recomplauncher.json"));
+  for (const char* other : {"assets/recomplauncher.json", "user/recomplauncher.json", "RecompLauncher.json",
+                            "recomplauncher.json.bak", "a/b/recomplauncher.json",
+                            "settings.json", "image.json"}) {
+    CHECK(IsProtectedRelativePath(other));
+  }
+  CHECK(!IsReleaseManifest("user/recomplauncher.json", true));
+  CHECK(!IsReleaseManifest("game/recomplauncher.json", true));
+  CHECK(!IsReleaseManifest("a/b/recomplauncher.json", true));
+  CHECK(!IsReleaseManifest("a/keys.json", true));
   CHECK(IsProtectedRelativePath("CUSA04430/eboot.bin"));
   CHECK(IsProtectedRelativePath("sce_sys/param.sfo"));
   CHECK(IsProtectedRelativePath("DLC/a.bin"));

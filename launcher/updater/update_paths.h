@@ -13,6 +13,8 @@ std::filesystem::path PathFromUtf8(std::string_view text);
 bool NormalizeRelativePath(std::string_view input, std::string& normalized, std::string* reason = nullptr);
 bool IsSafeRelativePath(std::string_view path, std::string* reason = nullptr);
 bool IsProtectedRelativePath(std::string_view normalized_path);
+// The release's recomplauncher.json at the release root; `in_archive` also takes it under the ZIP's one top folder.
+bool IsReleaseManifest(std::string_view normalized_path, bool in_archive = false);
 bool PathIsWithin(const std::filesystem::path& path, const std::filesystem::path& root);
 bool IsRegularFile(const std::filesystem::path& path);
 bool HasReparseAncestor(const std::filesystem::path& path, const std::filesystem::path& root);

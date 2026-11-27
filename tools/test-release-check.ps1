@@ -12,6 +12,7 @@ $PowerShell = (Get-Process -Id $PID).Path
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
 $RootLeaves = 'alienation.exe', 'trg-updater.exe', 'README.txt', 'LICENSE.txt'
+$RecompManifest = Join-Path $Root 'recomplauncher.json'
 $AssetLeaves = 'header-art.png', 'sponsor-heart.png'
 $LicenseLeaves = 'THIRD-PARTY-LICENSES.txt', 'MSYS2-PACKAGES.txt', 'NotoSansTC\LICENSE-NotoSansTC.txt',
     'VulkanMemoryAllocator\LICENSE', 'xxhash\LICENSE'
@@ -71,6 +72,13 @@ $Cases = [ordered]@{
     'missing updater'       = @{ Path = 'trg-updater.exe'; Delete = $true }
     'missing readme'        = @{ Path = 'README.txt'; Delete = $true }
     'missing license'       = @{ Path = 'LICENSE.txt'; Delete = $true }
+    'without recomp manifest' = @{ Path = 'recomplauncher.json'; Delete = $true; Accept = $true }
+    'nested recomp manifest' = @{ Path = 'licenses\recomplauncher.json' }
+    'asset recomp manifest' = @{ Path = 'assets\launcher\recomplauncher.json' }
+    'recomp manifest folder' = @{ Path = 'recomplauncher.json'; Replace = $true }
+    'other root json'       = @{ Path = 'settings.json' }
+    'broken recomp manifest' = @{ Path = 'recomplauncher.json'; Bytes = [Text.Encoding]::ASCII.GetBytes('{ not json') }
+    'recomp manifest format' = @{ Path = 'recomplauncher.json'; Bytes = [Text.Encoding]::ASCII.GetBytes('{"format": 2}') }
     'missing header art'    = @{ Path = 'assets\launcher\header-art.png'; Delete = $true }
     'missing sponsor heart' = @{ Path = 'assets\launcher\sponsor-heart.png'; Delete = $true }
     'missing third party'   = @{ Path = 'licenses\THIRD-PARTY-LICENSES.txt'; Delete = $true }
@@ -101,6 +109,7 @@ $Cases = [ordered]@{
 function New-Stage([string]$Folder) {
     New-Item -ItemType Directory -Force $Folder | Out-Null
     foreach ($leaf in $RootLeaves) { Set-Content -LiteralPath (Join-Path $Folder $leaf) -Value 'placeholder' }
+    Copy-Item -LiteralPath $RecompManifest (Join-Path $Folder 'recomplauncher.json')
     New-Item -ItemType Directory -Force (Join-Path $Folder 'assets\launcher') | Out-Null
     foreach ($leaf in $AssetLeaves) { Set-Content -LiteralPath (Join-Path $Folder "assets\launcher\$leaf") -Value 'placeholder' }
     foreach ($leaf in $LicenseLeaves) {
@@ -155,6 +164,9 @@ try {
             $target = Join-Path $stage $extra.Path
             if ($extra.Delete) {
                 Remove-Item -LiteralPath $target
+            } elseif ($extra.Replace) {
+                Remove-Item -LiteralPath $target
+                New-Item -ItemType Directory $target | Out-Null
             } elseif ($extra.Path.EndsWith('\')) {
                 New-Item -ItemType Directory -Force $target | Out-Null
             } else {
@@ -162,7 +174,7 @@ try {
                 if ($extra.Bytes) { [IO.File]::WriteAllBytes($target, $extra.Bytes) } else { Set-Content -LiteralPath $target -Value 'placeholder' }
             }
         }
-        if ((Test-Accepted @('-Folder', $stage)) -ne ($null -eq $extra)) {
+        if ((Test-Accepted @('-Folder', $stage)) -ne ($null -eq $extra -or $extra.Accept)) {
             Write-Host "  FAIL $case"
             $failures++
         }
@@ -178,6 +190,8 @@ try {
         'zip other wrapper'      = @{ Wrapper = 'Other' }
         'zip extra file'         = @{ Entries = @("$name/notes.txt") }
         'zip user data'          = @{ Entries = @("$name/user/alienation.ini") }
+        'zip root recomp manifest' = @{ Entries = @('recomplauncher.json') }
+        'zip other json'         = @{ Entries = @("$name/recomplauncher.schema.json") }
         'zip traversal'          = @{ Entries = @("$name/../evil.txt") }
         'zip backslash'          = @{ Entries = @("$name\evil.txt") }
         'zip drive path'         = @{ Entries = @("C:/evil.txt") }

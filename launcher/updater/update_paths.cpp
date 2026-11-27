@@ -192,7 +192,20 @@ bool IsSafeRelativePath(std::string_view path, std::string* reason) {
   return NormalizeRelativePath(path, normalized, reason);
 }
 
+bool IsReleaseManifest(std::string_view normalized_path, bool in_archive) {
+  constexpr std::string_view kManifest = "recomplauncher.json";
+  if (normalized_path == kManifest) {
+    return true;
+  }
+  const size_t slash = normalized_path.find('/');
+  return in_archive && slash != std::string_view::npos && normalized_path.substr(slash + 1) == kManifest &&
+         !IsProtectedRelativePath(normalized_path.substr(0, slash));
+}
+
 bool IsProtectedRelativePath(std::string_view normalized_path) {
+  if (IsReleaseManifest(normalized_path)) {
+    return false;
+  }
   static constexpr const char* kProtectedNames[] = {
       "game", "user", "user_data", "user_data.migrating", "logs", "cache", "content", "save", "saves", "savedata",
       "settings", "profiles", "achievements", "trophy", "trophies", "screenshot", "screenshots", "online-instances",

@@ -1,0 +1,148 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Alienation",
+  "repo": "saulob/alienation-pc",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Alienation PS4 game: base or complete PKG, or extracted game folder (CUSA00062 EUR, CUSA04430 ASIA/KR)",
+      "role": "game",
+      "formats": [
+        { "type": "file", "extensions": ["pkg"] },
+        { "type": "folder" }
+      ]
+    },
+    {
+      "id": "update",
+      "label": "Official update PKG (optional, CUSA00062 1.06)",
+      "role": "update",
+      "optional": true,
+      "formats": [
+        { "type": "file", "extensions": ["pkg"] }
+      ]
+    }
+  ],
+  "start": {
+    "program": ["alienation.exe", "AlienationPC-x86_64.AppImage"],
+    "args": ["--aln-skip-launcher"]
+  },
+  "prepare": {
+    "program": ["alienation.exe", "AlienationPC-x86_64.AppImage"],
+    "args": ["--aln-prepare", "--game={input:game}", "--update={input:update}"],
+    "label": "Installing Alienation from your game files"
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/user/alienation.ini" }]
+    }
+  ],
+  "settings": [
+    {
+      "id": "display_mode",
+      "label": "Display mode",
+      "help": "Borderless Fullscreen fills the monitor. F11 switches while playing.",
+      "group": "Display",
+      "defaults": { "display_mode": "windowed" },
+      "choices": [
+        { "label": "Windowed", "set": { "display_mode": "windowed" } },
+        { "label": "Borderless Fullscreen", "set": { "display_mode": "borderless" } }
+      ]
+    },
+    {
+      "id": "render_resolution",
+      "label": "Render resolution",
+      "help": "The resolution the game renders at, scaled to the window. 1440p and above need a powerful graphics card. Builds without verified resolution sites always render at native size.",
+      "group": "Display",
+      "defaults": { "render_resolution": "native" },
+      "choices": [
+        { "label": "Native (1920x1080)", "set": { "render_resolution": "native" } },
+        { "label": "480p (854x480)", "set": { "render_resolution": "480p" } },
+        { "label": "720p (1280x720)", "set": { "render_resolution": "720p" } },
+        { "label": "1440p (2560x1440)", "set": { "render_resolution": "1440p" } },
+        { "label": "1800p (3200x1800)", "set": { "render_resolution": "1800p" } },
+        { "label": "4K (3840x2160)", "set": { "render_resolution": "4K" } }
+      ]
+    },
+    {
+      "id": "aspect_ratio",
+      "label": "Aspect Ratio",
+      "group": "Display",
+      "defaults": { "aspect_ratio": "16:9" },
+      "choices": [
+        { "label": "16:9 Original", "set": { "aspect_ratio": "16:9" } },
+        { "label": "16:10", "set": { "aspect_ratio": "16:10" } },
+        { "label": "21:9 Ultrawide", "set": { "aspect_ratio": "21:9" } },
+        { "label": "32:9 Super Ultrawide", "set": { "aspect_ratio": "32:9" } },
+        { "label": "4:3", "set": { "aspect_ratio": "4:3" } },
+        { "label": "5:4", "set": { "aspect_ratio": "5:4" } }
+      ]
+    },
+    {
+      "id": "vsync",
+      "label": "VSync",
+      "group": "Display",
+      "defaults": { "vsync": "1" },
+      "choices": [
+        { "label": "On", "set": { "vsync": "1" } },
+        { "label": "Off", "set": { "vsync": "0" } }
+      ]
+    },
+    {
+      "id": "gameplay_frame_rate",
+      "label": "Gameplay frame rate",
+      "help": "30 FPS is the original game: 30 frames a second in gameplay, 60 in menus. 60 FPS makes 60 frames a second in gameplay too; a computer that cannot keep it plays in slow motion.",
+      "group": "Frame rate",
+      "defaults": { "gameplay_frame_rate": "30" },
+      "choices": [
+        { "label": "30 FPS (Original)", "set": { "gameplay_frame_rate": "30" } },
+        { "label": "60 FPS (Enhanced)", "set": { "gameplay_frame_rate": "60" } }
+      ]
+    },
+    {
+      "id": "frame_rate",
+      "label": "Frame rate",
+      "help": "How often frames reach the window. It never changes how many frames the game makes (Gameplay frame rate) or its speed.",
+      "group": "Frame rate",
+      "defaults": { "frame_rate": "60" },
+      "choices": [
+        { "label": "30 FPS", "set": { "frame_rate": "30" } },
+        { "label": "60 FPS", "set": { "frame_rate": "60" } },
+        { "label": "90 FPS", "set": { "frame_rate": "90" } },
+        { "label": "120 FPS", "set": { "frame_rate": "120" } },
+        { "label": "144 FPS", "set": { "frame_rate": "144" } },
+        { "label": "165 FPS", "set": { "frame_rate": "165" } },
+        { "label": "240 FPS", "set": { "frame_rate": "240" } },
+        { "label": "Unlimited", "set": { "frame_rate": "0" } }
+      ]
+    },
+    {
+      "id": "controller_prompts",
+      "label": "Controller prompts",
+      "help": "PlayStation keeps the game's original symbols. Xbox shows Xbox buttons and an Xbox controller.",
+      "group": "Game",
+      "defaults": { "controller_prompts": "playstation" },
+      "choices": [
+        { "label": "PlayStation (Original)", "set": { "controller_prompts": "playstation" } },
+        { "label": "Xbox", "set": { "controller_prompts": "xbox" } }
+      ]
+    },
+    {
+      "id": "skip_intro",
+      "label": "Skip Intro",
+      "group": "Game",
+      "defaults": { "skip_intro": "0" },
+      "choices": [
+        { "label": "Off", "set": { "skip_intro": "0" } },
+        { "label": "On", "set": { "skip_intro": "1" } }
+      ]
+    }
+  ],
+  "saves": ["{data}/user/savedata"],
+  "system": {
+    "windows": { "version": "10.0.18362", "graphics": { "vulkan": "1.3" } },
+    "linux": { "glibc": "2.31", "graphics": { "vulkan": "1.3" } }
+  }
+}

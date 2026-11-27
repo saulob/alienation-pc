@@ -18,6 +18,7 @@
 
 #include "aln_launcher.h"
 #include "game_files.h"
+#include "recomplauncher.h"
 #include "utf8.h"
 
 namespace fs = std::filesystem;
@@ -78,10 +79,7 @@ Paths ResolvePaths(const PathRequest& request, const fs::path& exe_dir) {
     return paths;
 }
 
-} // namespace aln
-
-namespace aln {
-namespace {
+GameRoots DefaultGameRoots(const fs::path& exe_dir) { return DefaultsFor(exe_dir).roots; }
 
 #ifdef _WIN32
 bool ExecutableDirectory(fs::path& dir) {
@@ -103,7 +101,11 @@ bool ExecutableDirectory(fs::path& dir) {
     dir = exe.parent_path();
     return true;
 }
+#endif
 
+namespace {
+
+#ifndef _WIN32
 bool Writable(const fs::path& dir) { return access(dir.c_str(), W_OK | X_OK) == 0; }
 
 // The portable folder (game, user, logs): ALN_PORTABLE_DIR, else the folder holding the AppImage (the AppImage's own
@@ -129,6 +131,20 @@ fs::path PortableRoot(const fs::path& exe_dir) {
 #endif
 
 } // namespace
+
+fs::path DataRoot(const fs::path& exe_dir, std::string& error) {
+    const RecompLauncherData recomp = RecompLauncherDataFromEnvironment(exe_dir);
+    if (recomp.requested) {
+        error = recomp.error;
+        return recomp.root;
+    }
+#ifdef _WIN32
+    return exe_dir;
+#else
+    return PortableRoot(exe_dir);
+#endif
+}
+
 } // namespace aln
 
 extern "C" int aln_logs_directory(const char* logs_dir, const char* log_file, char* out, size_t size) {
@@ -158,9 +174,12 @@ extern "C" int aln_resolve_paths(const AlnPathRequest* request, AlnPaths* out) {
     if (!aln::ExecutableDirectory(exe_dir)) {
         return 0;
     }
-#ifndef _WIN32
-    exe_dir = aln::PortableRoot(exe_dir);
-#endif
+    std::string error;
+    exe_dir = aln::DataRoot(exe_dir, error);
+    if (!error.empty()) {
+        std::snprintf(out->error, sizeof(out->error), "%s", error.c_str());
+        return 0;
+    }
     const auto text = [](const char* value) { return std::string(value ? value : ""); };
     const aln::PathRequest asked{text(request->boot), text(request->content_profile), text(request->app0),
                                  text(request->user_dir), text(request->logs_dir)};

@@ -4,13 +4,17 @@
   nothing is published, tagged or uploaded.
 .DESCRIPTION
   Builds with tools\build.ps1 (the one RelWithDebInfo configuration) unless -SkipBuild, then stages alienation.exe
-  and trg-updater.exe without their debug information, the MSYS2 DLLs it loads (found by walking its imports), README.txt, LICENSE.txt and
-  the licence texts. The debug information goes to dist\<name>-symbols\, which is not packaged.
+  and trg-updater.exe without their debug information, the MSYS2 DLLs it loads (found by walking its imports), README.txt, LICENSE.txt,
+  the licence texts and, with -RecompLauncherManifest, recomplauncher.json. The debug information goes to
+  dist\<name>-symbols\, which is not packaged.
   The staging folder is checked by tools\check-release-folder.ps1 before the ZIP is written, and the finished ZIP and
   its .zip.sha256 are checked again through an extraction into a temporary folder. The version is the project VERSION in
   CMakeLists.txt.
 .PARAMETER SkipBuild
   Packages the existing build\cmake\clang64\bin\alienation.exe and trg-updater.exe.
+.PARAMETER RecompLauncherManifest
+  Puts recomplauncher.json next to alienation.exe. Off by default: the updaters of v0.1.1 and older refuse a ZIP that
+  holds a JSON file, so it ships once players have an updater that accepts it.
 .PARAMETER Clean
   Passes -Clean to tools\build.ps1.
 .PARAMETER VerifyOnly
@@ -24,6 +28,7 @@
 param(
     [switch]$SkipBuild,
     [switch]$Clean,
+    [switch]$RecompLauncherManifest,
     [string]$VerifyOnly
 )
 
@@ -215,6 +220,11 @@ $manifest.Add('  Configuration: licenses\ffmpeg\BUILD.txt')
 Write-Text (Join-Path $licenses 'MSYS2-PACKAGES.txt') (($manifest -join "`n") + "`n")
 $readme = (Get-Content -LiteralPath (Join-Path $root 'packaging\README.txt') -Raw).Replace('@VERSION@', $version)
 Write-Text (Join-Path $stage 'README.txt') $readme
+
+if ($RecompLauncherManifest) {
+    Write-Step 'Staging recomplauncher.json'
+    Copy-Item -LiteralPath (Join-Path $root 'recomplauncher.json') $stage
+}
 
 Write-Step 'Staging the launcher images'
 $asset_dir = Join-Path $stage 'assets\launcher'

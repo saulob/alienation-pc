@@ -46,7 +46,7 @@ add_library(aln_launcher_core STATIC addon_install.cpp boot_image.cpp build_diag
     dlc_catalog.cpp dlc_diagnostics.cpp dlc_view.cpp
     file_browser.cpp game_files.cpp game_install.cpp game_process.cpp
     game_profile.cpp header_art.cpp incident_report.cpp log_scrubber.cpp report_history.cpp online_client.cpp online_settings.cpp
-    online_view.cpp options.cpp page_icons.cpp paths.cpp frame_rate.c menu_buttons.c pkg_extract.cpp resolution.c settings.cpp
+    online_view.cpp options.cpp page_icons.cpp paths.cpp recomplauncher.cpp frame_rate.c menu_buttons.c pkg_extract.cpp resolution.c settings.cpp
     controller_prompts.cpp controller_prompts_style.c controller_prompts_data.c
     controller_prompts_glyphs_data.c exit_game_script.c exit_game_stream.cpp online_status_script.c text_fix.c text_fix_stream.cpp
     ultrawide_layout.cpp ultrawide_screen.cpp ultrawide_screen_pieces.c ultrawide_script.c store_shortcut_script.c
@@ -216,6 +216,14 @@ target_compile_definitions(aln-game-install-tests PRIVATE ALN_SOURCE_DIR="${PROJ
 target_link_libraries(aln-game-install-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-game-install-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-game-install-tests PRIVATE -Wall -Wextra)
+
+# ALN-ISSUE15: RecompLauncher's data folder, its setup step through the production installer, settings and updater
+# ownership, on synthetic folders in a temporary folder: no window, no game files.
+add_executable(aln-recomplauncher-tests EXCLUDE_FROM_ALL ../tests/recomplauncher_tests.cpp)
+target_compile_definitions(aln-recomplauncher-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(aln-recomplauncher-tests PRIVATE aln_launcher_core)
+set_target_properties(aln-recomplauncher-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-recomplauncher-tests PRIVATE -Wall -Wextra -Werror)
 
 # Unsupported-build diagnostics on synthetic SELF images, folders and stream blocks; the prepared builds as positive
 # controls when game\prepared holds them. Read-only: no game file is written, nothing is installed.
