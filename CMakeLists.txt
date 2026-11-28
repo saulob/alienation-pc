@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(alienation_pc VERSION 0.2.0 LANGUAGES C CXX)
+project(alienation_pc VERSION 0.2.1 LANGUAGES C CXX)
 set(ALN_PORT_VERSION "${PROJECT_VERSION}")
 
 if (NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
@@ -518,6 +518,7 @@ set_target_properties(aln-launcher-startup-tests PROPERTIES CXX_STANDARD 20 CXX_
 target_include_directories(aln-launcher-startup-tests PRIVATE launcher src gpu/shim)
 target_compile_definitions(aln-launcher-startup-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_compile_options(aln-launcher-startup-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-launcher-startup-tests PRIVATE Threads::Threads)
 
 # Focused tests of the swapchain image count, present mode, Gamescope detection and the Gamescope-only flip pacing;
 # not part of the default build.

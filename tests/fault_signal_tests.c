@@ -50,8 +50,9 @@ static void handler(int sig, siginfo_t *info, void *context) {
     aln_fault_write_context(2);
     if (!strcmp(mode, "nested")) {
         /* Another fault signal while this one is reported enters the handler again; the same one is blocked here. */
-        volatile int zero = 0;
-        say(1 / zero ? "" : "");
+        volatile int one = 1, zero = 0, quotient;
+        quotient = one / zero;
+        (void)quotient;
     }
     if (!strcmp(mode, "nested_same")) *(volatile int *)8 = 1;
     if (!strcmp(mode, "concurrent")) {
@@ -110,8 +111,9 @@ static int run_child(const char *which, const char *dir, long core_limit) {
     }
     if (!strcmp(which, "ill")) __builtin_trap();
     if (!strcmp(which, "fpe")) {
-        volatile int zero = 0;
-        return 1 / zero;
+        /* Clang folds 1 / x into a compare without a division; a volatile dividend keeps the idiv. */
+        volatile int one = 1, zero = 0;
+        return one / zero;
     }
     if (!strcmp(which, "raised")) raise(SIGSEGV);
     if (!strcmp(which, "recover")) {
