@@ -147,6 +147,8 @@ constexpr char kControllerPromptsHelp[] =
     "PlayStation keeps the game's original symbols. Xbox shows Xbox buttons and an Xbox controller. Applies after a restart.";
 constexpr char kAntiAliasingHelp[] =
     "SMAA smooths jagged edges on the finished picture, at a small cost in performance.";
+constexpr char kGpuPerformanceHelp[] =
+    "May reduce slowdowns during gameplay. If you notice issues, turn it Off and restart the game.";
 constexpr char kAnisotropyHelp[] =
     "Sharper textures on floors and walls seen at an angle. Game uses the game's own filtering.";
 constexpr char kShowFpsTitleHelp[] =
@@ -1498,6 +1500,8 @@ private:
         ui.Toggle("Anti-aliasing", kAntiAliasingHelp, kAntiAliasingKey, false, "Off", "SMAA");
         ui.Combo("Texture filtering", kAnisotropyHelp, kAnisotropyKey, "0",
                  {{"0", "Game"}, {"2", "2x"}, {"4", "4x"}, {"8", "8x"}, {"16", "16x"}});
+        ui.Toggle("GPU Performance (Experimental)", kGpuPerformanceHelp, kGpuWriteThroughKey, false, "Off (Default)",
+                  "On");
         ui.EndRows();
     }
 

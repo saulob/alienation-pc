@@ -26,6 +26,7 @@
 #include "aln_settings.h"
 #include "aln_stall_probe.h"
 #include "aln_toggles.h"
+#include "aln_write_through_stats.h"
 #include "boot_diagnostic.h"
 #include "log_line.h"
 #include "startup_phase.h"
@@ -455,6 +456,12 @@ void VideoOutDriver::Flip(const Request& req) {
     });
     Vulkan::FrameCapture::OnFlip(req.index >= 0 ? req.port->buffer_slots[req.index].address_left
                                                 : 0);
+
+    static AlnWriteThroughStats::Reporter write_through_report;
+    if (const auto line = write_through_report.Poll(std::chrono::steady_clock::now(),
+                                                    AlnSettings::Get().gpu_write_through.load())) {
+        std::printf("%s\n", line->c_str());
+    }
 
     // ALN_FRAME_STATS=1: flip rate, frame time spread and stall causes, every 5 seconds.
     static const bool frame_stats = AlnStats::enabled;

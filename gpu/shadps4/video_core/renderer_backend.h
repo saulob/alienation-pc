@@ -59,6 +59,11 @@ public:
     virtual void CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) = 0;
     virtual u32 ReadDataFromGds(u32 gsd_offset) = 0;
     virtual bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false) = 0;
+    /// Issue #13 experiment: true when the backend itself wrote a guest memcpy/memmove (source) or
+    /// memset (value) to [dst, dst + size).
+    virtual bool GuestBulkWrite(VAddr /*dst*/, const void* /*src*/, int /*value*/, u64 /*size*/) {
+        return false;
+    }
     virtual void WaitHostCopies() = 0;
 
     virtual void DrainDrawPipe(u32 reason, u32 line = __builtin_LINE(),

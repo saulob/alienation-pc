@@ -181,6 +181,18 @@ target_link_libraries(aln-gameplay-frame-rate-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-gameplay-frame-rate-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-gameplay-frame-rate-tests PRIVATE -Wall -Wextra -Werror)
 
+# Issue #13: the launcher's GPU Write-Through choice as the video core reads it at start (tools/test.ps1).
+add_executable(aln-gpu-write-through-settings-tests EXCLUDE_FROM_ALL ../tests/gpu_write_through_settings_tests.cpp
+    ${PROJECT_SOURCE_DIR}/gpu/shim/aln_settings.cpp)
+target_include_directories(aln-gpu-write-through-settings-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/shim
+    ${PROJECT_SOURCE_DIR}/gpu/shadps4 ${PROJECT_SOURCE_DIR}/tests)
+target_compile_definitions(aln-gpu-write-through-settings-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+    ALN_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}")
+target_link_libraries(aln-gpu-write-through-settings-tests PRIVATE aln_launcher_core)
+set_target_properties(aln-gpu-write-through-settings-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF)
+target_compile_options(aln-gpu-write-through-settings-tests PRIVATE -Wall -Wextra -Werror)
+
 # Focused tests of the Bug Report page's logic, on synthetic logs in temporary folders: no window, no network. Both incident
 # suites also run the launcher's My reports code from before Awaiting player test (tests/legacy_report_history).
 add_executable(aln-incident-tests EXCLUDE_FROM_ALL ../tests/incident_tests.cpp ../tests/legacy_report_history/legacy_report_history.cpp)

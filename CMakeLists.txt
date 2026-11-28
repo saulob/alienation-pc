@@ -398,6 +398,14 @@ target_compile_definitions(aln-buffer-arena-tests PRIVATE ALN_SOURCE_DIR="${CMAK
 target_compile_options(aln-buffer-arena-tests PRIVATE -Wall -Wextra)
 target_link_libraries(aln-buffer-arena-tests PRIVATE alngpu)
 
+# Issue #13 write-through of guest bulk writes against the write fault path, byte for byte (tools/test.ps1);
+# not part of the default build.
+add_executable(aln-gpu-write-through-tests EXCLUDE_FROM_ALL tests/gpu_write_through_tests.cpp)
+set_target_properties(aln-gpu-write-through-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-gpu-write-through-tests PRIVATE gpu/shadps4 gpu/shim)
+target_compile_definitions(aln-gpu-write-through-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_compile_options(aln-gpu-write-through-tests PRIVATE -Wall -Wextra)
+
 # Focused tests of the persistent pipeline cache rules: seal, corrupt-data recovery, atomic writes, IO queue, identity,
 # warm-up mode, failure policy (tools/test.ps1); not part of the default build.
 add_executable(aln-pipeline-cache-tests EXCLUDE_FROM_ALL tests/pipeline_cache_tests.cpp)

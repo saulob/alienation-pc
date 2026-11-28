@@ -50,6 +50,9 @@ void runtime_rwlock_report(void);
 void runtime_set_libc_tls(const void *data, uint64_t filesz, uint64_t memsz);
 void runtime_set_module_tls(uint64_t module, const void *data, uint64_t filesz, uint64_t memsz);
 void runtime_set_procparam(void *param);
+/* Guest memset (src NULL) / memcpy / memmove ask it first: non-zero when it wrote the bytes itself. */
+typedef int (*RuntimeGuestWrite)(void *dst, const void *src, int value, uint64_t size);
+void runtime_set_guest_write_hook(RuntimeGuestWrite hook);
 void **runtime_application_heap_api(void);
 uintptr_t runtime_thread_resolve(const char *name);
 void runtime_thread_report(void);

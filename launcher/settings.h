@@ -47,6 +47,8 @@ inline constexpr char kGraphicsCardKey[] = "graphics_card";
 inline constexpr char kObsoleteRendererKey[] = "renderer";
 inline constexpr char kAntiAliasingKey[] = "smaa";
 inline constexpr char kAnisotropyKey[] = "anisotropy";
+// Issue #13 experiment, read when the game starts (gpu/shim/aln_settings.h).
+inline constexpr char kGpuWriteThroughKey[] = "gpu_write_through";
 // The two keys of the one Frame rate setting (src/aln_frame_rate_choice.h): presentation (gpu/shim/aln_frame_pacing.h)
 // and the game's own rate in gameplay, read when the game starts (launcher/aln_frame_rate.h).
 inline constexpr char kFrameRateKey[] = "frame_rate";

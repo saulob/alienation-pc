@@ -15,6 +15,7 @@
 #include "aln_copy_pool.h"
 #include "aln_log_repeat.h"
 #include "aln_toggles.h"
+#include "aln_write_through_stats.h"
 #include "common/alignment.h"
 #include "common/device_lost.h"
 #include "common/gpu_trace.h"
@@ -23,6 +24,7 @@
 #include "video_core/buffer_cache/backing_memory.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/guest_write_through.h"
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/buffer_cache/texel_image_copies.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -183,6 +185,9 @@ void BufferCache::ExtendWriteFault(VAddr device_addr) {
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
     const auto flush_request = [this, device_addr, size, is_write] {
+        auto& stats = AlnWriteThroughStats::counters;
+        stats.downloads.fetch_add(1, std::memory_order_relaxed);
+        const AlnWriteThroughStats::ScopedNs timer{stats.download_ns};
         // GPU-modified ranges come as many small scattered islands,
         // so the download is widened to a window around the request
         constexpr u64 WindowSize = 512_KB;
@@ -213,6 +218,38 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         flush_request();
     } else {
         liverpool->SendCommand<true>(std::move(flush_request));
+    }
+}
+
+bool BufferCache::WriteGuestThrough(VAddr device_addr, std::span<const u8> bytes) {
+    bool written = false;
+    liverpool->SendCommand<true>([&] {
+        written = GuestWriteThrough::Apply(
+            device_addr, bytes,
+            [this](VAddr addr, u64 size) { return memory_tracker->MarkGuestWrite(addr, size); },
+            [this](VAddr addr, std::span<const u8> data) {
+                return memory->TryWriteBacking(reinterpret_cast<void*>(addr), data.data(),
+                                               data.size());
+            },
+            [this](VAddr addr, u64 size) { UploadGuestRange(addr, static_cast<u32>(size)); });
+    });
+    return written;
+}
+
+// The same arena steps as ObtainBuffer, uploading exactly [device_addr, device_addr + size).
+void BufferCache::UploadGuestRange(VAddr device_addr, u32 size) {
+    const u64 first_block = device_addr >> block_shift;
+    const u64 last_block = (device_addr + size - 1) >> block_shift;
+    const auto* arena = GetArena(first_block, last_block);
+    u64 generation = arena_generation;
+    EnsureResident(arena, first_block, last_block);
+    std::array copies{vk::BufferCopy{0, device_addr, size}};
+    if (const Buffer* staging = UploadCopies(arena, copies, size)) {
+        runtime.CopyBuffer(staging, arena, copies);
+    }
+    while (generation != arena_generation) {
+        generation = arena_generation;
+        arena = FollowMigration(arena, device_addr, size, first_block, last_block);
     }
 }
 

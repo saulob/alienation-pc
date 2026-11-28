@@ -44,6 +44,7 @@ constexpr ManagedSetting kBaseSettings[] = {
     {kGraphicsCardKey, ""},
     {kAntiAliasingKey, "0"},
     {kAnisotropyKey, "0"},
+    {kGpuWriteThroughKey, "0"},
     {kFrameRateKey, "60"},
     {kGameplayFrameRateKey, kDefaultGameplayFrameRate},
     {kShowFpsTitleKey, "0"},
