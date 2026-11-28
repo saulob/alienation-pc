@@ -564,6 +564,10 @@ class Node {
     this.focused = true;
   }
 
+  getBoundingClientRect() { return { top: 0, left: 0 }; }
+
+  scrollIntoView() {}
+
   contains(node) { return node === this || this.children.some((c) => c.contains(node)); }
 
   find(predicate, found = []) {
@@ -618,7 +622,7 @@ async function adminPage(env, { clipboard = true, stored = { [TOKEN_KEY]: TOKEN 
   const storage = { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => { store.set(key, String(value)); }, removeItem: (key) => { store.delete(key); } };
   const fire = (type, event = {}) => { for (const fn of documentListeners[type] ?? []) fn(event); };
   new Function('document', 'window', 'fetch', 'sessionStorage', 'setInterval', 'clearInterval', 'URL', 'navigator', ADMIN_JS)(
-    document, { innerWidth: 1200, innerHeight: 800 }, fetch, storage, () => 0, () => {}, urls, navigator);
+    document, { innerWidth: 1200, innerHeight: 800, scrollX: 0, scrollY: 0, scrollTo() {} }, fetch, storage, () => 0, () => {}, urls, navigator);
   const settle = async () => {
     for (let i = 0; i < 30; i++) await new Promise((resolve) => setImmediate(resolve));
   };

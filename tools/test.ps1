@@ -236,6 +236,7 @@ Add-Suite $s 'hle' 'aln-online-hle-tests' 'Matching2 rooms of 2, 3 and 4 players
 
 $s = 'Online Worker'
 Add-Suite $s 'node' 'server\lobby (npm test)' 'the whole Worker suite (ALN-YB9NZA: crash dump upload, storage, admin metadata and download; Lote 11: Awaiting player test, incident.feedback with receipt, revision, first answer final, stale and already answered, its own rate limit, additive migration of old status rows, delete removes the answer, dashboard Player feedback column, filter, detail and New count): protocol, friends, rooms, sessions, relay, edge and ingress abuse protection, hibernation, write budgets, diagnostics, admin data (in memory, no network)'
+Add-Suite $s 'node' 'server\lobby admin page' 'ALN-ADMINNAV: Bugs list columns, status and feedback badges, grouped filters, Back to report list returning to the exact row with page, list and sideways scroll, filters kept, after Save status, a report hidden by its filter, deleted or gone after Refresh, keyboard focus, sign out, unchanged admin API and Dashboard; with the existing dashboard and report tests' @{ Files = @('test/admin_nav.test.js', 'test/dashboard.test.js', 'test/incidents.test.js') }
 Add-Suite $s 'check' 'Worker protection wiring' 'every abuse-protection test file exists and npm test runs them; limiter binding, unique namespace, ping auto-response and edge gate in the sources' @{ Run = 'Test-WorkerWiring' }
 # The Wrangler already installed, as its JavaScript entry point, or $null; never installs one.
 function Get-WranglerScript {
@@ -717,6 +718,7 @@ function Invoke-SuiteRun($Suite) {
         'node' {
             $problem = Get-NodeProblem -NeedNpm
             if ($problem) { return New-Result 1 @($problem) }
+            if ($Suite.Options['Files']) { return Invoke-Process 'node' (@('--test') + $Suite.Options['Files']) (Join-Path $root 'server\lobby') 600 }
             return Invoke-Process 'npm' @('test') (Join-Path $root 'server\lobby') 600
         }
         'hle' {
