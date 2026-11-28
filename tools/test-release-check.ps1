@@ -72,7 +72,8 @@ $Cases = [ordered]@{
     'missing updater'       = @{ Path = 'trg-updater.exe'; Delete = $true }
     'missing readme'        = @{ Path = 'README.txt'; Delete = $true }
     'missing license'       = @{ Path = 'LICENSE.txt'; Delete = $true }
-    'without recomp manifest' = @{ Path = 'recomplauncher.json'; Delete = $true; Accept = $true }
+    'without recomp manifest' = @{ Path = 'recomplauncher.json'; Delete = $true }
+    'other recomp manifest' = @{ Path = 'recomplauncher.json'; Bytes = [Text.Encoding]::ASCII.GetBytes('{"format": 1}') }
     'nested recomp manifest' = @{ Path = 'licenses\recomplauncher.json' }
     'asset recomp manifest' = @{ Path = 'assets\launcher\recomplauncher.json' }
     'recomp manifest folder' = @{ Path = 'recomplauncher.json'; Replace = $true }
@@ -125,13 +126,14 @@ function Test-Accepted([string[]]$Arguments) {
     return $LASTEXITCODE -eq 0
 }
 
-function New-ReleaseZip([string]$Stage, [string]$Zip, [string]$Wrapper, [string[]]$ExtraEntries = @()) {
+function New-ReleaseZip([string]$Stage, [string]$Zip, [string]$Wrapper, [string[]]$ExtraEntries = @(), [string]$Omit = '') {
     $stream = [IO.File]::Open($Zip, [IO.FileMode]::CreateNew)
     try {
         $archive = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Create)
         try {
             foreach ($file in Get-ChildItem -LiteralPath $Stage -Recurse -File) {
                 $entry = $file.FullName.Substring($Stage.Length + 1).Replace('\', '/')
+                if ($entry -eq $Omit) { continue }
                 if ($Wrapper) { $entry = "$Wrapper/$entry" }
                 [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $entry)
             }
@@ -191,6 +193,7 @@ try {
         'zip extra file'         = @{ Entries = @("$name/notes.txt") }
         'zip user data'          = @{ Entries = @("$name/user/alienation.ini") }
         'zip root recomp manifest' = @{ Entries = @('recomplauncher.json') }
+        'zip without recomp manifest' = @{ Omit = 'recomplauncher.json' }
         'zip other json'         = @{ Entries = @("$name/recomplauncher.schema.json") }
         'zip traversal'          = @{ Entries = @("$name/../evil.txt") }
         'zip backslash'          = @{ Entries = @("$name\evil.txt") }
@@ -209,7 +212,8 @@ try {
         $zip = Join-Path $folder $zipName
         $wrapper = if ($options.ContainsKey('Wrapper')) { $options.Wrapper } else { $name }
         $entries = if ($options.ContainsKey('Entries')) { $options.Entries } else { @() }
-        New-ReleaseZip $zipStage $zip $wrapper $entries
+        $omit = if ($options.ContainsKey('Omit')) { $options.Omit } else { '' }
+        New-ReleaseZip $zipStage $zip $wrapper $entries $omit
         if (-not $options.ContainsKey('NoSidecar')) {
             $hash = if ($options.ContainsKey('Hash')) { $options.Hash } else { $null }
             $sidecarName = if ($options.ContainsKey('SidecarName')) { $options.SidecarName } else { $null }

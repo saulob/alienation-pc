@@ -100,6 +100,8 @@ check_appdir() { # dir [the AppImage file, whose runtime is an ELF too]
         problem 'recomplauncher.json is not a regular file at the AppDir root'
     grep -Eq '"format"[[:space:]]*:[[:space:]]*1[[:space:]]*[,}]' "$dir/recomplauncher.json" 2>/dev/null ||
         problem 'recomplauncher.json is not format 1'
+    cmp -s "$root/recomplauncher.json" "$dir/recomplauncher.json" ||
+        problem 'recomplauncher.json differs from the repository copy'
     for leaf in AppRun "$desktop_file" "usr/share/applications/$desktop_file" "$metainfo" alienation-pc.png \
                 usr/share/icons/hicolor/256x256/apps/alienation-pc.png usr/bin/alienation \
                 usr/bin/assets/launcher/header-art.png usr/bin/assets/launcher/sponsor-heart.png \

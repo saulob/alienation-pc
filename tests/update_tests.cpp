@@ -303,9 +303,11 @@ void TestZipAndStaging() {
   CHECK(!ResolveStagingRoot(two_staging, {"alienation.exe"}, two_root, error));
 
   // ALN-ISSUE15: a release with recomplauncher.json next to alienation.exe stages and installs; one elsewhere does not.
+  const std::string release_manifest = ReadFile(std::filesystem::path(ALN_SOURCE_DIR) / "recomplauncher.json");
+  CHECK(release_manifest.find("\"format\": 1") != std::string::npos);
   const std::filesystem::path manifest_archive = temp.path / "manifest.zip";
   WriteFile(manifest_archive, MakeZip({{"AlienationPC-v0.7.0-windows-x64/alienation.exe", "launcher"},
-                                       {"AlienationPC-v0.7.0-windows-x64/recomplauncher.json", "{\"format\": 1}"}}));
+                                       {"AlienationPC-v0.7.0-windows-x64/recomplauncher.json", release_manifest}}));
   const std::filesystem::path manifest_staging = temp.path / "manifest-staging";
   CHECK(ExtractZip(manifest_archive, manifest_staging, {}, error));
   std::filesystem::path manifest_root;
@@ -313,6 +315,7 @@ void TestZipAndStaging() {
   CHECK(ValidateStaging(manifest_root, {"alienation.exe"}, error));
   const std::vector<std::string> manifest_files = ListStagingFiles(manifest_root, error);
   CHECK(std::find(manifest_files.begin(), manifest_files.end(), "recomplauncher.json") != manifest_files.end());
+  CHECK(ReadFile(manifest_root / "recomplauncher.json") == release_manifest);
   WriteFile(manifest_root / "assets" / "recomplauncher.json", "{}");
   CHECK(!ValidateStaging(manifest_root, {"alienation.exe"}, error));
   for (const char* name : {"AlienationPC-v0.7.0-windows-x64/assets/recomplauncher.json",
@@ -465,7 +468,8 @@ void TestRollback() {
     WriteFile(staging / "trg-updater.exe", "new helper");
     WriteFile(staging / "rexruntime.dll", "new runtime");
     WriteFile(staging / "assets" / "new" / "data.png", "new nested file");
-    WriteFile(manifest, "alienation.exe\ntrg-updater.exe\nrexruntime.dll\nassets/new/data.png\n");
+    WriteFile(staging / "recomplauncher.json", "{\"format\": 1}");
+    WriteFile(manifest, "alienation.exe\ntrg-updater.exe\nrexruntime.dll\nassets/new/data.png\nrecomplauncher.json\n");
   };
   stage();
 
@@ -484,6 +488,7 @@ void TestRollback() {
   CHECK(failed.status == InstallStatus::kInstallFailedRolledBack);
   CHECK(ReadFile(install / "alienation.exe") == "old launcher");
   CHECK(!std::filesystem::exists(install / "trg-updater.exe"));
+  CHECK(!std::filesystem::exists(install / "recomplauncher.json"));
   CHECK(ReadFile(install / "rexruntime.dll") == "old runtime");
   CHECK(ReadFile(install / "user" / "alienation.ini") == "player settings");
   CHECK(ReadFile(install / "user" / "savedata" / "1" / "CUSA04430" / "SAVE0.DAT") == "save data");
@@ -500,6 +505,7 @@ void TestRollback() {
   CHECK(ReadFile(install / "trg-updater.exe") == "new helper");
   CHECK(ReadFile(install / "rexruntime.dll") == "new runtime");
   CHECK(ReadFile(install / "assets" / "new" / "data.png") == "new nested file");
+  CHECK(ReadFile(install / "recomplauncher.json") == "{\"format\": 1}");
   CHECK(ReadFile(install / "user" / "alienation.ini") == "player settings");
   CHECK(ReadFile(install / "user" / "savedata" / "1" / "CUSA04430" / "SAVE0.DAT") == "save data");
   CHECK(ReadFile(install / "game" / "eboot.bin") == "game files");

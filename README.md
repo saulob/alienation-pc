@@ -8,6 +8,8 @@
 [![Downloads](https://img.shields.io/github/downloads/saulob/alienation-pc/total?style=for-the-badge&color=19B7A5&labelColor=071217&cacheSeconds=300)](https://github.com/saulob/alienation-pc/releases)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20experimental%20%7C%20Steam%20Deck%20experimental-00acc1?style=for-the-badge&labelColor=071217)
 
+<a href="https://recomplauncher.com/game/alienation-pc"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 <sub>The original Alienation PS4 x86-64 game code runs on the PC with a replacement for the PS4 system libraries and a Vulkan renderer derived from <a href="https://github.com/shadps4-emu/shadPS4">shadPS4</a>. <b>The game itself is not included</b>: bring your own legally obtained, supported Alienation PS4 package.</sub>
 
 </div>
