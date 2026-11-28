@@ -14,6 +14,9 @@ extern "C" {
  * Called before runtime_cheats_start; turning it on also drops whatever is already set. */
 void runtime_cheats_set_online(int online);
 int runtime_cheats_online_locked(void);
+/* The gameplay step rate the game was started with (30 or 60): the game advances one fixed step per frame. */
+void runtime_cheats_set_gameplay_fps(int fps);
+int runtime_cheats_gameplay_fps(void);
 
 /* The start of a game session: the saved values (one per cheat, aln_saved_cheats) and the cheats this build has
  * verified hooks for. Every change the F10 menu made is dropped. */

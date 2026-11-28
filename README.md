@@ -16,7 +16,7 @@
 
 ## Status
 
-- **v0.1.1 is the current release**; v0.1.0 was the first public release.
+- **v0.2.0 is the current release** (see [docs/releases/v0.2.0.md](docs/releases/v0.2.0.md)); v0.1.0 was the first public release.
 - **Windows is the primary tested platform.** The Linux x86_64 AppImage and Steam Deck support are **experimental**: they are checked headlessly, but have not been tested on Steam Deck hardware.
 - **Vulkan is the only supported release renderer.**
 - **Online 2-player** gameplay has been tested by hand. **3 and 4-player** online protocol and session paths are validated headlessly and have had less manual gameplay testing.
@@ -31,6 +31,8 @@ Release notes, including known issues: [docs/releases](docs/releases).
   - **Public Lobby** and public rooms, **Friends**, **Friend Codes** and **friend requests**, **invites** and **Accept and play**
   - **Direct P2P gameplay** with **automatic relay fallback**, and **Windows / Linux cross-platform** online play
 - **Local co-op for up to 4 players** on CUSA00062 1.06. See [Local Co-op](#local-co-op)
+- **DLC installation** from your own packages: 18 European add-ons on CUSA00062 1.06. See [DLC support](#dlc-support)
+- **Cheats** for offline and local play, including No Clip and Movement Speed. See [Cheats](#cheats)
 - **Built-in Bug Report page** with a previewed, filtered log. See [Bug Report](#bug-report)
 - **4K internal render resolution** (480p to 4K), separate from the window size
 - **True Ultrawide** (experimental) with 21:9 and 32:9
@@ -113,9 +115,46 @@ Install the base game first (**Install game...**), then press **Install update..
 
 A complete 1.06 package already holds the update: install it with **Install game**. Install update then refuses the official 1.06 update before changing anything ("This game already contains version 1.06"), and Remove update is not offered: there is no separate update layer.
 
-### Installing DLC
+## DLC support
 
-Open the **DLC** page (below **Play** in the launcher sidebar) to install compatible European (`CUSA00062`) add-on packages from your own copy of the game with **Install DLC...** or **Install all from folder...**. European DLC requires game update **1.06**; no DLC files are included, and source `.pkg` files are never modified. Add-ons are stored separately under `game\addcont\CUSA00062\` without touching base files or saves. See [docs/DLC.md](docs/DLC.md) for details and unknown-package diagnostics.
+v0.2.0 installs Alienation DLC from the launcher. **You need your own legally obtained DLC packages (`.pkg`); no DLC
+files are included.** The installer checks each package's identity (title, region, publisher, content ID) and whether
+the game can use it before anything is written. Installed add-ons stay separate from the base game, the update and your
+saves, under `game\addcont\CUSA00062\`, and updating the port keeps them.
+
+| Build | DLC |
+| --- | --- |
+| CUSA00062 1.00 (EUR) | **Not supported**: this executable never asks for add-ons; DLC installed under 1.06 is kept and shown as Inactive |
+| CUSA00062 1.06 (EUR), base + update | **Supported**: 18 add-ons |
+| CUSA00062 1.06 (EUR), complete package | **Supported**, the same as the official 1.06 |
+| CUSA04430 1.00 (ASIA/KR) | **Not supported** by the executable recognised today; European DLC is refused |
+
+The 1.00 builds do not have the scripts and content the European 1.06 update added for DLC: there is nothing a
+"purchased" answer alone could unlock there. Extending DLC to other builds is being investigated for a later version;
+it is not part of v0.2.0.
+
+- **Windows:** the installer and the game's DLC support are available.
+- **Linux:** the same installer and runtime as Windows; DLC in real play and the compiled Linux tests are still to be
+  confirmed.
+- **Steam Deck:** the same AppImage as Linux, not yet confirmed on Steam Deck hardware.
+
+The installer and the game's per-add-on answer are tested automatically; the DLC items have not yet been confirmed in
+real play, so Bug Reports about DLC are welcome.
+
+**Where:** the **DLC** page, directly below **Play** in the launcher sidebar.
+
+- **Install DLC...** installs one package; **Install all from folder...** installs every recognised package of a
+  folder and ends with a summary (Installed, Already installed, Unknown, Failed and, when there are any, Bundles
+  skipped).
+- The **Add-on packages** list shows each add-on as **Installed**, **Not installed** or **Inactive** (installed, but
+  the active build cannot use it), and a bundle folder left by an earlier version as **Not used**. The card shows how
+  many of the 18 are installed.
+- **Remove** on a row, or **Remove all**, removes installed add-ons; installing a package again later works as the
+  first time. Close the game before installing or removing DLC.
+- Bundle packages (Conquerors Pack, Survivors Pack, DLC Season Pass) are refused: the game uses only the add-ons they
+  contain, which come as packages of their own.
+
+Details: [docs/DLC.md](docs/DLC.md). Build differences: [docs/GAME_BUILDS.md](docs/GAME_BUILDS.md).
 
 ## Online Co-op
 
@@ -162,7 +201,7 @@ Xbox, PlayStation and other controllers that SDL3 knows work without setup, and 
 
 Local co-op plays **offline**: the game itself leaves online play when a local player joins. CUSA00062 1.00 and CUSA04430 1.00 do not have it.
 
-## Cheats (0.2.0, in development)
+## Cheats
 
 The launcher has a **Cheats** page and the game has a **Cheats** menu on **F10**. F10 is a configurable port hotkey on
 the Controls page, and the F1 Options menu has the same page. The cheats are:
@@ -181,7 +220,8 @@ meant for offline and local play: **Online Play** (the launcher switch or `ALN_O
 then only says so.
 
 **Status:** every row hooks the game's own scripts on all three builds, verified against the game files. All but
-Add XP Multiplier (+1x) are confirmed in play. Details: [docs/CHEATS.md](docs/CHEATS.md).
+Add XP Multiplier (+1x) are confirmed in play; No Clip so far only on Windows with CUSA00062 1.06. Details:
+[docs/CHEATS.md](docs/CHEATS.md).
 
 ## Bug Report
 

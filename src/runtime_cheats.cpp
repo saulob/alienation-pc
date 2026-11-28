@@ -20,6 +20,7 @@ std::atomic<int64_t (*)(void)> g_clock{nullptr};
 std::array<std::atomic<int>, aln::cheats::kCheatCount> g_saved{};
 std::atomic<unsigned> g_supported{0};
 std::atomic<bool> g_online{false};
+std::atomic<int> g_gameplay_fps{30};
 std::atomic<int> g_points_bonus{0};
 
 bool Valid(int cheat) {
@@ -81,6 +82,14 @@ extern "C" void runtime_cheats_set_online(int online) {
 
 extern "C" int runtime_cheats_online_locked(void) {
     return g_online.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+extern "C" void runtime_cheats_set_gameplay_fps(int fps) {
+    g_gameplay_fps.store(fps == 60 ? 60 : 30, std::memory_order_relaxed);
+}
+
+extern "C" int runtime_cheats_gameplay_fps(void) {
+    return g_gameplay_fps.load(std::memory_order_relaxed);
 }
 
 extern "C" void runtime_cheats_start(const int* saved, size_t count, unsigned supported) {

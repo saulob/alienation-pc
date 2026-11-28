@@ -2248,7 +2248,8 @@ test('Lote 4: the session end marks are the lines the port writes', () => {
   const source = (path) => readFileSync(new URL(`../../../${path}`, import.meta.url), 'utf8');
   assert.ok(source('gpu/shim/common/device_lost.cpp').includes(`"${SESSION_END_MARKS.deviceLost}%s (%s), result %d`));
   const trace = source('gpu/shim/common/gpu_trace.cpp');
-  assert.ok(trace.includes('"GPU trace: %s, detected on thread %u (%s)\\n"') && trace.includes('"Vulkan operation failed"'));
+  assert.ok(trace.includes('aln_log_linef(stderr, "GPU trace: %s, detected on thread %u (%s)"') &&
+            trace.includes('"Vulkan operation failed"'));
   const guard = source('src/crash_guard.c');
   assert.ok(guard.includes('text_str(&text, "CRASH: ");') && guard.includes('case ALN_CRASH_FATAL_STOP: return "fatal stop";'));
   for (const epilogue of SESSION_END_MARKS.crashEpilogue) assert.ok(guard.includes(`"${epilogue}`), epilogue);

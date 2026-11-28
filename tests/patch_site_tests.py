@@ -534,6 +534,7 @@ def check_script_sites(label, build, code_block):
     check_noclip_entry(label, code, sites)
     check_noclip_fall(label, code, sites, script_imports(code_block), build in NOCLIP_FALL_BUILDS)
     check_native_xp(label, build, code, lengths, starts, {offset for _, offset, *_ in sites})
+    check_points_count(label, code_block, code, lengths, sites)
 
 
 def check_noclip_ground(label, code, sites, imports, lengths):
@@ -641,6 +642,50 @@ def check_noclip_sites(label, code, sites):
           f'{label}: the No Clip toggle does not read wallhack')
     check(code[places[0] - 1:places[0] + 5] == NOCLIP_MARKER_STORE and moving < places[0] < idle,
           f'{label}: the No Clip marker store is not the handler\'s')
+
+
+def check_points_count(label, code_block, code, lengths, sites):
+    """The game's unused ability point count, where Add 10 Ability Points adds its bonus: it sums the level schedule and
+    the inventory's active_talent_point / passive_talent_point resources, and every way out returns max(0, total). So a
+    save whose upgrades used the bonus never shows a negative count after a restart; earned points first repay them."""
+    starts = [offset - 4 for action, offset, *_ in sites if action == 'POINTS_PLAYER']
+    check(len(starts) == 1 and code[starts[0]:starts[0] + 2] == b'\x00\x20',
+          f'{label}: the unused point count does not start at its POINTS_PLAYER site')
+    if len(starts) != 1:
+        return
+    imports = script_imports(code_block)
+    table = struct.unpack_from('<I', code_block, 0x20)[0]
+
+    def constant(index):
+        text = struct.unpack_from('<I', code_block, table + 8 * index + 4)[0]
+        return code_block[text:code_block.index(b'\0', text)].decode('latin-1')
+
+    seen, pending, returns, constants, natives = set(), [starts[0]], [], set(), set()
+    while pending:
+        at = pending.pop()
+        while at not in seen and at < len(code):
+            seen.add(at)
+            op = code[at]
+            size = lengths[op] or 1
+            if op == 0x08:
+                constants.add(constant(struct.unpack_from('<H', code, at + 1)[0]))
+            if op == 0x1f:
+                natives.add(imports.get(struct.unpack_from('<H', code, at + 1)[0], '?'))
+            if op in (0x1b, 0x1c, 0x1d, 0x35):
+                pending.append(struct.unpack_from('<I', code, at + 1)[0])
+            if op == 0x0c:
+                returns.append(at)
+            if op in (0x0c, 0x1e, 0x38, 0x1b):
+                break
+            at += size
+    check({'active_talent_point', 'passive_talent_point'} <= constants and 'list_range' in natives,
+          f'{label}: the unused point count no longer reads the talent point resources')
+    check(len(returns) >= 2, f'{label}: the unused point count has {len(returns)} returns')
+    for at in returns:
+        clamp = code[at - 9:at]
+        native = imports.get(struct.unpack_from('<H', clamp, 5)[0]) if len(clamp) == 9 else None
+        check(clamp[:2] == b'\x06\x00' and clamp[2] == 0x0b and clamp[4] == 0x1f and native == 'max' and clamp[7] == 0x0b,
+              f'{label}: the unused point count returns at {at:#x} without max(0, total)')
 
 
 def check_native_xp(label, build, code, lengths, starts, trapped):
@@ -819,6 +864,56 @@ def payload_crc(stream, offset, payload_offset, zsize):
     return zlib.crc32(stream.read(zsize)) & 0xFFFFFFFF
 
 
+ADDCONT_INFO_NID = b'm47juOmH0VE'
+DLC_NATIVES = ('is_bullet_color_installed', 'is_comms_messages_enabled', 'is_healer_level_upgrade_enabled',
+               'is_lasergun_enabled', 'is_ninja_level_upgrade_enabled', 'is_spheregun_enabled', 'is_suit_paint_enabled',
+               'is_tank_level_upgrade_enabled', 'is_vortex_grenade_enabled', 'is_weapon_hack_enabled')
+DLC_CONTENT = (b'AN.Weapons.Bullets.Laser', b'Player.Devastator.DevastatorSpawner', b'Player.Collapser.CollapserSpawner',
+               b'Player.VortexGrenade.VortexGrenadeSpawner', b'AN.Menu.Items.Bullet_Color_Item', b'an__drm__comms_messages')
+
+
+def dlc_catalog():
+    """(label, bundle) of every launcher/dlc_catalog.cpp entry."""
+    text = (ROOT / 'launcher' / 'dlc_catalog.cpp').read_text(encoding='utf-8')
+    return [(label, bundle == 'true') for label, bundle in
+            re.findall(r'"EP9000-CUSA00062_00-([A-Z0-9]{16})", "\1", kDlcRequiredVersion, (true|false)\}', text)]
+
+
+def eboot_dlc_labels(eboot):
+    """The executable's add-on label table: 16-character labels, 17 bytes apart, from its first entry on."""
+    start = eboot.find(b'ANBULLETCOLOR001\0')
+    labels = []
+    while start >= 0 and re.fullmatch(rb'[A-Z0-9]{16}\0', eboot[start:start + 17]):
+        labels.append(eboot[start:start + 16].decode())
+        start += 17
+    return labels
+
+
+def check_dlc_support(label, build, code_block):
+    """DLC exists only where the game asks for it. 1.06 imports sceAppContentGetAddcontInfo, its label table is exactly
+    the catalog's add-ons (never a bundle), and its scripts call the entitlement natives and hold the add-on content.
+    1.00 and ASIA/KR have none of these, so there is nothing a port could switch on there."""
+    eboot = (ROOT / 'game' / 'prepared' / build / 'eboot.bin').read_bytes()
+    entries = dlc_catalog()
+    addons = {name for name, bundle in entries if not bundle}
+    check(len(entries) == 21 and len(addons) == 18, f'{label}: the DLC catalog has {len(entries)} entries')
+    table = eboot_dlc_labels(eboot)
+    natives = set(script_imports(code_block).values())
+    content = [needle for needle in DLC_CONTENT if needle in code_block]
+    supported = feature_parity.PARITY[build]['DLC'][0] == feature_parity.SUPPORTED
+    if supported:
+        check(eboot.count(ADDCONT_INFO_NID) == 1, f'{label}: sceAppContentGetAddcontInfo is not imported')
+        check(len(table) == len(set(table)) and set(table) == addons,
+              f'{label}: the add-on label table {table} is not the catalog\'s add-ons {sorted(addons)}')
+        check(set(DLC_NATIVES) <= natives, f'{label}: entitlement natives missing: {sorted(set(DLC_NATIVES) - natives)}')
+        check(len(content) == len(DLC_CONTENT), f'{label}: add-on content missing from the scripts')
+    else:
+        check(ADDCONT_INFO_NID not in eboot and not table and not any(name.encode() in eboot for name in addons),
+              f'{label}: the executable asks for add-ons, unlike the parity table')
+        check(not set(DLC_NATIVES) & natives and not content,
+              f'{label}: the scripts hold add-on natives or content {sorted(set(DLC_NATIVES) & natives)} {content}')
+
+
 def check_local_coop(label, build, stream, offset, zsize, dsize):
     """Local co-op is what the build's own menus offer: the join message exists only where the parity table says so."""
     stream.seek(offset + 0x28)
@@ -827,6 +922,7 @@ def check_local_coop(label, build, stream, offset, zsize, dsize):
     check_status_script(label, code)
     check_script_sites(label, build, code)
     check_script_timing(label, code)
+    check_dlc_support(label, build, code)
     offered = b'menu__missions__squad_join_local' in code and b'local_user_join' in code
     check(offered == (feature_parity.PARITY[build]['Local co-op'][0] == feature_parity.SUPPORTED),
           f'{label}: the menus {"offer" if offered else "do not offer"} local co-op, unlike the parity table')

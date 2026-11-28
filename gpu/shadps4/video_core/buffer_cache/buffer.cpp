@@ -3,6 +3,7 @@
 
 #include <numeric>
 
+#include "aln_log_repeat.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/gpu_address_map.h"
@@ -132,11 +133,15 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
             Common::GpuTrace::Record(Common::GpuTrace::Event::AllocationFallback, buffer_ci.size,
                                      Common::GpuTrace::Tag(BufferTypeName(mem_type).data()),
                                      u64(Common::GpuTrace::Fallback::BufferOverBudget));
-            LOG_WARNING(Render_Vulkan, "Allocating a {} MiB {} buffer over budget: {}{}",
-                        buffer_ci.size >> 20, BufferTypeName(mem_type),
-                        vk::to_string(vk::Result{result}),
-                        result == VK_SUCCESS ? ", in " + AllocationMemoryType(allocator, allocation)
-                                             : std::string{});
+            static std::atomic<u64> over_budget{0};
+            if (const u64 n = AlnLogRepeat::Next(over_budget); AlnLogRepeat::ShouldLog(n)) {
+                LOG_WARNING(Render_Vulkan, "Allocating a {} MiB {} buffer over budget: {}{} (event {})",
+                            buffer_ci.size >> 20, BufferTypeName(mem_type),
+                            vk::to_string(vk::Result{result}),
+                            result == VK_SUCCESS ? ", in " + AllocationMemoryType(allocator, allocation)
+                                                 : std::string{},
+                            n);
+            }
         }
         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
             LOG_CRITICAL(Render_Vulkan, "A {} MiB {} buffer failed even over budget; the game cannot continue",

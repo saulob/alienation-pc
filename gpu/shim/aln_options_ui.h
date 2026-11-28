@@ -31,5 +31,7 @@ void SendToMenu(const aln::menu::RoutedButton& routed);
 // A controller that leaves, or every controller on lost focus: their chord state and any ImGui gamepad key still down.
 void ForgetPad(uint32_t pad);
 void ForgetAllPads();
+// A controller that arrives holds nothing yet: only its chord state starts fresh; keys other controllers hold stay down.
+void ForgetPadChord(uint32_t pad);
 
 } // namespace AlnOptionsUi

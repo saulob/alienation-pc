@@ -161,7 +161,7 @@ def check_packagers():
         check(component in third, f'THIRD-PARTY-LICENSES.txt does not list {component}')
     check('ANGLE' not in third and 'Sync-AngleRuntime' not in windows and 'Get-AngleDlls' not in checker,
           'the packages ship or credit ANGLE')
-    check('RelWithDebInfo' in read('tools/build.ps1') and '--strip-debug' in windows and '--strip-debug' in linux,
+    check('RelWithDebInfo' in read('tools/build.ps1') and '--strip-all' in windows and '--strip-debug' in linux,
           'the packages do not strip the debug information of the tested build')
     for script in ('tools/package.ps1', 'tools/package-release.ps1', 'tools/package-linux.sh', 'tools/package-release-linux.sh'):
         text = read(script)
@@ -203,7 +203,7 @@ def check_update_infrastructure():
         check(f'L"{variable}"' in platform and f'"{variable}"' in platform,
               f'{variable} is not removed from the environment of the restarted program')
     cmake = read('launcher/CMakeLists.txt')
-    check(re.search(r'add_executable\(trg-updater WIN32 .*?target_link_options\(trg-updater PRIVATE -static\)', cmake, re.S),
+    check(re.search(r'add_executable\(trg-updater WIN32 .*?target_link_options\(trg-updater PRIVATE -static[ )]', cmake, re.S),
           'trg-updater is not linked statically')
     checker = read('tools/check-release-folder.ps1')
     check('trg-updater.exe imports' in checker, 'the release checker does not verify the helper imports')
@@ -242,6 +242,41 @@ def check_ffmpeg():
           'a packager does not refuse a GPL FFmpeg')
 
 
+VIRUSTOTAL_LINK = re.compile(r'https?://(?:www\.)?virustotal\.com/[^\s)>\]]*', re.I)
+VIRUSTOTAL_FILE = re.compile(r'https://www\.virustotal\.com/gui/file/([0-9a-f]{64})(?:\?nocache=1)?')
+
+
+def virustotal_problems(text):
+    """A VirusTotal link is only the report of a real file of this release: the file URL of a 64-digit SHA-256 that the
+    notes list as that file's hash. Until the files exist the section says pending and links nothing; no placeholder
+    stands in for a hash."""
+    problems = []
+    listed = set(re.findall(r'`[^`]+` \| `([0-9a-f]{64})`', text))
+    for link in VIRUSTOTAL_LINK.findall(text):
+        match = VIRUSTOTAL_FILE.fullmatch(link)
+        if not match:
+            problems.append(f'VirusTotal link is not a file report: {link}')
+        elif match.group(1) not in listed:
+            problems.append(f'VirusTotal report of a hash the notes do not list: {match.group(1)}')
+    if re.search(r'SHA256_[A-Z_]+|<sha256 of|0{64}|f{64}', text):
+        problems.append('a placeholder stands in for a SHA-256')
+    return problems
+
+
+def check_virustotal(text, name):
+    for problem in virustotal_problems(text):
+        check(False, f'{name}: {problem}')
+    real = 'a' * 63 + 'b'
+    row = f'| `AlienationPC-v9.9.9-windows-x64.zip` | `{real}` |'
+    link = f'https://www.virustotal.com/gui/file/{real}?nocache=1'
+    check(not virustotal_problems('## VirusTotal\n\nPending: not checked yet.'), 'a pending VirusTotal section is refused')
+    check(not virustotal_problems(f'{row}\n[VirusTotal]({link})'), 'a listed file report is refused')
+    check(virustotal_problems(f'[VirusTotal]({link})') != [], 'a report of an unlisted hash is accepted')
+    check(virustotal_problems('[VirusTotal](https://www.virustotal.com/gui/home/upload)') != [],
+          'a VirusTotal link that is no file report is accepted')
+    check(virustotal_problems('| `x.zip` | SHA256_WINDOWS_ZIP |') != [], 'a SHA-256 placeholder is accepted')
+
+
 def check_release_notes(current):
     notes = ROOT / 'docs' / 'releases' / f'v{current}.md'
     check(notes.is_file(), f'no release notes in docs/releases/v{current}.md')
@@ -249,8 +284,37 @@ def check_release_notes(current):
         text = notes.read_text(encoding='utf-8')
         for name in (f'AlienationPC-v{current}-windows-x64.zip', f'AlienationPC-v{current}-x86_64.AppImage'):
             check(name in text, f'the release notes do not name {name}')
-        check('virustotal' not in text.lower(), 'the release notes link VirusTotal')
-        check('Known issues' in text and 'No game files' in text, 'the release notes lack known issues or the no-game-files note')
+        check_virustotal(text, f'docs/releases/v{current}.md')
+        check(('Known issues' in text or 'Known limitations' in text) and 'No game files' in text,
+              'the release notes lack known issues or the no-game-files note')
+
+
+def check_release_programs():
+    """The Windows programs link without a PE time stamp and are staged without symbols, checked before the ZIP is
+    written; the packager prints the hashes of the ZIP and both programs, and RELEASE_SECURITY.md lists all four files."""
+    cmake = read('CMakeLists.txt')
+    windows = re.search(r'if \(WIN32\)\n(.*?)\nelse\(\)', cmake[cmake.index('add_executable(alienation '):], re.S)
+    check(windows is not None and 'target_link_options(alienation PRIVATE' in windows.group(1) and
+          '-Wl,--no-insert-timestamp' in windows.group(1), 'alienation.exe is linked with a PE time stamp')
+    launcher = read('launcher/CMakeLists.txt')
+    check('target_link_options(trg-updater PRIVATE -static -Wl,--no-insert-timestamp)' in launcher,
+          'trg-updater.exe is linked with a PE time stamp')
+    check('-Wl,--no-insert-timestamp' not in cmake[:cmake.index('add_executable(alienation ')],
+          'the time stamp option reaches targets other than the Windows programs')
+    package = read('tools/package.ps1')
+    check(package.count('& $objcopy --strip-all "--add-gnu-debuglink=') == 2 and '--strip-debug' not in package,
+          'tools/package.ps1 stages a program with its symbol table')
+    check('function Test-ReleaseProgram' in package and "Test-ReleaseProgram (Join-Path $stage $program)" in package and
+          'the PE header has a link time stamp' in package and 'it still has a COFF symbol table' in package,
+          'tools/package.ps1 does not refuse a stamped or unstripped program')
+    check("foreach ($program in 'alienation.exe', 'trg-updater.exe') {\n    Write-Host" in package.replace('\r\n', '\n'),
+          'tools/package.ps1 does not print the hashes of both programs')
+    security = read('docs/RELEASE_SECURITY.md')
+    for name in ('AlienationPC-v<version>-windows-x64.zip', '`alienation.exe`', '`trg-updater.exe`',
+                 'AlienationPC-v<version>-x86_64.AppImage', '--no-insert-timestamp', '--strip-all'):
+        check(name in security, f'docs/RELEASE_SECURITY.md does not name {name}')
+    check(re.search(r'\bpack(ing|er)?\b.*obfuscat', security, re.S) is not None,
+          'docs/RELEASE_SECURITY.md does not rule out packing and obfuscation')
 
 
 def main():
@@ -263,6 +327,7 @@ def main():
     check_update_infrastructure()
     check_ffmpeg()
     check_release_notes(current)
+    check_release_programs()
     for text in failures:
         print(f'FAILED: {text}')
     print(f'release contract: version {current}, {checks} checks, {len(failures)} failures')

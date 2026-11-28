@@ -91,14 +91,14 @@ void Log(const UpdateConfig& config, std::string_view text) {
   }
 }
 
-void CleanupStaleWorkspaces() {
+void CleanupStaleWorkspaces(const std::atomic<bool>& stop) {
   std::error_code ec;
   const std::filesystem::path root = std::filesystem::temp_directory_path(ec);
   if (ec || root.empty()) {
     return;
   }
   const auto cutoff = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24);
-  for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+  for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end && !stop; it.increment(ec)) {
     const std::string name = Utf8Path(it->path().filename());
     if (name.rfind("trg-update-", 0) != 0) {
       continue;
@@ -144,8 +144,18 @@ UpdateController::WorkspaceCleanup::~WorkspaceCleanup() {
 }
 
 UpdateController::UpdateController(UpdateConfig config) : config_(std::move(config)) {
-  // It lists the whole temporary folder: on the UI thread its size would delay the launcher's first frame.
-  std::thread(config_.workspace_cleanup ? config_.workspace_cleanup : std::function<void()>(CleanupStaleWorkspaces)).detach();
+  // It lists the whole temporary folder: on the UI thread its size would delay the launcher's first frame. Nothing it
+  // throws may end the process.
+  stale_cleanup_ = std::thread([this, hook = config_.workspace_cleanup] {
+    try {
+      if (hook) {
+        hook();
+      } else {
+        CleanupStaleWorkspaces(stale_cleanup_stop_);
+      }
+    } catch (...) {
+    }
+  });
   snapshot_.current_version = config_.current_version;
   snapshot_.install_supported = config_.install_supported;
   snapshot_.install_unsupported_reason = config_.install_unsupported_reason;
@@ -158,7 +168,11 @@ UpdateController::UpdateController(UpdateConfig config) : config_(std::move(conf
 }
 
 UpdateController::~UpdateController() {
+  stale_cleanup_stop_ = true;
   task_.Cancel();
+  if (stale_cleanup_.joinable()) {
+    stale_cleanup_.join();
+  }
 }
 
 void UpdateController::StartCheck(bool manual) {

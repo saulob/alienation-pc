@@ -1,10 +1,11 @@
-// ALN-8EWF87: where a guest flip is held when the game's own flip wait times out (one bounded line, see
+// Where a guest flip is held when the game's own flip wait times out (one bounded line, see
 // boot_diagnostic.c). Stamps are steady_clock ns; 0 means "not now".
 #pragma once
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include "aln_toggles.h"
 
 namespace AlnFlipStall {
@@ -27,15 +28,20 @@ private:
     std::atomic<std::uint64_t>& since_;
 };
 
-// Any number of threads; the stamp is the start of the current run of waits.
+// Any number of threads; the stamp is the start of the current run of waits. The count and the stamp change together
+// under one lock: the last wait ending while another begins must not leave a running wait without its stamp.
+inline std::mutex tick_wait_lock;
+
 class TickWait {
 public:
     TickWait() {
+        const std::lock_guard<std::mutex> hold(tick_wait_lock);
         if (tick_waits_running.fetch_add(1, std::memory_order_relaxed) == 0) {
             tick_wait_since_ns.store(AlnStats::SteadyNs(), std::memory_order_relaxed);
         }
     }
     ~TickWait() {
+        const std::lock_guard<std::mutex> hold(tick_wait_lock);
         if (tick_waits_running.fetch_sub(1, std::memory_order_relaxed) == 1) {
             tick_wait_since_ns.store(0, std::memory_order_relaxed);
         }

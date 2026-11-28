@@ -99,7 +99,7 @@ if (WIN32)
         updater/update_job.cpp updater/update_paths.cpp updater/update_platform.cpp)
     target_include_directories(trg-updater PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(trg-updater PRIVATE shell32)
-    target_link_options(trg-updater PRIVATE -static)
+    target_link_options(trg-updater PRIVATE -static -Wl,--no-insert-timestamp)
     set_target_properties(trg-updater PROPERTIES OUTPUT_NAME "trg-updater" CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
         CXX_EXTENSIONS OFF)
     target_compile_options(trg-updater PRIVATE -Wall -Wextra)

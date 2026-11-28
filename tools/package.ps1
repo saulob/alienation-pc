@@ -141,19 +141,33 @@ foreach ($old in @($stage, $symbols, $zip, $shaFile, (Join-Path $dist "$name.sha
 $licenses = Join-Path $stage 'licenses'
 New-Item -ItemType Directory $stage, $licenses, $symbols | Out-Null
 
-Write-Step 'Staging alienation.exe without debug information'
+# The released programs carry no link time stamp (linked with --no-insert-timestamp) and no COFF symbol table.
+function Test-ReleaseProgram([string]$Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+    if ($pe -le 0 -or $pe + 24 -gt $bytes.Length -or [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550) { return 'not a PE file' }
+    if ([BitConverter]::ToUInt32($bytes, $pe + 8) -ne 0) { return 'the PE header has a link time stamp' }
+    if ([BitConverter]::ToUInt32($bytes, $pe + 16) -ne 0) { return 'it still has a COFF symbol table' }
+    return $null
+}
+
+Write-Step 'Staging alienation.exe without debug information or symbols'
 $debugFile = Join-Path $symbols 'alienation.debug'
 & $objcopy --only-keep-debug $loader $debugFile
 if ($LASTEXITCODE -ne 0) { Stop-Tool 'llvm-objcopy --only-keep-debug failed' }
-& $objcopy --strip-debug "--add-gnu-debuglink=$debugFile" $loader (Join-Path $stage 'alienation.exe')
-if ($LASTEXITCODE -ne 0) { Stop-Tool 'llvm-objcopy --strip-debug failed' }
+& $objcopy --strip-all "--add-gnu-debuglink=$debugFile" $loader (Join-Path $stage 'alienation.exe')
+if ($LASTEXITCODE -ne 0) { Stop-Tool 'llvm-objcopy --strip-all failed' }
 
-Write-Step 'Staging trg-updater.exe without debug information'
+Write-Step 'Staging trg-updater.exe without debug information or symbols'
 $updaterDebug = Join-Path $symbols 'trg-updater.debug'
 & $objcopy --only-keep-debug $updater $updaterDebug
 if ($LASTEXITCODE -ne 0) { Stop-Tool 'llvm-objcopy --only-keep-debug failed on trg-updater.exe' }
-& $objcopy --strip-debug "--add-gnu-debuglink=$updaterDebug" $updater (Join-Path $stage 'trg-updater.exe')
-if ($LASTEXITCODE -ne 0) { Stop-Tool 'llvm-objcopy --strip-debug failed on trg-updater.exe' }
+& $objcopy --strip-all "--add-gnu-debuglink=$updaterDebug" $updater (Join-Path $stage 'trg-updater.exe')
+if ($LASTEXITCODE -ne 0) { Stop-Tool 'llvm-objcopy --strip-all failed on trg-updater.exe' }
+foreach ($program in 'alienation.exe', 'trg-updater.exe') {
+    $problem = Test-ReleaseProgram (Join-Path $stage $program)
+    if ($problem) { Stop-Tool "${program}: $problem" }
+}
 
 Write-Step 'Staging the DLLs it loads'
 $dlls = Get-DllClosure $loader $dllDirs $objdump
@@ -272,6 +286,10 @@ Write-Host 'RELEASE PACKAGE READY (nothing was published)' -ForegroundColor Gree
 Write-Host "  Folder:   $stage ($(Format-Size $stageBytes), $($files.Count) files)"
 Write-Host "  ZIP:      $zip ($(Format-Size (Get-Item -LiteralPath $zip).Length))"
 Write-Host "  SHA-256:  $hash"
+foreach ($program in 'alienation.exe', 'trg-updater.exe') {
+    Write-Host ("  {0} SHA-256: {1}" -f $program, (Get-FileHash -LiteralPath (Join-Path $stage $program) -Algorithm SHA256).Hash.ToLowerInvariant())
+}
+Write-Host '  VirusTotal: scan the ZIP, both programs and the AppImage on their own (docs\RELEASE_SECURITY.md)'
 Write-Host "  Symbols:  $symbols (not in the package)"
 Write-Host "  Loader:   $(Format-Size (Get-Item -LiteralPath $loader).Length) built, $(Format-Size (Get-Item -LiteralPath (Join-Path $stage 'alienation.exe')).Length) packaged"
 Write-Host "  DLLs:     $($dlls.Count), $(Format-Size $dllBytes)"

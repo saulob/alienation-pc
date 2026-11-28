@@ -24,6 +24,11 @@ caches, dumps, symbols, RenderDoc or Vulkan layers, updater workspaces or `trg-u
 `DEBUG_SAULO` text. The checker also refuses a DLL that nothing imports, ANGLE (`libEGL.dll`, `libGLESv2.dll`: nothing in the release loads them), an `alienation.exe` whose
 version differs from the folder name, and a `trg-updater.exe` that imports anything but Windows.
 
+`recomplauncher.json` (Issue #15) is the one JSON file a release may hold, only at its root. The AppImage always carries
+it. The Windows ZIP gets it only with `tools\package.ps1 -RecompLauncherManifest`, which `tools\package-release.ps1`
+never passes: the updaters of v0.1.1 and older refuse a ZIP that holds a `.json` file, so the Windows manifest waits for
+a release whose predecessors' updaters accept it.
+
 `trg-updater.exe` is built by the same MSYS2 CLANG64 CMake build as the game, linked `-static`: its only imports are
 `KERNEL32`, `SHELL32` and the Windows UCRT (`api-ms-win-crt-*`), so it runs from `%TEMP%\trg-update-*` without any DLL of
 the installation. Its debug information goes to `dist\AlienationPC-v<version>-windows-x64-symbols\trg-updater.debug`,
@@ -35,7 +40,7 @@ one forbidden item or damage one thing.
 ## Linux AppImage
 
     tools/package-linux.sh            # on Ubuntu 20.04 or WSL
-    tools/package-linux.sh --verify-only dist/AlienationPC-v<version>-x86_64.AppImage
+    tools/package-linux.sh --verify squashfs-root    # an AppDir, e.g. from --appimage-extract
 
 `tools\package-release.ps1` runs it in the `AlnFocalBuild` WSL distribution (glibc 2.31 baseline, unchanged) and writes
 `AlienationPC-v<version>-x86_64.AppImage` and `.AppImage.sha256`. See [LINUX.md](LINUX.md).
@@ -54,6 +59,11 @@ optional), with these assets next to each other:
 
 The SHA-256 is trusted from the GitHub asset digest first and from the `.sha256` asset otherwise. A release without one of
 them is never installed. Drafts and prereleases are ignored. Release notes: `docs\releases\v<version>.md`.
+
+The notes' SHA-256 and VirusTotal tables list the ZIP, the AppImage, `alienation.exe` and `trg-updater.exe`, and say
+"Pending" until the final files exist. Each VirusTotal link is the file report
+(`https://www.virustotal.com/gui/file/<sha256>`) of a hash the SHA-256 table lists; `tests\release_contract_tests.py`
+refuses any other VirusTotal link and any placeholder in place of a hash. The checks each file needs before publishing are in [RELEASE_SECURITY.md](RELEASE_SECURITY.md).
 
 ## How the launcher updates itself
 
@@ -104,7 +114,7 @@ replaced by a public release of the same version) is covered by `aln-update-test
 
 ### Local test, step by step
 
-    $root = 'S:\VisualStudio\repos\alienation-pc'
+    $root = git rev-parse --show-toplevel
     Set-Location $root
     $version = (Select-String -Path CMakeLists.txt -Pattern '^project\(alienation_pc VERSION ([0-9.]+)').Matches[0].Groups[1].Value
     $name = "AlienationPC-v$version-windows-x64"

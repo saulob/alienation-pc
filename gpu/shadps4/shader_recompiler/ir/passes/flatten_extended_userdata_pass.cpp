@@ -39,7 +39,7 @@ bool SrtWalkerSignalHandler(void* context, void* fault_address);
 }
 
 // aln: called with g_srt_codegen_mutex held before the first walker is placed, whether compiled or
-// restored from the shader cache: a warm run used to restore walkers outside the handled range.
+// restored from the shader cache, so every walker lies inside the handled range.
 static void HandleWalkerFaults() {
     if (g_srt_codegen_start == nullptr) {
         g_srt_codegen_start = g_srt_codegen.getCurr();

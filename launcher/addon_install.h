@@ -35,6 +35,7 @@ struct DlcBatchResult {
     size_t already_installed = 0;
     size_t unknown = 0;
     size_t failed = 0;
+    size_t bundles = 0;
     bool cancelled = false;
     bool fatal_storage_error = false;
     std::string fatal_detail;
@@ -46,6 +47,8 @@ struct DlcBatchResult {
 std::filesystem::path AddonRoot(const GameRoots& roots, std::string_view title_id);
 GameRoots AddonRootsForApp0(const std::filesystem::path& app0);
 
+// Room for an extracted add-on of `extracted_bytes` (at most 256 MiB) plus a 16 MiB margin.
+bool AddonFitsFreeSpace(uint64_t available, uint64_t extracted_bytes);
 bool AddonIdentity(const std::string& sfo, std::string_view title_id, Addon& addon);
 bool CatalogAddonIdentity(const std::string& sfo, std::string_view title_id, Addon& addon);
 

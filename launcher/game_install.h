@@ -53,6 +53,7 @@ struct InstallResult {
     std::string installed_label; // kOlderUpdate: the newer installed build
     std::string contained_version; // kAlreadyContainsUpdate: the version the installed complete package already is
     bool complete_package = false;         // the package is one of the build's PackageAlias complete packages
+    bool dlc_bundle = false;               // kUnsupportedDlc: a catalog bundle, refused because the game never uses it
     uint64_t bytes = 0;
     size_t files = 0, linked = 0;
     const GameBuild* build = nullptr; // the build that was installed

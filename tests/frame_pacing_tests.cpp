@@ -1670,6 +1670,26 @@ void Test8ewf87FlipStallLine() {
         CHECK(Contains(line, "GPU tick waits 1 for 7 ms;"));
     }
     CHECK(Stall::tick_waits_running == 0 && Stall::tick_wait_since_ns == 0);
+    {
+        // Waits ending and starting on other threads at the same moment: a running wait always has its start stamp.
+        std::atomic<int> unstamped{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 8; ++t) {
+            threads.emplace_back([&unstamped] {
+                for (int i = 0; i < 20000; ++i) {
+                    const Stall::TickWait wait;
+                    if (Stall::tick_wait_since_ns.load(std::memory_order_relaxed) == 0) {
+                        unstamped.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (std::thread& thread : threads) {
+            thread.join();
+        }
+        CHECK(unstamped == 0);
+        CHECK(Stall::tick_waits_running == 0 && Stall::tick_wait_since_ns == 0);
+    }
 
     Stall::NoteDeferral(true);
     const std::uint64_t first_deferral = Stall::deferred_since_ns;

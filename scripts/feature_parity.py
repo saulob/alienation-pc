@@ -52,13 +52,20 @@ FEATURES = (
     'Exit Game: Select Campaign', '60 FPS', 'Frame rate', 'Render Resolution', 'Aspect Ratio', 'True Ultrawide', 'GPU heap scaling',
     'SMAA', 'FSR', 'Texture filtering', 'Online', 'Friends', 'Online status', 'Matching2', 'P2P',
     'Sessions and invitations', 'Local co-op', 'Voice-Over Language text fix',
-    'Install Game', 'Install Update', 'Remove Update', 'DLC',
-    'Build diagnostics', 'Bug reports',
+    'Install Game', 'Install Update', 'Remove Update', 'DLC', 'Store shortcut removal',
+    'Infinite Health', 'Infinite Ammo', 'Infinite Rush', 'Fast Cooldowns', 'Add 10 Ability Points',
+    'Level Up (+1 Level)', 'Add XP Multiplier (+1x)', 'Damage Multiplier', 'Movement Speed', 'No Clip',
+    'Options menu shortcut', 'Build diagnostics', 'Bug reports',
 )
+
+# The cheat rows: Stated script traps, offered only where every site of the build verified.
+CHEATS = ('Infinite Health', 'Infinite Ammo', 'Infinite Rush', 'Fast Cooldowns', 'Add 10 Ability Points',
+          'Level Up (+1 Level)', 'Add XP Multiplier (+1x)', 'Damage Multiplier', 'Movement Speed', 'No Clip')
 
 # Features whose note is shown even when SUPPORTED: the notes that differ between builds.
 NOTED = ('Save', 'Xbox prompts', 'Xbox prompts in every language', 'Asian Menu Buttons', 'Local co-op',
-         'Voice-Over Language text fix', 'Install Game', 'Install Update', 'Remove Update', 'DLC')
+         'Voice-Over Language text fix', 'Install Game', 'Install Update', 'Remove Update', 'DLC',
+         'Store shortcut removal', 'No Clip')
 
 _RUNTIME = 'runtime and renderer, no guest patch'
 _EXIT_MENUS = 'tests/exit_game_menu_tests.c runs the real menu bytecode'
@@ -70,10 +77,26 @@ _NO_LOCAL_COOP = ('the menus have no local co-op join, and the executable lacks 
 
 
 _TEXT_FIX_NONE = (UNAVAILABLE, STATIC, 'nothing to fix: this build\'s Voice-Over Language names are right')
+_STORE_NONE = (UNAVAILABLE, STATIC, 'nothing to remove: this build\'s UPGRADES screen has no Store shortcut; '
+               'tests/store_shortcut_tests.c')
+
+_CHEAT = ('script sites checked on the real bytecode by tests/patch_site_tests.py, handlers run by '
+          'tests/script_hook_tests.cpp; Off under Online Play')
+_CHEAT_EVERY = _CHEAT + '; every local human'
+_CHEAT_P1 = _CHEAT + '; Player 1 only'
+_NOCLIP = ('Player 1, session only, Off under Online Play; free movement in a headless world model, tests/script_hook_tests.cpp --noclip; '
+           'wall crossing is a Havok result only playing shows')
+
+
+def _cheats(noclip):
+    rows = {name: (SUPPORTED, HEADLESS, _CHEAT_EVERY) for name in CHEATS}
+    rows['Add 10 Ability Points'] = (SUPPORTED, HEADLESS, _CHEAT_P1)
+    rows['No Clip'] = (SUPPORTED, HEADLESS, noclip)
+    return rows
 
 
 def _common(save, prompts, languages, menu_buttons, install_update, remove_update, dlc, online, local_coop,
-            text_fix=_TEXT_FIX_NONE):
+            noclip, text_fix=_TEXT_FIX_NONE, store=_STORE_NONE):
     return {
         'Boot': (SUPPORTED, MANUAL, 'boot image of this build'),
         'Save': (SUPPORTED, MANUAL, save),
@@ -112,6 +135,10 @@ def _common(save, prompts, languages, menu_buttons, install_update, remove_updat
         'Install Update': install_update,
         'Remove Update': remove_update,
         'DLC': dlc,
+        'Store shortcut removal': store,
+        **_cheats(noclip),
+        'Options menu shortcut': (SUPPORTED, HEADLESS, 'L3 + R3, Back + D-pad Up, L1 + D-pad Up, R1 + D-pad Up or Off; '
+                                  'tests/options_shortcut_tests.cpp'),
         'Build diagnostics': (SUPPORTED, STATIC, 'identity, patch and STOP lines in the log'),
         'Bug reports': (SUPPORTED, STATIC, 'build key in the report'),
     }
@@ -128,26 +155,36 @@ PARITY = {
         (UNAVAILABLE, STATIC, 'Cross always confirms: the menu scripts compare with Cross and ask no engine getter'),
         (SUPPORTED, HEADLESS, 'base of the 1.06 update; ' + _INSTALL),
         (UNAVAILABLE, HEADLESS, 'nothing to remove: the base; removing 1.06 returns here; ' + _INSTALL),
-        (UNAVAILABLE, HEADLESS, 'installed European CUSA00062 DLC stays on disk as Inactive until updated to 1.06; 0 active in runtime; tests/addon_install_tests.cpp'),
-        'lobby key CUSA00062-1.00', (UNAVAILABLE, STATIC, _NO_LOCAL_COOP)),
+        (UNAVAILABLE, HEADLESS, 'the executable never asks for add-ons and its scripts hold no add-on content or entitlement '
+                    'natives: the 1.06 update added both; installed DLC stays on disk as Inactive; tests/patch_site_tests.py '
+                    'and tests/addon_install_tests.cpp'),
+        'lobby key CUSA00062-1.00', (UNAVAILABLE, STATIC, _NO_LOCAL_COOP),
+        _NOCLIP + '; this build has no fall_through drop to skip'),
     'CUSA00062-1.06': _common(
         'user\\savedata\\CUSA00062, shared with 1.00', '7 textures, 2 scenes, 8 glyph atlases',
         _ASIAN + '; every font redrawn; tests/prompt_language_tests.py',
         (SUPPORTED, HEADLESS, _MENU_ON + '; native Off; tests/menu_buttons_tests.c'),
         (SUPPORTED, HEADLESS, 'laid over CUSA00062 1.00; ' + _INSTALL),
         (SUPPORTED, HEADLESS, 'official layers only; returns to 1.00; ' + _INSTALL),
-        (SUPPORTED, HEADLESS, '19 European CUSA00062 add-ons; read-only AppContent mounts; tests/addon_install_tests.cpp and tests/content_tests.c'),
+        (SUPPORTED, HEADLESS, '18 European CUSA00062 add-ons, exactly the label table of its executable, answered as installed per '
+                    'label (no DLC file is read); the 3 bundle packages are refused, the game never asks for them; '
+                    'tests/patch_site_tests.py, tests/addon_install_tests.cpp and tests/content_tests.c'),
         'lobby key CUSA00062-1.06; never meets 1.00',
         (SUPPORTED, MANUAL, '2 players confirmed in game, a save per user; 3-4 headless only; offline only; '
-                    'tests/local_pad_tests.c')),
+                    'tests/local_pad_tests.c'),
+        _NOCLIP + '; its fall_through drop skipped; crossing confirmed in game on Windows',
+        store=(SUPPORTED, HEADLESS, 'the Y PlayStation Store prompt of UPGRADES / STATUS; tests/store_shortcut_tests.c')),
     'CUSA04430-1.00': _common(
         'user\\savedata\\CUSA04430', '7 textures, 2 scenes, 8 glyph atlases',
         _ASIAN + '; every font redrawn; tests/prompt_language_tests.py',
         (SUPPORTED, HEADLESS, _MENU_ON + '; native On; tests/menu_buttons_tests.c'),
         (UNAVAILABLE, STATIC, 'no CUSA04430 update is known; the profile has no update build'),
         (UNAVAILABLE, STATIC, 'no CUSA04430 update is known'),
-        (UNAVAILABLE, HEADLESS, 'European CUSA00062 DLC is incompatible with ASIA/KR; 0 active in runtime; tests/addon_install_tests.cpp'),
+        (UNAVAILABLE, HEADLESS, 'European CUSA00062 DLC is incompatible with ASIA/KR, and this executable never asks for '
+                    'add-ons nor do its scripts hold add-on content (no CUSA04430 update is known); 0 active in runtime; '
+                    'tests/patch_site_tests.py and tests/addon_install_tests.cpp'),
         'lobby key CUSA04430-1.00', (UNAVAILABLE, STATIC, _NO_LOCAL_COOP),
+        _NOCLIP + '; its fall_through drop skipped',
         (SUPPORTED, HEADLESS, 'Portuguese (Brasil, Portugal) "Inglês" without the cut letter; tests/text_fix_tests.c')),
 }
 
@@ -200,7 +237,12 @@ PLATFORM_FEATURES = {
                      'own chooser (mouse, keyboard, controller)'),
     'Install update': (_S, _S, _S, 'Install Update', 'official CUSA00062 1.06 layers over 1.00'),
     'Remove update': (_S, _S, _S, 'Remove Update', 'official layers only'),
-    'DLC (European CUSA00062 1.06 add-ons)': (_S, _S, _S, 'DLC', '19 catalog add-ons, launcher DLC page, read-only AppContent mounts'),
+    'DLC (European CUSA00062 1.06 add-ons)': (_S, _S, _S, 'DLC', '18 add-ons, launcher DLC page, installed status per '
+                                              'label; Linux and Steam Deck not run in game'),
+    'Cheats (offline and local play)': (_S, _S, _S, 'Infinite Health', 'the same script traps; Online Play turns every '
+                                        'cheat Off'),
+    'No Clip': (_S, _S, _S, 'No Clip', 'the same script traps; crossing confirmed in game on Windows CUSA00062 1.06 only'),
+    'Options menu controller shortcut': (_S, _S, _S, 'Options menu shortcut', 'the same SDL controller layer'),
     'Complete package form': (_S, _S, _S, ALL_BUILDS, 'runs as CUSA00062 1.06; an update over it is refused'),
     'Online Play': (_S, _S, _S, 'Online', 'one lobby protocol and online version on every platform'),
     'Friends and friend codes': (_S, _S, _S, 'Friends', 'the same lobby accounts'),

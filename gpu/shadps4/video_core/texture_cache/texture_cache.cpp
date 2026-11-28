@@ -1480,9 +1480,8 @@ void TextureCache::GarbageCollectImages() {
     if (instance.CanReportMemoryUsage()) {
         total_used_memory = instance.GetDeviceMemoryUsage();
         // aln: on integrated GPUs the usage covers system-memory heaps holding much more than
-        // images (buffers backing guest memory): against the startup budget it stayed above the
-        // critical mark and recent images were evicted on every submission. The driver's current
-        // budget is compared instead.
+        // images (buffers backing guest memory), so it is compared with the driver's current budget
+        // rather than the startup budget.
         if (instance.IsIntegrated()) {
             const u64 budget = instance.GetDeviceMemoryBudgetNow();
             if (budget != 0) {

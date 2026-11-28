@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "aln_log_repeat.h"
 #include "aln_toggles.h"
 #include <ranges>
 #include "common/assert.h"
@@ -114,8 +115,11 @@ VkResult AllocateImageWithFallback(const vk::ImageCreateInfo& image_ci,
     VkResult result = attempt(alloc_ci);
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
         alloc_ci.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
-        LOG_WARNING(Render_Vulkan, "Video memory budget exceeded: image {}x{}x{} retried over budget",
-                    image_ci.extent.width, image_ci.extent.height, image_ci.extent.depth);
+        static std::atomic<u64> over_budget{0};
+        if (const u64 n = AlnLogRepeat::Next(over_budget); AlnLogRepeat::ShouldLog(n)) {
+            LOG_WARNING(Render_Vulkan, "Video memory budget exceeded: image {}x{}x{} retried over budget (event {})",
+                        image_ci.extent.width, image_ci.extent.height, image_ci.extent.depth, n);
+        }
         Common::GpuTrace::Record(Common::GpuTrace::Event::AllocationFallback, image_ci.extent.width,
                                  image_ci.extent.height,
                                  u64(Common::GpuTrace::Fallback::ImageOverBudget));
@@ -123,8 +127,11 @@ VkResult AllocateImageWithFallback(const vk::ImageCreateInfo& image_ci,
     }
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
         alloc_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
-        LOG_WARNING(Render_Vulkan, "Out of video memory: image {}x{}x{} in system memory",
-                    image_ci.extent.width, image_ci.extent.height, image_ci.extent.depth);
+        static std::atomic<u64> in_system{0};
+        if (const u64 n = AlnLogRepeat::Next(in_system); AlnLogRepeat::ShouldLog(n)) {
+            LOG_WARNING(Render_Vulkan, "Out of video memory: image {}x{}x{} in system memory (event {})",
+                        image_ci.extent.width, image_ci.extent.height, image_ci.extent.depth, n);
+        }
         Common::GpuTrace::Record(Common::GpuTrace::Event::AllocationFallback, image_ci.extent.width,
                                  image_ci.extent.height,
                                  u64(Common::GpuTrace::Fallback::ImageInSystemMemory));
@@ -154,10 +161,13 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
         });
     ASSERT_MSG(result == VK_SUCCESS, "Failed allocating image with error {}",
                vk::to_string(vk::Result{result}));
+    static std::atomic<u64> placed{0};
     if (attempts > 1) {
-        LOG_WARNING(Render_Vulkan, "Image {}x{}x{} placed in {}", image_ci.extent.width,
-                    image_ci.extent.height, image_ci.extent.depth,
-                    AllocationMemoryType(allocator, allocation));
+        if (const u64 n = AlnLogRepeat::Next(placed); AlnLogRepeat::ShouldLog(n)) {
+            LOG_WARNING(Render_Vulkan, "Image {}x{}x{} placed in {} (event {})", image_ci.extent.width,
+                        image_ci.extent.height, image_ci.extent.depth,
+                        AllocationMemoryType(allocator, allocation), n);
+        }
     }
     image = vk::Image{unsafe_image};
     size_bytes = alloc_info.size;

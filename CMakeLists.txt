@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(alienation_pc VERSION 0.1.1 LANGUAGES C CXX)
+project(alienation_pc VERSION 0.2.0 LANGUAGES C CXX)
 set(ALN_PORT_VERSION "${PROJECT_VERSION}")
 
 if (NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
@@ -155,7 +155,9 @@ if (WIN32)
     target_compile_definitions(alienation PRIVATE _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000007)
     # The PS4 user range (64 GiB - 1 TiB) must stay free of host allocations: no high-entropy ASLR.
     # The guest main thread runs on the process stack: 16 MiB, committed (guest code has no stack probes).
-    target_link_options(alienation PRIVATE -Wl,--disable-high-entropy-va "SHELL:-Xlinker --stack -Xlinker 16777216,16777216")
+    # A fixed (zero) PE time stamp: the same inputs link to the same bytes.
+    target_link_options(alienation PRIVATE -Wl,--disable-high-entropy-va "SHELL:-Xlinker --stack -Xlinker 16777216,16777216"
+        -Wl,--no-insert-timestamp)
     target_link_libraries(alienation PRIVATE aln_launcher alngpu SDL3::SDL3 Freetype::Freetype ZLIB::ZLIB onecore bcrypt ws2_32 -pthread)
 else()
     # -rdynamic: fault reports name host symbols (dladdr).

@@ -1,4 +1,4 @@
-# Cheats (0.2.0, in development)
+# Cheats
 
 Optional gameplay modifiers for offline and local play. Every cheat is **Off** by default.
 
@@ -43,7 +43,9 @@ build's own files when the game starts.
 | --- | --- |
 | Infinite Health, Infinite Ammo, Infinite Rush, Fast Cooldowns, Add 10 Ability Points, Level Up, Movement Speed, Damage Multiplier | confirmed |
 | Add XP Multiplier (+1x) | not confirmed yet |
-| No Clip | not confirmed yet |
+| No Clip | wall crossing and the return on Off confirmed on Windows, CUSA00062 1.06; not yet on 1.00, ASIA/KR or Linux |
+
+The launcher lists Movement Speed before Damage Multiplier; the F10 and Options menus list Damage Multiplier first.
 
 ## How it works
 
@@ -75,11 +77,13 @@ What each row does:
 - **Infinite Rush**: a write that would raise the player's `rush_cooldown_timer` keeps the current value.
 - **Fast Cooldowns**:
   - *Grenades and equipment*: a used slot refills each frame by `delta_t * ammo_replenish_rate / 100`. The cheat
-    makes that step 20 times larger, at most a quarter of a charge per frame. The game's own charge count, HUD bar and
-    recharge sound follow. Grenades are still used up normally.
+    makes that step 20 times larger, at most 15 charges per second of game time and never half a charge in one frame,
+    so 30 and 60 FPS gameplay refill alike. The game's own charge count, HUD bar and recharge sound follow. Grenades
+    are still used up normally.
   - *Class abilities*: the HUD bar is the ability's `charge_phase`, which the game fills only from ability pickups.
-    While an ability is "charging", the cheat fills it by 1/30 at each of the game's ready checks, about half a second
-    in total. The game's own check then makes it ready. The active time of an ability is unchanged.
+    While an ability is "charging", the cheat fills it at each of the game's ready checks (one per game step) over half
+    a second of game time: 1/15 per check at 30 FPS gameplay, 1/30 at 60. The game's own check then makes it ready.
+    The active time of an ability is unchanged.
 - **Movement Speed**: the player's locomotion states scale their walking velocity by the game's own speed multiplier
   (armor speed, boosts and slows). The cheat multiplies that value, which becomes both the animation's speed (`beh_vel`)
   and the target velocity the locomotion gives the rigid body, so only horizontal locomotion changes. With No Clip On
@@ -113,7 +117,12 @@ What each row does:
   passive) from the level schedule, talent-point items and spent upgrades, in the player and in the talent menu.
   - A press adds 5 to each tree's count wherever the game computes it, and to the HUD's cached value at once.
   - Spending them works like spending earned points, and what is spent is saved as usual.
-  - Points not spent before the game is closed are not kept.
+  - Points not spent before the game is closed are not kept: the game stores no unused points. After a restart it
+    counts them again from the level schedule and talent-point items minus the upgrades bought, and every way out of
+    that count is `max(0, total)` (checked in all three builds). Upgrades bought with the bonus stay bought, so the tree
+    shows 0 unused points until levels earned later have repaid them; nothing goes negative and the save format is
+    unchanged. Keeping the bonus would need a value the game saves, and the only one it counts (talent-point items)
+    exists in the inventory only after such an item was picked up.
 - **Level Up (+1 Level)**:
   - A press makes the player's next XP tick run the game's award pass.
   - At the game's own level-up check, the armor XP is raised to the next threshold from the game's
@@ -158,8 +167,8 @@ byte over a longer instruction moved that walk: in every build it read the `wall
 a native call and rewrote it (alienation_229: `09 47 47`), so that test failed and free movement never ran (alienation_220
 to alienation_229). Traps the loader would read differently are now written into the live code after it has run, on the
 first trap the game executes; the loader meets exactly the original calls. alienation_233 confirmed that free movement
-runs and the character follows the marker. Crossing at a kept height is not confirmed in game yet: inside an obstacle
-whose walls the physics sees, the solver may push the body out between two placements.
+runs and the character follows the marker. Crossing at a kept height and the return when No Clip is turned Off are
+confirmed in game on Windows with CUSA00062 1.06; the other builds and Linux have not been played with it yet.
 
 The previous version made the rigid body keyframed to get through walls. A keyframed body gets no contact from static
 geometry, floors included, so the character sank under the ground while free movement still carried it sideways, and

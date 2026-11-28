@@ -397,6 +397,10 @@ void TestVersionRefreshAndRemoval(const fs::path& scratch) {
     Write(root / "user" / "savedata" / "CUSA99999" / "SAVE0000" / "data.bin", "save");
     Write(root / "user" / "alienation.ini", "[launcher]\n");
     const auto user_before = Tree(root / "user");
+    const fs::path dlc = root / "addcont" / "CUSA99999" / "ANTESTADDON00001";
+    Write(dlc / "sce_sys" / "param.sfo", "dlc metadata");
+    Write(dlc / ".aln_addon", "EP9000-CUSA99999_00-ANTESTADDON00001\n");
+    const auto dlc_before = Tree(root / "addcont");
     MakeActive(roots, update, 1);
     MakeActive(roots, base, 2);
     CHECK(CheckGameFiles(base_paths, builds).state == GameFileState::kValid);
@@ -416,6 +420,7 @@ void TestVersionRefreshAndRemoval(const fs::path& scratch) {
     const GameCheck check = CheckGameFiles(active, builds);
     CHECK(check.state == GameFileState::kValid && check.build == &update);
     CHECK(BuildMetadataText(*check.build) == "APP_VER 1.06 \xC2\xB7 VERSION 1.00");
+    CHECK(Tree(root / "addcont") == dlc_before);
     CHECK(InstalledGameName(check.state, check.build) == "PS4 CUSA99999 1.06 \xC2\xB7 Test");
 
     hooks.replace_active = false;
@@ -437,6 +442,7 @@ void TestVersionRefreshAndRemoval(const fs::path& scratch) {
     CHECK(CheckGameFiles(base_paths, builds).state == GameFileState::kValid);
     CHECK(Read(base_paths.app0 / "stream.dat") == "base data");
     CHECK(Tree(root / "user") == user_before);
+    CHECK(Tree(root / "addcont") == dlc_before && Read(dlc / ".aln_addon") == "EP9000-CUSA99999_00-ANTESTADDON00001\n");
     CHECK(InstalledUpdatesOf(roots, kTestTitle, builds).empty());
     CHECK(RemoveInstalledUpdate(roots, update, builds).status == RemoveStatus::kNotInstalled);
     if (!linked) {

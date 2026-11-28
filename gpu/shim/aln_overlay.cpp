@@ -439,7 +439,7 @@ aln::menu::RoutedButton TrackOptionsShortcut(const SDL_Event& event) {
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
         return AlnOptionsUi::RouteButton(event.gbutton.which, event.gbutton.button,
                                          event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, options_open);
-    case SDL_EVENT_GAMEPAD_ADDED:
+    case SDL_EVENT_GAMEPAD_ADDED: AlnOptionsUi::ForgetPadChord(event.gdevice.which); break;
     case SDL_EVENT_GAMEPAD_REMOVED: AlnOptionsUi::ForgetPad(event.gdevice.which); break;
     case SDL_EVENT_WINDOW_FOCUS_LOST: AlnOptionsUi::ForgetAllPads(); break;
     default: break;

@@ -802,27 +802,34 @@ Outcome MoveSpeedScale(const VmContext &vm) {
 }
 
 // The per-frame refill of a reloading equipment slot (delta_t * ammo_replenish_rate / 100) on top, the slot two below.
-// Capped per frame so one step never skips a whole charge.
+// Its cap is per second of game time (delta_t recovered from the rate), so 30 and 60 FPS gameplay refill alike; the
+// per-frame ceiling keeps one step from ever granting a whole charge.
 constexpr double kGrenadeRefillFactor = 20.0;
-constexpr double kGrenadeRefillCap = 0.25;
+constexpr double kGrenadeRefillCapPerSecond = 15.0;
+constexpr double kGrenadeRefillFrameCeiling = 0.5;
 
 Outcome GrenadeRefill(const VmContext &vm) {
     if (!runtime_cheat_value(int(Cheat::FastCooldowns))) return Outcome::CheatOff;
     if (vm.top < vm.base + 24) return Outcome::Stack;
     if (const Outcome refused = RequireLocalHuman(vm); refused != Outcome::Applied) return refused;
     const uint64_t slot = TableOf(Load<uint64_t>(vm.top - 24));
-    if (!FieldSlot(slot, kReplenishRateHash) || !FieldSlot(slot, kReloadPhaseHash)) return Outcome::WrongTarget;
-    const uint64_t progress = Load<uint64_t>(vm.top - 8);
-    if (!IsNumber(progress)) return Outcome::NotNumber;
-    const double value = NumberOf(progress);
-    if (!std::isfinite(value) || value <= 0.0) return Outcome::Unchanged;
-    Store<uint64_t>(vm.top - 8, NumberLike(progress, std::min(value * kGrenadeRefillFactor, kGrenadeRefillCap)));
+    const uint64_t rate_slot = FieldSlot(slot, kReplenishRateHash);
+    if (!rate_slot || !FieldSlot(slot, kReloadPhaseHash)) return Outcome::WrongTarget;
+    const uint64_t progress = Load<uint64_t>(vm.top - 8), rate_value = Load<uint64_t>(rate_slot);
+    if (!IsNumber(progress) || !IsNumber(rate_value)) return Outcome::NotNumber;
+    const double value = NumberOf(progress), rate = NumberOf(rate_value);
+    if (!std::isfinite(value) || value <= 0.0 || !std::isfinite(rate) || rate <= 0.0) return Outcome::Unchanged;
+    const double delta_t = value * 100.0 / rate;
+    const double refill = std::min({value * kGrenadeRefillFactor, kGrenadeRefillCapPerSecond * delta_t,
+                                    kGrenadeRefillFrameCeiling});
+    Store<uint64_t>(vm.top - 8, NumberLike(progress, refill));
     return Outcome::Applied;
 }
 
 // A class ability's charge fills only from orb pickups, and the game turns it ready when charge_phase == 1.0 exactly in
-// this "charging" check. Filling it here a step per frame lets the HUD bar fill and the game's own check finish it.
-constexpr float kAbilityRefillStep = 1.0f / 30.0f;
+// this "charging" check, which runs once per game step. Filling it here over a fixed half second of game time lets the
+// HUD bar fill and the game's own check finish it at the same speed at 30 and 60 FPS gameplay.
+constexpr double kAbilityRefillSeconds = 0.5;
 
 Outcome AbilityRefill(const VmContext &vm) {
     if (!runtime_cheat_value(int(Cheat::FastCooldowns))) return Outcome::CheatOff;
@@ -837,8 +844,9 @@ Outcome AbilityRefill(const VmContext &vm) {
     if (!phase || (Load<uint64_t>(phase) & kTypeMask) != kFloatType) return Outcome::NotNumber;
     const double current = NumberOf(Load<uint64_t>(phase));
     if (!(current < 1.0)) return Outcome::Unchanged;
-    const double next = current + kAbilityRefillStep;
-    Store<uint64_t>(phase, NumberLike(Load<uint64_t>(phase), next >= 1.0 ? 1.0 : next));
+    const double next = current + 1.0 / (kAbilityRefillSeconds * runtime_cheats_gameplay_fps());
+    // The charge is a float: a step that leaves it a rounding error short of 1.0 must still make it ready.
+    Store<uint64_t>(phase, NumberLike(Load<uint64_t>(phase), next >= 1.0 - 1e-6 ? 1.0 : next));
     return Outcome::Applied;
 }
 

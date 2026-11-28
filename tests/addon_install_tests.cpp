@@ -10,6 +10,7 @@
 #include "utf8.h"
 
 #include <algorithm>
+#include <tuple>
 #include <array>
 #include <cctype>
 #include <chrono>
@@ -197,7 +198,7 @@ bool CreateJunction(const fs::path& link, const fs::path& target) {
 #endif
 
 void TestCatalog() {
-    constexpr std::array<const char*, 19> kExpectedOrder = {
+    constexpr std::array<const char*, 21> kExpectedOrder = {
         "ALIENATION Weapons Supply Pack",
         "ALIENATION Lava Bullet Colour",
         "ALIENATION Amaranth Bullet Colour",
@@ -217,10 +218,12 @@ void TestCatalog() {
         "ALIENATION Survivors Pack",
         "ALIENATION Vortex Grenade",
         "ALIENATION Primary Weapon Hack",
+        "ALIENATION Commando Voice",
+        "ALIENATION DLC Season Pass",
     };
 
     const auto catalog = DlcCatalog();
-    CHECK(catalog.size() == 19);
+    CHECK(catalog.size() == 21);
     std::set<std::string> content_ids, labels, names;
     for (size_t i = 0; i < catalog.size(); ++i) {
         const DlcProfile& entry = catalog[i];
@@ -237,9 +240,9 @@ void TestCatalog() {
         labels.insert(entry.label);
         names.insert(entry.friendly_name);
     }
-    CHECK(content_ids.size() == 19);
-    CHECK(labels.size() == 19);
-    CHECK(names.size() == 19);
+    CHECK(content_ids.size() == 21);
+    CHECK(labels.size() == 21);
+    CHECK(names.size() == 21);
     CHECK(BuildSupportsDlc("CUSA00062", "1.06"));
     CHECK(!BuildSupportsDlc("CUSA00062", "1.00"));
     CHECK(!BuildSupportsDlc("CUSA04430", "1.00"));
@@ -504,14 +507,17 @@ void TestBatchAndPageViews(const fs::path& scratch) {
     const GameBuild* kr100 = FindBuild("CUSA04430-1.00");
     CHECK(eu100 && eu106 && kr100);
 
-    constexpr std::array<const char*, 19> kExpectedDisplayOrder = {
+    // Every catalog entry in alphabetical order; the two bundles are shown only when a folder of theirs is on disk.
+    constexpr std::array<const char*, 21> kAllNames = {
         "Amaranth Bullet Colour",
         "Armour Paint Pack",
         "BioSpecialist Veteran Hero",
         "Black Armour Paint Colour",
         "Bullet Colours Pack",
         "Chrome Armour Paint Colour",
+        "Commando Voice",
         "Conquerors Pack",
+        "DLC Season Pass",
         "Gold Armour Paint Colour",
         "Lava Bullet Colour",
         "Primary Weapon Hack",
@@ -525,71 +531,82 @@ void TestBatchAndPageViews(const fs::path& scratch) {
         "Vortex Grenade",
         "Weapons Supply Pack",
     };
+    const auto profile_named = [&](std::string_view name) -> const DlcProfile* {
+        for (const DlcProfile& profile : catalog) {
+            if (DlcDisplayName(profile.friendly_name) == name) {
+                return &profile;
+            }
+        }
+        return nullptr;
+    };
+    CHECK(kDlcAddonCount == 18 && kDlcBundleCount == 3);
+    for (const char* name : kAllNames) {
+        const DlcProfile* profile = profile_named(name);
+        CHECK(profile != nullptr);
+        CHECK(profile && profile->bundle == (std::string_view(name) == "Conquerors Pack" ||
+                                             std::string_view(name) == "Survivors Pack" ||
+                                             std::string_view(name) == "DLC Season Pass"));
+    }
 
     CHECK(DlcDisplayName("ALIENATION Weapons Supply Pack") == "Weapons Supply Pack");
     CHECK(DlcDisplayName("ALIENATION Lava Bullet Colour") == "Lava Bullet Colour");
     CHECK(DlcDisplayName("Vortex Grenade") == "Vortex Grenade");
 
-    // No game installed -> actions disabled, clear message, 19 compact alphabetical rows.
+    // No game installed -> actions disabled, clear message, the 18 add-ons in compact alphabetical rows.
     {
         const DlcPageView view = BuildDlcPageView(GameFileState::kMissing, nullptr, roots);
         CHECK(!view.can_install);
         CHECK(view.card_detail == "Install a supported game first");
-        CHECK(view.rows.size() == 19);
-        for (size_t i = 0; i < view.rows.size(); ++i) {
-            CHECK(view.rows[i].display_name == kExpectedDisplayOrder[i]);
+        CHECK(view.rows.size() == kDlcAddonCount);
+        size_t i = 0;
+        for (const char* name : kAllNames) {
+            if (profile_named(name)->bundle || i >= view.rows.size()) {
+                continue;
+            }
+            CHECK(view.rows[i].display_name == name);
             CHECK(view.rows[i].display_name.find("ALIENATION") == std::string::npos);
             CHECK(view.rows[i].state == DlcItemState::kNotInstalled);
+            ++i;
         }
     }
 
-    // Helper verifying that rows are grouped (installed-on-disk first, then not installed),
-    // each group sorted alphabetically by compact display name, covering all 19 catalog entries once.
+    // Rows on disk come first, each group alphabetical: add-ons in the expected state, bundle folders as Not used;
+    // every add-on once, a bundle only when its folder exists.
     const auto check_grouped_order = [&](const DlcPageView& view, const std::set<std::string>& installed_ids,
                                          DlcItemState expected_installed_state) {
-        CHECK(view.rows.size() == 19);
-        std::vector<std::string> expected_installed_names;
-        std::vector<std::string> expected_missing_names;
-        for (const char* name : kExpectedDisplayOrder) {
-            bool is_inst = false;
-            for (const DlcProfile& profile : catalog) {
-                if (DlcDisplayName(profile.friendly_name) == name) {
-                    is_inst = installed_ids.contains(profile.content_id);
-                    break;
-                }
-            }
-            if (is_inst) {
-                expected_installed_names.emplace_back(name);
-            } else {
-                expected_missing_names.emplace_back(name);
+        std::vector<std::pair<std::string, DlcItemState>> on_disk;
+        std::vector<std::string> missing;
+        for (const char* name : kAllNames) {
+            const DlcProfile* profile = profile_named(name);
+            const bool present = installed_ids.contains(profile->content_id);
+            if (present) {
+                on_disk.emplace_back(name, profile->bundle ? DlcItemState::kNotUsed : expected_installed_state);
+            } else if (!profile->bundle) {
+                missing.emplace_back(name);
             }
         }
-        CHECK(expected_installed_names.size() + expected_missing_names.size() == 19);
+        CHECK(view.rows.size() == on_disk.size() + missing.size());
+        if (view.rows.size() != on_disk.size() + missing.size()) {
+            return;
+        }
         std::set<std::string> seen_labels;
-        for (size_t i = 0; i < expected_installed_names.size(); ++i) {
-            CHECK(view.rows[i].display_name == expected_installed_names[i]);
-            CHECK(view.rows[i].state == expected_installed_state);
-            CHECK(view.rows[i].IsInstalledOnDisk());
-            CHECK(view.rows[i].CanRemove());
-            if (view.rows[i].profile) {
-                seen_labels.insert(view.rows[i].profile->label);
-            }
+        for (size_t i = 0; i < on_disk.size(); ++i) {
+            CHECK(view.rows[i].display_name == on_disk[i].first);
+            CHECK(view.rows[i].state == on_disk[i].second);
+            CHECK(view.rows[i].IsInstalledOnDisk() && view.rows[i].CanRemove());
+            seen_labels.insert(view.rows[i].profile->label);
         }
-        for (size_t i = 0; i < expected_missing_names.size(); ++i) {
-            const size_t idx = expected_installed_names.size() + i;
-            CHECK(view.rows[idx].display_name == expected_missing_names[i]);
-            CHECK(view.rows[idx].state == DlcItemState::kNotInstalled);
-            CHECK(!view.rows[idx].IsInstalledOnDisk());
-            CHECK(!view.rows[idx].CanRemove());
-            if (view.rows[idx].profile) {
-                seen_labels.insert(view.rows[idx].profile->label);
-            }
+        for (size_t i = 0; i < missing.size(); ++i) {
+            const DlcRowView& row = view.rows[on_disk.size() + i];
+            CHECK(row.display_name == missing[i]);
+            CHECK(row.state == DlcItemState::kNotInstalled && !row.IsInstalledOnDisk() && !row.CanRemove());
+            seen_labels.insert(row.profile->label);
         }
-        CHECK(seen_labels.size() == 19);
+        CHECK(seen_labels.size() == view.rows.size());
     };
 
-    // Only 2 installed (Bullet Colours Pack + Conquerors Pack) -> installed group first alphabetically,
-    // followed by the remaining 17 Not installed rows alphabetically.
+    // Bullet Colours Pack and a Conquerors Pack folder (a bundle, left by an earlier build): the add-on counts, the
+    // bundle is shown Not used and stays removable.
     std::set<std::string> installed_ids;
     PlaceValidInstalledAddon(roots, catalog[4]); // Bullet Colours Pack
     PlaceValidInstalledAddon(roots, catalog[5]); // Conquerors Pack
@@ -597,25 +614,23 @@ void TestBatchAndPageViews(const fs::path& scratch) {
     installed_ids.insert(catalog[5].content_id);
     {
         const DlcPageView view = BuildDlcPageView(GameFileState::kValid, eu106, roots);
-        CHECK(view.installed_count == 2 && view.total_count == 19);
+        CHECK(view.installed_count == 1 && view.unused_count == 1 && view.total_count == kDlcAddonCount);
+        CHECK(view.card_detail == "1 of 18 installed");
         CHECK(view.CanRemoveAll());
-        CHECK(view.rows[0].display_name == "Bullet Colours Pack");
-        CHECK(view.rows[1].display_name == "Conquerors Pack");
-        CHECK(view.rows[2].display_name == "Amaranth Bullet Colour");
-        CHECK(view.rows[3].display_name == "Armour Paint Pack");
-        CHECK(view.rows[4].display_name == "BioSpecialist Veteran Hero");
-        CHECK(view.rows[5].display_name == "Black Armour Paint Colour");
+        CHECK(view.rows.size() == 19 && view.rows[0].display_name == "Bullet Colours Pack" &&
+              view.rows[0].state == DlcItemState::kInstalled);
+        CHECK(view.rows.size() == 19 && view.rows[1].display_name == "Conquerors Pack" &&
+              view.rows[1].state == DlcItemState::kNotUsed && std::string(view.rows[1].StateLabel()) == "Not used");
+        CHECK(view.rows.size() == 19 && view.rows[2].display_name == "Amaranth Bullet Colour");
         check_grouped_order(view, installed_ids, DlcItemState::kInstalled);
 
         // Inactive (under CUSA00062 1.00) also groups first in alphabetical order ahead of Not installed.
         const DlcPageView inactive_view = BuildDlcPageView(GameFileState::kValid, eu100, roots);
-        CHECK(inactive_view.installed_count == 2 && inactive_view.CanRemoveAll());
-        CHECK(inactive_view.rows[0].display_name == "Bullet Colours Pack");
-        CHECK(inactive_view.rows[1].display_name == "Conquerors Pack");
+        CHECK(inactive_view.installed_count == 1 && inactive_view.CanRemoveAll());
         check_grouped_order(inactive_view, installed_ids, DlcItemState::kInactive);
     }
 
-    // Install 12 of 19 via valid installed contract -> dynamic grouped order (12 installed first, 7 missing after).
+    // The first 12 catalog entries on disk (Conquerors Pack among them): 11 add-ons installed.
     for (size_t i = 0; i < 12; ++i) {
         if (!installed_ids.contains(catalog[i].content_id)) {
             PlaceValidInstalledAddon(roots, catalog[i]);
@@ -625,8 +640,8 @@ void TestBatchAndPageViews(const fs::path& scratch) {
     {
         const DlcPageView view = BuildDlcPageView(GameFileState::kValid, eu106, roots);
         CHECK(view.can_install && view.active_in_runtime);
-        CHECK(view.installed_count == 12 && view.total_count == 19);
-        CHECK(view.card_detail == "12 of 19 installed");
+        CHECK(view.installed_count == 11 && view.unused_count == 1 && view.total_count == 18);
+        CHECK(view.card_detail == "11 of 18 installed");
         check_grouped_order(view, installed_ids, DlcItemState::kInstalled);
     }
 
@@ -635,7 +650,7 @@ void TestBatchAndPageViews(const fs::path& scratch) {
         const DlcPageView view = BuildDlcPageView(GameFileState::kValid, eu100, roots);
         CHECK(!view.can_install && !view.active_in_runtime);
         CHECK(view.card_detail == "DLC requires game update 1.06");
-        CHECK(view.installed_count == 12);
+        CHECK(view.installed_count == 11);
         check_grouped_order(view, installed_ids, DlcItemState::kInactive);
     }
 
@@ -645,15 +660,15 @@ void TestBatchAndPageViews(const fs::path& scratch) {
         CHECK(!view.can_install && !view.active_in_runtime);
     }
 
-    // Complete 19 of 19 installed state -> full alphabetical order.
-    for (size_t i = 12; i < 19; ++i) {
+    // Every catalog folder on disk: all 18 add-ons installed, the 3 bundles Not used.
+    for (size_t i = 12; i < catalog.size(); ++i) {
         PlaceValidInstalledAddon(roots, catalog[i]);
         installed_ids.insert(catalog[i].content_id);
     }
     {
         const DlcPageView view = BuildDlcPageView(GameFileState::kValid, eu106, roots);
-        CHECK(view.installed_count == 19 && view.total_count == 19);
-        CHECK(view.card_detail == "19 of 19 installed");
+        CHECK(view.installed_count == 18 && view.unused_count == 3 && view.total_count == 18);
+        CHECK(view.card_detail == "18 of 18 installed");
         check_grouped_order(view, installed_ids, DlcItemState::kInstalled);
     }
 
@@ -755,7 +770,188 @@ void TestBatchAndPageViews(const fs::path& scratch) {
     CHECK(cancelled.cancelled);
     CHECK(seen_items == 1);
     CHECK(cancelled.already_installed == 1);
-    CHECK(InstalledAddons(roots, "CUSA00062").size() == 19);
+    CHECK(InstalledAddons(roots, "CUSA00062").size() == 21);
+}
+
+// The runtime registers exactly the add-ons the launcher lists as Installed: catalog add-ons (Commando Voice,
+// ANCOMMSMSGPACK01, among them), never a bundle nor an uncatalogued label.
+void TestBundlesAndCatalogConsistency(const fs::path& scratch) {
+    const fs::path base = scratch / "bundles";
+    const GameRoots roots{base / "game" / "prepared", base / "game" / "image"};
+    const fs::path root = AddonRoot(roots, "CUSA00062");
+    const GameBuild* eu106 = FindBuild("CUSA00062-1.06");
+    const DlcProfile* weapons = FindDlcByLabel("CUSA00062", "ANALLWEAPONS0001");
+    const DlcProfile* conquerors = FindDlcByLabel("CUSA00062", "CONQUERORSPACK00");
+    const DlcProfile* survivors = FindDlcByLabel("CUSA00062", "SURVIVORSPACK000");
+    const DlcProfile* season = FindDlcByLabel("CUSA00062", "ANSEASONPASS0000");
+    const DlcProfile* comms = FindDlcByLabel("CUSA00062", "ANCOMMSMSGPACK01");
+    CHECK(eu106 && weapons && !weapons->bundle && conquerors && conquerors->bundle && survivors && survivors->bundle);
+    CHECK(season && season->bundle && comms && !comms->bundle);
+    if (!eu106 || !weapons || !conquerors || !survivors || !season || !comms) {
+        return;
+    }
+    const std::string unlisted = "EP9000-CUSA00062_00-ANUNLISTEDDLC003";
+    CHECK(!FindDlcByContentId(unlisted));
+    CHECK(IsDlcBundle(conquerors->content_id) && IsDlcBundle(survivors->content_id) && IsDlcBundle(season->content_id));
+    CHECK(!IsDlcBundle(weapons->content_id) && !IsDlcBundle(comms->content_id) && !IsDlcBundle(unlisted) &&
+          !IsDlcBundle(""));
+
+    const auto listing = [&] {
+        std::vector<std::string> out;
+        std::error_code ec;
+        for (fs::recursive_directory_iterator i(base, ec), end; !ec && i != end; i.increment(ec)) {
+            out.push_back(Utf8(fs::relative(i->path(), base)) + ":" +
+                          (i->is_regular_file() ? std::to_string(i->file_size()) : std::string("dir")));
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    const auto package_sfo = [](const std::string& content_id, const std::string& title) {
+        return Sfo({{"CATEGORY", "ac"}, {"TITLE_ID", "CUSA00062"}, {"CONTENT_ID", content_id}, {"TITLE", title}});
+    };
+    Write(base / "user" / "savedata" / "CUSA00062" / "SAVE0000" / "data.bin", "save");
+
+    // A bundle package is recognised and refused before anything is written.
+    const fs::path pkgs = scratch / "bundle-pkgs";
+    WriteSfoOnlyPackage(pkgs / "conquerors.pkg", conquerors->content_id,
+                        package_sfo(conquerors->content_id, conquerors->friendly_name));
+    const std::vector<std::string> before = listing();
+    const InstallResult bundle = InstallAddon(pkgs / "conquerors.pkg", roots, "CUSA00062");
+    CHECK(bundle.status == InstallStatus::kUnsupportedDlc && bundle.dlc_bundle && bundle.diagnostics.empty());
+    CHECK(listing() == before && !fs::exists(root / conquerors->label));
+    CHECK(DescribeAddonInstall(bundle).title == "DLC bundle");
+    CHECK_MSG(FormatDlcSingleFeedback(bundle).text == "Conquerors Pack is a bundle: install the add-ons it contains",
+              "bundle feedback: " + FormatDlcSingleFeedback(bundle).text);
+
+    // A label outside the catalog is refused as an unknown package with its diagnostics block.
+    WriteSfoOnlyPackage(pkgs / "unlisted.pkg", unlisted, package_sfo(unlisted, "ALIENATION Unlisted"));
+    const InstallResult unknown = InstallAddon(pkgs / "unlisted.pkg", roots, "CUSA00062");
+    CHECK(unknown.status == InstallStatus::kUnsupportedDlc && !unknown.dlc_bundle && !unknown.diagnostics.empty());
+    CHECK(DescribeAddonInstall(unknown).title == "DLC not supported yet");
+    CHECK(listing() == before);
+
+    // A folder batch counts the bundle apart, never as unknown or failed, and writes nothing.
+    const DlcBatchResult batch = InstallAddonsFromFolder(pkgs, roots, "CUSA00062");
+    CHECK(batch.total == 2 && batch.bundles == 1 && batch.unknown == 1 && batch.failed == 0 && batch.installed == 0);
+    CHECK(FormatDlcBatchSummary(batch) == "Installed: 0\nAlready installed: 0\nUnknown: 1\nFailed: 0\nBundles skipped: 1");
+    CHECK_MSG(FormatDlcBatchFeedback(batch).text ==
+                  "1 unsupported, 1 bundle skipped (install the add-ons they contain), see log",
+              "batch feedback: " + FormatDlcBatchFeedback(batch).text);
+    CHECK(listing() == before);
+
+    // On disk: two add-ons, a bundle folder and complete uncatalogued folders, as an earlier test build left them.
+    PlaceValidInstalledAddon(roots, *weapons);
+    PlaceValidInstalledAddon(roots, *comms);
+    PlaceValidInstalledAddon(roots, *conquerors);
+    for (const std::string label : {"ANUNLISTEDDLC003", "ANUNLISTEDDLC002"}) {
+        const std::string id = "EP9000-CUSA00062_00-" + label;
+        Write(root / label / "sce_sys" / "param.sfo", package_sfo(id, "ALIENATION Uncatalogued"));
+        Write(root / label / ".aln_addon", id + "\n");
+    }
+    std::vector<std::string> notes;
+    const std::vector<Addon> found = InstalledAddons(roots, "CUSA00062", &notes);
+    CHECK(found.size() == 3);
+    for (const Addon& addon : found) {
+        CHECK(FindDlcByContentId(addon.content_id) != nullptr);
+    }
+    const std::string joined = JoinLines(notes);
+    CHECK(joined.find("ANUNLISTEDDLC003") != std::string::npos && joined.find("ANUNLISTEDDLC002") != std::string::npos);
+
+    const DlcPageView view = BuildDlcPageView(GameFileState::kValid, eu106, roots);
+    CHECK(view.installed_count == 2 && view.unused_count == 1 && view.rows.size() == kDlcAddonCount + 1);
+    std::vector<std::string> listed_installed;
+    for (const DlcRowView& row : view.rows) {
+        if (row.state == DlcItemState::kInstalled) {
+            listed_installed.push_back(row.profile->label);
+        }
+    }
+    std::sort(listed_installed.begin(), listed_installed.end());
+
+    // Official 1.06 and the complete 1.06 package register exactly the rows the launcher shows as Installed.
+    const fs::path app0 = roots.prepared / "CUSA00062-1.06";
+    for (const auto& [category, app_ver, version] :
+         {std::tuple{"gp", "01.06", "01.00"}, std::tuple{"gd", "01.00", "01.06"}}) {
+        Write(app0 / "sce_sys" / "param.sfo", Sfo({{"CATEGORY", category},
+                                                   {"TITLE_ID", "CUSA00062"},
+                                                   {"CONTENT_ID", "EP9000-CUSA00062_00-ALIENATIONGAMEEU"},
+                                                   {"APP_VER", app_ver},
+                                                   {"VERSION", version}}));
+        registered_addons.clear();
+        runtime_content_load_addons(Utf8(app0).c_str());
+        std::sort(registered_addons.begin(), registered_addons.end());
+        CHECK_MSG(registered_addons == listed_installed,
+                  std::string("runtime registered ") + JoinLines(registered_addons) + "launcher lists " +
+                      JoinLines(listed_installed));
+    }
+    CHECK((listed_installed == std::vector<std::string>{"ANALLWEAPONS0001", "ANCOMMSMSGPACK01"}));
+    CHECK(fs::exists(root / "ANUNLISTEDDLC003" / ".aln_addon") && fs::exists(root / "ANUNLISTEDDLC002" / ".aln_addon"));
+    CHECK(ReadFile(base / "user" / "savedata" / "CUSA00062" / "SAVE0000" / "data.bin") == "save");
+
+    // The bundle folder stays removable; afterwards only the add-on is on the page.
+    CHECK(RemoveAddon(roots, "CUSA00062", conquerors->label).ok());
+    const DlcPageView after = BuildDlcPageView(GameFileState::kValid, eu106, roots);
+    CHECK(after.installed_count == 2 && after.unused_count == 0 && after.rows.size() == kDlcAddonCount);
+    CHECK(fs::exists(root / weapons->label / ".aln_addon"));
+}
+
+// Damaged packages are refused without writing anything; the free-space rule; a locked file never leaves a removal
+// half done in a way that still passes as installed.
+void TestPackageIntegrityAndStorage(const fs::path& scratch) {
+    const fs::path base = scratch / "integrity";
+    const GameRoots roots{base / "game" / "prepared", base / "game" / "image"};
+    const fs::path root = AddonRoot(roots, "CUSA00062");
+    const DlcProfile* weapons = FindDlcByLabel("CUSA00062", "ANALLWEAPONS0001");
+    const DlcProfile* vortex = FindDlcByLabel("CUSA00062", "ANVORTEXGRENADE1");
+    CHECK(weapons && vortex);
+    if (!weapons || !vortex) {
+        return;
+    }
+    const std::string good_sfo =
+        Sfo({{"CATEGORY", "ac"}, {"TITLE_ID", "CUSA00062"}, {"CONTENT_ID", weapons->content_id}, {"TITLE", "W"}});
+    Write(base / "user" / "alienation.ini", "[launcher]\n");
+    const auto unchanged = [&] { return !fs::exists(root) && ReadFile(base / "user" / "alienation.ini") == "[launcher]\n"; };
+
+    const fs::path pkgs = scratch / "integrity-pkgs";
+    WriteSfoOnlyPackage(pkgs / "whole.pkg", weapons->content_id, good_sfo);
+    const std::string whole = ReadFile(pkgs / "whole.pkg");
+    Write(pkgs / "truncated.pkg", whole.substr(0, 0x1010));
+    std::string flipped = whole;
+    flipped[0x1020] = 'X'; // the SFO magic
+    Write(pkgs / "bad-sfo.pkg", flipped);
+    WriteSfoOnlyPackage(pkgs / "other-header.pkg", vortex->content_id, good_sfo);
+    Write(pkgs / "empty.pkg", "");
+    for (const char* name : {"truncated.pkg", "bad-sfo.pkg", "other-header.pkg", "empty.pkg"}) {
+        const InstallResult result = InstallAddon(pkgs / name, roots, "CUSA00062");
+        CHECK_MSG(!result.ok() && result.status != InstallStatus::kUpToDate && !result.dlc_bundle,
+                  std::string(name) + " was not refused");
+        CHECK_MSG(unchanged(), std::string(name) + " changed the installation");
+    }
+
+    CHECK(AddonFitsFreeSpace(300ull << 20, 256ull << 20));
+    CHECK(AddonFitsFreeSpace((16ull << 20) + 1, 1));
+    CHECK(!AddonFitsFreeSpace(16ull << 20, 1));
+    CHECK(!AddonFitsFreeSpace(0, 0));
+    CHECK(!AddonFitsFreeSpace(UINT64_MAX, (256ull << 20) + 1));
+
+#ifdef _WIN32
+    // A file of the add-on held open without delete sharing: the removal fails, and afterwards the add-on is either
+    // still installed as it was or no longer passes as installed; once the file is released it is removed.
+    PlaceValidInstalledAddon(roots, *weapons);
+    const fs::path held_file = root / weapons->label / "sce_sys" / "held.bin";
+    Write(held_file, "held");
+    HANDLE held = CreateFileW(held_file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(held != INVALID_HANDLE_VALUE);
+    const AddonRemoveResult locked = RemoveAddon(roots, "CUSA00062", weapons->label);
+    CHECK(locked.status == AddonRemoveStatus::kRemoveFailed);
+    const std::vector<Addon> during = InstalledAddons(roots, "CUSA00062");
+    const bool kept = during.size() == 1 && fs::exists(root / weapons->label / ".aln_addon");
+    CHECK(kept || during.empty());
+    CloseHandle(held);
+    if (kept) {
+        CHECK(RemoveAddon(roots, "CUSA00062", weapons->label).ok());
+    }
+    CHECK(InstalledAddons(roots, "CUSA00062").empty() && !fs::exists(root / weapons->label));
+#endif
 }
 
 void TestAddonRemoval(const fs::path& scratch) {
@@ -815,7 +1011,7 @@ void TestAddonRemoval(const fs::path& scratch) {
               AddonRemoveStatus::kGameRunning);
         const AddonRemoveAllResult blocked = RemoveAllAddons(roots, "CUSA00062", running_opts);
         CHECK(blocked.blocked_by_game && !blocked.ok() && blocked.removed == 0);
-        CHECK(InstalledAddons(roots, "CUSA00062").size() == 19);
+        CHECK(InstalledAddons(roots, "CUSA00062").size() == 21);
     }
 
     // Path traversal, unknown catalog labels, and wrong TITLE_ID are refused without touching files.
@@ -832,33 +1028,34 @@ void TestAddonRemoval(const fs::path& scratch) {
         CHECK(res.ok() && res.display_name == "Amaranth Bullet Colour");
         CHECK(!fs::exists(AddonRoot(roots, "CUSA00062") / catalog[2].label));
         const DlcPageView view = BuildDlcPageView(GameFileState::kValid, eu106, roots);
-        CHECK(view.installed_count == 18 && view.card_detail == "18 of 19 installed");
+        CHECK(view.installed_count == 17 && view.card_detail == "17 of 18 installed");
         CHECK(view.CanRemoveAll());
-        CHECK(view.rows.size() == 19);
+        CHECK(view.rows.size() == kDlcCatalogCount);
         CHECK(view.rows[0].display_name == "Armour Paint Pack");
         CHECK(view.rows[0].state == DlcItemState::kInstalled && view.rows[0].CanRemove());
         CHECK(view.rows[17].state == DlcItemState::kInstalled && view.rows[17].CanRemove());
-        CHECK(view.rows[18].display_name == "Amaranth Bullet Colour");
-        CHECK(view.rows[18].state == DlcItemState::kNotInstalled && !view.rows[18].CanRemove());
+        CHECK(view.rows.back().display_name == "Amaranth Bullet Colour");
+        CHECK(view.rows.back().state == DlcItemState::kNotInstalled && !view.rows.back().CanRemove());
         CHECK(RemoveAddon(roots, "CUSA00062", catalog[2].label).status == AddonRemoveStatus::kNotInstalled);
     }
 
     // Inactive DLC (under CUSA00062 1.00) groups first and can still be removed safely, moving to Not installed group.
     {
         const DlcPageView before = BuildDlcPageView(GameFileState::kValid, eu100, roots);
-        CHECK(before.installed_count == 18 && before.CanRemoveAll());
+        CHECK(before.installed_count == 17 && before.CanRemoveAll());
         CHECK(before.rows[0].display_name == "Armour Paint Pack");
         CHECK(before.rows[0].state == DlcItemState::kInactive && before.rows[0].CanRemove());
         const AddonRemoveResult res = RemoveAddon(roots, "CUSA00062", before.rows[0].profile->label);
         CHECK(res.ok());
         const DlcPageView after = BuildDlcPageView(GameFileState::kValid, eu100, roots);
-        CHECK(after.installed_count == 17);
+        CHECK(after.installed_count == 16);
         CHECK(after.rows[0].display_name == "BioSpecialist Veteran Hero");
         CHECK(after.rows[0].state == DlcItemState::kInactive && after.rows[0].CanRemove());
-        CHECK(after.rows[17].display_name == "Amaranth Bullet Colour");
-        CHECK(after.rows[17].state == DlcItemState::kNotInstalled && !after.rows[17].CanRemove());
-        CHECK(after.rows[18].display_name == "Armour Paint Pack");
-        CHECK(after.rows[18].state == DlcItemState::kNotInstalled && !after.rows[18].CanRemove());
+        const size_t last = after.rows.size() - 1;
+        CHECK(after.rows[last - 1].display_name == "Amaranth Bullet Colour");
+        CHECK(after.rows[last - 1].state == DlcItemState::kNotInstalled && !after.rows[last - 1].CanRemove());
+        CHECK(after.rows[last].display_name == "Armour Paint Pack");
+        CHECK(after.rows[last].state == DlcItemState::kNotInstalled && !after.rows[last].CanRemove());
     }
 
     // Incomplete, invalid-marker, and mismatched-CONTENT_ID directories are refused and preserved.
@@ -912,10 +1109,10 @@ void TestAddonRemoval(const fs::path& scratch) {
     // Remove all removes remaining valid DLCs while refusing & preserving the 3 invalid ones and reporting counts.
     {
         const AddonRemoveAllResult partial = RemoveAllAddons(roots, "CUSA00062");
-        CHECK(partial.removed == 14);
+        CHECK(partial.removed == 16);
         CHECK(partial.failed == 3);
         CHECK(!partial.ok());
-        CHECK(FormatDlcRemoveAllSummary(partial) == "Removed: 14\nFailed: 3");
+        CHECK(FormatDlcRemoveAllSummary(partial) == "Removed: 16\nFailed: 3");
         CHECK(fs::exists(root / catalog[0].label / "sce_sys" / "param.sfo"));
         CHECK(fs::exists(root / catalog[1].label / ".aln_addon"));
         CHECK(fs::exists(root / catalog[3].label / "sce_sys" / "param.sfo"));
@@ -929,16 +1126,16 @@ void TestAddonRemoval(const fs::path& scratch) {
     for (const DlcProfile& profile : catalog) {
         PlaceValidInstalledAddon(roots, profile);
     }
-    CHECK(InstalledAddons(roots, "CUSA00062").size() == 19);
+    CHECK(InstalledAddons(roots, "CUSA00062").size() == 21);
     {
         const AddonRemoveAllResult all = RemoveAllAddons(roots, "CUSA00062");
-        CHECK(all.ok() && all.removed == 19 && all.failed == 0);
-        CHECK(FormatDlcRemoveAllSummary(all) == "Removed: 19\nFailed: 0");
+        CHECK(all.ok() && all.removed == 21 && all.failed == 0);
+        CHECK(FormatDlcRemoveAllSummary(all) == "Removed: 21\nFailed: 0");
         CHECK(InstalledAddons(roots, "CUSA00062").empty());
         const DlcPageView view = BuildDlcPageView(GameFileState::kValid, eu106, roots);
-        CHECK(view.installed_count == 0 && view.card_detail == "0 of 19 installed");
+        CHECK(view.installed_count == 0 && view.card_detail == "0 of 18 installed");
         CHECK(!view.CanRemoveAll());
-        CHECK(view.rows.size() == 19);
+        CHECK(view.rows.size() == kDlcAddonCount);
         CHECK(view.rows.front().display_name == "Amaranth Bullet Colour");
         CHECK(view.rows.back().display_name == "Weapons Supply Pack");
         for (size_t i = 0; i < view.rows.size(); ++i) {
@@ -1091,25 +1288,25 @@ void TestRealPackages(const fs::path& scratch, int argc, char** argv) {
         CHECK(pkg.extracted_bytes() > pkg.total_bytes());
     }
 
-    // Install all 19 into temporary test root, then verify idempotent reinstall.
+    // Install the 17 add-ons into a temporary test root (the 2 bundles are skipped), then reinstall idempotently.
     const GameRoots real_roots{output / "game" / "prepared", output / "game" / "image"};
     const DlcBatchResult first_run = InstallAddonsFromFolder(packages_dir, real_roots, "CUSA00062");
     CHECK(first_run.total == 19);
-    CHECK(first_run.installed == 19);
+    CHECK(first_run.installed == 17 && first_run.bundles == 2);
     CHECK(first_run.already_installed == 0);
     CHECK(first_run.unknown == 0);
     CHECK(first_run.failed == 0);
-    CHECK(InstalledAddons(real_roots, "CUSA00062").size() == 19);
+    CHECK(InstalledAddons(real_roots, "CUSA00062").size() == 17);
 
     const GameBuild* eu106 = FindBuild("CUSA00062-1.06");
     const GameBuild* eu100 = FindBuild("CUSA00062-1.00");
-    CHECK(BuildDlcPageView(GameFileState::kValid, eu106, real_roots).card_detail == "19 of 19 installed");
-    CHECK(BuildDlcPageView(GameFileState::kValid, eu100, real_roots).installed_count == 19);
+    CHECK(BuildDlcPageView(GameFileState::kValid, eu106, real_roots).card_detail == "17 of 18 installed");
+    CHECK(BuildDlcPageView(GameFileState::kValid, eu100, real_roots).installed_count == 17);
     CHECK(BuildDlcPageView(GameFileState::kValid, eu100, real_roots).rows[0].state == DlcItemState::kInactive);
 
     const DlcBatchResult second_run = InstallAddonsFromFolder(packages_dir, real_roots, "CUSA00062");
     CHECK(second_run.installed == 0);
-    CHECK(second_run.already_installed == 19);
+    CHECK(second_run.already_installed == 17 && second_run.bundles == 2);
     CHECK(second_run.unknown == 0);
     CHECK(second_run.failed == 0);
     CHECK(!fs::exists(output / "user"));
@@ -1190,7 +1387,7 @@ void TestSupportedBuildParity(const fs::path& scratch) {
     };
     constexpr std::array<BuildDlcPolicy, 3> kExpectedPolicies = {{
         {"CUSA00062-1.00", "CUSA00062", "1.00", true, false, 0, "DLC requires game update 1.06"},
-        {"CUSA00062-1.06", "CUSA00062", "1.06", true, true, 19, "19 of 19 installed"},
+        {"CUSA00062-1.06", "CUSA00062", "1.06", true, true, 18, "18 of 18 installed"},
         {"CUSA04430-1.00", "CUSA04430", "1.00", false, false, 0, "DLC requires CUSA00062 1.06"},
     }};
 
@@ -1229,7 +1426,9 @@ void TestSupportedBuildParity(const fs::path& scratch) {
         CHECK_MSG(view.card_detail == policy->expected_card_detail,
                   tag + ": card_detail was '" + view.card_detail + "', expected '" + policy->expected_card_detail + "'");
         for (const DlcRowView& row : view.rows) {
-            if (policy->activates_eu_dlc) {
+            if (row.profile && row.profile->bundle) {
+                CHECK_MSG(row.state == DlcItemState::kNotUsed, tag + ": bundle row " + row.display_name + " must be Not used");
+            } else if (policy->activates_eu_dlc) {
                 CHECK_MSG(row.state == DlcItemState::kInstalled, tag + ": row " + row.display_name + " must be Installed");
             } else {
                 CHECK_MSG(row.state != DlcItemState::kInstalled,
@@ -1260,11 +1459,11 @@ void TestSupportedBuildParity(const fs::path& scratch) {
                       std::to_string(policy->expected_runtime_active));
         CHECK_MSG(!log_lines.empty(), tag + ": startup DLC log was empty");
         if (policy->activates_eu_dlc) {
-            CHECK_MSG(log_lines.size() == 20 && log_lines[0] == "DLC: 19 installed, 19 active",
-                      tag + ": expected 19 installed, 19 active + 19 detail lines");
+            CHECK_MSG(log_lines.size() == 22 && log_lines[0] == "DLC: 21 installed, 18 active",
+                      tag + ": expected 21 installed, 18 active (the 3 bundles inactive) + 21 detail lines");
         } else if (policy->has_catalog_dlc) {
-            CHECK_MSG(log_lines.size() == 20 && log_lines[0].rfind("DLC: 19 installed, 0 active", 0) == 0,
-                      tag + ": expected 19 installed, 0 active + 19 inactive detail lines");
+            CHECK_MSG(log_lines.size() == 22 && log_lines[0].rfind("DLC: 21 installed, 0 active", 0) == 0,
+                      tag + ": expected 21 installed, 0 active + 21 inactive detail lines");
         } else {
             CHECK_MSG(log_lines.size() == 1 && log_lines[0] == "DLC: 0 installed, 0 active",
                       tag + ": incompatible title must log only 'DLC: 0 installed, 0 active'");
@@ -1369,14 +1568,16 @@ void TestStartupDlcLogging(const fs::path& scratch) {
     }
 
     // 19 installed / 19 active -> exact alphabetical order, compact names, labels, no ALIENATION/CONTENT_ID spam.
-    constexpr std::array<std::pair<const char*, const char*>, 19> kExpected19 = {{
+    constexpr std::array<std::pair<const char*, const char*>, 21> kExpected21 = {{
         {"Amaranth Bullet Colour", "ANBULLETCOLOR002"},
         {"Armour Paint Pack", "ANSUITPAINTPKG01"},
         {"BioSpecialist Veteran Hero", "ANLEVEL15HEALER1"},
         {"Black Armour Paint Colour", "ANSUITPAINT00001"},
         {"Bullet Colours Pack", "ANBULLETCOLORPKG"},
         {"Chrome Armour Paint Colour", "ANSUITPAINT00003"},
+        {"Commando Voice", "ANCOMMSMSGPACK01"},
         {"Conquerors Pack", "CONQUERORSPACK00"},
+        {"DLC Season Pass", "ANSEASONPASS0000"},
         {"Gold Armour Paint Colour", "ANSUITPAINT00002"},
         {"Lava Bullet Colour", "ANBULLETCOLOR001"},
         {"Primary Weapon Hack", "ANWEAPONHACK0001"},
@@ -1398,14 +1599,14 @@ void TestStartupDlcLogging(const fs::path& scratch) {
         // Add a duplicate entry defensively to verify deduplication.
         entries.push_back({catalog[0].friendly_name, catalog[0].label, true});
         const std::vector<std::string> lines = FormatDlcStartupLog(entries);
-        CHECK_MSG(lines.size() == 20, "Startup log (19/19 active): expected 20 lines");
-        CHECK_MSG(!lines.empty() && lines[0] == "DLC: 19 installed, 19 active",
-                  "Startup log (19/19 active): wrong summary line");
-        for (size_t i = 0; i < kExpected19.size() && i + 1 < lines.size(); ++i) {
-            const std::string expected = "DLC active [" + std::to_string(i + 1) + "/19]: " + kExpected19[i].first +
-                                         " [" + kExpected19[i].second + "]";
+        CHECK_MSG(lines.size() == 22, "Startup log (21/21 active): expected 22 lines");
+        CHECK_MSG(!lines.empty() && lines[0] == "DLC: 21 installed, 21 active",
+                  "Startup log (21/21 active): wrong summary line");
+        for (size_t i = 0; i < kExpected21.size() && i + 1 < lines.size(); ++i) {
+            const std::string expected = "DLC active [" + std::to_string(i + 1) + "/21]: " + kExpected21[i].first +
+                                         " [" + kExpected21[i].second + "]";
             CHECK_MSG(lines[i + 1] == expected,
-                      "Startup log (19/19 active) line " + std::to_string(i + 1) + ": got '" + lines[i + 1] +
+                      "Startup log (21/21 active) line " + std::to_string(i + 1) + ": got '" + lines[i + 1] +
                           "', expected '" + expected + "'");
             CHECK_MSG(lines[i + 1].find("ALIENATION") == std::string::npos,
                       "Startup log must not repeat ALIENATION prefix");
@@ -1421,13 +1622,13 @@ void TestStartupDlcLogging(const fs::path& scratch) {
             entries.push_back({profile.friendly_name, profile.label, false});
         }
         const std::vector<std::string> lines = FormatDlcStartupLog(entries, "(requires CUSA00062 1.06)");
-        CHECK_MSG(lines.size() == 20, "Startup log (19/0 inactive): expected 20 lines");
-        CHECK_MSG(!lines.empty() && lines[0] == "DLC: 19 installed, 0 active (requires CUSA00062 1.06)",
-                  "Startup log (19/0 inactive): wrong summary line");
-        CHECK_MSG(lines.size() >= 20 &&
-                      lines[1] == "DLC inactive [1/19]: Amaranth Bullet Colour [ANBULLETCOLOR002]" &&
-                      lines[19] == "DLC inactive [19/19]: Weapons Supply Pack [ANALLWEAPONS0001]",
-                  "Startup log (19/0 inactive): wrong alphabetical inactive entries");
+        CHECK_MSG(lines.size() == 22, "Startup log (21/0 inactive): expected 22 lines");
+        CHECK_MSG(!lines.empty() && lines[0] == "DLC: 21 installed, 0 active (requires CUSA00062 1.06)",
+                  "Startup log (21/0 inactive): wrong summary line");
+        CHECK_MSG(lines.size() >= 22 &&
+                      lines[1] == "DLC inactive [1/21]: Amaranth Bullet Colour [ANBULLETCOLOR002]" &&
+                      lines[21] == "DLC inactive [21/21]: Weapons Supply Pack [ANALLWEAPONS0001]",
+                  "Startup log (21/0 inactive): wrong alphabetical inactive entries");
     }
 
     // Mixed active/inactive (19 installed, 17 active, 2 inactive) through real runtime_content_load_addons
@@ -1446,23 +1647,30 @@ void TestStartupDlcLogging(const fs::path& scratch) {
                                                   {"VERSION", "01.00"},
                                               }));
         registered_addons.clear();
-        refused_addon_labels = {"ANALLWEAPONS0001", "CONQUERORSPACK00"};
+        refused_addon_labels = {"ANALLWEAPONS0001"};
         const std::vector<std::string> lines =
             CaptureStdoutLines(base / "mixed.log", [&] { runtime_content_load_addons(Utf8(app0).c_str()); });
         refused_addon_labels.clear();
         CHECK_MSG(registered_addons.size() == 17, "Startup log (mixed): expected 17 registered active add-ons");
-        CHECK_MSG(lines.size() == 20, "Startup log (mixed): expected 1 summary + 17 active + 2 inactive lines");
-        CHECK_MSG(!lines.empty() && lines[0] == "DLC: 19 installed, 17 active",
+        for (const std::string& label : registered_addons) {
+            CHECK_MSG(!IsDlcBundle(std::string(kDlcContentPrefix) + label), "Startup log (mixed): a bundle was registered");
+        }
+        CHECK_MSG(lines.size() == 22, "Startup log (mixed): expected 1 summary + 17 active + 4 inactive lines");
+        CHECK_MSG(!lines.empty() && lines[0] == "DLC: 21 installed, 17 active",
                   "Startup log (mixed): wrong summary line");
-        if (lines.size() == 20) {
+        if (lines.size() == 22) {
             CHECK_MSG(lines[1] == "DLC active [1/17]: Amaranth Bullet Colour [ANBULLETCOLOR002]",
                       "Startup log (mixed): wrong first active line");
             CHECK_MSG(lines[17] == "DLC active [17/17]: Vortex Grenade [ANVORTEXGRENADE1]",
                       "Startup log (mixed): wrong last active line");
-            CHECK_MSG(lines[18] == "DLC inactive [1/2]: Conquerors Pack [CONQUERORSPACK00]",
+            CHECK_MSG(lines[18] == "DLC inactive [1/4]: Conquerors Pack [CONQUERORSPACK00]",
                       "Startup log (mixed): wrong first inactive line");
-            CHECK_MSG(lines[19] == "DLC inactive [2/2]: Weapons Supply Pack [ANALLWEAPONS0001]",
+            CHECK_MSG(lines[19] == "DLC inactive [2/4]: DLC Season Pass [ANSEASONPASS0000]",
                       "Startup log (mixed): wrong second inactive line");
+            CHECK_MSG(lines[20] == "DLC inactive [3/4]: Survivors Pack [SURVIVORSPACK000]",
+                      "Startup log (mixed): wrong third inactive line");
+            CHECK_MSG(lines[21] == "DLC inactive [4/4]: Weapons Supply Pack [ANALLWEAPONS0001]",
+                      "Startup log (mixed): wrong fourth inactive line");
         }
     }
 
@@ -1550,6 +1758,8 @@ int main(int argc, char** argv) {
     TestInstalledContractAndRuntime(scratch);
     TestBatchAndPageViews(scratch);
     TestAddonRemoval(scratch);
+    TestBundlesAndCatalogConsistency(scratch);
+    TestPackageIntegrityAndStorage(scratch);
     TestSupportedBuildParity(scratch);
     TestLanguageParity(scratch);
     TestStartupDlcLogging(scratch);

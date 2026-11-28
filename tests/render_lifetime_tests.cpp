@@ -24,6 +24,7 @@
 #include <sys/ucontext.h>
 #endif
 
+#include "aln_log_repeat.h"
 #include "common/lru_cache.h"
 #include "core/signals.h"
 #include "shader_recompiler/ir/passes/srt.h"
@@ -1078,6 +1079,33 @@ void RestoredSrtWalkersAreFaultHandled() {
 
 } // namespace
 
+// Memory-pressure warnings: the first 16 in full, then every 512th with its count; each fallback site that can repeat for
+// every allocation goes through it, and the GPU trace record and the fatal line stay unthrottled.
+void MemoryFallbackWarningsAreBounded() {
+    std::atomic<std::uint64_t> counter{0};
+    size_t logged = 0;
+    for (int i = 0; i < 10000; ++i) {
+        const std::uint64_t n = AlnLogRepeat::Next(counter);
+        CHECK(n == std::uint64_t(i));
+        logged += AlnLogRepeat::ShouldLog(n);
+    }
+    CHECK(AlnLogRepeat::ShouldLog(0) && AlnLogRepeat::ShouldLog(15) && !AlnLogRepeat::ShouldLog(16));
+    CHECK(AlnLogRepeat::ShouldLog(512) && !AlnLogRepeat::ShouldLog(513) && AlnLogRepeat::ShouldLog(1024));
+    CHECK(logged == 16 + 19);
+    const std::string image = ReadSource("gpu/shadps4/video_core/texture_cache/image.cpp");
+    const std::string buffer = ReadSource("gpu/shadps4/video_core/buffer_cache/buffer.cpp");
+    const std::string cache = ReadSource("gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp");
+    for (const char* site : {"AlnLogRepeat::Next(over_budget)", "AlnLogRepeat::Next(in_system)", "AlnLogRepeat::Next(placed)"}) {
+        CHECK(image.find(site) != std::string::npos);
+    }
+    CHECK(buffer.find("AlnLogRepeat::Next(over_budget)") != std::string::npos);
+    CHECK(cache.find("AlnLogRepeat::Next(backing_fallbacks)") != std::string::npos);
+    CHECK(image.find("Fallback::ImageOverBudget") != std::string::npos &&
+          image.find("could not be allocated after the over-budget and system-memory") != std::string::npos);
+    CHECK(buffer.find("Fallback::BufferOverBudget") != std::string::npos &&
+          buffer.find("failed even over budget; the game cannot continue") != std::string::npos);
+}
+
 int main() {
     AgesShrinkWithPressure();
     CriticalPressureEvictsRecentImages();
@@ -1096,6 +1124,7 @@ int main() {
     SamplerEvictionRetiresThroughTheScheduler();
     ImageFallbackKeepsItsRequirements();
     BufferFallbackRetriesOnlyBudgetRefusals();
+    MemoryFallbackWarningsAreBounded();
     EvictionVerdictsKeepTheCacheRule();
     EvictionHistoryFindsRecreatedImages();
     PressureSummaryFitsTheBugReportLog();

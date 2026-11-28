@@ -11,8 +11,8 @@
   The Linux side needs the WSL2 distribution AlnFocalBuild: Ubuntu 20.04, the AppImage's glibc baseline, prepared once
   by packaging/linux/ci-deps.sh (docs/LINUX.md). Nothing is installed or changed in WSL.
 
-  The reviewed AppImage runtime is kept in the ignored cacheppimage-runtimeuntime-x86_64 (toolselease-inputs.ps1):
-  used only with the SHA-256 pinned in patchesppimage-runtimeaseline.env and, when missing, copied from a WSL
+  The reviewed AppImage runtime is kept in the ignored cache\appimage-runtime\runtime-x86_64 (tools\release-inputs.ps1):
+  used only with the SHA-256 pinned in patches\appimage-runtime\baseline.env and, when missing, copied from a WSL
   packaging cache that holds the same file. Any other file is deleted, so nothing unreviewed is packaged.
 .PARAMETER Clean
   Clean build for both platforms.

@@ -56,6 +56,10 @@ extern "C" void runtime_content_load_addons(const char* app0) {
         std::vector<aln::DlcStartupLogEntry> entries;
         entries.reserve(addons.size());
         for (const aln::Addon& addon : addons) {
+            if (aln::IsDlcBundle(addon.content_id)) {
+                entries.push_back({addon.friendly_name, addon.label, false});
+                continue;
+            }
             const bool active = runtime_content_addon(addon.label.c_str(), aln::Utf8(addon.directory).c_str()) == 0;
             if (!active) {
                 std::fprintf(stderr, "DLC: skipped unregistrable add-on %s\n", addon.label.c_str());

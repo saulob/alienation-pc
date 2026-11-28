@@ -1,4 +1,4 @@
-// ALN-EXMWMN: names a guest thread in the stall snapshot while the GPU cache handles its fault on GPU memory.
+// Names a guest thread in the stall snapshot while the GPU cache handles its fault on GPU memory.
 #pragma once
 #include <atomic>
 #include <cstdint>

@@ -519,4 +519,8 @@ void ForgetAllPads() {
     ReleaseGamepadKeys();
 }
 
+void ForgetPadChord(uint32_t pad) {
+    Chords().Forget(pad);
+}
+
 } // namespace AlnOptionsUi

@@ -16,6 +16,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -1386,13 +1387,52 @@ void TestWorkspaceCleanupOffThread() {
     UpdateConfig config;
     config.current_version = "1.0.0";
     UpdateController controller(config);
+    for (int i = 0; i < 100 && std::filesystem::exists(root / "trg-update-stale"); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
-  for (int i = 0; i < 100 && std::filesystem::exists(root / "trg-update-stale"); ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
   CHECK(!std::filesystem::exists(root / "trg-update-stale"));
   CHECK(std::filesystem::exists(root / "trg-update-fresh") && std::filesystem::exists(root / "other-stale"));
+
+  // The scan never outlives the controller: once it is destroyed nothing more is removed.
+  for (int i = 0; i < 3000; ++i) {
+    const std::filesystem::path stale = root / ("trg-update-many-" + std::to_string(i));
+    std::filesystem::create_directories(stale, ec);
+    std::filesystem::last_write_time(stale, old, ec);
+  }
+  const auto stale_left = [&] {
+    size_t count = 0;
+    std::error_code walk;
+    for (std::filesystem::directory_iterator it(root, walk), end; !walk && it != end; it.increment(walk)) {
+      count += it->path().filename().string().rfind("trg-update-many-", 0) == 0;
+    }
+    return count;
+  };
+  {
+    UpdateConfig config;
+    config.current_version = "1.0.0";
+    UpdateController controller(config);
+  }
+  const size_t after_destroy = stale_left();
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  CHECK(stale_left() == after_destroy);
   SetTemporaryRoot(system_temp);
   std::filesystem::remove_all(root, ec);
+
+  // An exception from the scan ends neither the process nor the controller.
+  {
+    std::atomic<bool> ran{false};
+    UpdateConfig config;
+    config.current_version = "1.0.0";
+    config.workspace_cleanup = [&ran] {
+      ran = true;
+      throw std::runtime_error("unreadable temporary entry");
+    };
+    {
+      UpdateController controller(config);
+      CHECK(controller.snapshot().current_version == "1.0.0");
+    }
+    CHECK(ran);
+  }
 }
 
 int main() {

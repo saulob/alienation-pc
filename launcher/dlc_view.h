@@ -16,7 +16,8 @@ struct AddonRemoveResult;
 struct AddonRemoveAllResult;
 
 enum class DlcCardStatus { kReady, kAttention };
-enum class DlcItemState { kInstalled, kNotInstalled, kInactive };
+// kNotUsed: a bundle's own folder, which the game never asks for.
+enum class DlcItemState { kInstalled, kNotInstalled, kInactive, kNotUsed };
 
 struct DlcRowView {
     const DlcProfile* profile = nullptr;
@@ -24,9 +25,7 @@ struct DlcRowView {
     DlcItemState state = DlcItemState::kNotInstalled;
 
     const char* StateLabel() const;
-    bool IsInstalledOnDisk() const {
-        return state == DlcItemState::kInstalled || state == DlcItemState::kInactive;
-    }
+    bool IsInstalledOnDisk() const { return state != DlcItemState::kNotInstalled; }
     bool CanRemove() const { return IsInstalledOnDisk(); }
 };
 
@@ -38,10 +37,11 @@ struct DlcPageView {
     bool active_in_runtime = false;
     std::string disabled_reason;
     size_t installed_count = 0;
-    size_t total_count = kDlcCatalogCount;
+    size_t unused_count = 0;
+    size_t total_count = kDlcAddonCount;
     std::vector<DlcRowView> rows;
 
-    bool CanRemoveAll() const { return installed_count > 0; }
+    bool CanRemoveAll() const { return installed_count + unused_count > 0; }
 };
 
 struct DlcFeedback {

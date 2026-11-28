@@ -572,6 +572,22 @@ void TestNavigation(int shortcut) {
     AlnOptionsUi::ForgetPad(3);
     menu.Frames(1);
 
+    // Another controller arriving never lets go of a key held on this one, and starts its own chord fresh.
+    menu.Button(5, SDL_GAMEPAD_BUTTON_DPAD_DOWN, true);
+    menu.Frames(1);
+    CHECK(ImGui::IsKeyDown(ImGuiKey_GamepadDpadDown));
+    menu.Step(7, pair[0], true);
+    AlnOptionsUi::ForgetPadChord(7);
+    menu.Frames(1);
+    CHECK(ImGui::IsKeyDown(ImGuiKey_GamepadDpadDown));
+    menu.Step(7, pair[1], true);
+    menu.Frames(2);
+    CHECK(menu.open && menu.toggles == toggles + 1 && AlnOptionsUi::CurrentView().page == before.page);
+    menu.Button(5, SDL_GAMEPAD_BUTTON_DPAD_DOWN, false);
+    AlnOptionsUi::ForgetPad(7);
+    menu.Frames(1);
+    CHECK(!MenuHarness::GamepadKeyDown());
+
     // Focus lost mid-chord: the same for every controller.
     menu.Step(4, pair[1], true);
     menu.Button(6, SDL_GAMEPAD_BUTTON_DPAD_DOWN, true);
@@ -674,6 +690,7 @@ void TestWiring() {
           !Contains(overlay, "KeyFromGamepad"));
     CHECK(Contains(overlay, "case SDL_EVENT_WINDOW_FOCUS_LOST: AlnOptionsUi::ForgetAllPads(); break;"));
     CHECK(Contains(overlay, "case SDL_EVENT_GAMEPAD_REMOVED: AlnOptionsUi::ForgetPad(event.gdevice.which); break;"));
+    CHECK(Contains(overlay, "case SDL_EVENT_GAMEPAD_ADDED: AlnOptionsUi::ForgetPadChord(event.gdevice.which); break;"));
 
     const std::string pad = ReadSource("src/runtime_pad.c");
     // Hidden from the configured setting, updated even while the menu holds the game neutral.

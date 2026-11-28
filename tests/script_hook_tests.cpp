@@ -999,7 +999,7 @@ void TestHandlerCooldowns() {
     CHECK(AsFloat(vm.stack[2]) > 0.0119f && AsFloat(vm.stack[2]) < 0.0121f);
     vm.Push({slot.Value(), 0x0200000000000000ull, F(0.05f)});
     vm.Run(kGrenadeSite);
-    CHECK(AsFloat(vm.stack[2]) == 0.25f);
+    CHECK(AsFloat(vm.stack[2]) == 0.5f);
     vm.Push({vm.health.Value(), 0x0200000000000000ull, F(0.0006f)});
     vm.Run(kGrenadeSite);
     CHECK(AsFloat(vm.stack[2]) == 0.0006f);
@@ -1017,12 +1017,14 @@ void TestHandlerCooldowns() {
     active.Set({{kChargePhase, 0, F(0.0f)}, {kAbilityState, 0, S(0xac7e0001u)}, {kBulletsPerCharge, 0, I(3)}});
     rush.Set({{kChargePhase, 0, F(0.0f)}, {kAbilityState, 0, vm.constants[7]}});
     int steps = 0;
+    runtime_cheats_set_gameplay_fps(60);
     while (AsFloat(status.Field(kChargePhase)) < 1.0f && steps < 100) {
       vm.Push({I(0), status.Value()});
       CHECK(vm.Run(kAbilitySite) == 0x14);
       ++steps;
     }
-    CHECK(status.Field(kChargePhase) == F(1.0f) && steps >= 29 && steps <= 31);
+    CHECK(status.Field(kChargePhase) == F(1.0f) && steps == 30);
+    runtime_cheats_set_gameplay_fps(30);
     vm.Push({I(0), active.Value()});
     vm.Run(kAbilitySite);
     vm.Push({I(0), rush.Value()});
@@ -1048,6 +1050,50 @@ void TestHandlerCooldowns() {
     vm.Run(kRushSite);
     CHECK(AsFloat(vm.stack[0]) == 8.0f);
   }
+}
+
+// Fast Cooldowns over one second of game time at 30 and at 60 FPS gameplay: the same refill and the same ability fill
+// time, whether the grenade cap applies or not (the earlier per-frame cap and per-check step doubled them at 60).
+void TestCooldownsFrameRateIndependent() {
+  StartOnly(Cheat::FastCooldowns, 1);
+  for (float rate : {4.0f, 20.0f, 100.0f, 400.0f}) {
+    double totals[2] = {};
+    for (int i = 0; i < 2; ++i) {
+      const int fps = i ? 60 : 30;
+      runtime_cheats_set_gameplay_fps(fps);
+      Vm vm;
+      Table slot;
+      slot.Set({{kReplenishRate, 0, F(rate)}, {kReloadPhase, 0, F(0.2f)}});
+      for (int frame = 0; frame < fps; ++frame) {
+        vm.Push({slot.Value(), 0x0200000000000000ull, F(float(rate / 100.0 / fps))});
+        vm.Run(kGrenadeSite);
+        const double step = AsFloat(vm.stack[2]);
+        CHECK(step > 0.0 && step <= 0.5);
+        totals[i] += step;
+      }
+    }
+    const bool same = std::abs(totals[0] - totals[1]) < 1e-3 * std::max(1.0, totals[0]);
+    if (!same) std::printf("grenade refill over 1 s, rate %g: 30 FPS %g, 60 FPS %g\n", rate, totals[0], totals[1]);
+    CHECK(same);
+  }
+  for (int fps : {30, 60}) {
+    runtime_cheats_set_gameplay_fps(fps);
+    Vm vm;
+    Table status;
+    status.Set({{kChargePhase, 0, F(0.0f)}, {kAbilityState, 0, vm.constants[7]}, {kBulletsPerCharge, 0, I(3)}});
+    int steps = 0;
+    while (AsFloat(status.Field(kChargePhase)) < 1.0f && steps < 200) {
+      vm.Push({I(0), status.Value()});
+      vm.Run(kAbilitySite);
+      ++steps;
+    }
+    if (steps != fps / 2) std::printf("ability fill at %d FPS took %d steps\n", fps, steps);
+    CHECK(status.Field(kChargePhase) == F(1.0f) && steps == fps / 2);
+  }
+  runtime_cheats_set_gameplay_fps(30);
+  CHECK(runtime_cheats_gameplay_fps() == 30);
+  runtime_cheats_set_gameplay_fps(144);
+  CHECK(runtime_cheats_gameplay_fps() == 30);
 }
 
 // The level check's stack: armor, amount, level cap, amount (int), remainder base, leveled, XP copy, threshold, XP.
@@ -4743,6 +4789,7 @@ int main(int argc, char** argv) {
   TestHandlerMagazine();
   TestHandlerMoveSpeed();
   TestHandlerCooldowns();
+  TestCooldownsFrameRateIndependent();
   TestHandlerLevelUp();
   TestHandlerAbilityPoints();
   TestHandlerDamage();

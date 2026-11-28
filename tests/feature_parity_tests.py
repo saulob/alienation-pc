@@ -397,6 +397,15 @@ def check_dlc_parity():
         elif key == 'CUSA04430-1.00':
             check('incompatible' in note.lower() and '0 active' in note,
                   f'DLC build policy ({key}): note must state European DLC is incompatible with 0 active')
+    catalog = read('launcher/dlc_catalog.h')
+    total = re.search(r'kDlcCatalogCount = (\d+);', catalog)
+    bundles = re.search(r'kDlcBundleCount = (\d+);', catalog)
+    addons = int(total.group(1)) - int(bundles.group(1)) if total and bundles else -1
+    check(parity.PARITY['CUSA00062-1.06']['DLC'][2].startswith(f'{addons} European CUSA00062 add-ons') and
+          f'{bundles.group(1) if bundles else "?"} bundle packages are refused' in parity.PARITY['CUSA00062-1.06']['DLC'][2],
+          f'DLC build policy: the 1.06 note does not count the {addons} add-ons and refused bundles of launcher/dlc_catalog.h')
+    check('    check_dlc_support(label, build, code)' in read('tests/patch_site_tests.py'),
+          'DLC build policy: tests/patch_site_tests.py no longer checks the add-on support of each executable')
     check(parity.platform_builds('DLC (European CUSA00062 1.06 add-ons)') == ['CUSA00062-1.06', 'COMPLETE'],
           'DLC platform parity: European DLC must apply only to CUSA00062-1.06 and its complete package form')
 
@@ -410,6 +419,43 @@ def check_dlc_parity():
         text = read(path)
         check(re.search(r'[A-Za-z]:\\[A-Za-z]', text) is None,
               f'DLC hygiene ({path}): local drive path must never be hardcoded')
+
+
+def check_cheats_and_options():
+    """Cheat rows follow the builds with cheat sites; No Clip names its fall_through skip exactly where the game has one;
+    the Store shortcut is removed only where it exists; every row's test is run by tools/test.ps1."""
+    cheats = read('src/aln_cheats.h')
+    listed = re.search(r'kSupportedBuilds\[\] = \{([^}]*)\}', cheats)
+    cheat_builds = set(re.findall(r'"(CUSA\d{5}-\d+\.\d\d)"', listed.group(1))) if listed else set()
+    hook_builds = set(re.findall(r'\{"(CUSA\d{5}-\d+\.\d\d)", 0x[0-9a-f]+u, ', read('src/script_hook.cpp')))
+    sites = read('tests/patch_site_tests.py')
+    fall = re.search(r'^NOCLIP_FALL_BUILDS = \(([^)]*)\)', sites, re.M)
+    fall_builds = set(re.findall(r"'(CUSA\d{5}-\d+\.\d\d)'", fall.group(1))) if fall else set()
+    check(fall is not None, 'tests/patch_site_tests.py lost NOCLIP_FALL_BUILDS')
+    store = read('launcher/store_shortcut_script.c')
+    for key in keys():
+        offered = key in cheat_builds and key in hook_builds
+        for feature in parity.CHEATS:
+            state = parity.PARITY[key][feature][0]
+            check((state == parity.SUPPORTED) == offered, f'{key} {feature}: {state}, but the cheat tables say {offered}')
+        note = parity.PARITY[key]['No Clip'][2]
+        check(('fall_through drop skipped' in note) == (key in fall_builds) and
+              ('no fall_through drop' in note) == (key not in fall_builds),
+              f'{key} No Clip: the note and NOCLIP_FALL_BUILDS disagree on the fall_through drop')
+        check(('confirmed in game' in note) == (key == 'CUSA00062-1.06'),
+              f'{key} No Clip: only CUSA00062 1.06 was confirmed in game')
+        row = re.search(r'\{"' + re.escape(key) + r'", 0x[0-9a-f]+u, 0x[0-9a-f]+u, (\d+),', store)
+        removable = row is not None and row.group(1) != '0'
+        check(row is not None, f'{key}: launcher/store_shortcut_script.c has no row')
+        check((parity.PARITY[key]['Store shortcut removal'][0] == parity.SUPPORTED) == removable,
+              f'{key} Store shortcut removal: the table and launcher/store_shortcut_script.c disagree')
+    for target in ('aln-cheats-tests', 'aln-script-hook-tests', 'aln-options-shortcut-tests', 'aln-store-shortcut-tests'):
+        check(registered(target), f'{target} is not run by tools/test.ps1')
+    check("Args = @('--noclip')" in read('tools/test.ps1'), 'tools/test.ps1 does not run the No Clip scenarios')
+    for key in keys():
+        for feature in parity.CHEATS:
+            check('Off under Online Play' in parity.PARITY[key][feature][2],
+                  f'{key} {feature}: the note does not state the Online Play lockout')
 
 
 def check_docs():
@@ -431,6 +477,7 @@ def main():
     check_online_keys()
     check_platforms()
     check_dlc_parity()
+    check_cheats_and_options()
     check_docs()
     for text in failures:
         print(f'FAILED: {text}')

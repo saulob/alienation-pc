@@ -30,6 +30,7 @@ const char* DlcRowView::StateLabel() const {
     case DlcItemState::kInstalled: return "Installed";
     case DlcItemState::kNotInstalled: return "Not installed";
     case DlcItemState::kInactive: return "Inactive";
+    case DlcItemState::kNotUsed: return "Not used";
     }
     return "";
 }
@@ -48,7 +49,7 @@ std::string DlcDisplayName(std::string_view friendly_name) {
 }
 
 bool IsDlcInstalledOnDisk(DlcItemState state) {
-    return state == DlcItemState::kInstalled || state == DlcItemState::kInactive;
+    return state != DlcItemState::kNotInstalled;
 }
 
 void SortDlcRowsForDisplay(std::vector<DlcRowView>& rows) {
@@ -91,10 +92,18 @@ DlcPageView BuildDlcPageView(GameFileState files, const GameBuild* build, const 
     view.can_install = active;
 
     const auto catalog = DlcCatalog();
-    view.total_count = catalog.size();
+    view.total_count = kDlcAddonCount;
     view.rows.reserve(catalog.size());
     for (const DlcProfile& profile : catalog) {
         const bool present = present_content_ids.contains(profile.content_id);
+        if (profile.bundle) {
+            // Only a bundle folder left by an earlier build is shown, so it can be removed.
+            if (present) {
+                ++view.unused_count;
+                view.rows.push_back({&profile, DlcDisplayName(profile.friendly_name), DlcItemState::kNotUsed});
+            }
+            continue;
+        }
         if (present) {
             ++view.installed_count;
         }
@@ -198,6 +207,9 @@ DlcFeedback FormatDlcSingleFeedback(const InstallResult& result) {
     if (result.ok()) {
         return {"Installed " + name, false};
     }
+    if (result.dlc_bundle) {
+        return {DlcDisplayName(result.detail) + " is a bundle: install the add-ons it contains", true};
+    }
     if (result.status == InstallStatus::kUnsupportedDlc) {
         return {"DLC not supported yet, see log", true};
     }
@@ -215,7 +227,7 @@ DlcFeedback FormatDlcBatchFeedback(const DlcBatchResult& batch) {
         return {"No .pkg files found in the selected folder.", true};
     }
     const bool has_issues = batch.unknown > 0 || batch.failed > 0 || batch.fatal_storage_error;
-    if (!batch.cancelled && !has_issues) {
+    if (!batch.cancelled && !has_issues && batch.bundles == 0) {
         if (batch.installed > 0 && batch.already_installed == 0) {
             return {"Installed " + PluralPackages(batch.installed), false};
         }
@@ -236,6 +248,10 @@ DlcFeedback FormatDlcBatchFeedback(const DlcBatchResult& batch) {
     }
     if (batch.failed > 0) {
         parts.push_back(std::to_string(batch.failed) + " failed");
+    }
+    if (batch.bundles > 0) {
+        parts.push_back(std::to_string(batch.bundles) + (batch.bundles == 1 ? " bundle" : " bundles") +
+                        " skipped (install the add-ons they contain)");
     }
 
     std::string text;

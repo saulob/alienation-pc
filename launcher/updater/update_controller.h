@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <trg/platform.h>
@@ -128,6 +129,9 @@ class UpdateController {
   std::filesystem::path download_path_;
   std::filesystem::path staging_path_;
   std::filesystem::path backup_path_;
+  // The stale workspace scan: asked to stop and joined by the destructor, so it never outlives the controller.
+  std::atomic<bool> stale_cleanup_stop_{false};
+  std::thread stale_cleanup_;
   std::filesystem::path manifest_path_;
   std::shared_ptr<std::filesystem::path> staging_root_;
   bool install_started_ = false;

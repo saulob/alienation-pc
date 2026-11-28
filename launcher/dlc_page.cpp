@@ -31,6 +31,7 @@ PillStyle PillStyleFor(DlcItemState state, const trg::Theme& theme) {
             ImVec4(theme.warn_dot.x, theme.warn_dot.y, theme.warn_dot.z, 0.90f),
         };
     case DlcItemState::kNotInstalled:
+    case DlcItemState::kNotUsed:
         break;
     }
     return {
@@ -155,7 +156,7 @@ void DlcPage::Draw(trg::Ui& ui, trg::Task& install_task, const std::string& acti
 
     ImGui::PushFont(ui.fonts().semibold, trg::layout::kTextHelp);
     float max_status_w = 0.0f;
-    for (const char* label : {"Installed", "Not installed", "Inactive"}) {
+    for (const char* label : {"Installed", "Not installed", "Inactive", "Not used"}) {
         max_status_w = std::max(max_status_w, ImGui::CalcTextSize(Tr(label)).x);
     }
     const float remove_btn_w = std::ceil(ImGui::CalcTextSize(Tr("Remove")).x + 20.0f * scale);
@@ -232,7 +233,7 @@ void DlcPage::Draw(trg::Ui& ui, trg::Task& install_task, const std::string& acti
         if (SecondaryDestructiveButton("Remove all", theme, ImVec2(remove_all_w, remove_btn_h), scale) &&
             actions.remove_all) {
             confirm_kind_ = ConfirmKind::kAll;
-            confirm_count_ = view_.installed_count;
+            confirm_count_ = view_.installed_count + view_.unused_count;
             confirm_label_.clear();
             confirm_name_.clear();
             open_confirm_ = true;

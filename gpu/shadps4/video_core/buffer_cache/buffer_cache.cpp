@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <magic_enum/magic_enum.hpp>
 #include "aln_copy_pool.h"
+#include "aln_log_repeat.h"
 #include "aln_toggles.h"
 #include "common/alignment.h"
 #include "common/device_lost.h"
@@ -528,11 +529,15 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         Common::GpuTrace::Record(Common::GpuTrace::Event::AllocationFallback, alloc_info.allocationSize,
                                  allocation.type,
                                  u64(Common::GpuTrace::Fallback::SparseBackingInSystemMemory));
-        LOG_WARNING(Render_Vulkan,
-                    "Buffer arena backing of {} KiB placed in memory type {} ({}) instead of {}: device memory is full",
-                    alloc_info.allocationSize >> 10, allocation.type,
-                    vk::to_string(instance.GetMemoryProperties().memoryTypes[allocation.type].propertyFlags),
-                    arena_memory_type_index);
+        static std::atomic<u64> backing_fallbacks{0};
+        if (const u64 n = AlnLogRepeat::Next(backing_fallbacks); AlnLogRepeat::ShouldLog(n)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Buffer arena backing of {} KiB placed in memory type {} ({}) "
+                        "instead of {}: device memory is full (event {})",
+                        alloc_info.allocationSize >> 10, allocation.type,
+                        vk::to_string(instance.GetMemoryProperties().memoryTypes[allocation.type].propertyFlags),
+                        arena_memory_type_index, n);
+        }
     }
 
     boost::container::small_vector<vk::BufferCopy, 8> copies;

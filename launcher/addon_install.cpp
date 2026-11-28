@@ -179,7 +179,7 @@ bool ValidateInstalledAddonDir(const fs::path& dir, std::string_view title_id, A
             addon.label != expected_profile->label) {
             return false;
         }
-    } else if (!AddonIdentity(sfo, title_id, addon)) {
+    } else if (!CatalogAddonIdentity(sfo, title_id, addon)) {
         return false;
     }
     if (dir.filename() != addon.label || ReadSmall(dir / kMarker) != addon.content_id + "\n") {
@@ -246,6 +246,10 @@ GameRoots AddonRootsForApp0(const fs::path& app0) {
         path = path.parent_path();
     }
     return {path.parent_path(), {}};
+}
+
+bool AddonFitsFreeSpace(uint64_t available, uint64_t extracted_bytes) {
+    return extracted_bytes <= kMaxExtractedBytes && available >= extracted_bytes + kFreeSpaceMargin;
 }
 
 bool AddonIdentity(const std::string& sfo, std::string_view title_id, Addon& addon) {
@@ -316,7 +320,7 @@ std::vector<Addon> InstalledAddons(const GameRoots& roots, std::string_view titl
         const fs::path dir = i->path();
         Addon addon;
         if (!ValidateInstalledAddonDir(dir, title_id, addon, nullptr)) {
-            note("Skipping invalid/incomplete/unsafe add-on: " + Utf8(dir.filename()));
+            note("Skipping uncatalogued/invalid/incomplete/unsafe add-on: " + Utf8(dir.filename()));
             continue;
         }
         addon.directory = dir;
@@ -358,6 +362,12 @@ InstallResult InstallAddon(const fs::path& source, const GameRoots& roots, std::
             return rejected;
         }
         const std::string display = DisplayNameFor(addon);
+        if (IsDlcBundle(addon.content_id)) {
+            InstallResult bundle = Failure(InstallStatus::kUnsupportedDlc, display);
+            bundle.dlc_bundle = true;
+            bundle.recognition = "DLC: bundle " + display + " label=" + addon.label + " not installed";
+            return bundle;
+        }
         const std::vector<Addon> installed = InstalledAddons(roots, title_id);
         for (const Addon& old : installed) {
             if (old.label == addon.label) {
@@ -400,7 +410,7 @@ InstallResult InstallAddon(const fs::path& source, const GameRoots& roots, std::
             return Failure(InstallStatus::kWriteFailed, ec.message());
         }
         const fs::space_info space = fs::space(root, ec);
-        if (ec || space.available < total + kFreeSpaceMargin) {
+        if (ec || !AddonFitsFreeSpace(space.available, total)) {
             return Failure(InstallStatus::kNoSpace, "Insufficient free space at " + Utf8(root));
         }
         Stage stage;
@@ -538,6 +548,9 @@ DlcBatchResult InstallAddonsFromFolder(const fs::path& folder, const GameRoots& 
                 batch.log_lines.push_back("DLC: cancelled (" + result.detail + ")");
             }
             break;
+        } else if (result.dlc_bundle) {
+            ++batch.bundles;
+            batch.log_lines.push_back("DLC: bundle " + item_name + " skipped: the game uses the add-ons it contains");
         } else if (result.status == InstallStatus::kUnsupportedDlc || result.status == InstallStatus::kWrongGame) {
             ++batch.unknown;
             batch.log_lines.push_back("DLC: unsupported package " + Utf8(file.filename()) + " (" + result.detail + ")");
@@ -561,7 +574,8 @@ std::string FormatDlcBatchSummary(const DlcBatchResult& batch) {
     return "Installed: " + std::to_string(batch.installed) +
            "\nAlready installed: " + std::to_string(batch.already_installed) +
            "\nUnknown: " + std::to_string(batch.unknown) +
-           "\nFailed: " + std::to_string(batch.failed);
+           "\nFailed: " + std::to_string(batch.failed) +
+           (batch.bundles ? "\nBundles skipped: " + std::to_string(batch.bundles) : std::string());
 }
 
 InstallMessage DescribeAddonInstall(const InstallResult& result) {
@@ -571,6 +585,11 @@ InstallMessage DescribeAddonInstall(const InstallResult& result) {
     if (result.ok()) {
         const std::string name = result.detail.empty() ? result.recognition : result.detail;
         return {Tr("DLC installed"), name + Tr(". Start or restart the game to use installed DLC.")};
+    }
+    if (result.dlc_bundle) {
+        return {Tr("DLC bundle"),
+                result.detail + Tr(" is a bundle: the game uses only the add-ons it contains. Install their own "
+                                   "packages. Nothing was installed.")};
     }
     if (result.status == InstallStatus::kUnsupportedDlc) {
         return {Tr("DLC not supported yet"),

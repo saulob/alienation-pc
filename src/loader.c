@@ -974,6 +974,7 @@ int main(int argc, char **argv) {
     if (known_build && game_build.frame_rate) {
         char error[320];
         const int gameplay_fps = aln_gameplay_frame_rate(settings_file);
+        runtime_cheats_set_gameplay_fps(gameplay_fps);
         if (!aln_apply_gameplay_frame_rate(image,size,game_build.frame_rate,gameplay_fps,error,sizeof(error))) {
             char message[400];
             snprintf(message,sizeof(message),"%s, game build %s",error,game_build.label);
