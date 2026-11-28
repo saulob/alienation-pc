@@ -37,6 +37,7 @@
 #include "core/memory.h"
 #include "core/signals.h"
 #include "sdl_window.h"
+#include "video_core/buffer_cache/guest_write_through.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 extern "C" {
@@ -53,6 +54,9 @@ uint64_t runtime_process_time_counter(void);
 uint64_t runtime_tsc_frequency(void);
 int32_t* runtime_errno(void);
 void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, RuntimeGpuRange invalidate);
+// runtime.c
+typedef int (*RuntimeGuestWrite)(void* dst, const void* src, int value, uint64_t size);
+void runtime_set_guest_write_hook(RuntimeGuestWrite hook);
 // runtime_log.c
 void runtime_log_flush(void);
 void runtime_log_mark_clean_exit(void);
@@ -117,6 +121,15 @@ void MemoryManager::SetRasterizer(VideoCore::RasterizerBackend* rasterizer_) {
         [](uintptr_t address, uint64_t size) {
             Memory::Instance()->GetRasterizer()->InvalidateMemory(address, size);
         });
+    // Fixed for the session: settings are read once before the renderer starts.
+    const bool write_through = AlnSettings::Get().gpu_write_through.load();
+    std::printf("%s\n", VideoCore::GuestWriteThrough::StatusLine(write_through));
+    if (write_through) {
+        runtime_set_guest_write_hook([](void* dst, const void* src, int value, uint64_t size) {
+            auto* r = Memory::Instance()->GetRasterizer();
+            return r && r->GuestBulkWrite(reinterpret_cast<VAddr>(dst), src, value, size) ? 1 : 0;
+        });
+    }
 }
 void MemoryManager::InvalidateMemory(VAddr address, u64 size) {
     if (rasterizer) rasterizer->InvalidateMemory(address, size);

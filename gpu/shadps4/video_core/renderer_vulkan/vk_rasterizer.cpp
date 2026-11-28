@@ -4,6 +4,7 @@
 #include <chrono>
 #include <xxhash.h>
 #include "aln_toggles.h"
+#include "aln_write_through_stats.h"
 #include "startup_phase.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
@@ -16,6 +17,7 @@
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/guest_write_through.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_depth_stencil_state.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -2903,6 +2905,36 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
     texture_cache.ResolveReadbacks(addr, size, assume_locks, VideoCore::ReadbackSource::CpuWrite);
     buffer_cache.InvalidateMemory(addr, size, assume_locks);
     texture_cache.InvalidateMemory(addr, size);
+    return true;
+}
+
+bool Rasterizer::GuestBulkWrite(VAddr dst, const void* src, int value, u64 size) {
+    namespace WriteThrough = VideoCore::GuestWriteThrough;
+    const auto path = WriteThrough::Choose(dst, src, size, IsGpuSideThread(), [&](VAddr addr, u64 bytes) {
+        return buffer_cache.IsRegionGpuModified(addr, bytes);
+    });
+    auto& stats = AlnWriteThroughStats::counters;
+    if (path != WriteThrough::Path::WriteThrough) {
+        if (path == WriteThrough::Path::SourceKeepsFaultPath) {
+            stats.source_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        }
+        return false;
+    }
+    const AlnWriteThroughStats::ScopedNs timer{stats.write_through_ns};
+    DrainDrawPipe();
+    if (!IsMapped(dst, size) || memory->ClampRangeSize(dst, size) != size) {
+        stats.other_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const auto bytes = WriteThrough::CaptureBytes(src, value, size);
+    texture_cache.ResolveReadbacks(dst, size, false, VideoCore::ReadbackSource::CpuWrite);
+    if (!buffer_cache.WriteGuestThrough(dst, bytes)) {
+        stats.other_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    texture_cache.InvalidateMemory(dst, size);
+    stats.write_throughs.fetch_add(1, std::memory_order_relaxed);
+    stats.write_through_bytes.fetch_add(size, std::memory_order_relaxed);
     return true;
 }
 

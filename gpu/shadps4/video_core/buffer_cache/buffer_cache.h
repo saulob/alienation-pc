@@ -92,6 +92,9 @@ public:
     /// Flushes any GPU modified buffer in the logical page range back to CPU memory.
     void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool assume_locks = false);
 
+    /// aln: see GuestWriteThrough::Apply; from a guest thread, false when nothing was written.
+    bool WriteGuestThrough(VAddr device_addr, std::span<const u8> bytes);
+
     /// Finds a buffer for the specified region.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
                                                              bool is_written,
@@ -160,6 +163,8 @@ private:
 
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
                            bool is_texel_buffer);
+
+    void UploadGuestRange(VAddr device_addr, u32 size);
 
     /// aln: batched small copies on the copy threads (AlnCopyPool::QueueCopy).
     static void RunGuestCopy(const AlnCopyPool::Item& item);

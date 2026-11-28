@@ -58,6 +58,8 @@ struct Values {
     std::atomic<int> cheat_menu_key{SDL_SCANCODE_F10};
     // Read once at start: the Options menu's controller shortcut (aln_options_shortcut.h).
     std::atomic<int> options_shortcut{ALN_OPTIONS_SHORTCUT_DEFAULT};
+    // Read once at start: Issue #13 GPU Write-Through (guest_write_through.h); anything but a true value is off.
+    std::atomic<bool> gpu_write_through{false};
 };
 
 Values& Get();

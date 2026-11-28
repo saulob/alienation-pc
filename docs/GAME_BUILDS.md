@@ -44,10 +44,12 @@ shows its own APP_VER 1.00 · VERSION 1.06 and "complete package".
 Running as 1.06 is its runtime identity; how its files got there is its installation provenance, read back from the
 installed `param.sfo` (`InstalledProvenance` in `launcher/game_files.cpp`): CATEGORY `gp` is the official update laid
 over the base, CATEGORY `gd` with the 1.06 build's executable is the complete package. Install update with the official
-1.06 update over an installed complete package is refused before anything is written, with "This game already contains
-version 1.06" (status `kAlreadyContainsUpdate`), whether the complete package is the active build or only installed.
+1.06 update over an active complete package is refused before anything is written, with "This game already contains
+version 1.06" (status `kAlreadyContainsUpdate`). A ready complete package in the 1.06 folder behind an active 1.00 is
+activated as it is ("Version 1.06 activated"); one that is not ready is refused (`kCompletePackageNeedsReplace`). Either
+is replaced by the update laid over 1.00 only after **Replace with update...** is confirmed on the Play page.
 Remove update is not offered for it: there is no separate base and update layer to remove, so it cannot be turned back
-into 1.00.
+into 1.00; **Switch to this version** returns to an installed 1.00 instead.
 
 ## Feature parity
 
@@ -102,7 +104,7 @@ No entry is final until the manual test matrix has passed in game.
 | Local co-op | UNAVAILABLE · STATICALLY VERIFIED: the menus have no local co-op join, and the executable lacks engine natives the 1.06 co-op scripts call (the 1.06 update added both); tests/patch_site_tests.py | SUPPORTED · MANUAL TEST REQUIRED: 2 players confirmed in game, a save per user; 3-4 headless only; offline only; tests/local_pad_tests.c | SUPPORTED · MANUAL TEST REQUIRED: 2 players confirmed in game, a save per user; 3-4 headless only; offline only; tests/local_pad_tests.c | UNAVAILABLE · STATICALLY VERIFIED: the menus have no local co-op join, and the executable lacks engine natives the 1.06 co-op scripts call (the 1.06 update added both); tests/patch_site_tests.py |
 | Voice-Over Language text fix | UNAVAILABLE · STATICALLY VERIFIED: nothing to fix: this build's Voice-Over Language names are right | UNAVAILABLE · STATICALLY VERIFIED: nothing to fix: this build's Voice-Over Language names are right | UNAVAILABLE · STATICALLY VERIFIED: nothing to fix: this build's Voice-Over Language names are right | SUPPORTED · HEADLESS SEMANTICALLY VERIFIED: Portuguese (Brasil, Portugal) "Inglês" without the cut letter; tests/text_fix_tests.c |
 | Install Game | SUPPORTED · HEADLESS SEMANTICALLY VERIFIED: from its base package; tests/game_install_tests.cpp | SUPPORTED · HEADLESS SEMANTICALLY VERIFIED: from its base package; tests/game_install_tests.cpp | SUPPORTED · HEADLESS SEMANTICALLY VERIFIED: as CUSA00062 1.06, executable checked; tests/game_install_tests.cpp | SUPPORTED · HEADLESS SEMANTICALLY VERIFIED: from its base package; tests/game_install_tests.cpp |
-| Install Update | SUPPORTED · HEADLESS SEMANTICALLY VERIFIED: base of the 1.06 update; tests/game_install_tests.cpp | SUPPORTED · HEADLESS SEMANTICALLY VERIFIED: laid over CUSA00062 1.00; tests/game_install_tests.cpp | INTENTIONALLY DIFFERENT · HEADLESS SEMANTICALLY VERIFIED: refused before any change: it already contains 1.06; tests/game_install_tests.cpp | UNAVAILABLE · STATICALLY VERIFIED: no CUSA04430 update is known; the profile has no update build |
+| Install Update | SUPPORTED · HEADLESS SEMANTICALLY VERIFIED: base of the 1.06 update; tests/game_install_tests.cpp | SUPPORTED · HEADLESS SEMANTICALLY VERIFIED: laid over CUSA00062 1.00; tests/game_install_tests.cpp | INTENTIONALLY DIFFERENT · HEADLESS SEMANTICALLY VERIFIED: refused before any change while active: it already contains 1.06; installed but inactive, it is activated as it is, and replaced by the update over 1.00 only when confirmed; tests/game_install_tests.cpp | UNAVAILABLE · STATICALLY VERIFIED: no CUSA04430 update is known; the profile has no update build |
 | Remove Update | UNAVAILABLE · HEADLESS SEMANTICALLY VERIFIED: nothing to remove: the base; removing 1.06 returns here; tests/game_install_tests.cpp | SUPPORTED · HEADLESS SEMANTICALLY VERIFIED: official layers only; returns to 1.00; tests/game_install_tests.cpp | UNAVAILABLE · HEADLESS SEMANTICALLY VERIFIED: no update layer: a complete package cannot become 1.00; tests/game_install_tests.cpp | UNAVAILABLE · STATICALLY VERIFIED: no CUSA04430 update is known |
 | DLC | UNAVAILABLE · HEADLESS SEMANTICALLY VERIFIED: the executable never asks for add-ons and its scripts hold no add-on content or entitlement natives: the 1.06 update added both; installed DLC stays on disk as Inactive; tests/patch_site_tests.py and tests/addon_install_tests.cpp | SUPPORTED · HEADLESS SEMANTICALLY VERIFIED: 18 European CUSA00062 add-ons, exactly the label table of its executable, answered as installed per label (no DLC file is read); the 3 bundle packages are refused, the game never asks for them; tests/patch_site_tests.py, tests/addon_install_tests.cpp and tests/content_tests.c | SUPPORTED · HEADLESS SEMANTICALLY VERIFIED: 18 European CUSA00062 add-ons, exactly the label table of its executable, answered as installed per label (no DLC file is read); the 3 bundle packages are refused, the game never asks for them; tests/patch_site_tests.py, tests/addon_install_tests.cpp and tests/content_tests.c | UNAVAILABLE · HEADLESS SEMANTICALLY VERIFIED: European CUSA00062 DLC is incompatible with ASIA/KR, and this executable never asks for add-ons nor do its scripts hold add-on content (no CUSA04430 update is known); 0 active in runtime; tests/patch_site_tests.py and tests/addon_install_tests.cpp |
 | Store shortcut removal | UNAVAILABLE · STATICALLY VERIFIED: nothing to remove: this build's UPGRADES screen has no Store shortcut; tests/store_shortcut_tests.c | SUPPORTED · HEADLESS SEMANTICALLY VERIFIED: the Y PlayStation Store prompt of UPGRADES / STATUS; tests/store_shortcut_tests.c | SUPPORTED · HEADLESS SEMANTICALLY VERIFIED: the Y PlayStation Store prompt of UPGRADES / STATUS; tests/store_shortcut_tests.c | UNAVAILABLE · STATICALLY VERIFIED: nothing to remove: this build's UPGRADES screen has no Store shortcut; tests/store_shortcut_tests.c |
@@ -244,7 +246,7 @@ style changes nothing in any language.
      update chosen in Install game (`This is an update package`);
    - an update of another title than the active game (`This update is for CUSA00062, but the installed game is CUSA04430`);
    - an update older than the active update of the same title (`A newer update is installed`);
-   - an update that an installed complete package of the title already contains (`This game already contains version
+   - an update that the active complete package of the title already contains (`This game already contains version
      1.06`): a complete package is 1.06 already and has no base to lay the update over;
    - another game, an unknown version of Alienation (with a [diagnostic report](#unsupported-builds) in the log), a
      package encrypted for a console, an incomplete download, a package inside the port's own game folders;
@@ -263,9 +265,11 @@ style changes nothing in any language.
 
 **Remove update** (Play page, when an update of the active title is installed from its official packages: its
 installed `param.sfo` is the update's `gp` one) removes the update's two folders only, after renaming them aside, and
-makes the base active again. A complete package is never offered for removal. A removal that was interrupted is
-finished at the next start. Install game with the base package of an installed build also makes that build active again
-without copying. The space check counts the update's full size (about 1.6 GB for 1.06); the base's files are links and
+makes the base active again, and only while that base passes the readiness check. A complete package is never offered
+for removal. A removal that was interrupted is finished at the next start, and an installation stopped during its swap
+is put back (the previous installation, or the new one when both its folders were in place). The Play page lists every
+installed version with its origin (base game, update laid over the base, complete package); **Switch to this version**
+makes a ready one active without copying, as Install game with the base package of an installed build does. The space check counts the update's full size (about 1.6 GB for 1.06); the base's files are links and
 cost nothing on the same drive.
 
 ## Unsupported builds

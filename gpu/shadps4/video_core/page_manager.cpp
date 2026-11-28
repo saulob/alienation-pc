@@ -4,6 +4,7 @@
 #include <boost/container/small_vector.hpp>
 #include "aln_fault_mark.h"
 #include "aln_toggles.h"
+#include "aln_write_through_stats.h"
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/div_ceil.h"
@@ -78,7 +79,11 @@ struct PageManager::Impl {
         const AlnFaultMark::Scope marked{addr, write};
         if (write) {
             AlnStats::Timer timer{AlnStats::t_write_faults};
-            return rasterizer->OnWriteFault(addr, is_gpu_thread);
+            const bool handled = rasterizer->OnWriteFault(addr, is_gpu_thread);
+            if (handled) {
+                AlnWriteThroughStats::counters.write_faults.fetch_add(1, std::memory_order_relaxed);
+            }
+            return handled;
         } else {
             AlnStats::read_faults.fetch_add(1, std::memory_order_relaxed);
             AlnStats::Timer timer{AlnStats::t_read_faults};

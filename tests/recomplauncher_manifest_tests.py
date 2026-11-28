@@ -1,6 +1,7 @@
 """ALN-ISSUE15: recomplauncher.json against RecompLauncher's format 1 schema and against this repository: the programs the
 packagers ship, the loader's options, real alienation.ini keys and values, a save list that holds only game saves, and
-the manifest's place in the Windows ZIP and the AppImage. No network, no build, nothing is started.
+the manifest's place in the Windows ZIP and the AppImage, and how the updaters of the published releases (read from
+their git tags) treat that ZIP. No network, no build, nothing is started.
 
 The schema (GPL-3.0, not copied into this repository) is read from ALN_RECOMPLAUNCHER_SCHEMA or
 cache/recomplauncher/recomplauncher.schema.json, a copy of https://recomplauncher.com/schema/recomplauncher.json.
@@ -424,14 +425,79 @@ def check_linux_packaging():
 def check_windows_packaging():
     package = read('tools/package.ps1')
     checker = read('tools/check-release-folder.ps1')
-    check('[switch]$RecompLauncherManifest' in package and
-          "if ($RecompLauncherManifest) {\n    Write-Step 'Staging recomplauncher.json'\n    Copy-Item -LiteralPath "
-          "(Join-Path $root 'recomplauncher.json') $stage" in package,
-          'tools/package.ps1 -RecompLauncherManifest does not put the manifest next to alienation.exe')
+    check('RecompLauncherManifest' not in package + read('tools/package-release.ps1') and
+          "Write-Step 'Staging recomplauncher.json'\nCopy-Item -LiteralPath (Join-Path $root 'recomplauncher.json') $stage"
+          in package, 'tools/package.ps1 does not always put the manifest next to alienation.exe')
     check("$RecompManifest = 'recomplauncher.json'" in checker and "'*.json'" in checker and
           '$relative -ceq $RecompManifest' in checker, 'the release checker JSON allowance changed')
-    check('RecompLauncherManifest' not in read('tools/package-release.ps1'),
-          'the release flow ships the manifest before players have an updater that accepts it')
+    check('$problems.Add("missing: $RecompManifest")' in checker and
+          '$problems.Add("$RecompManifest differs from the repository copy")' in checker,
+          'the release checker does not require the repository manifest')
+    check("cmp -s \"$root/recomplauncher.json\" \"$dir/recomplauncher.json\"" in read('tools/package-linux.sh'),
+          'the AppImage check does not require the repository manifest')
+
+
+# --- The updaters players already have (git tags) -------------------------------------------------------------------
+
+UPDATER_TAGS = ['v0.1.0', 'v0.1.1', 'v0.2.0']
+
+
+def tagged(tag, relative):
+    result = subprocess.run(['git', '-C', str(ROOT), 'show', f'{tag}:{relative}'], capture_output=True, text=True,
+                            encoding='utf-8')
+    return result.stdout if result.returncode == 0 else None
+
+
+def cpp_strings(source, array):
+    body = re.search(rf'{array}\[\] = \{{(.*?)\}};', source, re.S)
+    return re.findall(r'"([^"]*)"', body.group(1)) if body else []
+
+
+def legacy_refuses(source, entry):
+    """IsProtectedRelativePath of the v0.1.x updaters, applied to a ZIP entry with the lists they shipped."""
+    names = set(cpp_strings(source, 'kProtectedNames') + cpp_strings(source, 'kProtectedFiles'))
+    path = entry.lower()
+    if any(segment in names for segment in path.split('/')):
+        return True
+    leaf = path.rsplit('/', 1)[-1]
+    return '.' in leaf and leaf[leaf.rfind('.'):] in cpp_strings(source, 'kProtectedExtensions')
+
+
+def release_entries(version):
+    wrapper = f'AlienationPC-v{version}-windows-x64'
+    leaves = ['alienation.exe', 'trg-updater.exe', 'SDL3.dll', 'avcodec-61.dll', 'README.txt', 'LICENSE.txt',
+              'licenses/THIRD-PARTY-LICENSES.txt', 'licenses/MSYS2-PACKAGES.txt', 'licenses/xxhash/LICENSE',
+              'assets/launcher/header-art.png', 'assets/launcher/sponsor-heart.png', 'recomplauncher.json']
+    return [f'{wrapper}/{leaf}' for leaf in leaves]
+
+
+def check_legacy_updaters():
+    version = re.search(r'project\(alienation_pc VERSION ([0-9.]+)', read('CMakeLists.txt')).group(1)
+    entries = release_entries(version)
+    manifest_entry = entries[-1]
+    for tag in UPDATER_TAGS:
+        paths, zip_source, config = (tagged(tag, f) for f in ('launcher/updater/update_paths.cpp',
+                                                               'launcher/updater/update_zip.cpp',
+                                                               'launcher/update_config.cpp'))
+        if not (paths and zip_source and config):
+            check(False, f'{tag}: the shipped updater sources are not readable (git tag missing?)')
+            continue
+        check('"AlienationPC-v" + version.CoreString() + "-windows-x64.zip"' in config and
+              '"AlienationPC-v" + version.CoreString() + "-x86_64.AppImage"' in config,
+              f'{tag}: the updater no longer looks for the release asset names the packagers write')
+        accepts_manifest = '!IsReleaseManifest(normalized, true)' in zip_source
+        check(accepts_manifest == (tag == 'v0.2.0'), f'{tag}: unexpected manifest rule in the ZIP check')
+        if accepts_manifest:
+            continue
+        check('.json' in cpp_strings(paths, 'kProtectedExtensions'), f'{tag}: protected extension list changed')
+        check(legacy_refuses(paths, manifest_entry), f'{tag}: the legacy updater would install the manifest ZIP')
+        for entry in entries[:-1]:
+            check(not legacy_refuses(paths, entry), f'{tag}: the legacy updater also refuses {entry}')
+        controller = tagged(tag, 'launcher/updater/update_controller.cpp') or ''
+        check('ExtractZip(download_path, staging_path, limits, error)' in controller,
+              f'{tag}: the refusal no longer happens in the staging folder, before the install')
+    check('!IsReleaseManifest(normalized, true)' in read('launcher/updater/update_zip.cpp'),
+          'the current updater no longer accepts the manifest the release ships')
 
 
 def main():
@@ -452,6 +518,7 @@ def main():
     check_requirements(manifest)
     check_linux_packaging()
     check_windows_packaging()
+    check_legacy_updaters()
     for text in failures:
         print(f'FAILED: {text}')
     print(f'RecompLauncher manifest: {checks} checks, {len(failures)} failures')

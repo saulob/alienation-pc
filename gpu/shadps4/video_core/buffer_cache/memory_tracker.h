@@ -13,6 +13,7 @@
 #include "common/debug.h"
 #include "common/types.h"
 #include "core/emulator_settings.h"
+#include "video_core/buffer_cache/guest_write_through.h"
 #include "video_core/buffer_cache/region_manager.h"
 
 namespace VideoCore {
@@ -60,6 +61,27 @@ public:
                                 std::scoped_lock lk{manager->lock};
                                 manager->ExtendWriteFault(manager->GetCpuAddr() + offset, size);
                             });
+    }
+
+    /// aln: GuestWriteThrough::Apply's page step; decided under the region lock like InvalidateRegion.
+    std::vector<GuestWriteThrough::Run> MarkGuestWrite(VAddr addr, u64 query_size) {
+        std::vector<GuestWriteThrough::Run> runs;
+        IteratePages<false>(addr, query_size, [&runs](RegionManager* manager, u64 offset, size_t size) {
+            std::scoped_lock lk{manager->lock};
+            const VAddr base = manager->GetCpuAddr();
+            const auto is_gpu_page = [&](VAddr page) {
+                return manager->template IsRegionModified<Type::GPU>(page - base,
+                                                                     TRACKER_BYTES_PER_PAGE);
+            };
+            for (const auto& run : GuestWriteThrough::SplitByPage(base + offset, size,
+                                                                  TRACKER_BYTES_PER_PAGE, is_gpu_page)) {
+                if (!run.gpu_modified) {
+                    manager->template ChangeRegionState<Type::CPU, true>(run.addr, run.size);
+                }
+                runs.push_back(run);
+            }
+        });
+        return runs;
     }
 
     /// Unmark region as modified from the host GPU

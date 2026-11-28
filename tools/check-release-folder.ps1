@@ -22,8 +22,7 @@ param(
 
 $root = $script:RepoRoot
 $RootFiles = @('alienation.exe', 'trg-updater.exe', 'README.txt', 'LICENSE.txt')
-# RecompLauncher reads its manifest next to alienation.exe: the only JSON file a release may hold, and optional
-# (tools\package.ps1 -RecompLauncherManifest).
+# RecompLauncher reads its manifest next to alienation.exe: the only JSON file a release may hold, the repository's copy.
 $RecompManifest = 'recomplauncher.json'
 $AssetFiles = @('assets\launcher\header-art.png', 'assets\launcher\sponsor-heart.png')
 $RequiredLicenses = @('licenses\THIRD-PARTY-LICENSES.txt', 'licenses\MSYS2-PACKAGES.txt', 'licenses\NotoSansTC\LICENSE-NotoSansTC.txt')
@@ -170,6 +169,12 @@ function Test-ReleaseFolder([string]$Dir) {
     if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
         try { $format = (Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).format } catch { $format = $null }
         if ($format -ne 1) { $problems.Add("not a format 1 RecompLauncher manifest: $RecompManifest") }
+        $shipped = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash
+        if ($shipped -ne (Get-FileHash -LiteralPath (Join-Path $root $RecompManifest) -Algorithm SHA256).Hash) {
+            $problems.Add("$RecompManifest differs from the repository copy")
+        }
+    } else {
+        $problems.Add("missing: $RecompManifest")
     }
     foreach ($folder in $RequiredLicenseFolders) {
         if (-not (Get-ChildItem -LiteralPath (Join-Path $base "licenses\$folder") -File -ErrorAction SilentlyContinue)) { $problems.Add("missing licence: licenses\$folder") }

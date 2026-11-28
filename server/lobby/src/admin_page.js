@@ -11,7 +11,7 @@ export const ADMIN_HTML = String.raw`<!doctype html>
 <link rel="stylesheet" href="/admin/app.css">
 </head>
 <body>
-<header class="top">
+<header id="top" class="top">
   <div class="top-bar">
     <h1>Alienation PC · Online Admin</h1>
     <div id="session" class="session" hidden>
@@ -25,7 +25,7 @@ export const ADMIN_HTML = String.raw`<!doctype html>
   </div>
   <p class="muted">Dashboard: anonymous aggregate statistics of the online service, days in America/Sao_Paulo. Bugs: reports players sent from the launcher.</p>
 </header>
-<main>
+<main id="main">
   <form id="login" class="panel login" autocomplete="off">
     <label for="token">Dashboard token</label>
     <input id="token" type="password" autocomplete="off" spellcheck="false" required>
@@ -159,14 +159,11 @@ export const ADMIN_HTML = String.raw`<!doctype html>
     <div id="view-bugs" role="tabpanel" aria-labelledby="tab-bugs" hidden>
       <div class="panel">
         <p class="muted">Reports players sent from the launcher, newest first. The log of a report is stored as the player previewed it and is shown and downloaded exactly as stored. No account or address is kept with a report, and the newest 500 are kept.</p>
-        <div class="toolbar">
-          <label for="bug-version">Launcher version</label>
-          <select id="bug-version"></select>
-          <label for="bug-build">Game build</label>
-          <select id="bug-build"></select>
-          <label for="bug-day">Date</label>
-          <input id="bug-day" type="date">
-          <label for="bug-status-filter">Status</label>
+        <div class="bug-filters" role="group" aria-label="Report filters">
+          <div class="field"><label for="bug-version">Launcher version</label><select id="bug-version"></select></div>
+          <div class="field"><label for="bug-build">Game build</label><select id="bug-build"></select></div>
+          <div class="field"><label for="bug-day">Date</label><input id="bug-day" type="date"></div>
+          <div class="field"><label for="bug-status-filter">Status</label>
           <select id="bug-status-filter">
             <option value="">All statuses</option>
             <option value="new">New</option>
@@ -177,22 +174,26 @@ export const ADMIN_HTML = String.raw`<!doctype html>
             <option value="duplicate">Duplicate</option>
             <option value="not_a_bug">Not a bug</option>
             <option value="closed">Closed</option>
-          </select>
-          <label for="bug-feedback-filter">Player feedback</label>
+          </select></div>
+          <div class="field"><label for="bug-feedback-filter">Player feedback</label>
           <select id="bug-feedback-filter">
             <option value="">All</option>
             <option value="pending">Awaiting response</option>
             <option value="fixed">Player confirmed fixed</option>
             <option value="not_fixed">Still happening</option>
-          </select>
-          <button id="bug-refresh" type="button">Refresh</button>
-          <span id="bug-count" class="muted" role="status"></span>
+          </select></div>
+          <div class="bug-filter-actions">
+            <button id="bug-refresh" type="button">Refresh</button>
+            <span id="bug-count" class="bug-count" role="status"></span>
+          </div>
         </div>
-        <div class="scroll bug-list"><table id="bug-list"></table></div>
+        <p id="bug-list-note" class="bug-list-note" role="status"></p>
+        <div id="bug-list-scroll" class="scroll bug-list" tabindex="0" role="region" aria-label="Bug reports"><table id="bug-list"></table></div>
       </div>
       <div id="bug-detail" class="panel bug-detail" hidden>
+        <a id="bug-back" class="back-link" href="#bug-list-scroll">Back to report list</a>
         <div class="toolbar bug-header">
-          <h2 id="bug-title"></h2>
+          <h2 id="bug-title" tabindex="-1"></h2>
           <button id="bug-download" type="button">Download log</button>
           <button id="bug-download-dump" type="button" hidden>Download minidump</button>
           <button id="bug-copy" type="button" class="quiet">Copy log</button>
@@ -236,6 +237,7 @@ export const ADMIN_HTML = String.raw`<!doctype html>
         <h3 id="bug-log-name"></h3>
         <p class="muted bug-snapshot">This is the sanitized log snapshot captured when the report was sent. Previous report IDs may appear if they were already present in the selected log.</p>
         <pre id="bug-log" class="bug-log" tabindex="0"></pre>
+        <a id="bug-back-end" class="back-link bug-back-end" href="#bug-list-scroll">Back to report list</a>
         <div class="bug-danger">
           <h3>Delete report</h3>
           <p class="muted">Permanently removes this report, its log and the status its player sees. Meant for test and unwanted reports.</p>
@@ -276,6 +278,9 @@ export const ADMIN_CSS = String.raw`:root {
   --series-2: #eb6834;
   --series-3: #1baf7a;
   --error: #b42318;
+  --tone-warn: #b7791f;
+  --tone-wait: #7a5af5;
+  --row-hover: #f0efeb;
 }
 @media (prefers-color-scheme: dark) {
   :root:where(:not([data-theme="light"])) {
@@ -292,6 +297,9 @@ export const ADMIN_CSS = String.raw`:root {
     --series-2: #d95926;
     --series-3: #199e70;
     --error: #f97066;
+    --tone-warn: #d69e2e;
+    --tone-wait: #a593f8;
+    --row-hover: #222220;
   }
 }
 :root[data-theme="dark"] {
@@ -308,6 +316,9 @@ export const ADMIN_CSS = String.raw`:root {
   --series-2: #d95926;
   --series-3: #199e70;
   --error: #f97066;
+  --tone-warn: #d69e2e;
+  --tone-wait: #a593f8;
+  --row-hover: #222220;
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -319,6 +330,7 @@ body {
   font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
 .top, main { max-width: 1120px; margin: 0 auto; padding: 0 16px; }
+.top.wide, main.wide { max-width: 1480px; }
 .top { padding-top: 24px; }
 .top-bar { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 h1 { font-size: 22px; margin: 0 0 4px; min-width: 0; }
@@ -428,27 +440,61 @@ details summary { cursor: pointer; font-weight: 600; }
 .bug-feedback { margin: 0 0 24px; }
 .bug-feedback-state { margin: 0 0 8px; font-weight: 600; }
 .bug-feedback .bug-facts { margin: 0; }
-#bug-list td.col-feedback { white-space: normal; min-width: 9em; }
-.feedback-badge { display: inline-block; padding: 0 8px; border-radius: 999px; border: 1px solid var(--border); font-size: 12px; line-height: 1.6; }
+.bug-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 14px; margin: 0 0 12px; padding: 12px; background: var(--surface-0); border: 1px solid var(--border); border-radius: 8px; }
+.field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.field label { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+.field select, .field input { padding: 6px 8px; min-width: 8.5em; max-width: 100%; }
+.bug-filter-actions { display: flex; align-items: center; gap: 12px; margin-left: auto; }
+.bug-filter-actions button { padding: 6px 14px; }
+.bug-count { color: var(--text-secondary); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bug-list-note { margin: 0 0 8px; font-size: 13px; color: var(--text-secondary); }
+.bug-list-note:empty { display: none; }
+.badge { display: inline-flex; align-items: center; gap: 6px; padding: 0 8px; border: 1px solid var(--border); font-size: 12px; line-height: 18px; white-space: nowrap; color: var(--text-primary); }
+.badge::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); }
+.status-badge { border-radius: 4px; background: var(--surface-0); }
+.status-badge.new { border-color: var(--accent); font-weight: 600; }
+.status-badge.new::before { background: var(--accent); }
+.status-badge.investigating::before { background: var(--tone-warn); }
+.status-badge.awaiting_player_test::before { background: var(--tone-wait); }
+.status-badge.fixed::before { background: var(--series-3); }
+.status-badge.cannot_reproduce, .status-badge.duplicate, .status-badge.not_a_bug, .status-badge.closed { color: var(--text-secondary); }
+.feedback-badge { border-radius: 999px; }
+.feedback-badge.pending::before { background: var(--tone-wait); }
 .feedback-badge.fixed { border-color: var(--series-3); font-weight: 600; }
+.feedback-badge.fixed::before { background: var(--series-3); }
 .feedback-badge.not_fixed { border-color: var(--error); font-weight: 600; }
+.feedback-badge.not_fixed::before { background: var(--error); }
 .bug-detail h2 { margin: 0; }
-.bug-list { max-height: 420px; overflow-y: auto; }
-#bug-list th, #bug-list td { text-align: left; vertical-align: top; }
+.bug-list { max-height: max(260px, calc(100vh - 220px)); overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+.bug-list:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#bug-list th, #bug-list td { padding: 7px 10px; text-align: left; vertical-align: top; }
+#bug-list tr:last-child td { border-bottom: 0; }
+#bug-list thead th { position: sticky; top: 0; z-index: 1; background: var(--surface-1); box-shadow: inset 0 -1px 0 var(--border); font-size: 12px; }
+#bug-list td.col-id, #bug-list td.col-status, #bug-list td.col-feedback, #bug-list td.col-submitted, #bug-list td.col-launcher { width: 1%; }
 #bug-list td.col-build, #bug-list td.col-os { white-space: normal; overflow-wrap: anywhere; }
-#bug-list td.col-build { max-width: 12em; }
-#bug-list td.col-os { max-width: 10em; }
-#bug-list td.bug-summary { white-space: normal; overflow-wrap: anywhere; width: 100%; min-width: 14em; }
+#bug-list td.col-build { min-width: 8em; max-width: 13em; }
+#bug-list td.col-os { min-width: 7em; max-width: 11em; }
+#bug-list td.col-submitted { color: var(--text-secondary); }
+#bug-list td.bug-summary { white-space: normal; overflow-wrap: anywhere; width: 100%; min-width: 16em; color: var(--text-secondary); }
 @media (max-width: 1000px) {
   #bug-list .col-os { display: none; }
 }
 @media (max-width: 760px) {
   #bug-list .col-launcher { display: none; }
-  #bug-list td.bug-summary { min-width: 10em; }
+  #bug-list td.bug-summary { min-width: 12em; }
 }
+#bug-list tbody tr:hover td { background: var(--row-hover); }
 #bug-list tr.selected td { background: var(--grid); }
-button.ticket { padding: 0; background: transparent; border: 0; color: var(--accent); text-decoration: underline; font-variant-numeric: tabular-nums; }
-.bug-detail { margin-top: 16px; }
+#bug-list tr.selected td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+button.ticket { padding: 0; background: transparent; border: 0; border-radius: 2px; color: var(--accent); font-weight: 600; text-decoration: none; font-variant-numeric: tabular-nums; }
+button.ticket:hover { text-decoration: underline; }
+button.ticket:focus-visible, .back-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.back-link { display: inline-block; margin: 0 0 12px; color: var(--accent); font-size: 13px; font-weight: 600; text-decoration: none; }
+.back-link::before { content: "\2190\00a0"; }
+.back-link:hover { text-decoration: underline; }
+.bug-back-end { margin: 16px 0 0; }
+#bug-title:focus { outline: none; }
+.bug-detail { margin-top: 16px; scroll-margin-top: 12px; }
 .bug-header { margin-bottom: 20px; }
 .bug-close { margin-left: auto; }
 .bug-detail h3 { font-size: 14px; margin: 0 0 4px; }
@@ -777,6 +823,7 @@ export const ADMIN_JS = String.raw`(function () {
       tbody.appendChild(row);
     });
     node.appendChild(tbody);
+    return tbody;
   }
 
   function changeCell(c) {
@@ -1031,6 +1078,9 @@ export const ADMIN_JS = String.raw`(function () {
   var bugTicket = '';
   var bugLoadingTicket = '';
   var bugLogText = '';
+  var bugOrigin = null;
+  var bugRowNodes = {};
+  var bugSaving = false;
   var view = 'dashboard';
   var stampLabel = new Intl.DateTimeFormat('en-GB', { timeZone: ZONE, day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
   var bugDayLabel = new Intl.DateTimeFormat('en-CA', { timeZone: ZONE, year: 'numeric', month: '2-digit', day: '2-digit' });
@@ -1086,7 +1136,7 @@ export const ADMIN_JS = String.raw`(function () {
   var FEEDBACK_LABELS = { pending: 'Awaiting response', fixed: 'Player confirmed fixed', not_fixed: 'Still happening' };
 
   function feedbackBadge(feedback) {
-    return FEEDBACK_LABELS[feedback] ? el('span', 'feedback-badge ' + feedback, FEEDBACK_LABELS[feedback]) : null;
+    return FEEDBACK_LABELS[feedback] ? el('span', 'badge feedback-badge ' + feedback, FEEDBACK_LABELS[feedback]) : null;
   }
 
   // The state is the Worker's (player_feedback); the last answer is shown as stored, with the request it answered.
@@ -1166,10 +1216,19 @@ export const ADMIN_JS = String.raw`(function () {
     renderBugList();
   }
 
-  function openBugReport(ticket) {
+  function revealBugDetail() {
+    $('bug-detail').scrollIntoView({ block: 'start' });
+    $('bug-title').focus({ preventScroll: true });
+  }
+
+  function openBugReport(ticket, origin) {
     bugLoadingTicket = ticket;
     return api('/admin/api/incidents/' + encodeURIComponent(ticket)).then(function (report) {
-      if (report.ticket === bugLoadingTicket) bugDetail(report);
+      if (report.ticket !== bugLoadingTicket) return;
+      bugOrigin = origin || null;
+      bugDetail(report);
+      $('bug-back').href = $('bug-back-end').href = '#' + bugRowId(report.ticket);
+      revealBugDetail();
     }).catch(function (error) {
       if (error instanceof AuthError) { signOut('The token was not accepted.'); return; }
       if (ticket !== bugLoadingTicket) return;
@@ -1182,6 +1241,7 @@ export const ADMIN_JS = String.raw`(function () {
     bugTicket = '';
     bugLoadingTicket = '';
     bugLogText = '';
+    bugOrigin = null;
     $('bug-detail').hidden = true;
   }
 
@@ -1190,9 +1250,50 @@ export const ADMIN_JS = String.raw`(function () {
     renderBugList();
   }
 
-  function toggleBugReport(ticket) {
+  function toggleBugReport(ticket, origin) {
     if (ticket === bugTicket) closeBugReport();
-    else openBugReport(ticket);
+    else openBugReport(ticket, origin);
+  }
+
+  function bugRowId(ticket) { return 'report-' + ticket; }
+
+  function bugListPlace(ticket) {
+    var list = $('bug-list-scroll');
+    var row = bugRowNodes[ticket];
+    var rowTop = row ? row.getBoundingClientRect().top : 0;
+    return { ticket: ticket, pageX: window.scrollX, pageY: window.scrollY, listTop: list.scrollTop, listLeft: list.scrollLeft,
+      rowTop: rowTop, rowInList: rowTop - list.getBoundingClientRect().top, hadRow: Boolean(row) };
+  }
+
+  // The saved offsets come first; the row's anchor then corrects for rows added or removed above it since.
+  function restoreBugListPlace(place) {
+    var list = $('bug-list-scroll');
+    window.scrollTo(place.pageX, place.pageY);
+    list.scrollTop = place.listTop;
+    list.scrollLeft = place.listLeft;
+    var row = bugRowNodes[place.ticket];
+    if (!row || !place.hadRow) {
+      list.focus({ preventScroll: true });
+      return false;
+    }
+    list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top - place.rowInList;
+    var drift = row.getBoundingClientRect().top - place.rowTop;
+    if (drift) window.scrollTo(place.pageX, window.scrollY + drift);
+    var button = row.firstChild && row.firstChild.firstChild;
+    if (button) button.focus({ preventScroll: true });
+    return true;
+  }
+
+  function bugMissingNote(ticket) {
+    var stored = bugReports.some(function (r) { return r.ticket === ticket; });
+    return stored ? ticket + ' no longer matches the current filters.' : ticket + ' is no longer in the report list.';
+  }
+
+  function backToBugList(event) {
+    if (event && event.preventDefault) event.preventDefault();
+    var origin = bugOrigin;
+    closeBugReport();
+    if (origin && !restoreBugListPlace(origin)) $('bug-list-note').textContent = bugMissingNote(origin.ticket);
   }
 
   function downloadBugLog() {
@@ -1229,9 +1330,15 @@ export const ADMIN_JS = String.raw`(function () {
     return navigator.clipboard.writeText(bugLogText).then(function () { say('Log copied.'); }, function () { say('Could not copy the log.'); });
   }
 
+  function setBugSaving(busy) {
+    bugSaving = busy;
+    $('bug-status-save').disabled = busy;
+  }
+
   function saveBugStatus() {
     var ticket = bugTicket;
-    if (!ticket) return Promise.resolve();
+    if (!ticket || bugSaving) return Promise.resolve();
+    setBugSaving(true);
     var status = $('bug-status').value;
     var change = { status: status, fixed_version: status === 'fixed' ? $('bug-fixed').value.trim() : '', player_message: $('bug-message').value };
     return request('/admin/api/incidents/' + encodeURIComponent(ticket) + '/status', JSON.stringify(change)).then(function (r) {
@@ -1247,19 +1354,21 @@ export const ADMIN_JS = String.raw`(function () {
     }).catch(function (error) {
       if (error instanceof AuthError) { signOut('The token was not accepted.'); return; }
       if (ticket === bugTicket) $('bug-status-note').textContent = 'Could not save the status. Check the version and the message.';
-    });
+    }).then(function () { setBugSaving(false); });
   }
 
   var BUG_COLUMNS = ['Report ID', 'Status', 'Player feedback', 'Submitted', 'Launcher', 'Game build', 'Operating system', 'Description'];
   var BUG_COLUMN_CLASSES = ['col-id', 'col-status', 'col-feedback', 'col-submitted', 'col-launcher', 'col-build', 'col-os', ''];
 
   function removeBugReport(ticket) {
+    var origin = bugTicket === ticket ? bugOrigin : null;
     bugReports = bugReports.filter(function (r) { return r.ticket !== ticket; });
     if (bugTicket === ticket || bugLoadingTicket === ticket) forgetBugReport();
     bugOptions('bug-version', 'launcher_version');
     bugOptions('bug-build', 'game_build');
     renderBugList();
     $('bug-count').textContent = ticket + ' deleted. ' + $('bug-count').textContent;
+    if (origin) restoreBugListPlace(origin);
   }
 
   function setDeleteBusy(busy) {
@@ -1306,8 +1415,14 @@ export const ADMIN_JS = String.raw`(function () {
     var td = el('td');
     var button = el('button', 'ticket', r.ticket);
     button.type = 'button';
-    button.addEventListener('click', function () { toggleBugReport(r.ticket); });
+    button.addEventListener('click', function () { toggleBugReport(r.ticket, bugListPlace(r.ticket)); });
     td.appendChild(button);
+    return td;
+  }
+
+  function bugStatusCell(r) {
+    var td = el('td');
+    td.appendChild(el('span', 'badge status-badge ' + r.status, BUG_STATUSES[r.status][0]));
     return td;
   }
 
@@ -1319,13 +1434,26 @@ export const ADMIN_JS = String.raw`(function () {
     return td;
   }
 
+  // Rebuilding the table must not move the list, so its scroll offsets are put back afterwards.
   function renderBugList() {
     var shown = bugShown();
+    var list = $('bug-list-scroll');
+    var top = list.scrollTop;
+    var left = list.scrollLeft;
     showNewCount();
-    table($('bug-list'), BUG_COLUMNS, shown.map(function (r) {
-      return [bugTicketCell(r), BUG_STATUSES[r.status][0], bugFeedbackCell(r), stampLabel.format(r.ms), r.launcher_version, r.game_build || '–',
+    $('bug-list-note').textContent = '';
+    var body = table($('bug-list'), BUG_COLUMNS, shown.map(function (r) {
+      return [bugTicketCell(r), bugStatusCell(r), bugFeedbackCell(r), stampLabel.format(r.ms), r.launcher_version, r.game_build || '–',
         r.operating_system, el('td', 'bug-summary', r.preview)];
     }), function (i) { return shown[i].ticket === bugTicket ? 'selected' : ''; }, BUG_COLUMN_CLASSES);
+    bugRowNodes = {};
+    shown.forEach(function (r, i) {
+      var row = body.children[i];
+      row.id = bugRowId(r.ticket);
+      bugRowNodes[r.ticket] = row;
+    });
+    list.scrollTop = top;
+    list.scrollLeft = left;
     $('bug-count').textContent = !bugReports.length ? 'No reports yet.'
       : shown.length === bugReports.length ? fmt(shown.length) + ' reports' : fmt(shown.length) + ' of ' + fmt(bugReports.length) + ' reports';
   }
@@ -1348,6 +1476,8 @@ export const ADMIN_JS = String.raw`(function () {
     if (kept) writeStored(VIEW_KEY, name === 'bugs' ? name : '');
     $('view-dashboard').hidden = name !== 'dashboard';
     $('view-bugs').hidden = name !== 'bugs';
+    $('top').className = name === 'bugs' ? 'top wide' : 'top';
+    $('main').className = name === 'bugs' ? 'wide' : '';
     $('tab-dashboard').setAttribute('aria-selected', String(name === 'dashboard'));
     $('tab-bugs').setAttribute('aria-selected', String(name === 'bugs'));
   }
@@ -1430,6 +1560,7 @@ export const ADMIN_JS = String.raw`(function () {
     deleting = false;
     deleteTicket = '';
     $('delete-backdrop').hidden = true;
+    setBugSaving(false);
     forgetBugReport();
     showView('dashboard');
     setMenu(false);
@@ -1457,7 +1588,9 @@ export const ADMIN_JS = String.raw`(function () {
   $('bug-download').addEventListener('click', downloadBugLog);
   $('bug-download-dump').addEventListener('click', downloadBugDump);
   $('bug-copy').addEventListener('click', copyBugLog);
-  $('bug-close').addEventListener('click', closeBugReport);
+  $('bug-close').addEventListener('click', backToBugList);
+  $('bug-back').addEventListener('click', backToBugList);
+  $('bug-back-end').addEventListener('click', backToBugList);
   $('bug-status').addEventListener('change', showBugStatusMeaning);
   $('bug-status-save').addEventListener('click', saveBugStatus);
   $('refresh').addEventListener('click', load);

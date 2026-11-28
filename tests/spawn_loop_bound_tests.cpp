@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -554,7 +555,7 @@ void TestRevision() {
     Info vertex = ComputeInfo(true);
     vertex.hw_stage = HwStage::Vertex;
     CHECK(Optimization::SpawnLoopBoundRevision(vertex) == 0);
-    for (const u64 hash : {Spawner106, Spawner100, 0xc7ba9905ULL, 0x5f5d3b8dULL, 0x12345678ULL}) {
+    for (const u64 hash : std::initializer_list<u64>{Spawner106, Spawner100, 0xc7ba9905ULL, 0x5f5d3b8dULL, 0x12345678ULL}) {
         Spawner s;
         s.info.pgm_hash = hash;
         CHECK(Optimization::BoundSpawnAppendLoops(s.program) == 1);
@@ -787,7 +788,7 @@ size_t Occurrences(const std::string& text, const std::string& needle) {
 void TestStaleCacheBypassed() {
     using PipelineCachePolicy::ShaderBinaryName;
     const auto gds = Optimization::SpawnLoopBoundRevision(ComputeInfo(true));
-    for (const u64 hash : {Spawner106, Spawner100, 0xc7ba9905ULL}) {
+    for (const u64 hash : std::initializer_list<u64>{Spawner106, Spawner100, 0xc7ba9905ULL}) {
         for (const size_t perm : {size_t{0}, size_t{1}}) {
             CHECK(ShaderBinaryName(hash, perm, gds) != ShaderBinaryName(hash, perm, 0));
             CHECK(ShaderBinaryName(hash, perm, gds) != ShaderBinaryName(hash, perm, 1));

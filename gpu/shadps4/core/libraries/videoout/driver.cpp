@@ -26,6 +26,7 @@
 #include "aln_settings.h"
 #include "aln_stall_probe.h"
 #include "aln_toggles.h"
+#include "aln_write_through_stats.h"
 #include "boot_diagnostic.h"
 #include "log_line.h"
 #include "startup_phase.h"
@@ -767,13 +768,17 @@ unsigned RepeatCadence(int frame_rate, double display_hz) {
     return AlnFramePacing::RepeatCadenceHz(frame_rate, display_hz);
 }
 
-// Present thread: the frame rate and the game's stepper, a line each a minute while the game runs. ALN_FRAME_STATS
-// replaces the frame rate line and resets the counters it reads.
+// Present thread: the frame rate, the game's stepper and the GPU data downloads, a line each a minute while the game
+// runs. ALN_FRAME_STATS replaces the frame rate line and resets the counters it reads.
 class FrameRateSummary {
 public:
     explicit FrameRateSummary(std::chrono::steady_clock::time_point now) : clock_{now} { Restart(now); }
 
     void Tick(std::chrono::steady_clock::time_point now) {
+        const bool write_through = AlnSettings::Get().gpu_write_through.load();
+        if (const auto line = write_through_report_.Poll(now, write_through)) {
+            aln_log_line(stdout, line->c_str());
+        }
         auto& final_summary = AlnFrameReport::WindowCloseSummary();
         const auto report = AlnFrameReport::ReportDue(clock_, now, final_summary.Pending());
         if (report == AlnFrameReport::Report::None) {
@@ -792,6 +797,9 @@ public:
             Restart(now);
         }
         if (report != AlnFrameReport::Report::Minute) {
+            if (const auto line = write_through_report_.Final(now, write_through)) {
+                aln_log_line(stdout, line->c_str());
+            }
             final_summary.Done();
         }
     }
@@ -841,6 +849,7 @@ private:
     }
 
     AlnFrameReport::SummaryClock clock_;
+    AlnWriteThroughStats::Reporter write_through_report_;
     AlnFrameReport::Counters counters_{};
     u64 cpu_ns_ = 0, idle_ns_ = 0, tick_wait_ns_ = 0, recorder_ns_ = 0, copies_ns_ = 0, draws_ = 0;
     u64 frame_waits_ = 0, frame_wait_ns_ = 0;

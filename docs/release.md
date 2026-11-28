@@ -24,10 +24,9 @@ caches, dumps, symbols, RenderDoc or Vulkan layers, updater workspaces or `trg-u
 `DEBUG_SAULO` text. The checker also refuses a DLL that nothing imports, ANGLE (`libEGL.dll`, `libGLESv2.dll`: nothing in the release loads them), an `alienation.exe` whose
 version differs from the folder name, and a `trg-updater.exe` that imports anything but Windows.
 
-`recomplauncher.json` (Issue #15) is the one JSON file a release may hold, only at its root. The AppImage always carries
-it. The Windows ZIP gets it only with `tools\package.ps1 -RecompLauncherManifest`, which `tools\package-release.ps1`
-never passes: the updaters of v0.1.1 and older refuse a ZIP that holds a `.json` file, so the Windows manifest waits for
-a release whose predecessors' updaters accept it.
+`recomplauncher.json` (Issue #15) is the one JSON file a release may hold, only at its root, next to `alienation.exe`.
+From v0.2.1 every Windows ZIP and every AppImage carries it, and the checkers refuse a release whose copy is missing or
+differs from the repository's `recomplauncher.json` by a single byte. See [RecompLauncher](#recomplauncher) below.
 
 `trg-updater.exe` is built by the same MSYS2 CLANG64 CMake build as the game, linked `-static`: its only imports are
 `KERNEL32`, `SHELL32` and the Windows UCRT (`api-ms-win-crt-*`), so it runs from `%TEMP%\trg-update-*` without any DLL of
@@ -64,6 +63,40 @@ The notes' SHA-256 and VirusTotal tables list the ZIP, the AppImage, `alienation
 "Pending" until the final files exist. Each VirusTotal link is the file report
 (`https://www.virustotal.com/gui/file/<sha256>`) of a hash the SHA-256 table lists; `tests\release_contract_tests.py`
 refuses any other VirusTotal link and any placeholder in place of a hash. The checks each file needs before publishing are in [RELEASE_SECURITY.md](RELEASE_SECURITY.md).
+
+## RecompLauncher
+
+RecompLauncher reads `recomplauncher.json` from inside the release files, never from the repository on GitHub: at the top
+of the Windows ZIP next to the program (one top folder, `AlienationPC-v<version>-windows-x64/`, is unwrapped), and at the
+AppImage root (`/recomplauncher.json`), which wins over an adjacent file. Its submit page (`recomplauncher.com/submit`)
+looks inside the release's Windows asset; v0.2.0 carried the manifest only in the AppImage, which is why the page said
+"Found it in your repo, not in a release yet". No separate `recomplauncher.json` release asset is read, so none is
+uploaded: the four assets above are the whole release. The launcher picks each player's file from the words in its
+name (`windows`, `x64`, `.AppImage`), so the asset names stay as they are.
+
+Windows: RecompLauncher unpacks the ZIP, runs `alienation.exe --aln-prepare --game=<copy> [--update=<update PKG>]`
+without a window to install the game into `recompdata`, then starts `alienation.exe --aln-skip-launcher`. Linux: it
+unpacks the AppImage into a plain folder and runs the same arguments through `AppRun`. With `RECOMPLAUNCHER=1` the
+built-in updater stays off and the game, settings and saves live in `RECOMPLAUNCHER_DATA`; started any other way,
+nothing changes.
+
+Updating from older releases:
+
+| Installed | Built-in updater with the v0.2.1 ZIP |
+| --- | --- |
+| v0.2.0 | installs it; `recomplauncher.json` is the one JSON file it accepts, at the release root |
+| v0.1.0, v0.1.1 | refuses it with "The update archive contains a protected path: AlienationPC-v0.2.1-windows-x64/recomplauncher.json." The refusal happens while unpacking into its staging folder, so the installed game, settings and saves are untouched. These players download the ZIP once by hand and extract it over their folder (the release notes must say so); the updater they get then accepts later releases. |
+| AppImage, any version | installs it; the AppImage is replaced as one file |
+
+There is no safer layout. Those updaters refuse every `.json` file (`kProtectedExtensions`) and download only the exact
+asset name `AlienationPC-v<version>-windows-x64.zip`. RecompLauncher needs the file named `recomplauncher.json` in the
+Windows build it installs. A second ZIP without the manifest would match the same words and leave the launcher to guess
+between two builds. `tests\recomplauncher_manifest_tests.py` reads the updaters of v0.1.0, v0.1.1 and v0.2.0 from
+their tags and checks each of these rows against the release ZIP's entries.
+
+Before publishing, refresh the schema copy (`cache\recomplauncher\recomplauncher.schema.json`, from
+`https://recomplauncher.com/schema/recomplauncher.json`) and run `tools\test.ps1 -Build -Filter ALN-ISSUE15`. After
+publishing, check the release again on the submit page; it should say "Found it in v<version>".
 
 ## How the launcher updates itself
 

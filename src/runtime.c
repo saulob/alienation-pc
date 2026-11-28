@@ -165,14 +165,28 @@ static ABI __attribute__((noreturn)) void stack_fail(void) {
     fputs("STOP: guest stack protector detected corruption\n", stderr);
     runtime_stop(22);
 }
+static RuntimeGuestWrite guest_write_hook;
+void runtime_set_guest_write_hook(RuntimeGuestWrite hook) {
+    __atomic_store_n(&guest_write_hook, hook, __ATOMIC_RELEASE);
+}
+static inline int guest_write_through(void *dst, const void *src, int value, size_t size) {
+    RuntimeGuestWrite hook=__atomic_load_n(&guest_write_hook, __ATOMIC_ACQUIRE);
+    return hook && hook(dst, src, value, (uint64_t)size);
+}
 static ABI void *guest_memset(void *dst, int value, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memset(dst, value, size);
+    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
+    if (guest_write_through(dst, NULL, value, size)) return dst;
+    return memset(dst, value, size);
 }
 static ABI void *guest_memcpy(void *dst, const void *src, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memcpy(dst, src, size);
+    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
+    if (guest_write_through(dst, src, 0, size)) return dst;
+    return memcpy(dst, src, size);
 }
 static ABI void *guest_memmove(void *dst, const void *src, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memmove(dst, src, size);
+    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
+    if (guest_write_through(dst, src, 0, size)) return dst;
+    return memmove(dst, src, size);
 }
 static ABI int guest_memcmp(const void *a, const void *b, size_t size) {
     atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memcmp(a, b, size);

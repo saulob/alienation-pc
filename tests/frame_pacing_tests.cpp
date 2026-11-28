@@ -1757,7 +1757,7 @@ void TestExmwmnFaultMark() {
 
     const std::string pages = ReadSource("gpu/shadps4/video_core/page_manager.cpp");
     CHECK(InOrder(pages, "static bool GuestFaultSignalHandler(", "const AlnFaultMark::Scope marked{addr, write};"));
-    CHECK(InOrder(pages, "const AlnFaultMark::Scope marked{addr, write};", "return rasterizer->OnWriteFault(addr, is_gpu_thread);"));
+    CHECK(InOrder(pages, "const AlnFaultMark::Scope marked{addr, write};", "rasterizer->OnWriteFault(addr, is_gpu_thread);"));
     CHECK(InOrder(pages, "const AlnFaultMark::Scope marked{addr, write};", "return rasterizer->ReadMemory(addr, 8, is_gpu_thread);"));
     CHECK(InOrder(pages, "PageManager::PageManager(", "impl = std::make_unique<SignalImpl>(rasterizer_);"));
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
