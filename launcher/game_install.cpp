@@ -400,6 +400,9 @@ InstallResult Activate(const Layout& layout, StagingGuard& app0_guard, StagingGu
     std::error_code ec;
     const fs::path &app0 = layout.app0, &image = layout.image;
     const bool had_app0 = fs::exists(app0, ec), had_image = fs::exists(image, ec);
+    if ((!had_app0 && fs::exists(layout.app0_backup, ec)) || (!had_image && fs::exists(layout.image_backup, ec))) {
+        return Failure(InstallStatus::kWriteFailed, "an interrupted installation left its backup next to " + Utf8(app0));
+    }
     fs::remove_all(layout.app0_backup, ec);
     fs::remove_all(layout.image_backup, ec);
     if (had_app0 && !RenameWithRetry(app0, layout.app0_backup)) {
@@ -527,13 +530,26 @@ bool ActivatePrepared(const fs::path& app0) {
     return !ec;
 }
 
+// Reinstalling the active, ready build repairs it with Install game; Install update never re-applies the active update.
+bool RepairActive(const InstallHooks& hooks) {
+    return hooks.replace_active && hooks.expected != PackageKind::kUpdate;
+}
+
+bool ReplacingCompletePackage(const GameRoots& roots, const InstallHooks& hooks, const GameBuild& build) {
+    return hooks.expected == PackageKind::kUpdate && hooks.replace_complete_package &&
+           InstalledProvenance(BuildPaths(roots, build).app0, build) == InstallProvenance::kCompletePackage;
+}
+
 // A selected build that needs no copying. The active build itself is up to date. A complete folder of any other build
 // that passes the readiness check becomes the active one, whether it is older or newer. Nothing is returned when the
 // build has to be installed.
 std::optional<InstallResult> ReuseInstalledBuild(const GameRoots& roots, std::span<const GameBuild> builds,
-                                                 const GameBuild& build, bool replace_active) {
+                                                 const GameBuild& build, const InstallHooks& hooks) {
+    if (ReplacingCompletePackage(roots, hooks, build)) {
+        return std::nullopt;
+    }
     if (ActiveValidBuild(roots, builds) == &build) {
-        if (replace_active) {
+        if (RepairActive(hooks)) {
             return std::nullopt;
         }
         return Failure(InstallStatus::kUpToDate, build.label);
@@ -549,6 +565,7 @@ std::optional<InstallResult> ReuseInstalledBuild(const GameRoots& roots, std::sp
     InstallResult result;
     result.status = InstallStatus::kActivated;
     result.build = &build;
+    result.installed_complete_package = prepared.alias != nullptr;
     return result;
 }
 
@@ -588,30 +605,48 @@ std::optional<InstallResult> RefuseOlderUpdate(const GameRoots& roots, const Ins
     return result;
 }
 
-// An update is laid over its base package only. A build installed from a complete package already contains every update
-// up to its own version and has no base layer to lay one over, whether it is active or its folder is the update's.
+// An update is laid over its base package only, and an active complete package already contains every update up to its
+// own version. A complete package in the update's own folder that is not active is left to ReuseInstalledBuild when it
+// is ready; replacing it with the update laid over the base needs the player's confirmation.
 std::optional<InstallResult> RefuseUpdateOverCompletePackage(const GameRoots& roots, const InstallHooks& hooks,
                                                     std::span<const GameBuild> builds, const GameBuild& update) {
     if (hooks.expected != PackageKind::kUpdate || !IsUpdateBuild(update)) {
         return std::nullopt;
     }
-    const GameBuild* complete_package = nullptr;
     const GameBuild* active = LastPreparedBuild(roots, builds);
-    if (InstalledProvenance(BuildPaths(roots, update).app0, update) == InstallProvenance::kCompletePackage) {
-        complete_package = &update;
-    } else if (active && std::string_view(active->title_id) == update.title_id &&
-               InstalledProvenance(BuildPaths(roots, *active).app0, *active) == InstallProvenance::kCompletePackage &&
-               std::string_view(FinishedLayer(update).app_ver) <= FinishedLayer(*active).app_ver) {
-        complete_package = active;
+    const GamePaths own = BuildPaths(roots, update);
+    if (InstalledProvenance(own.app0, update) == InstallProvenance::kCompletePackage) {
+        if (hooks.replace_complete_package) {
+            return std::nullopt;
+        }
+        InstallResult result;
+        if (active == &update) {
+            result = Failure(InstallStatus::kAlreadyContainsUpdate,
+                             std::string(update.label) + " is the active complete package");
+            result.contained_version = update.version;
+        } else {
+            const GameCheck check = CheckGameFiles(own, builds);
+            if (check.state == GameFileState::kValid && check.build == &update) {
+                return std::nullopt;
+            }
+            result = Failure(InstallStatus::kCompletePackageNeedsReplace,
+                             Utf8(own.app0) + " holds a complete package that is not ready: " + check.detail);
+        }
+        result.installed_complete_package = true;
+        result.installed_label = BuildDisplayName(update);
+        result.build = &update;
+        return result;
     }
-    if (!complete_package) {
+    if (!active || std::string_view(active->title_id) != update.title_id ||
+        InstalledProvenance(BuildPaths(roots, *active).app0, *active) != InstallProvenance::kCompletePackage ||
+        std::string_view(FinishedLayer(update).app_ver) > FinishedLayer(*active).app_ver) {
         return std::nullopt;
     }
     InstallResult result = Failure(InstallStatus::kAlreadyContainsUpdate,
                                    std::string(update.label) + " is part of the complete package installed as " +
-                                       complete_package->label);
-    result.contained_version = complete_package->version;
-    result.installed_label = BuildDisplayName(*complete_package);
+                                       active->label);
+    result.contained_version = active->version;
+    result.installed_label = BuildDisplayName(*active);
     return result;
 }
 
@@ -631,11 +666,6 @@ std::optional<InstallResult> RefuseForAction(const GameRoots& roots, const Insta
         return refused;
     }
     return RefuseOlderUpdate(roots, hooks, builds, build);
-}
-
-// Reinstalling the active, ready build repairs it with Install game; Install update never re-applies the active update.
-bool RepairActive(const InstallHooks& hooks) {
-    return hooks.replace_active && hooks.expected != PackageKind::kUpdate;
 }
 
 // A package that names a supported build but carries another executable is refused and diagnosed before anything is
@@ -885,6 +915,17 @@ std::vector<const GameBuild*> InstalledUpdatesOf(const GameRoots& roots, std::st
 RemoveAllResult RemoveInstalledUpdatesOf(const GameRoots& roots, std::string_view title_id,
                                          std::span<const GameBuild> builds) {
     RemoveAllResult result;
+    if (!InstalledUpdatesOf(roots, title_id, builds).empty()) {
+        const auto base = std::find_if(builds.begin(), builds.end(), [&](const GameBuild& build) {
+            return !IsUpdateBuild(build) && title_id == build.title_id;
+        });
+        const GameCheck check = base == builds.end() ? GameCheck{} : CheckGameFiles(BuildPaths(roots, *base), builds);
+        if (base == builds.end() || check.state != GameFileState::kValid || check.build != &*base) {
+            result.base_missing = true;
+            result.detail = "the base of " + std::string(title_id) + " is not ready: " + check.detail;
+            return result;
+        }
+    }
     for (const GameBuild& build : builds) {
         if (!IsUpdateBuild(build) || title_id != build.title_id ||
             InstalledProvenance(BuildPaths(roots, build).app0, build) == InstallProvenance::kCompletePackage) {
@@ -930,6 +971,86 @@ bool FinishInterruptedRemovals(const GameRoots& roots, std::span<const GameBuild
     return clean;
 }
 
+namespace {
+
+// Activate's steps, in order: app0 aside, stage to app0, image aside, image stage to image, backups removed. The new
+// installation is kept only when its image is in place too; otherwise the previous one is put back.
+bool RecoverActivation(const Layout& layout) {
+    std::error_code ec;
+    const auto exists = [&](const fs::path& path) { return fs::exists(path, ec); };
+    bool restored = true;
+    const bool swap_unfinished = exists(layout.image_stage) || (!exists(layout.image) && exists(layout.image_backup)) ||
+                                 (!exists(layout.app0) && exists(layout.app0_backup));
+    if (swap_unfinished) {
+        if (exists(layout.app0_backup)) {
+            if (exists(layout.app0)) {
+                fs::remove_all(layout.app0_stage, ec);
+                restored = RenameWithRetry(layout.app0, layout.app0_stage);
+            }
+            restored = restored && RenameWithRetry(layout.app0_backup, layout.app0);
+        }
+        if (restored && !exists(layout.image) && exists(layout.image_backup)) {
+            restored = RenameWithRetry(layout.image_backup, layout.image);
+        }
+    }
+    if (restored && exists(layout.app0) && exists(layout.image)) {
+        fs::remove_all(layout.app0_backup, ec);
+        fs::remove_all(layout.image_backup, ec);
+    }
+    if (restored) {
+        for (const fs::path& leftover :
+             {layout.app0_stage, layout.image_stage, WithSuffix(layout.app0, ".install-update")}) {
+            fs::remove_all(leftover, ec);
+        }
+    }
+    for (const fs::path& left : {layout.app0_backup, layout.image_backup, layout.app0_stage, layout.image_stage}) {
+        restored = restored && !exists(left);
+    }
+    return restored;
+}
+
+} // namespace
+
+bool FinishInterruptedInstalls(const GameRoots& roots, std::span<const GameBuild> builds) {
+    bool clean = true;
+    for (const GameBuild& build : builds) {
+        const Layout layout(BuildPaths(roots, build));
+        if (OwnedFolders(roots, build, layout)) {
+            clean = RecoverActivation(layout) && clean;
+        }
+    }
+    return clean;
+}
+
+std::vector<InstalledBuild> InstalledBuilds(const GameRoots& roots, std::span<const GameBuild> builds) {
+    std::vector<InstalledBuild> installed;
+    const GameBuild* active = LastPreparedBuild(roots, builds);
+    for (const GameBuild* build : PreparedBuilds(roots, builds)) {
+        const GamePaths paths = BuildPaths(roots, *build);
+        const InstallProvenance provenance = InstalledProvenance(paths.app0, *build);
+        if (provenance == InstallProvenance::kNone) {
+            continue;
+        }
+        std::error_code ec;
+        installed.push_back({build, provenance, build == active, fs::is_regular_file(paths.image_dir / "boot.bin", ec)});
+    }
+    return installed;
+}
+
+InstallResult ActivateInstalledBuild(const GameRoots& roots, const GameBuild& build, std::span<const GameBuild> builds) {
+    const Layout layout(BuildPaths(roots, build));
+    if (!OwnedFolders(roots, build, layout)) {
+        return Failure(InstallStatus::kForeignFolder, Utf8(layout.app0) + " is not the build's own folder");
+    }
+    if (std::optional<InstallResult> reused = ReuseInstalledBuild(roots, builds, build, InstallHooks{})) {
+        reused->build = &build;
+        return *reused;
+    }
+    const GameCheck check = CheckGameFiles(BuildPaths(roots, build), builds);
+    return Failure(check.state == GameFileState::kReadError ? InstallStatus::kReadFailed : InstallStatus::kIncomplete,
+                   std::string(build.label) + " is not ready: " + check.detail);
+}
+
 bool RefusedPackageKind(InstallStatus status) {
     return status == InstallStatus::kExpectedBasePackage || status == InstallStatus::kExpectedUpdatePackage;
 }
@@ -937,6 +1058,7 @@ bool RefusedPackageKind(InstallStatus status) {
 InstallResult InstallGame(const fs::path& source, const GameRoots& roots, const InstallHooks& hooks,
                           std::span<const GameBuild> builds) {
     std::error_code ec;
+    FinishInterruptedInstalls(roots, builds);
     return fs::is_directory(source, ec) ? InstallFromFolder(source, roots, hooks, builds)
                                         : InstallFromPackage(source, roots, hooks, builds);
 }
@@ -998,7 +1120,7 @@ InstallResult InstallFromPackage(const fs::path& package_file, const GameRoots& 
     if (std::optional<InstallResult> refused = RefuseForAction(roots, hooks, builds, build, identity.layer > 0)) {
         return recognized(*refused);
     }
-    if (std::optional<InstallResult> reused = ReuseInstalledBuild(roots, builds, build, RepairActive(hooks))) {
+    if (std::optional<InstallResult> reused = ReuseInstalledBuild(roots, builds, build, hooks)) {
         return recognized(*reused);
     }
     const PackageResult loaded = package.LoadFiles();
@@ -1041,7 +1163,7 @@ InstallResult InstallFromFolder(const fs::path& source_dir, const GameRoots& roo
         refused->complete_package = check.alias != nullptr;
         return *refused;
     }
-    if (std::optional<InstallResult> reused = ReuseInstalledBuild(roots, builds, build, RepairActive(hooks))) {
+    if (std::optional<InstallResult> reused = ReuseInstalledBuild(roots, builds, build, hooks)) {
         return *reused;
     }
     const Layout layout(BuildPaths(roots, build));
@@ -1184,6 +1306,10 @@ InstallMessage DescribeInstall(InstallStatus status) {
     case InstallStatus::kOlderUpdate:
         return {Tr("A newer update is installed"),
                 Tr("This update is older than the installed one. Remove the installed update first to go back.")};
+    case InstallStatus::kCompletePackageNeedsReplace:
+        return {Tr("The installed complete package is not ready"),
+                Tr("This version's folder holds a complete package that does not pass the check. Nothing was changed. "
+                   "Use Replace with update on the Play page to lay this update over the base game instead.")};
     }
     return {Tr("Could not install the game"), Tr("An unexpected error occurred.")};
 }
@@ -1197,6 +1323,9 @@ InstallMessage DescribeInstall(const InstallResult& result) {
         message.title = Tr("A newer update is installed: ") + result.installed_label;
     } else if (result.status == InstallStatus::kAlreadyContainsUpdate) {
         message.title = Tr("This game already contains version ") + result.contained_version;
+    } else if (result.status == InstallStatus::kActivated && result.installed_complete_package && result.build) {
+        message = {Tr(std::string("Version ")) + result.build->version + Tr(" activated"),
+                   Tr("It was already installed from a complete package, so nothing was copied.")};
     } else if (result.status == InstallStatus::kExpectedUpdatePackage && result.complete_package) {
         message = {Tr("This is a complete game package"),
                    Tr("It holds the base game and its update together. Use Install game for it.")};

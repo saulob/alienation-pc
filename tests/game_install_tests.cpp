@@ -14,10 +14,23 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+#include "addon_install.h"
 #include "aln_image_format.h"
 #include "install_fixtures.h"
 #include "aln_launcher.h"
 #include "crypto.h"
+#include "dlc_catalog.h"
+#include "dlc_view.h"
 #include "game_files.h"
 #include "game_install.h"
 #include "pkg_extract.h"
@@ -576,8 +589,12 @@ void TestInstallLineage(const fs::path& scratch) {
     CHECK(result.status == InstallStatus::kAlreadyContainsUpdate && result.contained_version == "1.06");
     CHECK(DescribeInstall(result).title == "This game already contains version 1.06");
     CHECK(snapshot() == before);
+    // With the base active, the ready complete package is activated as it is: nothing copied, nothing refused.
     MakeActive(roots, base, 3);
-    CHECK(attempt(update_source, PackageKind::kUpdate, true).status == InstallStatus::kAlreadyContainsUpdate);
+    result = attempt(update_source, PackageKind::kUpdate, true);
+    CHECK(result.status == InstallStatus::kActivated && result.installed_complete_package && result.build == &update);
+    CHECK(DescribeInstall(result).title == "Version 1.06 activated");
+    CHECK(LastPreparedBuild(roots, builds) == &update);
     CHECK(snapshot().first.size() == before.first.size());
     MakeActive(roots, update, 4);
 
@@ -604,6 +621,280 @@ void TestInstallLineage(const fs::path& scratch) {
     fs::remove_all(root, ec);
 }
 
+void WriteCompletePackage(const GameRoots& roots, const GameBuild& build) {
+    const GamePaths paths = BuildPaths(roots, build);
+    WritePrepared(roots, build);
+    Write(paths.app0 / "sce_sys" / "param.sfo", PackageSfo(kTestTitle, kTestContent, "gd", "01.00", "01.06"));
+    Write(paths.image_dir / "image.json", std::string("{\"title_id\": \"") + kTestTitle +
+                                              "\", \"app_ver\": \"01.00\", \"eboot_sha256\": \"" + build.eboot_sha256 + "\"}");
+}
+
+fs::path Suffixed(const fs::path& dir, const char* suffix) {
+    return dir.parent_path() / (Utf8(dir.filename()) + suffix);
+}
+
+// ALN-R8P4L: 1.00 active with a ready complete 1.06 in the update's folder (the reported state), and every way between the
+// versions: activate without copying, replace only when confirmed, go back, refusals, and DLC following the active
+// version. Saves, settings and DLC files are never touched.
+void TestVersionManagement(const fs::path& scratch) {
+    const TestBuilds test;
+    const auto builds = test.span();
+    const fs::path root = scratch / "versions";
+    const GameRoots roots{root / "prepared", root / "image"};
+    const GameBuild& base = builds[0];
+    const GameBuild& update = builds[1];
+    const GamePaths base_paths = BuildPaths(roots, base), update_paths = BuildPaths(roots, update);
+    const fs::path update_source = root / "source-106", update_package = root / "update.pkg";
+    WriteGameFolder(update_source, update);
+    WriteSfoOnlyPackage(update_package, FinishedSfo(update));
+    Write(root / "user" / "savedata" / "CUSA99999" / "SAVE0000" / "data.bin", "save");
+    Write(root / "user" / "alienation.ini", "[launcher]\n");
+    const DlcProfile& dlc = *std::find_if(DlcCatalog().begin(), DlcCatalog().end(),
+                                          [](const DlcProfile& profile) { return !profile.bundle; });
+    const fs::path dlc_dir = AddonRoot(roots, dlc.title_id) / dlc.label;
+    Write(dlc_dir / "sce_sys" / "param.sfo", Sfo({{"CATEGORY", "ac"}, {"TITLE_ID", dlc.title_id}, {"CONTENT_ID", dlc.content_id},
+                                                  {"TITLE", dlc.friendly_name}, {"VERSION", "01.00"}}));
+    Write(dlc_dir / ".aln_addon", std::string(dlc.content_id) + "\n");
+    const auto user_before = Tree(root / "user");
+    const auto dlc_before = Tree(root / "addcont");
+    const auto attempt = [&](const fs::path& source, bool replace_complete_package, bool cancel = false) {
+        InstallHooks hooks;
+        hooks.expected = PackageKind::kUpdate;
+        hooks.replace_active = true;
+        hooks.replace_complete_package = replace_complete_package;
+        if (cancel) {
+            hooks.progress = [](uint64_t, uint64_t) { return false; };
+        }
+        return InstallGame(source, roots, hooks, builds);
+    };
+    const auto snapshot = [&] { return std::make_pair(Tree(roots.prepared), Tree(roots.image)); };
+    const auto dlc_row = [&](const DlcPageView& view) {
+        const auto row = std::find_if(view.rows.begin(), view.rows.end(), [&](const DlcRowView& r) { return r.profile == &dlc; });
+        return row == view.rows.end() ? DlcItemState::kNotInstalled : row->state;
+    };
+    // The test table's versions are the real CUSA00062 ones, so the DLC page is asked about the real build of that version.
+    const auto dlc_view = [&] {
+        const GameCheck check = CheckGameFiles(ActiveBuildPaths(roots, builds), builds);
+        const GameBuild& real = Build("CUSA00062-" + std::string(check.build ? check.build->version : "none"));
+        return BuildDlcPageView(check.state, &real, roots);
+    };
+
+    // 1. Base 1.00 without update.
+    WritePrepared(roots, base);
+    MakeActive(roots, base, 1);
+    std::vector<InstalledBuild> installed = InstalledBuilds(roots, builds);
+    CHECK(installed.size() == 1 && installed[0].build == &base && installed[0].active && installed[0].has_image &&
+          installed[0].provenance == InstallProvenance::kBasePackage);
+    CHECK(InstalledUpdatesOf(roots, kTestTitle, builds).empty());
+    CHECK(ActivateInstalledBuild(roots, base, builds).status == InstallStatus::kUpToDate);
+    CHECK(ActivateInstalledBuild(roots, update, builds).status == InstallStatus::kIncomplete);
+    CHECK(LastPreparedBuild(roots, builds) == &base);
+    DlcPageView view = dlc_view();
+    CHECK(!view.can_install && dlc_row(view) == DlcItemState::kInactive && view.card_detail == "DLC requires game update 1.06");
+
+    // 2. The reported state: a ready complete 1.06 prepared earlier, 1.00 active.
+    WriteCompletePackage(roots, update);
+    MakeActive(roots, update, 2);
+    MakeActive(roots, base, 3);
+    installed = InstalledBuilds(roots, builds);
+    CHECK(installed.size() == 2 && installed[1].build == &update && !installed[1].active && installed[1].has_image &&
+          installed[1].provenance == InstallProvenance::kCompletePackage);
+    CHECK(InstalledUpdatesOf(roots, kTestTitle, builds).empty());
+
+    // 3. Install update activates the installed 1.06: only its marker's time changes, nothing is copied.
+    auto before = snapshot();
+    InstallResult result = attempt(update_source, false);
+    CHECK(result.status == InstallStatus::kActivated && result.installed_complete_package && result.build == &update);
+    CHECK(LastPreparedBuild(roots, builds) == &update);
+    auto after = snapshot();
+    const std::string marker = std::string(update.folder) + "/" + kPreparedMarker;
+    CHECK(after.second == before.second && after.first.size() == before.first.size());
+    for (const auto& [name, time] : before.first) {
+        CHECK(after.first.count(name) == 1 && (name == marker || after.first[name] == time));
+    }
+    CHECK(InstalledProvenance(update_paths.app0, update) == InstallProvenance::kCompletePackage);
+    view = dlc_view();
+    CHECK(view.can_install && view.active_in_runtime && dlc_row(view) == DlcItemState::kInstalled);
+
+    // An active complete package already contains the update: refused, nothing to remove.
+    before = snapshot();
+    result = attempt(update_package, false);
+    CHECK(result.status == InstallStatus::kAlreadyContainsUpdate && result.installed_complete_package);
+    CHECK(snapshot() == before);
+    const RemoveAllResult kept = RemoveInstalledUpdatesOf(roots, kTestTitle, builds);
+    CHECK(kept.ok() && kept.removed == 0 && LastPreparedBuild(roots, builds) == &update && snapshot() == before);
+
+    // Switching back to 1.00 and to 1.06 again copies nothing; DLC goes inactive with its files kept, then active again.
+    CHECK(ActivateInstalledBuild(roots, base, builds).status == InstallStatus::kActivated);
+    CHECK(LastPreparedBuild(roots, builds) == &base);
+    view = dlc_view();
+    CHECK(!view.can_install && !view.active_in_runtime && dlc_row(view) == DlcItemState::kInactive);
+    CHECK(Tree(root / "addcont") == dlc_before);
+    result = ActivateInstalledBuild(roots, update, builds);
+    CHECK(result.status == InstallStatus::kActivated && result.installed_complete_package);
+    CHECK(DescribeInstall(result).title == "Version 1.06 activated");
+    CHECK(dlc_row(dlc_view()) == DlcItemState::kInstalled);
+    // The ASIA/KR base never gets European DLC.
+    CHECK(!BuildDlcPageView(GameFileState::kValid, &Build("CUSA04430-1.00"), roots).can_install);
+
+    // 5. Replacing the complete package needs the confirmation flag; it passes every gate and stages, and a failure in
+    // the staged build (the synthetic executable cannot become a boot image), a cancellation or a missing base leaves
+    // the complete package as it was.
+    before = snapshot();
+    result = attempt(update_source, true);
+    CHECK(result.status == InstallStatus::kPrepareFailed);
+    CHECK(snapshot() == before && !AnyStaging(roots.prepared) && !AnyStaging(roots.image));
+    CHECK(attempt(update_source, true, true).status == InstallStatus::kCancelled);
+    CHECK(snapshot() == before && !AnyStaging(roots.prepared) && !AnyStaging(roots.image));
+    CHECK(!attempt(update_package, true).ok() && snapshot() == before);
+    CHECK(InstalledProvenance(update_paths.app0, update) == InstallProvenance::kCompletePackage);
+    CHECK(LastPreparedBuild(roots, builds) == &update);
+
+    // A complete package that is not ready is never activated or silently replaced.
+    CHECK(ActivateInstalledBuild(roots, base, builds).status == InstallStatus::kActivated);
+    fs::remove(update_paths.image_dir / "boot.bin");
+    installed = InstalledBuilds(roots, builds);
+    CHECK(installed.size() == 2 && !installed[1].has_image);
+    before = snapshot();
+    result = attempt(update_source, false);
+    CHECK(result.status == InstallStatus::kCompletePackageNeedsReplace && result.installed_complete_package);
+    CHECK(DescribeInstall(result).title == "The installed complete package is not ready");
+    CHECK(!ActivateInstalledBuild(roots, update, builds).ok());
+    CHECK(snapshot() == before && LastPreparedBuild(roots, builds) == &base);
+
+    // 11/12. Another title's update and an update with an unknown executable are refused before any change.
+    const fs::path foreign = root / "source-foreign", invalid = root / "source-invalid";
+    WriteGameFolder(foreign, update);
+    Write(foreign / "sce_sys" / "param.sfo", PackageSfo("CUSA99998", "EP9000-CUSA99998_00-ALIENATIONTEST00", "gp", "01.06", "01.00"));
+    WriteGameFolder(invalid, update);
+    Write(invalid / "eboot.bin", "some other executable");
+    CHECK(!attempt(foreign, false).ok() && !attempt(invalid, false).ok() && !attempt(invalid, true).ok());
+    CHECK(snapshot() == before);
+
+    // 6/7. An update laid over the base is removed only while the base can be returned to, then the base is active.
+    WritePrepared(roots, update);
+    MakeActive(roots, update, 11);
+    CHECK(InstalledUpdatesOf(roots, kTestTitle, builds).size() == 1);
+    fs::rename(base_paths.image_dir / "boot.bin", root / "boot.bin.aside");
+    before = snapshot();
+    RemoveAllResult removed = RemoveInstalledUpdatesOf(roots, kTestTitle, builds);
+    CHECK(removed.base_missing && !removed.ok() && removed.removed == 0 && snapshot() == before);
+    fs::rename(root / "boot.bin.aside", base_paths.image_dir / "boot.bin");
+    removed = RemoveInstalledUpdatesOf(roots, kTestTitle, builds);
+    CHECK(removed.ok() && removed.removed == 1 && removed.base_selected);
+    CHECK(!fs::exists(update_paths.app0) && !fs::exists(update_paths.image_dir));
+    CHECK(CheckGameFiles(base_paths, builds).state == GameFileState::kValid && LastPreparedBuild(roots, builds) == &base);
+    CHECK(dlc_row(dlc_view()) == DlcItemState::kInactive);
+
+    // 18. Saves, settings and DLC files are untouched by all of it.
+    CHECK(Tree(root / "user") == user_before && Tree(root / "addcont") == dlc_before);
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// ALN-R8P4L: an installation stopped during its swap leaves the previous installation, or the finished new one, never a mix.
+void TestInterruptedInstallRecovery(const fs::path& scratch) {
+    const TestBuilds test;
+    const auto builds = test.span();
+    const fs::path root = scratch / "interrupted";
+    const GameRoots roots{root / "prepared", root / "image"};
+    const GameBuild& base = builds[0];
+    const GamePaths paths = BuildPaths(roots, base);
+    const fs::path app0_backup = Suffixed(paths.app0, ".install-backup"), app0_stage = Suffixed(paths.app0, ".install-temp");
+    const fs::path image_backup = Suffixed(paths.image_dir, ".install-backup");
+    const fs::path image_stage = Suffixed(paths.image_dir, ".install-temp");
+    Write(root / "other" / "keep.txt", "not managed");
+    const auto ready = [&] {
+        return CheckGameFiles(paths, builds).state == GameFileState::kValid && !AnyStaging(roots.prepared) &&
+               !AnyStaging(roots.image) && Read(root / "other" / "keep.txt") == "not managed";
+    };
+
+    // Stopped after the installed game was moved aside: it is put back.
+    WritePrepared(roots, base);
+    Write(paths.app0 / "stream.dat", "old");
+    fs::rename(paths.app0, app0_backup);
+    WriteGameFolder(app0_stage, base);
+    CHECK(FinishInterruptedInstalls(roots, builds));
+    CHECK(ready() && Read(paths.app0 / "stream.dat") == "old");
+
+    // The new game in place but not its image: the previous installation is put back whole.
+    fs::rename(paths.app0, app0_backup);
+    WriteGameFolder(paths.app0, base);
+    Write(paths.app0 / "stream.dat", "new");
+    Write(image_stage / "boot.bin", "new image");
+    CHECK(FinishInterruptedInstalls(roots, builds));
+    CHECK(ready() && Read(paths.app0 / "stream.dat") == "old" && Read(paths.image_dir / "boot.bin") == "boot");
+
+    // Both swapped, only the backups left: the new installation stays.
+    fs::rename(paths.app0, app0_backup);
+    fs::rename(paths.image_dir, image_backup);
+    WritePrepared(roots, base);
+    Write(paths.app0 / "stream.dat", "new");
+    CHECK(FinishInterruptedInstalls(roots, builds));
+    CHECK(ready() && Read(paths.app0 / "stream.dat") == "new");
+
+    // Extraction leftovers alone are cleared; the installation is not touched.
+    const auto prepared_before = Tree(paths.app0);
+    Write(Suffixed(paths.app0, ".install-update") / "eboot.bin", "partial");
+    Write(app0_stage / "eboot.bin", "partial");
+    CHECK(FinishInterruptedInstalls(roots, builds));
+    CHECK(ready() && Tree(paths.app0) == prepared_before && !fs::exists(Suffixed(paths.app0, ".install-update")));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// ALN-R8P4L: files held open by another program stop a removal, a staging or an activation before anything changes.
+void TestLockedFiles(const fs::path& scratch) {
+#ifdef _WIN32
+    const TestBuilds test;
+    const auto builds = test.span();
+    const fs::path root = scratch / "locked";
+    const GameRoots roots{root / "prepared", root / "image"};
+    const GameBuild& base = builds[0];
+    const GameBuild& update = builds[1];
+    const auto lock = [](const fs::path& file) {
+        return CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    };
+    const auto snapshot = [&] { return std::make_pair(Tree(roots.prepared), Tree(roots.image)); };
+    WritePrepared(roots, base);
+    WritePrepared(roots, update);
+    MakeActive(roots, base, 1);
+    MakeActive(roots, update, 2);
+
+    auto before = snapshot();
+    HANDLE held = lock(BuildPaths(roots, update).app0 / "eboot.bin");
+    CHECK(held != INVALID_HANDLE_VALUE);
+    const RemoveAllResult removed = RemoveInstalledUpdatesOf(roots, kTestTitle, builds);
+    CloseHandle(held);
+    CHECK(!removed.ok() && removed.removed == 0 && snapshot() == before && LastPreparedBuild(roots, builds) == &update);
+
+    WriteCompletePackage(roots, update);
+    MakeActive(roots, update, 3);
+    const fs::path source = root / "source-106";
+    WriteGameFolder(source, update);
+    Write(Suffixed(BuildPaths(roots, update).app0, ".install-temp") / "held.bin", "held");
+    before = snapshot();
+    held = lock(Suffixed(BuildPaths(roots, update).app0, ".install-temp") / "held.bin");
+    InstallHooks hooks;
+    hooks.expected = PackageKind::kUpdate;
+    hooks.replace_complete_package = true;
+    const InstallResult staged = InstallFromFolder(source, roots, hooks, builds);
+    CloseHandle(held);
+    CHECK(staged.status == InstallStatus::kWriteFailed && snapshot() == before);
+    CHECK(InstalledProvenance(BuildPaths(roots, update).app0, update) == InstallProvenance::kCompletePackage);
+
+    held = lock(BuildPaths(roots, base).app0 / kPreparedMarker);
+    const InstallResult activated = ActivateInstalledBuild(roots, base, builds);
+    CloseHandle(held);
+    CHECK(!activated.ok() && LastPreparedBuild(roots, builds) == &update);
+    std::error_code ec;
+    fs::remove_all(root, ec);
+#else
+    (void)scratch;
+    std::printf("skipped: locked files are a Windows sharing mode\n");
+#endif
+}
+
 // The launcher drives both actions through these entry points.
 void TestLauncherWiring() {
     std::ifstream file(fs::path(ALN_SOURCE_DIR) / "launcher" / "launcher.cpp", std::ios::binary);
@@ -615,6 +906,10 @@ void TestLauncherWiring() {
     CHECK(launcher.find("DescribeInstall(outcome->status)") == std::string::npos);
     CHECK(launcher.find("RemoveInstalledUpdatesOf(") != std::string::npos);
     CHECK(launcher.find("FinishInterruptedRemovals(") != std::string::npos);
+    CHECK(launcher.find("FinishInterruptedInstalls(") != std::string::npos);
+    CHECK(launcher.find("ActivateInstalledBuild(") != std::string::npos);
+    CHECK(launcher.find("hooks.replace_complete_package = replace_complete_package;") != std::string::npos);
+    CHECK(launcher.find("installed_builds_ = InstalledBuilds(") != std::string::npos);
     CHECK(launcher.find("OtherProcessRunning(") != std::string::npos);
 }
 
@@ -692,6 +987,9 @@ int main() {
     TestVersionRefreshAndRemoval(scratch);
     TestCompletePackageInstall(scratch);
     TestInstallLineage(scratch);
+    TestVersionManagement(scratch);
+    TestInterruptedInstallRecovery(scratch);
+    TestLockedFiles(scratch);
     TestLauncherWiring();
     TestRealPackages(scratch);
     fs::remove_all(scratch, ec);

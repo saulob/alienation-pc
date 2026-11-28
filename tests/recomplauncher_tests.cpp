@@ -376,6 +376,22 @@ void TestPrepare(const fs::path& scratch) {
     CHECK(Tree(roots.prepared) == prepared_before && !AnyStaging(roots.prepared) && !AnyStaging(roots.image));
     CHECK(LastPreparedBuild(roots, builds) == &update);
 
+    // ALN-R8P4L: base active and a ready complete package in the update's folder: the update step activates it unchanged.
+    WritePrepared(roots, base);
+    const GamePaths complete = BuildPaths(roots, update);
+    Write(complete.app0 / "sce_sys" / "param.sfo", PackageSfo(kTestTitle, kTestContent, "gd", "01.00", "01.06"));
+    Write(complete.image_dir / "image.json", std::string("{\"title_id\": \"") + kTestTitle +
+                                                 "\", \"app_ver\": \"01.00\", \"eboot_sha256\": \"" + update.eboot_sha256 +
+                                                 "\"}");
+    MakeActive(roots, update, 7);
+    MakeActive(roots, base, 8);
+    const auto image_before_complete = Tree(roots.image);
+    run = Prepare(scratch, {copies / "base", copies / "update.pkg"}, roots, builds);
+    CHECK(run.exit_code == kPrepareOk && LastPreparedBuild(roots, builds) == &update);
+    CHECK(!run.lines.empty() && run.lines.back() == "progress 1.00 Already installed");
+    CHECK(InstalledProvenance(complete.app0, update) == InstallProvenance::kCompletePackage);
+    CHECK(Tree(roots.image) == image_before_complete && !AnyStaging(roots.prepared));
+
     // Game data stays in the data folder: the release folder and the saves are untouched.
     CHECK(release_files() == release_before);
     CHECK(Tree(data / "user") == user_before);

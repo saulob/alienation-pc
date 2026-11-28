@@ -325,6 +325,9 @@ public:
         if (!FinishInterruptedRemovals(RootsOf(paths_))) {
             Log("an interrupted update removal could not be finished yet");
         }
+        if (!FinishInterruptedInstalls(RootsOf(paths_))) {
+            Log("an interrupted game installation could not be put back yet");
+        }
         steps.Done("removals", SDL_GetTicks());
         placement_ = PlacementTracker(host_.Restored());
         fonts_ = trg::LoadSystemFonts(trg::layout::kTextBody);
@@ -615,6 +618,7 @@ private:
         build_ = check.build;
         alias_ = check.state == GameFileState::kValid ? check.alias : nullptr;
         eboot_sha256_ = check.eboot_sha256;
+        installed_builds_ = InstalledBuilds(RootsOf(paths_));
         RefreshDlc();
     }
 
@@ -864,6 +868,20 @@ private:
                 BrowseAndInstall(PackageKind::kUpdate);
             }
             ImGui::EndDisabled();
+            if (!replace_source_.empty() && !install_.running()) {
+                const std::string question =
+                    std::string(Tr("Replace the complete package with this update?")) + "\n\n" +
+                    Tr("The complete package folder is replaced by the base game with this update laid over it, so "
+                       "the update can be removed later. The complete package stays in place until the new "
+                       "installation is ready and checked.") +
+                    "\n" + Tr("Saves, settings and DLC are kept.");
+                if (ui.ConfirmRow("Complete package",
+                                  "This version is installed from a complete package. It can be replaced by the base "
+                                  "game with this update laid over it.",
+                                  "Replace with update...", question.c_str(), "Replace")) {
+                    StartInstall(replace_source_, PackageKind::kUpdate, true);
+                }
+            }
             if (build_ && !InstalledUpdatesOf(RootsOf(paths_), build_->title_id).empty()) {
                 const std::string question = std::string(Tr("Remove installed updates?")) + "\n\n" +
                                              Tr("This removes installed game updates for ") + build_->title_id +
@@ -876,6 +894,7 @@ private:
             }
             ui.EndRows();
         }
+        InstalledVersionRows(ui);
         ui.Toggle("Show this launcher", kShowLauncherHelp, kShowLauncherKey, true, "Off", "On");
         ui.EndRows();
     }
@@ -913,10 +932,60 @@ private:
         if (build_) {
             Log("active game build: %s (%s)", build_->label, BuildMetadataText(*build_, alias_).c_str());
         }
+        if (removed.base_missing) {
+            launcher_->SetStatus(Tr("The base game is not ready, so the update was kept. Install the base game with "
+                                    "Reinstall game first."),
+                                 8.0);
+            return;
+        }
         launcher_->SetStatus(removed.ok() ? Tr("Installed updates removed")
                                           : Tr("Some installed updates could not be removed. Close anything using the "
                                                "game files and try again."),
                              removed.ok() ? 6.0 : 8.0);
+    }
+
+    static const char* ProvenanceText(InstallProvenance provenance) {
+        switch (provenance) {
+        case InstallProvenance::kBasePackage: return "Base game.";
+        case InstallProvenance::kUpdateLayers: return "Update laid over the base game. It can be removed.";
+        case InstallProvenance::kCompletePackage:
+            return "Complete package: the base game and the update in one. There is no separate update to remove.";
+        case InstallProvenance::kNone: break;
+        }
+        return "";
+    }
+
+    // Every installed version with where it came from; a ready one that is not active can be made active without
+    // copying anything.
+    void InstalledVersionRows(trg::Ui& ui) {
+        const InstalledBuild* active = nullptr;
+        for (const InstalledBuild& entry : installed_builds_) {
+            std::string help = Tr(ProvenanceText(entry.provenance));
+            if (!entry.has_image) {
+                help += std::string(" ") + Tr("Not ready: install it again.");
+            }
+            const std::string name = BuildDisplayName(*entry.build);
+            ui.Row(name.c_str(), help.c_str());
+            ImGui::PushID(entry.build->folder);
+            if (entry.active) {
+                active = &entry;
+                ImGui::TextUnformatted(Tr("Active version"));
+            } else {
+                ImGui::BeginDisabled(install_.running() || !entry.has_image);
+                if (ImGui::Button(Tr("Switch to this version"), ImVec2(-FLT_MIN, 0))) {
+                    SwitchToBuild(*entry.build);
+                }
+                ImGui::EndDisabled();
+            }
+            ImGui::PopID();
+        }
+        if (active && active->provenance == InstallProvenance::kCompletePackage && !BaseInstalledFor(active->build) &&
+            BaseBuildOf(*active->build)) {
+            ui.Row("Base game");
+            ImGui::TextWrapped("%s", Tr("To play the base game again, install its base package with Reinstall game. "
+                                        "The complete package stays installed."));
+        }
+        ui.EndRows();
     }
 
     void PageDlc(trg::Ui& ui) {
@@ -1142,20 +1211,24 @@ private:
         return true;
     }
 
-    void StartInstall(const std::string& picked, PackageKind kind) {
+    void StartInstall(const std::string& picked, PackageKind kind, bool replace_complete_package = false) {
         if (picked.empty() || BuildPinned()) {
             return;
         }
         install_failure_.clear();
         install_failure_text_.clear();
+        replace_source_.clear();
+        install_source_ = picked;
+        install_kind_ = kind;
         install_job_ = InstallJobKind::kGame;
         outcome_ = std::make_shared<InstallResult>();
         const bool started = install_.Start(
             "Checking the package...",
             [outcome = outcome_, source = PathFromUtf8(picked), roots = RootsOf(paths_),
-             replace = files_ == GameFileState::kValid, kind](trg::Task& task) {
+             replace = files_ == GameFileState::kValid, kind, replace_complete_package](trg::Task& task) {
                 InstallHooks hooks;
                 hooks.replace_active = replace;
+                hooks.replace_complete_package = replace_complete_package;
                 hooks.expected = kind;
                 hooks.phase = [&task](const char* text) {
                     task.SetLabel(text);
@@ -1169,8 +1242,40 @@ private:
                 return outcome->ok() ? std::string() : std::string(DescribeInstall(*outcome).title);
             });
         if (started) {
-            Log("%s from %s", kind == PackageKind::kUpdate ? "installing an update" : "installing the game", picked.c_str());
+            Log("%s from %s%s", kind == PackageKind::kUpdate ? "installing an update" : "installing the game",
+                picked.c_str(), replace_complete_package ? ", replacing the installed complete package" : "");
         }
+    }
+
+    void SwitchToBuild(const GameBuild& build) {
+        if (install_.running() || BuildPinned()) {
+            return;
+        }
+        if (OtherProcessRunning(trg::update::CurrentExecutablePath())) {
+            launcher_->SetStatus(Tr("Close the game before switching the game version"), 6.0);
+            return;
+        }
+        install_failure_.clear();
+        install_failure_text_.clear();
+        replace_source_.clear();
+        install_source_.clear();
+        install_job_ = InstallJobKind::kGame;
+        outcome_ = std::make_shared<InstallResult>();
+        const bool started = install_.Start(
+            "Checking the installed version...", [outcome = outcome_, roots = RootsOf(paths_), target = &build](trg::Task&) {
+                *outcome = ActivateInstalledBuild(roots, *target);
+                return outcome->ok() ? std::string() : std::string(DescribeInstall(*outcome).title);
+            });
+        if (started) {
+            Log("switching the active game to %s", build.label);
+        }
+    }
+
+    // Whether the base an update is laid over is installed, so replacing a complete package can succeed.
+    bool BaseInstalledFor(const GameBuild* build) const {
+        const GameBuild* base = build ? BaseBuildOf(*build) : nullptr;
+        return base && std::any_of(installed_builds_.begin(), installed_builds_.end(),
+                                   [&](const InstalledBuild& entry) { return entry.build == base && entry.has_image; });
     }
 
     // Runs every frame so a finished install is picked up whichever page is open.
@@ -1235,6 +1340,15 @@ private:
         const InstallMessage message = DescribeInstall(*outcome);
         if (!outcome->recognition.empty()) {
             Log("%s", outcome->recognition.c_str());
+        }
+        const bool complete_package_in_the_way = outcome->status == InstallStatus::kActivated ||
+                                                 outcome->status == InstallStatus::kAlreadyContainsUpdate ||
+                                                 outcome->status == InstallStatus::kCompletePackageNeedsReplace;
+        if (install_kind_ == PackageKind::kUpdate && !install_source_.empty() && outcome->installed_complete_package &&
+            complete_package_in_the_way && BaseInstalledFor(outcome->build)) {
+            replace_source_ = install_source_;
+            Log("installed complete package of %s kept; it can be replaced by the update laid over the base",
+                outcome->build->label);
         }
         if (outcome->ok()) {
             if (outcome->status == InstallStatus::kUpToDate) {
@@ -1671,6 +1785,10 @@ private:
     bool browsing_folder_ = false;
     std::string install_failure_;
     std::string install_failure_text_;
+    std::vector<InstalledBuild> installed_builds_;
+    std::string install_source_; // the package of the running game installation, empty for a version switch
+    PackageKind install_kind_ = PackageKind::kBase;
+    std::string replace_source_; // an update the player may lay over the base in place of a complete package
     bool skip_finish_save_ = false;
     bool game_process_started_ = false;
 };

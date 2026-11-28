@@ -196,7 +196,7 @@ PACKAGE_FORMS = {
         'eboot_sha256': 'c65c18865691d7288055cae70af983aa86898d59936976ef12f5eb033eda7243',
         'differs': {
             'Install Game': (SUPPORTED, HEADLESS, 'as CUSA00062 1.06, executable checked; ' + _INSTALL),
-            'Install Update': (DIFFERENT, HEADLESS, 'refused before any change: it already contains 1.06; ' + _INSTALL),
+            'Install Update': (DIFFERENT, HEADLESS, 'refused before any change while active: it already contains 1.06; installed but inactive, it is activated as it is, and replaced by the update over 1.00 only when confirmed; ' + _INSTALL),
             'Remove Update': (UNAVAILABLE, HEADLESS,
                               'no update layer: a complete package cannot become 1.00; ' + _INSTALL),
         },
