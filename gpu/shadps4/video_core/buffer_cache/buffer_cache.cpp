@@ -187,6 +187,9 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
     const auto flush_request = [this, device_addr, size, is_write] {
         auto& stats = AlnWriteThroughStats::counters;
         stats.downloads.fetch_add(1, std::memory_order_relaxed);
+        if (!is_write) {
+            stats.read_downloads.fetch_add(1, std::memory_order_relaxed);
+        }
         const AlnWriteThroughStats::ScopedNs timer{stats.download_ns};
         // GPU-modified ranges come as many small scattered islands,
         // so the download is widened to a window around the request
@@ -282,6 +285,9 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         copy.dstOffset += download.offset;
     }
     runtime.CopyBuffer(arena, download.buffer, copies);
+    auto& stats = AlnWriteThroughStats::counters;
+    stats.download_waits.fetch_add(1, std::memory_order_relaxed);
+    stats.download_bytes.fetch_add(total_size_bytes, std::memory_order_relaxed);
     scheduler.Finish();
 
     download.buffer->Invalidate(download.offset, download.size);

@@ -548,6 +548,9 @@ void TestTelemetry() {
 
     Add(counters.write_faults, 120);
     Add(counters.downloads, 30);
+    Add(counters.read_downloads, 2);
+    Add(counters.download_waits, 28);
+    Add(counters.download_bytes, 1536 * 1024);
     Add(counters.download_ns, 45'500'000);
     Add(counters.write_throughs, 900);
     Add(counters.write_through_bytes, 3 * 1024 * 1024);
@@ -558,8 +561,8 @@ void TestTelemetry() {
     const auto first = reporter.Poll(start + std::chrono::seconds(60), true, counters);
     CHECK(first.has_value());
     if (first) {
-        CHECK(first->rfind("GPU Write-Through ON, last 60 s: 120 write faults, 30 GPU data downloads (45.5 ms waiting), "
-                           "900 write-throughs (3072.0 KiB, 12.0 ms), 5 fallbacks (4 GPU-modified source, 1 other); ",
+        CHECK(first->rfind("GPU Write-Through ON, last 60 s: 120 write faults, 30 GPU data downloads (2 after reads, "
+                           "28 waited for the GPU, 1536.0 KiB, 45.5 ms waiting), 900 write-throughs (3072.0 KiB, 12.0 ms), 5 fallbacks (4 GPU-modified source, 1 other); ",
                            0) == 0);
         CHECK(first->find("session: 120 write faults, 30 GPU data downloads (45.5 ms waiting), 900 write-throughs "
                           "(3072.0 KiB), 5 fallbacks") != std::string::npos);
@@ -573,8 +576,8 @@ void TestTelemetry() {
     const auto third = reporter.Poll(start + std::chrono::seconds(185), false, counters);
     CHECK(third.has_value());
     if (third) {
-        CHECK(third->rfind("GPU Write-Through OFF, last 65 s: 7 write faults, 2 GPU data downloads (1.0 ms waiting), "
-                           "0 write-throughs (0.0 KiB, 0.0 ms), 0 fallbacks",
+        CHECK(third->rfind("GPU Write-Through OFF, last 65 s: 7 write faults, 2 GPU data downloads (0 after reads, "
+                           "0 waited for the GPU, 0.0 KiB, 1.0 ms waiting), 0 write-throughs (0.0 KiB, 0.0 ms), 0 fallbacks",
                            0) == 0);
         CHECK(third->find("session: 127 write faults, 32 GPU data downloads (46.5 ms waiting), 900 write-throughs") !=
               std::string::npos);
@@ -595,6 +598,59 @@ void TestTelemetry() {
     const auto delta = Stats::Since(Stats::Take(counters), before);
     CHECK(delta.other_fallbacks == 3 && delta.write_faults == 0 && !delta.Empty());
     CHECK(Stats::Snapshot{}.Empty());
+}
+
+// Issue #5: the session the report sent ended 51 s after the first frame, before the first minute line. Closing the
+// window logs what no minute line covered, once, and nothing when every count was already reported.
+void TestWindowClosedTelemetry() {
+    namespace Stats = AlnWriteThroughStats;
+    using Clock = Stats::Reporter::Clock;
+    const Clock::time_point start{};
+    {
+        Stats::Counters counters;
+        Stats::Reporter reporter;
+        CHECK(!reporter.Final(start, false, counters));
+        CHECK(!reporter.Poll(start, false, counters));
+        Add(counters.write_faults, 2468);
+        Add(counters.downloads, 2468);
+        Add(counters.download_waits, 2468);
+        Add(counters.download_bytes, 2468ull * 64 * 1024);
+        Add(counters.download_ns, 10'800'000'000ull);
+        CHECK(!reporter.Poll(start + std::chrono::milliseconds(50'900), false, counters));
+        const auto closed = reporter.Final(start + std::chrono::milliseconds(50'900), false, counters);
+        CHECK(closed.has_value());
+        if (closed) {
+            CHECK(closed->rfind("GPU Write-Through OFF, window closed, last 50 s: 2468 write faults, 2468 GPU data "
+                                "downloads (0 after reads, 2468 waited for the GPU, 157952.0 KiB, 10800.0 ms waiting), "
+                                "0 write-throughs",
+                                0) == 0);
+            CHECK(closed->find("session: 2468 write faults, 2468 GPU data downloads (10800.0 ms waiting)") !=
+                  std::string::npos);
+        }
+        CHECK(!reporter.Final(start + std::chrono::seconds(51), false, counters));
+    }
+    {
+        Stats::Counters counters;
+        Stats::Reporter reporter;
+        CHECK(!reporter.Poll(start, true, counters));
+        Add(counters.write_faults, 100);
+        Add(counters.write_throughs, 40);
+        Add(counters.write_through_bytes, 4096);
+        CHECK(reporter.Poll(start + std::chrono::seconds(60), true, counters).has_value());
+        CHECK(!reporter.Final(start + std::chrono::seconds(75), true, counters));
+        Add(counters.write_faults, 3);
+        Add(counters.source_fallbacks, 1);
+        const auto closed = reporter.Final(start + std::chrono::seconds(90), true, counters);
+        CHECK(closed.has_value());
+        if (closed) {
+            CHECK(closed->rfind("GPU Write-Through ON, window closed, last 15 s: 3 write faults, 0 GPU data downloads",
+                                0) == 0);
+            CHECK(closed->find("0 write-throughs (0.0 KiB, 0.0 ms), 1 fallbacks (1 GPU-modified source, 0 other)") !=
+                  std::string::npos);
+            CHECK(closed->find("session: 103 write faults, 0 GPU data downloads (0.0 ms waiting), 40 write-throughs "
+                               "(4.0 KiB), 1 fallbacks") != std::string::npos);
+        }
+    }
 }
 
 std::string ReadSource(const char* relative) {
@@ -672,15 +728,30 @@ void TestSources() {
     CHECK(other == 2);
     const std::string read = Function(cache, "void BufferCache::ReadMemory(");
     CHECK(Has(read, "stats.downloads.fetch_add(1"));
+    CHECK(Has(read, "if (!is_write) {\n            stats.read_downloads.fetch_add(1"));
     CHECK(Has(read, "ScopedNs timer{stats.download_ns}"));
+    // One waited download per scheduler.Finish(), after the empty-range return.
+    const std::string download = Function(cache, "void BufferCache::DownloadMemory(");
+    const auto finish = download.find("scheduler.Finish();");
+    const auto waits = download.find("stats.download_waits.fetch_add(1");
+    CHECK(download.find("if (total_size_bytes == 0) {") < waits && waits < finish);
+    CHECK(download.find("stats.download_bytes.fetch_add(total_size_bytes") < finish);
+    CHECK(download.find("scheduler.Finish();", finish + 1) == std::string::npos);
     const std::string pages = ReadSource("gpu/shadps4/video_core/page_manager.cpp");
     const auto fault_call = pages.find("const bool handled = rasterizer->OnWriteFault(addr, is_gpu_thread);");
     CHECK(fault_call != std::string::npos &&
           pages.find("counters.write_faults.fetch_add(1", fault_call) != std::string::npos);
+    // Polled every vblank on the present thread, before anything returns early, and flushed when the window closes
+    // (also when the frame rate summary is too short to print).
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
-    const auto poll = driver.find("write_through_report.Poll(");
-    CHECK(poll != std::string::npos && poll < driver.find("static const bool frame_stats = AlnStats::enabled;"));
-    CHECK(Has(driver.substr(poll, 200), "AlnSettings::Get().gpu_write_through.load()"));
+    const std::string tick = Function(driver, "    void Tick(std::chrono::steady_clock::time_point now) {");
+    const auto poll = tick.find("write_through_report_.Poll(now, write_through)");
+    CHECK(Has(tick, "const bool write_through = AlnSettings::Get().gpu_write_through.load();"));
+    CHECK(poll != std::string::npos && poll < tick.find("return;"));
+    const auto closed = tick.find("write_through_report_.Final(now, write_through)");
+    CHECK(closed != std::string::npos && closed > tick.find("if (report != AlnFrameReport::Report::Minute) {") &&
+          closed < tick.find("final_summary.Done();"));
+    CHECK(!Has(Function(driver, "void VideoOutDriver::Flip("), "write_through"));
     for (const std::string* text : {&raster, &cache, &pages, &driver}) {
         CHECK(!Has(*text, "AlnStats::write_through") && !Has(*text, "AlnStats::fault_downloads"));
     }
@@ -704,6 +775,7 @@ int main() {
     TestComparisonCatchesDiscardedGpuBytes();
     TestRandomized();
     TestTelemetry();
+    TestWindowClosedTelemetry();
     TestSources();
     std::printf("gpu write-through tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

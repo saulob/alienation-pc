@@ -457,12 +457,6 @@ void VideoOutDriver::Flip(const Request& req) {
     Vulkan::FrameCapture::OnFlip(req.index >= 0 ? req.port->buffer_slots[req.index].address_left
                                                 : 0);
 
-    static AlnWriteThroughStats::Reporter write_through_report;
-    if (const auto line = write_through_report.Poll(std::chrono::steady_clock::now(),
-                                                    AlnSettings::Get().gpu_write_through.load())) {
-        std::printf("%s\n", line->c_str());
-    }
-
     // ALN_FRAME_STATS=1: flip rate, frame time spread and stall causes, every 5 seconds.
     static const bool frame_stats = AlnStats::enabled;
     if (frame_stats) {
@@ -774,13 +768,17 @@ unsigned RepeatCadence(int frame_rate, double display_hz) {
     return AlnFramePacing::RepeatCadenceHz(frame_rate, display_hz);
 }
 
-// Present thread: the frame rate and the game's stepper, a line each a minute while the game runs. ALN_FRAME_STATS
-// replaces the frame rate line and resets the counters it reads.
+// Present thread: the frame rate, the game's stepper and the GPU data downloads, a line each a minute while the game
+// runs. ALN_FRAME_STATS replaces the frame rate line and resets the counters it reads.
 class FrameRateSummary {
 public:
     explicit FrameRateSummary(std::chrono::steady_clock::time_point now) : clock_{now} { Restart(now); }
 
     void Tick(std::chrono::steady_clock::time_point now) {
+        const bool write_through = AlnSettings::Get().gpu_write_through.load();
+        if (const auto line = write_through_report_.Poll(now, write_through)) {
+            aln_log_line(stdout, line->c_str());
+        }
         auto& final_summary = AlnFrameReport::WindowCloseSummary();
         const auto report = AlnFrameReport::ReportDue(clock_, now, final_summary.Pending());
         if (report == AlnFrameReport::Report::None) {
@@ -799,6 +797,9 @@ public:
             Restart(now);
         }
         if (report != AlnFrameReport::Report::Minute) {
+            if (const auto line = write_through_report_.Final(now, write_through)) {
+                aln_log_line(stdout, line->c_str());
+            }
             final_summary.Done();
         }
     }
@@ -848,6 +849,7 @@ private:
     }
 
     AlnFrameReport::SummaryClock clock_;
+    AlnWriteThroughStats::Reporter write_through_report_;
     AlnFrameReport::Counters counters_{};
     u64 cpu_ns_ = 0, idle_ns_ = 0, tick_wait_ns_ = 0, recorder_ns_ = 0, copies_ns_ = 0, draws_ = 0;
     u64 frame_waits_ = 0, frame_wait_ns_ = 0;

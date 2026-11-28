@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Issue #13 indicators in every log, whatever the diagnostics: counted only on paths that are already slow (a write
-// fault, a GPU data download, a write-through) and summarized in at most one line a minute.
+// Issue #13 and Issue #5 indicators in every log, whatever the diagnostics: counted only on paths that are already slow
+// (a write fault, a GPU data download, a write-through) and summarized in at most one line a minute, plus the part of a
+// minute still unreported when the window closes.
 #pragma once
 
 #include <atomic>
@@ -13,15 +14,17 @@
 namespace AlnWriteThroughStats {
 
 struct Counters {
-    std::atomic<std::uint64_t> write_faults{0}, downloads{0}, download_ns{0}, write_throughs{0},
-        write_through_bytes{0}, write_through_ns{0}, source_fallbacks{0}, other_fallbacks{0};
+    std::atomic<std::uint64_t> write_faults{0}, downloads{0}, read_downloads{0}, download_waits{0}, download_bytes{0},
+        download_ns{0}, write_throughs{0}, write_through_bytes{0}, write_through_ns{0}, source_fallbacks{0},
+        other_fallbacks{0};
 };
 
 inline Counters counters;
 
 struct Snapshot {
-    std::uint64_t write_faults = 0, downloads = 0, download_ns = 0, write_throughs = 0, write_through_bytes = 0,
-                  write_through_ns = 0, source_fallbacks = 0, other_fallbacks = 0;
+    std::uint64_t write_faults = 0, downloads = 0, read_downloads = 0, download_waits = 0, download_bytes = 0,
+                  download_ns = 0, write_throughs = 0, write_through_bytes = 0, write_through_ns = 0,
+                  source_fallbacks = 0, other_fallbacks = 0;
 
     bool Empty() const {
         return write_faults == 0 && downloads == 0 && write_throughs == 0 && source_fallbacks == 0 &&
@@ -31,13 +34,17 @@ struct Snapshot {
 
 inline Snapshot Take(const Counters& c) {
     const auto load = [](const std::atomic<std::uint64_t>& value) { return value.load(std::memory_order_relaxed); };
-    return {load(c.write_faults),   load(c.downloads),        load(c.download_ns),      load(c.write_throughs),
-            load(c.write_through_bytes), load(c.write_through_ns), load(c.source_fallbacks), load(c.other_fallbacks)};
+    return {load(c.write_faults),        load(c.downloads),        load(c.read_downloads),   load(c.download_waits),
+            load(c.download_bytes),      load(c.download_ns),      load(c.write_throughs),   load(c.write_through_bytes),
+            load(c.write_through_ns),    load(c.source_fallbacks), load(c.other_fallbacks)};
 }
 
 inline Snapshot Since(const Snapshot& now, const Snapshot& before) {
     return {now.write_faults - before.write_faults,
             now.downloads - before.downloads,
+            now.read_downloads - before.read_downloads,
+            now.download_waits - before.download_waits,
+            now.download_bytes - before.download_bytes,
             now.download_ns - before.download_ns,
             now.write_throughs - before.write_throughs,
             now.write_through_bytes - before.write_through_bytes,
@@ -64,16 +71,21 @@ private:
     std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
 };
 
-inline std::string Line(bool enabled, int seconds, const Snapshot& window, const Snapshot& session) {
+// Downloads after read faults and those that found GPU data (each waits for the GPU) tell write faults apart from
+// readbacks.
+inline std::string Line(bool enabled, bool window_closed, int seconds, const Snapshot& window, const Snapshot& session) {
     const auto u = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
-    char text[640];
+    char text[768];
     std::snprintf(text, sizeof(text),
-                  "GPU Write-Through %s, last %d s: %llu write faults, %llu GPU data downloads (%.1f ms waiting), "
+                  "GPU Write-Through %s, %slast %d s: %llu write faults, %llu GPU data downloads (%llu after reads, "
+                  "%llu waited for the GPU, %.1f KiB, %.1f ms waiting), "
                   "%llu write-throughs (%.1f KiB, %.1f ms), %llu fallbacks (%llu GPU-modified source, %llu other); "
                   "session: %llu write faults, %llu GPU data downloads (%.1f ms waiting), %llu write-throughs "
                   "(%.1f KiB), %llu fallbacks",
-                  enabled ? "ON" : "OFF", seconds, u(window.write_faults), u(window.downloads),
-                  window.download_ns / 1e6, u(window.write_throughs), window.write_through_bytes / 1024.0,
+                  enabled ? "ON" : "OFF", window_closed ? "window closed, " : "", seconds, u(window.write_faults),
+                  u(window.downloads), u(window.read_downloads), u(window.download_waits),
+                  window.download_bytes / 1024.0, window.download_ns / 1e6, u(window.write_throughs),
+                  window.write_through_bytes / 1024.0,
                   window.write_through_ns / 1e6, u(window.source_fallbacks + window.other_fallbacks),
                   u(window.source_fallbacks), u(window.other_fallbacks), u(session.write_faults),
                   u(session.downloads), session.download_ns / 1e6, u(session.write_throughs),
@@ -83,7 +95,8 @@ inline std::string Line(bool enabled, int seconds, const Snapshot& window, const
 
 inline constexpr int ReportSeconds = 60;
 
-/// One line per ReportSeconds while something was counted; quiet windows print nothing.
+/// One line per ReportSeconds while something was counted; quiet windows print nothing. Final reports what is left
+/// when the window closes, so a session shorter than a minute still has its line.
 class Reporter {
 public:
     using Clock = std::chrono::steady_clock;
@@ -106,7 +119,22 @@ public:
         if (window.Empty()) {
             return std::nullopt;
         }
-        return Line(enabled, seconds, window, session);
+        return Line(enabled, false, seconds, window, session);
+    }
+
+    std::optional<std::string> Final(Clock::time_point now, bool enabled, const Counters& source = counters) {
+        if (!started_) {
+            return std::nullopt;
+        }
+        const int seconds = int(std::chrono::duration_cast<std::chrono::seconds>(now - window_start_).count());
+        const Snapshot session = Take(source);
+        const Snapshot window = Since(session, last_);
+        window_start_ = now;
+        last_ = session;
+        if (window.Empty()) {
+            return std::nullopt;
+        }
+        return Line(enabled, true, seconds, window, session);
     }
 
 private:
