@@ -172,11 +172,13 @@ void TestGameStartWiring() {
     const std::string attach = Function(shim, "void MemoryManager::SetRasterizer(");
     CHECK(Has(init, "AlnSettings::Load(config->settings_file);"));
     CHECK(Has(attach, "const bool write_through = AlnSettings::Get().gpu_write_through.load();"));
+    // ALN-SRRNAQ: the hook is installed in every session (full overwrites); the experiment is the flag it passes.
     const auto status = attach.find("StatusLine(write_through)");
-    const auto gate = attach.find("if (write_through) {");
     const auto hook = attach.find("runtime_set_guest_write_hook([");
-    CHECK(status != std::string::npos && gate != std::string::npos && hook != std::string::npos);
-    CHECK(status < gate && gate < hook);
+    CHECK(status != std::string::npos && hook != std::string::npos && status < hook);
+    CHECK(Has(attach, "static const bool write_through"));
+    CHECK(Has(attach, "GuestBulkWrite(reinterpret_cast<VAddr>(dst), src, value, size, write_through)"));
+    CHECK(!Has(attach, "if (write_through) {"));
 
     for (const char* file : {"gpu/shim/alngpu.cpp", "gpu/shadps4/video_core/buffer_cache/guest_write_through.h",
                              "gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp", "src/runtime.c"}) {

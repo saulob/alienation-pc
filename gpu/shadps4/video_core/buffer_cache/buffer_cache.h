@@ -15,6 +15,7 @@
 #include "video_core/buffer_cache/arena_layout.h"
 #include "video_core/buffer_cache/arena_map.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "video_core/buffer_cache/download_batch.h"
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/range_set.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
@@ -39,6 +40,9 @@ namespace VideoCore {
 class TextureCache;
 class MemoryTracker;
 class PageManager;
+
+/// Why guest memory needs the GPU's data back.
+enum class BufferReadback : u8 { CpuRead, WriteFault, Invalidate };
 
 class BufferCache {
     static constexpr u64 MAX_ARENA_PAGE_BITS = ArenaLayout::MAX_SPARSE_PAGE_BITS;
@@ -84,16 +88,21 @@ public:
     }
 
     /// Invalidates any buffer in the logical page range.
-    void InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks = false);
+    void InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks = false,
+                          BufferReadback cause = BufferReadback::Invalidate);
 
     /// aln: a guest write fault at `device_addr` was handled; unprotect its neighbourhood.
     void ExtendWriteFault(VAddr device_addr);
 
     /// Flushes any GPU modified buffer in the logical page range back to CPU memory.
-    void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool assume_locks = false);
+    void ReadMemory(VAddr device_addr, u64 size, BufferReadback cause, bool assume_locks = false);
 
     /// aln: see GuestWriteThrough::Apply; from a guest thread, false when nothing was written.
     bool WriteGuestThrough(VAddr device_addr, std::span<const u8> bytes);
+
+    /// aln: from a guest thread, writes `bytes` when GuestWriteThrough::IsFullOverwrite holds on the GPU thread,
+    /// dropping the GPU data they replace instead of downloading it; false when nothing was written.
+    bool OverwriteGpuPages(VAddr device_addr, std::span<const u8> bytes);
 
     /// Finds a buffer for the specified region.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
@@ -157,9 +166,12 @@ private:
 
     void PublishArenaBda(const Buffer* arena, std::span<const Interval> ranges);
 
+    using DownloadRun = DownloadBatch::Run<Buffer>;
+    struct DownloadOps;
+
     void DownloadOwnedRange(VAddr start, VAddr end);
 
-    void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size);
+    void DownloadRuns(std::span<const DownloadRun> runs);
 
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
                            bool is_texel_buffer);

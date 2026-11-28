@@ -138,9 +138,9 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
 
 BufferCache::~BufferCache() = default;
 
-void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks) {
-    memory_tracker->InvalidateRegion(device_addr, size, [this, device_addr, size, assume_locks] {
-        ReadMemory(device_addr, size, true, assume_locks);
+void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks, BufferReadback cause) {
+    memory_tracker->InvalidateRegion(device_addr, size, [this, device_addr, size, assume_locks, cause] {
+        ReadMemory(device_addr, size, cause, assume_locks);
     });
 }
 
@@ -183,12 +183,17 @@ void BufferCache::ExtendWriteFault(VAddr device_addr) {
     memory_tracker->ExtendWriteFault(Common::AlignDown(device_addr, window), window);
 }
 
-void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
-    const auto flush_request = [this, device_addr, size, is_write] {
+void BufferCache::ReadMemory(VAddr device_addr, u64 size, BufferReadback cause, bool assume_locks) {
+    const bool is_write = cause != BufferReadback::CpuRead;
+    const auto flush_request = [this, device_addr, size, is_write, cause] {
         auto& stats = AlnWriteThroughStats::counters;
         stats.downloads.fetch_add(1, std::memory_order_relaxed);
         if (!is_write) {
             stats.read_downloads.fetch_add(1, std::memory_order_relaxed);
+        } else if (cause == BufferReadback::WriteFault) {
+            stats.write_fault_downloads.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            stats.invalidate_downloads.fetch_add(1, std::memory_order_relaxed);
         }
         const AlnWriteThroughStats::ScopedNs timer{stats.download_ns};
         // GPU-modified ranges come as many small scattered islands,
@@ -212,7 +217,8 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             std::max<VAddr>(Common::AlignDown(device_addr, WindowSize), arena->cpu_addr);
         const VAddr window_end = std::min<VAddr>(
             std::max<VAddr>(window_start + WindowSize, device_addr + size), arena_end);
-        DownloadMemory(arena, window_start, window_end - window_start);
+        const DownloadRun run{arena, window_start, window_end - window_start};
+        DownloadRuns({&run, 1});
         if (is_write) {
             memory_tracker->MarkRegionAsCpuModified(device_addr, size);
         }
@@ -256,61 +262,90 @@ void BufferCache::UploadGuestRange(VAddr device_addr, u32 size) {
     }
 }
 
-void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
-    boost::container::small_vector<vk::BufferCopy, 1> copies;
-    u64 total_size_bytes = 0;
-    const VAddr arena_base = arena->cpu_addr;
-    memory_tracker->ForEachDownloadRange<false>(device_addr, size, [&](u64 address, u64 size) {
-        const auto add_download = [&](VAddr start, VAddr end) {
-            const u64 new_offset = start - arena_base;
-            const u64 new_size = end - start;
-            copies.push_back(vk::BufferCopy{
-                .srcOffset = new_offset,
-                .dstOffset = total_size_bytes,
-                .size = new_size,
-            });
-            // Align up to avoid cache conflicts
-            constexpr u64 align = 64ULL;
-            constexpr u64 mask = ~(align - 1ULL);
-            total_size_bytes += (new_size + align - 1) & mask;
+bool BufferCache::OverwriteGpuPages(VAddr device_addr, std::span<const u8> bytes) {
+    bool written = false;
+    liverpool->SendCommand<true>([&] {
+        const auto is_gpu_modified = [this](VAddr addr, u64 size) {
+            return memory_tracker->IsRegionGpuModified(addr, size);
         };
-        gpu_modified_ranges.ForEachInRange(address, size, add_download);
-        gpu_modified_ranges.Subtract(address, size);
+        // The source was captured on the guest thread; only the destination is checked again.
+        if (!GuestWriteThrough::IsFullOverwrite(device_addr, nullptr, bytes.size(), TRACKER_BYTES_PER_PAGE,
+                                                is_gpu_modified) ||
+            !memory->TryWriteBacking(reinterpret_cast<void*>(device_addr), bytes.data(), bytes.size())) {
+            return;
+        }
+        const auto covered =
+            GuestWriteThrough::CoveredPages(device_addr, bytes.size(), TRACKER_BYTES_PER_PAGE);
+        gpu_modified_ranges.Subtract(covered.addr, covered.size);
+        memory_tracker->UnmarkRegionAsGpuModified(covered.addr, covered.size);
+        memory_tracker->MarkRegionAsCpuModified(device_addr, bytes.size());
+        written = true;
     });
-    if (total_size_bytes == 0) {
-        return;
-    }
-    const auto download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
-    for (auto& copy : copies) {
-        copy.dstOffset += download.offset;
-    }
-    runtime.CopyBuffer(arena, download.buffer, copies);
-    auto& stats = AlnWriteThroughStats::counters;
-    stats.download_waits.fetch_add(1, std::memory_order_relaxed);
-    stats.download_bytes.fetch_add(total_size_bytes, std::memory_order_relaxed);
-    scheduler.Finish();
-
-    download.buffer->Invalidate(download.offset, download.size);
-    for (const auto& copy : copies) {
-        auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
-        memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
-                                copy.size);
-    }
-    memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
+    return written;
 }
 
-// GPU-modified data only lives in pages that already have an arena. Owners are looked up again
-// for every run: a download waits for the GPU, and faults processed then can migrate arenas.
+struct BufferCache::DownloadOps {
+    BufferCache& cache;
+    u64 bytes = 0;
+
+    void ForEachGpuRange(VAddr addr, u64 size, auto&& add) {
+        cache.memory_tracker->ForEachDownloadRange<false>(addr, size, [&](u64 page, u64 page_bytes) {
+            cache.gpu_modified_ranges.ForEachInRange(page, page_bytes, add);
+            cache.gpu_modified_ranges.Subtract(page, page_bytes);
+        });
+    }
+    Vulkan::StagingBufferRef Request(u64 size) {
+        bytes = size;
+        return cache.staging_pool.Request(size, VideoCore::MemoryType::HostCached);
+    }
+    void Copy(const Buffer& arena, const Vulkan::StagingBufferRef& staging,
+              std::span<const DownloadBatch::Copy> copies) {
+        boost::container::small_vector<vk::BufferCopy, 4> vk_copies;
+        for (const auto& copy : copies) {
+            vk_copies.push_back({copy.src_offset, staging.offset + copy.dst_offset, copy.size});
+        }
+        cache.runtime.CopyBuffer(&arena, staging.buffer, vk_copies);
+    }
+    void Wait(const Vulkan::StagingBufferRef& staging) {
+        auto& stats = AlnWriteThroughStats::counters;
+        stats.download_waits.fetch_add(1, std::memory_order_relaxed);
+        stats.download_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        const auto start = std::chrono::steady_clock::now();
+        cache.scheduler.Finish();
+        AlnWriteThroughStats::AddWait(stats, u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                     std::chrono::steady_clock::now() - start)
+                                                     .count()));
+        staging.buffer->Invalidate(staging.offset, bytes);
+    }
+    void WriteBack(VAddr addr, const Vulkan::StagingBufferRef& staging, u64 offset, u64 size) {
+        cache.memory->TryWriteBacking(std::bit_cast<u8*>(addr), staging.mapped + offset, size);
+    }
+    void Unmark(VAddr addr, u64 size) {
+        cache.memory_tracker->UnmarkRegionAsGpuModified(addr, size);
+    }
+};
+
+void BufferCache::DownloadRuns(std::span<const DownloadRun> runs) {
+    DownloadOps ops{*this};
+    if (DownloadBatch::Download<Buffer>(runs, ops).runs > 1) {
+        AlnWriteThroughStats::counters.batched_waits.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// GPU-modified data only lives in pages that already have an arena. Every run is recorded before the one wait: nothing
+// between the lookups can migrate an arena, and a later migration's copy and retirement come after these copies.
 void BufferCache::DownloadOwnedRange(VAddr start, VAddr end) {
+    boost::container::small_vector<DownloadRun, 2> runs;
     for (;;) {
         const auto run =
             ArenaLayout::NextOwnedRun<Buffer>(resident_owners, arena_page_bits, start, end);
         if (!run.arena) {
-            return;
+            break;
         }
-        DownloadMemory(run.arena, run.start, run.end - run.start);
+        runs.push_back({run.arena, run.start, run.end - run.start});
         start = run.end;
     }
+    DownloadRuns(runs);
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,

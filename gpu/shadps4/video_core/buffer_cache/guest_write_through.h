@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Issue #13 experiment (launcher Graphics, gpu_write_through): a guest memcpy, memmove or memset into pages that hold
-// GPU-modified data writes its bytes to guest memory and uploads exactly those bytes to the arena, instead of
-// faulting and downloading the page first. Free of Vulkan so it can be tested headless.
+// Guest memcpy, memmove and memset into pages that hold GPU-modified data. Always: a write replacing every GPU-modified
+// page its fault would download skips that download. Issue #13 experiment (launcher Graphics, gpu_write_through): other
+// writes put their bytes in guest memory and upload exactly those bytes to the arena. Free of Vulkan, tested headless.
 #pragma once
 
 #include <algorithm>
@@ -45,6 +45,36 @@ inline Range Intersect(u64 addr, u64 size, Range window) {
     const u64 start = std::max(addr, window.addr);
     const u64 end = std::min(addr + size, window.addr + window.size);
     return start < end ? Range{start, end - start} : Range{start, 0};
+}
+
+/// The whole pages inside [addr, addr + size); size 0 when there is none.
+inline Range CoveredPages(u64 addr, u64 size, u64 page_size) {
+    const u64 start = Common::AlignUp(addr, page_size);
+    const u64 end = Common::AlignDown(addr + size, page_size);
+    return start < end ? Range{start, end - start} : Range{start, 0};
+}
+
+/// True when the fault path would download only GPU data this write replaces: GPU-modified pages exist in the write's
+/// whole pages and nowhere else in its download window, and the source holds none. Skipping that download changes no
+/// byte the guest can see.
+template <typename IsGpuModified>
+bool IsFullOverwrite(u64 dst, const void* src, u64 size, u64 page_size, IsGpuModified&& is_gpu_modified) {
+    if (!Eligible(dst, size) || size < page_size) {
+        return false;
+    }
+    const Range covered = CoveredPages(dst, size, page_size);
+    if (covered.size == 0 || !is_gpu_modified(covered.addr, covered.size)) {
+        return false;
+    }
+    if (src && (!Eligible(reinterpret_cast<u64>(src), size) || is_gpu_modified(reinterpret_cast<u64>(src), size))) {
+        return false;
+    }
+    const Range window = FaultRefreshWindow(dst, size);
+    const u64 covered_end = covered.addr + covered.size;
+    const u64 window_end = window.addr + window.size;
+    const bool before = covered.addr > window.addr && is_gpu_modified(window.addr, covered.addr - window.addr);
+    const bool after = window_end > covered_end && is_gpu_modified(covered_end, window_end - covered_end);
+    return !before && !after;
 }
 
 enum class Path { FaultPath, SourceKeepsFaultPath, WriteThrough };

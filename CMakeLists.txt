@@ -406,6 +406,15 @@ target_include_directories(aln-gpu-write-through-tests PRIVATE gpu/shadps4 gpu/s
 target_compile_definitions(aln-gpu-write-through-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_options(aln-gpu-write-through-tests PRIVATE -Wall -Wextra)
 
+# ALN-SRRNAQ GPU buffer readbacks: batched downloads, early submission, readback log line (tools/test.ps1); not part of
+# the default build.
+add_executable(aln-gpu-readback-tests EXCLUDE_FROM_ALL tests/gpu_readback_tests.cpp)
+set_target_properties(aln-gpu-readback-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-gpu-readback-tests PRIVATE gpu/shadps4 gpu/shim)
+target_compile_definitions(aln-gpu-readback-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_compile_options(aln-gpu-readback-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-gpu-readback-tests PRIVATE Threads::Threads)
+
 # Focused tests of the persistent pipeline cache rules: seal, corrupt-data recovery, atomic writes, IO queue, identity,
 # warm-up mode, failure policy (tools/test.ps1); not part of the default build.
 add_executable(aln-pipeline-cache-tests EXCLUDE_FROM_ALL tests/pipeline_cache_tests.cpp)

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "aln_early_submit.h"
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -74,7 +75,7 @@ public:
     void CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) override;
     u32 ReadDataFromGds(u32 gsd_offset) override;
     bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false) override;
-    bool GuestBulkWrite(VAddr dst, const void* src, int value, u64 size) override;
+    bool GuestBulkWrite(VAddr dst, const void* src, int value, u64 size, bool write_through) override;
     /// GPU thread, before a write the guest can observe (see Scheduler::WaitHostCopies).
     void WaitHostCopies() override {
         DrainDrawPipe();
@@ -152,6 +153,11 @@ public:
 #endif
 
 private:
+    bool InvalidateGuestRange(VAddr addr, u64 size, bool assume_locks, VideoCore::BufferReadback cause);
+    bool OverwriteGpuPages(VAddr dst, const void* src, int value, u64 size);
+    /// End of a recorded draw or dispatch: hands it to the recording thread, submits early while readbacks wait.
+    void EndRecordedCommand();
+
     void PrepareRenderState(const GraphicsPipeline* pipeline);
     RenderState BeginRendering(const GraphicsPipeline* pipeline);
     RenderState BeginRenderingFull(const GraphicsPipeline* pipeline);
@@ -505,6 +511,7 @@ private:
     /// Submissions (prepared draws) kept alive until stage B reaches the position.
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
     std::unique_ptr<DrawPipe> draw_pipe;
+    AlnEarlySubmit::Policy early_submit;
 };
 
 } // namespace Vulkan

@@ -977,7 +977,8 @@ void TestBufferCacheSources() {
     CHECK(Ordered(read, "if (!sparse_arenas) {", "DownloadOwnedRange("));
     CHECK(Ordered(read, "DownloadOwnedRange(", "GetArena("));
     const std::string owned = Body(cache, "void BufferCache::DownloadOwnedRange(");
-    CHECK(Has(owned, "if (!run.arena) {") && Has(owned, "DownloadMemory(run.arena"));
+    CHECK(Has(owned, "if (!run.arena) {") && Has(owned, "runs.push_back({run.arena, run.start, run.end - run.start});"));
+    CHECK(Ordered(owned, "break;", "DownloadRuns(runs);"));
     const std::string publish = Body(cache, "void BufferCache::PublishArenaBda(");
     CHECK(Has(publish, "ArenaLayout::BlockDeviceAddress(arena_address, arena->cpu_addr"));
 }

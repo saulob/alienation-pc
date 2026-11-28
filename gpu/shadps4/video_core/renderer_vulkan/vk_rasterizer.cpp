@@ -1027,7 +1027,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     DebugState.IncDrawCall();
 
     ResetBindings(false);
-    scheduler.KickRecording();
+    EndRecordedCommand();
 }
 
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
@@ -1152,7 +1152,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     DebugState.IncDrawCall();
 
     ResetBindings(false);
-    scheduler.KickRecording();
+    EndRecordedCommand();
 }
 
 void Rasterizer::DispatchDirect() {
@@ -1220,7 +1220,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     DebugState.IncDispatch();
 
     ResetBindings(true);
-    scheduler.KickRecording();
+    EndRecordedCommand();
 }
 
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
@@ -1275,7 +1275,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     DebugState.IncDispatch();
 
     ResetBindings(true);
-    scheduler.KickRecording();
+    EndRecordedCommand();
 }
 
 u64 Rasterizer::Flush() {
@@ -1291,8 +1291,24 @@ void Rasterizer::Finish() {
     scheduler.Finish();
 }
 
+void Rasterizer::EndRecordedCommand() {
+    scheduler.KickRecording();
+    if (AlnToggle::Disabled(AlnToggle::EarlySubmit)) {
+        return;
+    }
+    const u64 readback_waits =
+        AlnWriteThroughStats::counters.download_waits.load(std::memory_order_relaxed);
+    if (early_submit.OnCommand(scheduler.CurrentTick(), readback_waits,
+                               [] { return AlnEarlySubmit::Clock::now(); })) {
+        scheduler.Flush();
+        AlnWriteThroughStats::counters.early_submits.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 void Rasterizer::OnSubmit() {
     DrainDrawPipe();
+    early_submit.EndGuestSubmission(
+        AlnWriteThroughStats::counters.download_waits.load(std::memory_order_relaxed));
     if (fault_process_pending) {
         fault_process_pending = false;
         buffer_cache.ProcessFaultBuffer();
@@ -2897,22 +2913,35 @@ u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
 }
 
 bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
+    return InvalidateGuestRange(addr, size, assume_locks, VideoCore::BufferReadback::Invalidate);
+}
+
+bool Rasterizer::InvalidateGuestRange(VAddr addr, u64 size, bool assume_locks,
+                                      VideoCore::BufferReadback cause) {
     DrainDrawPipe();
     if (!IsMapped(addr, size)) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
     texture_cache.ResolveReadbacks(addr, size, assume_locks, VideoCore::ReadbackSource::CpuWrite);
-    buffer_cache.InvalidateMemory(addr, size, assume_locks);
+    buffer_cache.InvalidateMemory(addr, size, assume_locks, cause);
     texture_cache.InvalidateMemory(addr, size);
     return true;
 }
 
-bool Rasterizer::GuestBulkWrite(VAddr dst, const void* src, int value, u64 size) {
+bool Rasterizer::GuestBulkWrite(VAddr dst, const void* src, int value, u64 size, bool write_through) {
     namespace WriteThrough = VideoCore::GuestWriteThrough;
-    const auto path = WriteThrough::Choose(dst, src, size, IsGpuSideThread(), [&](VAddr addr, u64 bytes) {
+    const auto is_gpu_modified = [&](VAddr addr, u64 bytes) {
         return buffer_cache.IsRegionGpuModified(addr, bytes);
-    });
+    };
+    if (WriteThrough::IsFullOverwrite(dst, src, size, VideoCore::TRACKER_BYTES_PER_PAGE, is_gpu_modified) &&
+        !IsGpuSideThread() && OverwriteGpuPages(dst, src, value, size)) {
+        return true;
+    }
+    if (!write_through) {
+        return false;
+    }
+    const auto path = WriteThrough::Choose(dst, src, size, IsGpuSideThread(), is_gpu_modified);
     auto& stats = AlnWriteThroughStats::counters;
     if (path != WriteThrough::Path::WriteThrough) {
         if (path == WriteThrough::Path::SourceKeepsFaultPath) {
@@ -2938,9 +2967,27 @@ bool Rasterizer::GuestBulkWrite(VAddr dst, const void* src, int value, u64 size)
     return true;
 }
 
+bool Rasterizer::OverwriteGpuPages(VAddr dst, const void* src, int value, u64 size) {
+    DrainDrawPipe();
+    if (!IsMapped(dst, size) || memory->ClampRangeSize(dst, size) != size) {
+        return false;
+    }
+    const auto bytes = VideoCore::GuestWriteThrough::CaptureBytes(src, value, size);
+    texture_cache.ResolveReadbacks(dst, size, false, VideoCore::ReadbackSource::CpuWrite);
+    if (!buffer_cache.OverwriteGpuPages(dst, bytes)) {
+        return false;
+    }
+    texture_cache.InvalidateMemory(dst, size);
+    buffer_cache.ExtendWriteFault(dst);
+    auto& stats = AlnWriteThroughStats::counters;
+    stats.full_overwrites.fetch_add(1, std::memory_order_relaxed);
+    stats.full_overwrite_bytes.fetch_add(size, std::memory_order_relaxed);
+    return true;
+}
+
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks) {
     DrainDrawPipe();
-    if (!InvalidateMemory(addr, 8, assume_locks)) {
+    if (!InvalidateGuestRange(addr, 8, assume_locks, VideoCore::BufferReadback::WriteFault)) {
         return false;
     }
     buffer_cache.ExtendWriteFault(addr);
@@ -2956,7 +3003,7 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
     const bool image_readback =
         texture_cache.ResolveReadbacks(addr, size, assume_locks, VideoCore::ReadbackSource::CpuRead);
     if (!image_readback || buffer_cache.IsRegionGpuModified(addr, size)) {
-        buffer_cache.ReadMemory(addr, size, false, assume_locks);
+        buffer_cache.ReadMemory(addr, size, VideoCore::BufferReadback::CpuRead, assume_locks);
     }
     return true;
 }
