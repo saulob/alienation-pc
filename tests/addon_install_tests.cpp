@@ -97,7 +97,50 @@ std::string Sfo(const std::map<std::string, std::string>& fields) {
     return out + index + keys + values;
 }
 
+fs::path g_isolated_scratch;
+
+fs::path NormalizeTestPath(const fs::path& path) {
+    std::error_code ec;
+    const fs::path resolved = fs::weakly_canonical(path, ec);
+    return (ec ? path : resolved).lexically_normal();
+}
+
+bool HasForbiddenSegment(const fs::path& path) {
+    for (const fs::path& part : path) {
+        std::string name = Utf8(part);
+        for (char& ch : name) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (name == ".git" || name == ".claude") {
+            return true;
+        }
+    }
+    return false;
+}
+
+void AssertIsolatedPath(const fs::path& path) {
+    if (path.empty() || !path.is_absolute() || HasForbiddenSegment(path)) {
+        std::cerr << "FATAL: unsafe test path rejected: " << Utf8(path) << '\n';
+        std::exit(2);
+    }
+    const fs::path norm = NormalizeTestPath(path);
+    const fs::path repo = NormalizeTestPath(fs::path(ALN_SOURCE_DIR));
+    const fs::path rel_repo = norm.lexically_relative(repo);
+    if (norm == repo || (!rel_repo.empty() && *rel_repo.begin() != "..") || HasForbiddenSegment(norm)) {
+        std::cerr << "FATAL: test path targets repository: " << Utf8(path) << '\n';
+        std::exit(2);
+    }
+    if (!g_isolated_scratch.empty()) {
+        const fs::path rel = norm.lexically_relative(g_isolated_scratch);
+        if (rel.empty() || *rel.begin() == "..") {
+            std::cerr << "FATAL: test path escapes isolated scratch dir: " << Utf8(path) << '\n';
+            std::exit(2);
+        }
+    }
+}
+
 void Write(const fs::path& path, const std::string& text) {
+    AssertIsolatedPath(path);
     fs::create_directories(path.parent_path());
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     f << text;
@@ -138,7 +181,9 @@ void WriteSfoOnlyPackage(const fs::path& file, const std::string& header_content
 }
 
 void PlaceValidInstalledAddon(const GameRoots& roots, const DlcProfile& profile) {
-    const fs::path dir = AddonRoot(roots, profile.title_id) / profile.label;
+    const fs::path root = AddonRoot(roots, profile.title_id);
+    AssertIsolatedPath(root);
+    const fs::path dir = root / profile.label;
     const std::map<std::string, std::string> fields = {
         {"CATEGORY", "ac"},
         {"TITLE_ID", profile.title_id},
@@ -1753,6 +1798,8 @@ int main(int argc, char** argv) {
     const fs::path scratch =
         fs::temp_directory_path() /
         ("aln-addon-tests-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    g_isolated_scratch = NormalizeTestPath(scratch);
+    AssertIsolatedPath(g_isolated_scratch);
     TestCatalog();
     TestIdentityAndDiagnostics(scratch);
     TestInstalledContractAndRuntime(scratch);

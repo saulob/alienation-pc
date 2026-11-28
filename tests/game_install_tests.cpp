@@ -33,6 +33,7 @@
 #include "dlc_view.h"
 #include "game_files.h"
 #include "game_install.h"
+#include "install_source.h"
 #include "pkg_extract.h"
 #include "utf8.h"
 
@@ -651,7 +652,12 @@ void TestVersionManagement(const fs::path& scratch) {
     Write(root / "user" / "alienation.ini", "[launcher]\n");
     const DlcProfile& dlc = *std::find_if(DlcCatalog().begin(), DlcCatalog().end(),
                                           [](const DlcProfile& profile) { return !profile.bundle; });
-    const fs::path dlc_dir = AddonRoot(roots, dlc.title_id) / dlc.label;
+    const fs::path addon_root = AddonRoot(roots, dlc.title_id);
+    CHECK(!addon_root.empty());
+    if (addon_root.empty()) {
+        return;
+    }
+    const fs::path dlc_dir = addon_root / dlc.label;
     Write(dlc_dir / "sce_sys" / "param.sfo", Sfo({{"CATEGORY", "ac"}, {"TITLE_ID", dlc.title_id}, {"CONTENT_ID", dlc.content_id},
                                                   {"TITLE", dlc.friendly_name}, {"VERSION", "01.00"}}));
     Write(dlc_dir / ".aln_addon", std::string(dlc.content_id) + "\n");
@@ -895,12 +901,58 @@ void TestLockedFiles(const fs::path& scratch) {
 #endif
 }
 
-// The launcher drives both actions through these entry points.
-void TestLauncherWiring() {
-    std::ifstream file(fs::path(ALN_SOURCE_DIR) / "launcher" / "launcher.cpp", std::ios::binary);
-    const std::string launcher((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+// Install game and Reinstall game share the same dropdown for PKG and extracted folder sources.
+void TestInstallSource() {
+    int files = 0, folders = 0;
+    std::string file_title, folder_title, patterns;
+    SourceChoosers choosers;
+    choosers.file = [&](const std::string& title, const std::vector<trg::FileFilter>& filters) {
+        ++files;
+        file_title = title;
+        patterns = filters.empty() ? std::string() : filters.front().patterns;
+        return std::string("C:/games/alienation.pkg");
+    };
+    choosers.folder = [&](const std::string& title) {
+        ++folders;
+        folder_title = title;
+        return std::string("E:/Alienation-extracted");
+    };
+    CHECK(ChooseInstallSource(InstallSource::kPackage, choosers) == "C:/games/alienation.pkg");
+    CHECK(files == 1 && folders == 0 && patterns == "*.pkg;*.PKG");
+    CHECK(file_title == "Select your Alienation base game package");
+    CHECK(ChooseInstallSource(InstallSource::kFolder, choosers) == "E:/Alienation-extracted");
+    CHECK(files == 1 && folders == 1);
+    CHECK(folder_title == "Select your Alienation extracted game folder");
+    choosers.file = [](const std::string&, const std::vector<trg::FileFilter>&) { return std::string(); };
+    choosers.folder = [](const std::string&) { return std::string(); };
+    CHECK(ChooseInstallSource(InstallSource::kPackage, choosers).empty());
+    CHECK(ChooseInstallSource(InstallSource::kFolder, choosers).empty());
+    CHECK(ChooseInstallSource(InstallSource::kFolder, {}).empty() && ChooseInstallSource(InstallSource::kPackage, {}).empty());
+    CHECK(std::string(InstallSourceLabel(InstallSource::kPackage)) == "From PKG...");
+    CHECK(std::string(InstallSourceLabel(InstallSource::kFolder)) == "From extracted folder...");
+    CHECK(std::string(kInstallStartLabel) == "Checking the game files...");
+    CHECK(DescribeInstall(InstallStatus::kOverlapping).text.find("extracted game folder") != std::string::npos);
+
+    const fs::path launcher_dir = fs::path(ALN_SOURCE_DIR) / "launcher";
+    const std::string launcher = Read(launcher_dir / "launcher.cpp");
+    const auto count = [](const std::string& text, const std::string& part) {
+        size_t found = 0;
+        for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++found;
+        return found;
+    };
+    CHECK(count(launcher, "Tr(\"Reinstall game...\")") == 1 && count(launcher, "ui.AccentButton(\"Install game...\")") == 1);
+    CHECK(count(launcher, "InstallSourceMenu(clicked);") == 1);
+    CHECK(launcher.find("for (const InstallSource source : {InstallSource::kPackage, InstallSource::kFolder})") !=
+          std::string::npos);
+    CHECK(launcher.find("BrowseAndInstall(PackageKind::kBase, *chosen);") != std::string::npos);
     CHECK(launcher.find("BrowseAndInstall(PackageKind::kUpdate)") != std::string::npos);
-    CHECK(launcher.find("BrowseAndInstall(PackageKind::kBase)") != std::string::npos);
+    CHECK(launcher.find("trg::BrowseForFile(title, filters)") != std::string::npos);
+    CHECK(launcher.find("trg::BrowseForFolder(title)") != std::string::npos);
+    CHECK(launcher.find("browser_.Open(paths_.app0.parent_path().parent_path().parent_path(), source);") != std::string::npos);
+    CHECK(launcher.find("StartInstall(ChooseInstallSource(source, choosers), kind);") != std::string::npos);
+    CHECK(launcher.find("kInstallStartLabel,") != std::string::npos);
+    CHECK(launcher.find("\"Checking the package...\"") == std::string::npos);
+    CHECK(count(launcher, "InstallGame(source, roots, hooks)") == 1);
     CHECK(launcher.find("hooks.expected = kind;") != std::string::npos);
     CHECK(launcher.find("const InstallMessage message = DescribeInstall(*outcome);") != std::string::npos);
     CHECK(launcher.find("DescribeInstall(outcome->status)") == std::string::npos);
@@ -911,6 +963,302 @@ void TestLauncherWiring() {
     CHECK(launcher.find("hooks.replace_complete_package = replace_complete_package;") != std::string::npos);
     CHECK(launcher.find("installed_builds_ = InstalledBuilds(") != std::string::npos);
     CHECK(launcher.find("OtherProcessRunning(") != std::string::npos);
+
+    const std::string browser = Read(launcher_dir / "package_browser.cpp");
+    CHECK(browser.find("Select this folder") != std::string::npos && browser.find("kFolderTitle") != std::string::npos);
+    const size_t help_at = launcher.find("std::string GameFilesHelp()");
+    CHECK(help_at != std::string::npos);
+    const std::string help = launcher.substr(help_at, 700);
+    for (const char* part : {"PKG", "extracted game folder", "eboot.bin, sce_module and sce_sys",
+                             "Reinstalling keeps your saves and settings"}) {
+        CHECK(help.find(part) != std::string::npos);
+    }
+}
+
+void TestExtractedFolderInstallAndReinstall(const fs::path& scratch) {
+    const TestBuilds test;
+    const auto builds = test.span();
+    const GameBuild& base = builds[0];
+    const GameBuild& update = builds[1];
+
+    const fs::path root = scratch / "folder-install";
+    const GameRoots roots{root / "prepared", root / "image"};
+    const fs::path user = root / "user";
+    Write(user / "savedata" / kTestTitle / "SAVE0000" / "data.bin", "save-data");
+    Write(user / "profile" / "player.dat", "profile-data");
+    Write(user / "trophies" / "trophies.json", "{\"unlocked\": [1]}");
+    Write(user / "alienation.ini", "[launcher]\nlanguage=en\n");
+    Write(user / "gamecontrollerdb.txt", "03000000,TestPad,a:b0,\n");
+    Write(user / "online.ini", "identity=test-id\n");
+    Write(root / "cache" / "shaders.bin", "shader-cache");
+
+    const fs::path source = root / "extracted-base";
+    WriteGameFolder(source, base);
+    const auto source_before = Tree(source);
+    const auto user_before = Tree(user);
+    const auto cache_before = Tree(root / "cache");
+    const auto untouched = [&] {
+        return Tree(user) == user_before && Tree(root / "cache") == cache_before && !AnyStaging(roots.prepared) &&
+               !AnyStaging(roots.image);
+    };
+
+    const auto install = [&](const fs::path& from, const InstallHooks& hooks = {}) {
+        return InstallGame(from, roots, hooks, builds);
+    };
+
+    // Directory dispatches to InstallFromFolder, file to InstallFromPackage.
+    fs::create_directories(root / "empty-dir");
+    CHECK(install(root / "empty-dir").status == InstallStatus::kNotGameFolder);
+    Write(root / "bad.pkg", "not a package");
+    CHECK(install(root / "bad.pkg").status == InstallStatus::kNotPackage);
+
+    // Initial install from extracted folder: stages, hard-links on same drive, cleans staging when boot image fails.
+    std::vector<std::string> phases;
+    uintmax_t most_links = 0;
+    InstallHooks watch;
+    watch.expected = PackageKind::kBase;
+    watch.phase = [&](const char* text) { phases.emplace_back(text); };
+    watch.progress = [&](uint64_t, uint64_t) {
+        std::error_code ec;
+        most_links = std::max(most_links, fs::hard_link_count(source / "sce_discmap.plt", ec));
+        return true;
+    };
+    CHECK(install(source, watch).status == InstallStatus::kPrepareFailed);
+    CHECK(phases.size() >= 2 && phases[0] == "Checking the game folder..." && phases[1] == "Copying the game files...");
+    CHECK(untouched() && Tree(source) == source_before);
+    Write(root / "link-probe", "x");
+    std::error_code link_ec;
+    fs::create_hard_link(root / "link-probe", root / "link-probe-2", link_ec);
+    if (!link_ec) {
+        CHECK(most_links == 2);
+        CHECK(fs::hard_link_count(source / "sce_discmap.plt") == 1);
+    }
+
+    // Cancellation mid-copy leaves nothing behind.
+    InstallHooks cancel;
+    cancel.expected = PackageKind::kBase;
+    cancel.progress = [](uint64_t, uint64_t) { return false; };
+    CHECK(install(source, cancel).status == InstallStatus::kCancelled);
+    CHECK(untouched());
+
+    // Merged 1.06 extracted folder (complete game tree) is accepted by Install game (kBase).
+    const fs::path merged_106 = root / "extracted-106";
+    WriteGameFolder(merged_106, update);
+    InstallHooks base_hooks;
+    base_hooks.expected = PackageKind::kBase;
+    CHECK(install(merged_106, base_hooks).status == InstallStatus::kPrepareFailed);
+    CHECK(untouched());
+
+    // Supported regional versions (EUR 1.00, EUR 1.06, ASIA/KR 1.00) validate their own required files.
+    const GameBuild& kr = Build("CUSA04430-1.00");
+    const std::string kr_eboot = "synthetic-kr-eboot";
+    const std::string kr_sha = Sha256(kr_eboot);
+    const std::vector<GameBuild> kr_builds = {{
+        kr.title_id, kr.content_id, kr.version, kr.folder, kr_sha.c_str(), kr.data_files, kr.label, kr.region, kr.layers,
+        kr.resolution_sites, kr.frame_rate, kr.package_aliases,
+    }};
+    const fs::path kr_source = root / "extracted-kr";
+    WriteGameFolder(kr_source, kr_builds[0]);
+    for (const char* name : kr_builds[0].data_files) {
+        Write(kr_source / name, std::string("data ") + name);
+    }
+    Write(kr_source / "eboot.bin", kr_eboot);
+    CHECK(InstallGame(kr_source, roots, base_hooks, kr_builds).status == InstallStatus::kPrepareFailed);
+    fs::remove(kr_source / "video" / "splash_SIE.mp4");
+    CHECK(InstallGame(kr_source, roots, base_hooks, kr_builds).status == InstallStatus::kIncomplete);
+
+    // Invalid extracted folders: missing eboot, missing param.sfo, missing module, missing data, foreign eboot,
+    // unsupported title ID, wrong game, unsupported version.
+    const std::string saved_eboot = Read(source / "eboot.bin");
+    const std::string saved_sfo = Read(source / "sce_sys" / "param.sfo");
+    fs::remove(source / "eboot.bin");
+    CHECK(install(source, base_hooks).status == InstallStatus::kNotGameFolder);
+    Write(source / "eboot.bin", saved_eboot);
+    fs::remove(source / "sce_sys" / "param.sfo");
+    CHECK(install(source, base_hooks).status == InstallStatus::kNotGameFolder);
+    Write(source / "sce_sys" / "param.sfo", saved_sfo);
+    fs::remove(source / "sce_module" / "libc.prx");
+    CHECK(install(source, base_hooks).status == InstallStatus::kIncomplete);
+    Write(source / "sce_module" / "libc.prx", "module");
+    fs::remove(source / "sce_discmap.plt");
+    CHECK(install(source, base_hooks).status == InstallStatus::kIncomplete);
+    Write(source / "sce_discmap.plt", "discmap");
+    Write(source / "eboot.bin", "modified-eboot");
+    const InstallStatus bad_eboot = install(source, base_hooks).status;
+    CHECK(bad_eboot == InstallStatus::kUnsupportedBuild || bad_eboot == InstallStatus::kWrongVersion);
+    Write(source / "eboot.bin", saved_eboot);
+    Write(source / "sce_sys" / "param.sfo",
+          PackageSfo("CUSA04181", "UP9000-CUSA04181_00-ALIENATIONGAMEUS", "gd", "01.00", "01.00"));
+    const InstallStatus usa = install(source, base_hooks).status;
+    CHECK(usa == InstallStatus::kWrongGame || usa == InstallStatus::kUnsupportedBuild);
+    Write(source / "sce_sys" / "param.sfo",
+          PackageSfo("CUSA00001", "UP0000-CUSA00001_00-OTHERGAME0000000", "gd", "01.00", "01.00"));
+    CHECK(install(source, base_hooks).status == InstallStatus::kWrongGame);
+    Write(source / "sce_sys" / "param.sfo", PackageSfo(kTestTitle, kTestContent, "gd", "01.07", "01.00"));
+    const InstallStatus wrong_ver = install(source, base_hooks).status;
+    CHECK(wrong_ver == InstallStatus::kWrongVersion || wrong_ver == InstallStatus::kUnsupportedBuild);
+    Write(source / "sce_sys" / "param.sfo", saved_sfo);
+    CHECK(untouched());
+
+    // Staging, backup, removal, image, nested-subdirectory and ancestor folders are refused before reading.
+    const GamePaths target = BuildPaths(roots, base);
+    const fs::path nested = target.app0 / "nested";
+    for (const fs::path& unsafe : {Suffixed(target.app0, ".install-temp"), Suffixed(target.app0, ".install-backup"),
+                                   Suffixed(target.app0, ".install-update"), Suffixed(target.app0, ".removing"),
+                                   target.image_dir, Suffixed(target.image_dir, ".install-temp"),
+                                   Suffixed(target.image_dir, ".install-backup"), roots.prepared, roots.image, root, nested}) {
+        Write(unsafe / "eboot.bin", saved_eboot);
+        Write(unsafe / "sce_sys" / "param.sfo", saved_sfo);
+        CHECK(install(unsafe, base_hooks).status == InstallStatus::kOverlapping);
+        std::error_code rm_ec;
+        fs::remove(unsafe / "eboot.bin", rm_ec);
+        fs::remove_all(unsafe / "sce_sys", rm_ec);
+    }
+    std::error_code rm_ec;
+    for (const fs::path& leftover : {Suffixed(target.app0, ".install-temp"), Suffixed(target.app0, ".install-backup"),
+                                     Suffixed(target.app0, ".install-update"), Suffixed(target.app0, ".removing"),
+                                     target.image_dir, Suffixed(target.image_dir, ".install-temp"),
+                                     Suffixed(target.image_dir, ".install-backup"), nested, target.app0}) {
+        fs::remove_all(leftover, rm_ec);
+    }
+
+    // A symlink source is refused.
+    const fs::path symlink_source = root / "symlink-source";
+    fs::create_directory_symlink(source, symlink_source, rm_ec);
+    if (!rm_ec) {
+        CHECK(install(symlink_source, base_hooks).status == InstallStatus::kOverlapping);
+        fs::remove(symlink_source, rm_ec);
+    }
+
+    // Installation from a complete folder inside game/extracted succeeds up to boot image build.
+    const fs::path extracted_in_game = root / "extracted" / base.folder;
+    WriteGameFolder(extracted_in_game, base);
+    CHECK(install(extracted_in_game, base_hooks).status == InstallStatus::kPrepareFailed);
+    CHECK(untouched());
+
+    // Reinstallation from external folder, exact current prepared directory, canonical alias, and another prepared build.
+    WritePrepared(roots, base);
+    Write(target.app0 / kPreparedMarker, "{\"version\": \"1.00\", \"scope\": \"full\"}");
+    Write(target.app0 / "sentinel.bin", "sentinel-payload-100");
+    const std::string sentinel_hash = Sha256(Read(target.app0 / "sentinel.bin"));
+    Write(root / "addcont" / kTestTitle / "ANTESTADDON00001" / ".aln_addon", "EP9000-CUSA99999_00-ANTESTADDON00001\n");
+    const auto dlc_before = Tree(root / "addcont");
+    MakeActive(roots, base, 1);
+    const auto game_before = Tree(target.app0);
+    const auto image_before = Tree(target.image_dir);
+    CHECK(install(source, base_hooks).status == InstallStatus::kUpToDate);
+
+    InstallHooks reinstall = base_hooks;
+    reinstall.replace_active = true;
+    CHECK(install(source, reinstall).status == InstallStatus::kPrepareFailed);
+    CHECK(Tree(target.app0) == game_before && Tree(target.image_dir) == image_before);
+    CHECK(Sha256(Read(target.app0 / "sentinel.bin")) == sentinel_hash && Tree(root / "addcont") == dlc_before);
+    CHECK(untouched());
+
+    // Reinstallation using the exact current prepared directory (and canonical alias) stages, hard-links, and preserves
+    // the working installation on failure or cancellation.
+    std::vector<std::string> self_phases;
+    uintmax_t self_links = 0;
+    InstallHooks self_watch = reinstall;
+    self_watch.phase = [&](const char* text) { self_phases.emplace_back(text); };
+    self_watch.progress = [&](uint64_t, uint64_t) {
+        std::error_code ec;
+        self_links = std::max(self_links, fs::hard_link_count(target.app0 / "sentinel.bin", ec));
+        return true;
+    };
+    CHECK(install(target.app0, self_watch).status == InstallStatus::kPrepareFailed);
+    CHECK(self_phases.size() >= 2 && self_phases[0] == "Checking the game folder..." &&
+          self_phases[1] == "Copying the game files...");
+    if (!link_ec) {
+        CHECK(self_links == 2);
+        CHECK(fs::hard_link_count(target.app0 / "sentinel.bin") == 1);
+    }
+    CHECK(Tree(target.app0) == game_before && Tree(target.image_dir) == image_before);
+    CHECK(Sha256(Read(target.app0 / "sentinel.bin")) == sentinel_hash && Tree(root / "addcont") == dlc_before);
+    CHECK(untouched());
+
+    InstallHooks self_cancel = reinstall;
+    self_cancel.progress = [](uint64_t, uint64_t) { return false; };
+    CHECK(install(target.app0, self_cancel).status == InstallStatus::kCancelled);
+    CHECK(Tree(target.app0) == game_before && Tree(target.image_dir) == image_before);
+    CHECK(Sha256(Read(target.app0 / "sentinel.bin")) == sentinel_hash);
+    CHECK(untouched());
+
+    // Canonical path alias to the exact current prepared directory (prepared/./CUSA99999-1.00 and prepared/x/../CUSA99999-1.00).
+    CHECK(install(roots.prepared / "." / base.folder, reinstall).status == InstallStatus::kPrepareFailed);
+    CHECK(install(roots.prepared / "alias-dir" / ".." / base.folder, reinstall).status == InstallStatus::kPrepareFailed);
+    CHECK(Tree(target.app0) == game_before && Tree(target.image_dir) == image_before && untouched());
+
+    // Pending staging leftovers are recovered before reinstalling from the current prepared directory.
+    Write(Suffixed(target.app0, ".install-temp") / "stale.tmp", "stale");
+    CHECK(install(target.app0, reinstall).status == InstallStatus::kPrepareFailed);
+    CHECK(!fs::exists(Suffixed(target.app0, ".install-temp")));
+    CHECK(Tree(target.app0) == game_before && Tree(target.image_dir) == image_before && untouched());
+
+    // Selecting another supported prepared build inside game/prepared activates it without copying and preserves both builds.
+    const GamePaths other_target = BuildPaths(roots, update);
+    WritePrepared(roots, update);
+    MakeActive(roots, base, 2);
+    const InstallResult switched = install(other_target.app0, reinstall);
+    CHECK(switched.status == InstallStatus::kActivated && switched.build == &update);
+    CHECK(LastPreparedBuild(roots, builds) == &update);
+    CHECK(Tree(target.app0) == game_before && Tree(root / "addcont") == dlc_before && untouched());
+    MakeActive(roots, base, 3);
+
+    // Reinstallation from PKG with replace_active also preserves the existing installation and user data on failure.
+    const fs::path pkg = root / "base.pkg";
+    WriteSfoOnlyPackage(pkg, FinishedSfo(base));
+    CHECK(!install(pkg, reinstall).ok());
+    CHECK(Tree(target.app0) == game_before && Tree(target.image_dir) == image_before);
+    CHECK(untouched());
+
+    fs::remove_all(root, rm_ec);
+}
+
+void TestUnsafeDestinationPaths(const fs::path& scratch) {
+    const TestBuilds test;
+    const auto builds = test.span();
+    const GameBuild& base = builds[0];
+    const GameBuild& update = builds[1];
+
+    const fs::path root = scratch / "unsafe-dest";
+    const fs::path source_dir = root / "source";
+    const fs::path source_pkg = root / "source.pkg";
+    WriteGameFolder(source_dir, base);
+    WriteSfoOnlyPackage(source_pkg, FinishedSfo(base));
+
+    const fs::path fake_repo = root / "fake-repo";
+    fs::create_directories(fake_repo / ".git");
+    const fs::path fake_claude = root / "fake-claude";
+    fs::create_directories(fake_claude / ".claude");
+    const fs::path valid_image = root / "valid-image";
+    const fs::path valid_prepared = root / "valid-prepared";
+    const fs::path nested_image = valid_prepared / "nested-image";
+
+    const std::vector<GameRoots> bad_roots = {
+        {{}, valid_image},
+        {valid_prepared, {}},
+        {fs::path("."), valid_image},
+        {fs::path("relative-prepared"), valid_image},
+        {valid_prepared, fs::path("relative-image")},
+        {scratch.root_path(), valid_image},
+        {valid_prepared, scratch.root_path()},
+        {valid_prepared, valid_prepared},
+        {valid_prepared, nested_image},
+        {fake_repo, valid_image},
+        {fake_repo / ".git" / "prepared", valid_image},
+        {fake_claude, valid_image},
+        {valid_prepared, fake_claude / ".claude" / "image"},
+    };
+    for (const GameRoots& bad : bad_roots) {
+        CHECK(InstallFromFolder(source_dir, bad, {}, builds).status == InstallStatus::kForeignFolder);
+        CHECK(InstallFromPackage(source_pkg, bad, {}, builds).status == InstallStatus::kForeignFolder);
+        CHECK(ActivateInstalledBuild(bad, base, builds).status == InstallStatus::kForeignFolder);
+        CHECK(RemoveInstalledUpdate(bad, update, builds).status == RemoveStatus::kForeignFolder);
+    }
+    CHECK(!fs::exists(valid_prepared) && !fs::exists(valid_image) && !fs::exists(nested_image));
+    std::error_code ec;
+    fs::remove_all(root, ec);
 }
 
 // The player's real packages, only read: each is recognized from its metadata whatever its file name, and the update's
@@ -973,6 +1321,7 @@ void TestRealPackages(const fs::path& scratch) {
 
 int main() {
     const fs::path scratch = fs::temp_directory_path() / "aln-game-install-tests";
+    SetIsolatedScratchRoot(scratch);
     std::error_code ec;
     fs::remove_all(scratch, ec);
     fs::create_directories(scratch);
@@ -990,7 +1339,9 @@ int main() {
     TestVersionManagement(scratch);
     TestInterruptedInstallRecovery(scratch);
     TestLockedFiles(scratch);
-    TestLauncherWiring();
+    TestInstallSource();
+    TestExtractedFolderInstallAndReinstall(scratch);
+    TestUnsafeDestinationPaths(scratch);
     TestRealPackages(scratch);
     fs::remove_all(scratch, ec);
     std::printf("%s\n", failures ? "FAILED" : "game install tests passed");

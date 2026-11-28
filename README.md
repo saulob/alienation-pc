@@ -85,7 +85,7 @@ Download from the [latest release](https://github.com/saulob/alienation-pc/relea
 
 1. Extract the ZIP into a folder you can write to (not Program Files).
 2. Run `alienation.exe`. The launcher opens.
-3. On the Play page press **Install game...** and select your `.pkg`. When it says Ready to play, press **PLAY**.
+3. On the Play page press **Install game...** and choose **From PKG...** or **From extracted folder...**. When it says Ready to play, press **PLAY**.
 
 If the launcher window does not open or draws incorrectly, start the program with `--launcher --launcher-renderer software` (a shortcut's Target on Windows, Launch Options on Steam). The launcher then draws with software rendering for that start only and skips the graphics card detection; nothing is saved and the game itself is not affected. The launcher opens without a working Vulkan driver too, so its settings stay available; only **PLAY** needs Vulkan.
 

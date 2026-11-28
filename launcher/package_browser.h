@@ -10,29 +10,29 @@
 #include <imgui.h>
 
 #include "file_browser.h"
+#include "install_source.h"
 #include "trg/launcher.h"
 
 namespace aln {
 
 class PackageBrowser {
 public:
-    // Starts at the folder that holds a .pkg (the program's folder, Downloads, a drive...), else the program's folder.
-    void Open(const std::filesystem::path& program_folder);
-    void OpenFolder(const std::filesystem::path& program_folder);
+    void Open(const std::filesystem::path& program_folder, InstallSource source = InstallSource::kPackage,
+              std::string title = {}, std::string hint = {});
     bool active() const { return active_; }
 
-    // Draws the window while it is open; returns the file once the player chose one. `font` is nullptr for the
-    // current font.
     std::optional<std::filesystem::path> Draw(ImFont* font, float font_size, const trg::Theme& theme);
 
 private:
     void Go(const std::filesystem::path& folder);
 
     bool active_ = false;
-    bool folder_mode_ = false;
     bool popup_open_ = false;
     bool focus_list_ = false;
     bool show_all_ = false;
+    InstallSource source_ = InstallSource::kPackage;
+    std::string title_;
+    std::string hint_;
     std::filesystem::path folder_;
     std::vector<Place> places_;
     FolderListing listing_;

@@ -14,6 +14,19 @@ find_package(tsl-robin-map REQUIRED)
 find_package(Zydis REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(XXHASH REQUIRED IMPORTED_TARGET libxxhash)
+# MSYS2 pkgconf reports <prefix>/bin/../include, which misses CMake's implicit-include filter and puts MinGW C headers
+# ahead of libc++'s wrappers via -isystem.
+get_target_property(ALN_XXHASH_INCLUDES PkgConfig::XXHASH INTERFACE_INCLUDE_DIRECTORIES)
+if (ALN_XXHASH_INCLUDES)
+    set(ALN_XXHASH_FILTERED "")
+    foreach (dir IN LISTS ALN_XXHASH_INCLUDES)
+        cmake_path(NORMAL_PATH dir OUTPUT_VARIABLE norm_dir)
+        if (NOT norm_dir IN_LIST CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
+            list(APPEND ALN_XXHASH_FILTERED "${norm_dir}")
+        endif()
+    endforeach()
+    set_target_properties(PkgConfig::XXHASH PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${ALN_XXHASH_FILTERED}")
+endif()
 # FFmpeg comes from tools/build-ffmpeg.sh (gpu/ffmpeg.txt): on Windows the prefix tools\build.ps1 passes, never MSYS2's
 # GPL-3.0 build; on Linux /usr/local from packaging/linux/ci-deps.sh.
 set(ALN_FFMPEG_PREFIX "" CACHE PATH "Prefix of the FFmpeg built by tools/build-ffmpeg.sh")

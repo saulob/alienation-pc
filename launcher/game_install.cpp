@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <fstream>
 #include <iterator>
@@ -120,10 +121,38 @@ struct SourceFile {
     uint64_t size;
 };
 
-// Skipped as scripts/game_view.py skips them: extraction leftovers and an earlier preparation's marker.
+bool IsLinkOrJunction(const fs::path& path) {
+    std::error_code ec;
+    if (fs::is_symlink(fs::symlink_status(path, ec))) {
+        return true;
+    }
+#ifdef _WIN32
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+#else
+    return false;
+#endif
+}
+
+bool HasProtectedSegment(const fs::path& path) {
+    for (const fs::path& part : path) {
+        std::string name = Utf8(part);
+        for (char& ch : name) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (name == ".git" || name == ".claude") {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Skipped as scripts/game_view.py skips them: extraction leftovers, markers and installer staging/backup folders.
 bool IsSkipped(const fs::path& name) {
     const std::string text = Utf8(name);
-    return text == ".pkg_extracted" || text == kPreparedMarker || (text.size() > 5 && text.ends_with(".part"));
+    return text == ".pkg_extracted" || text == kPreparedMarker || (text.size() > 5 && text.ends_with(".part")) ||
+           text.ends_with(".install-temp") || text.ends_with(".install-backup") || text.ends_with(".install-update") ||
+           text.ends_with(".removing");
 }
 
 std::string JsonQuote(const std::string& text) {
@@ -307,22 +336,62 @@ struct Layout {
           app0_backup(WithSuffix(app0, ".install-backup")), image_stage(WithSuffix(image, ".install-temp")),
           image_backup(WithSuffix(image, ".install-backup")) {}
 
-    bool Overlaps(const fs::path& source) const {
-        for (const fs::path& own : {app0, app0_stage, app0_backup, image, image_stage, image_backup}) {
+    bool OverlapsManaged(const fs::path& source, bool allow_exact_app0) const {
+        const fs::path app0_update = WithSuffix(app0, ".install-update");
+        const fs::path app0_removing = WithSuffix(app0, ".removing");
+        const fs::path image_removing = WithSuffix(image, ".removing");
+        for (const fs::path& own :
+             {app0_stage, app0_backup, app0_update, app0_removing, image, image_stage, image_backup, image_removing}) {
             if (source == own || IsWithin(source, own) || IsWithin(own, source)) {
                 return true;
             }
         }
-        return false;
+        if (source == app0) {
+            return !allow_exact_app0;
+        }
+        return IsWithin(source, app0) || IsWithin(app0, source);
     }
 
     fs::path app0, image, app0_stage, app0_backup, image_stage, image_backup;
 };
 
-// A source inside, or holding, the folders of any supported build is refused before it is read.
-bool OverlapsAnyBuild(const fs::path& source, const GameRoots& roots, std::span<const GameBuild> builds) {
+bool OverlapsPackageSource(const fs::path& raw_source, const fs::path& source, const GameRoots& roots,
+                           std::span<const GameBuild> builds) {
+    if (raw_source.empty() || source.empty() || IsLinkOrJunction(raw_source) || IsLinkOrJunction(source) ||
+        HasProtectedSegment(raw_source) || HasProtectedSegment(source)) {
+        return true;
+    }
+    const fs::path prepared_root = Normal(roots.prepared);
+    const fs::path image_root = Normal(roots.image);
+    for (const fs::path& root : {prepared_root, image_root}) {
+        if (source == root || IsWithin(source, root) || IsWithin(root, source)) {
+            return true;
+        }
+    }
     for (const GameBuild& build : builds) {
-        if (Layout(BuildPaths(roots, build)).Overlaps(source)) {
+        if (Layout(BuildPaths(roots, build)).OverlapsManaged(source, false)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Allows reading an exact prepared build folder (same or another build) while rejecting staging, backup, image,
+// ancestor, nested-subdirectory and symlink/junction sources.
+bool OverlapsFolderSource(const fs::path& raw_source, const fs::path& source, const GameRoots& roots,
+                          std::span<const GameBuild> builds) {
+    if (raw_source.empty() || source.empty() || source == source.root_path() || IsLinkOrJunction(raw_source) ||
+        IsLinkOrJunction(source) || HasProtectedSegment(raw_source) || HasProtectedSegment(source)) {
+        return true;
+    }
+    const fs::path prepared_root = Normal(roots.prepared);
+    const fs::path image_root = Normal(roots.image);
+    if (source == prepared_root || IsWithin(prepared_root, source) || source == image_root ||
+        IsWithin(image_root, source) || IsWithin(source, image_root)) {
+        return true;
+    }
+    for (const GameBuild& build : builds) {
+        if (Layout(BuildPaths(roots, build)).OverlapsManaged(source, true)) {
             return true;
         }
     }
@@ -812,21 +881,36 @@ namespace {
 
 constexpr char kRemovingSuffix[] = ".removing";
 
-bool IsLinkOrJunction(const fs::path& path) {
-    std::error_code ec;
-    if (fs::is_symlink(fs::symlink_status(path, ec))) {
-        return true;
+bool SafeDestinationRoot(const fs::path& root) {
+    if (root.empty() || !root.is_absolute()) {
+        return false;
     }
-#ifdef _WIN32
-    const DWORD attributes = GetFileAttributesW(path.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
-#else
-    return false;
-#endif
+    const fs::path norm = Normal(root);
+    if (norm.empty() || !norm.is_absolute() || norm == norm.root_path() || HasProtectedSegment(root) ||
+        HasProtectedSegment(norm) || IsLinkOrJunction(root) || IsLinkOrJunction(norm)) {
+        return false;
+    }
+    std::error_code ec;
+    if (fs::exists(norm / ".git", ec) || fs::exists(norm / ".claude", ec)) {
+        return false;
+    }
+    return true;
+}
+
+bool SafeDestinationRoots(const GameRoots& roots) {
+    if (!SafeDestinationRoot(roots.prepared) || !SafeDestinationRoot(roots.image)) {
+        return false;
+    }
+    const fs::path prepared = Normal(roots.prepared);
+    const fs::path image = Normal(roots.image);
+    return prepared != image && !IsWithin(prepared, image) && !IsWithin(image, prepared);
 }
 
 // The build's own two folders, directly in the roots and named after the build; nothing else is ever removed.
 bool OwnedFolders(const GameRoots& roots, const GameBuild& build, const Layout& layout) {
+    if (!SafeDestinationRoots(roots)) {
+        return false;
+    }
     const auto owned = [&](const fs::path& dir, const fs::path& root) {
         return dir.parent_path() == Normal(root) && dir.filename() == PathFromUtf8(build.folder) && !IsLinkOrJunction(dir) &&
                !IsLinkOrJunction(root);
@@ -1057,10 +1141,19 @@ bool RefusedPackageKind(InstallStatus status) {
 
 InstallResult InstallGame(const fs::path& source, const GameRoots& roots, const InstallHooks& hooks,
                           std::span<const GameBuild> builds) {
+    if (!SafeDestinationRoots(roots)) {
+        return Failure(InstallStatus::kForeignFolder, Utf8(roots.prepared) + " or " + Utf8(roots.image));
+    }
     std::error_code ec;
+    const fs::path normalized = Normal(source);
+    const bool is_dir = fs::is_directory(source, ec);
+    if (is_dir ? OverlapsFolderSource(source, normalized, roots, builds)
+               : OverlapsPackageSource(source, normalized, roots, builds)) {
+        return Failure(InstallStatus::kOverlapping, Utf8(normalized));
+    }
     FinishInterruptedInstalls(roots, builds);
-    return fs::is_directory(source, ec) ? InstallFromFolder(source, roots, hooks, builds)
-                                        : InstallFromPackage(source, roots, hooks, builds);
+    return is_dir ? InstallFromFolder(source, roots, hooks, builds)
+                  : InstallFromPackage(source, roots, hooks, builds);
 }
 
 // The package as recognized from its param.sfo: its build, whether it is the base or an update, and the base an update
@@ -1091,11 +1184,14 @@ InstallResult InstallFromPackage(const fs::path& package_file, const GameRoots& 
     const fs::path source = Normal(package_file);
 
     phase("Checking the package...");
+    if (!SafeDestinationRoots(roots)) {
+        return Failure(InstallStatus::kForeignFolder, Utf8(roots.prepared) + " or " + Utf8(roots.image));
+    }
     std::error_code ec;
     if (!fs::is_regular_file(source, ec)) {
         return Failure(InstallStatus::kNotPackage, Utf8(source));
     }
-    if (OverlapsAnyBuild(source, roots, builds)) {
+    if (OverlapsPackageSource(package_file, source, roots, builds)) {
         return Failure(InstallStatus::kOverlapping, Utf8(source));
     }
     Package package;
@@ -1130,6 +1226,9 @@ InstallResult InstallFromPackage(const fs::path& package_file, const GameRoots& 
         }
     }
     const Layout layout(BuildPaths(roots, build));
+    if (!OwnedFolders(roots, build, layout)) {
+        return recognized(Failure(InstallStatus::kForeignFolder, Utf8(layout.app0) + " or " + Utf8(layout.image)));
+    }
     if (identity.layer > 0) {
         return recognized(InstallUpdatePackage(source, package, loaded, layout, roots, hooks, builds, build));
     }
@@ -1147,10 +1246,13 @@ InstallResult InstallFromFolder(const fs::path& source_dir, const GameRoots& roo
     const fs::path source = Normal(source_dir);
 
     phase("Checking the game folder...");
+    if (!SafeDestinationRoots(roots)) {
+        return Failure(InstallStatus::kForeignFolder, Utf8(roots.prepared) + " or " + Utf8(roots.image));
+    }
     if (!fs::is_regular_file(source / "eboot.bin", ec) || !fs::is_regular_file(source / "sce_sys" / "param.sfo", ec)) {
         return Failure(InstallStatus::kNotGameFolder, Utf8(source));
     }
-    if (OverlapsAnyBuild(source, roots, builds)) {
+    if (OverlapsFolderSource(source_dir, source, roots, builds)) {
         return Failure(InstallStatus::kOverlapping, Utf8(source));
     }
     const GameCheck check = CheckGameTree(source, builds);
@@ -1158,8 +1260,8 @@ InstallResult InstallFromFolder(const fs::path& source_dir, const GameRoots& roo
         return UnsupportedOrFailure(check, source, builds, hooks);
     }
     const GameBuild& build = *check.build;
-    if (std::optional<InstallResult> refused =
-            RefuseForAction(roots, hooks, builds, build, IsUpdateBuild(build) && !check.alias)) {
+    const bool update_folder = hooks.expected == PackageKind::kUpdate && IsUpdateBuild(build) && !check.alias;
+    if (std::optional<InstallResult> refused = RefuseForAction(roots, hooks, builds, build, update_folder)) {
         refused->complete_package = check.alias != nullptr;
         return *refused;
     }
@@ -1167,14 +1269,15 @@ InstallResult InstallFromFolder(const fs::path& source_dir, const GameRoots& roo
         return *reused;
     }
     const Layout layout(BuildPaths(roots, build));
-    if (!IsReplaceable(layout.app0, kPreparedMarker) || !IsReplaceable(layout.image, "boot.bin")) {
+    if (!OwnedFolders(roots, build, layout) || !IsReplaceable(layout.app0, kPreparedMarker) ||
+        !IsReplaceable(layout.image, "boot.bin")) {
         return Failure(InstallStatus::kForeignFolder, Utf8(layout.app0) + " or " + Utf8(layout.image));
     }
 
     std::vector<SourceFile> files;
     uint64_t total = 0;
     for (fs::recursive_directory_iterator it(source, ec), end; !ec && it != end; it.increment(ec)) {
-        if (IsSkipped(it->path().filename())) {
+        if (IsLinkOrJunction(it->path()) || IsSkipped(it->path().filename())) {
             if (it->is_directory(ec)) {
                 it.disable_recursion_pending();
             }
@@ -1256,13 +1359,13 @@ InstallMessage DescribeInstall(InstallStatus status) {
                 Tr("This port supports ") + SupportedBuildsText() + "."};
     case InstallStatus::kIncomplete:
         return {Tr("Game files missing"),
-                Tr("The package is incomplete or some of the game's files are missing. Copy or download it again.")};
+                Tr("The package or folder is incomplete or some of the game's files are missing. Copy or download it again.")};
     case InstallStatus::kReadFailed:
         return {Tr("Could not read the game files"),
-                Tr("The package could not be read or is damaged. Check the file, then try again.")};
+                Tr("The package or folder could not be read or is damaged. Check it, then try again.")};
     case InstallStatus::kOverlapping:
-        return {Tr("Choose another file"),
-                Tr("Select your game package, not a file inside the port's own game folder.")};
+        return {Tr("Choose another source"),
+                Tr("Select a game package or extracted game folder, not a temporary staging, backup, boot image or parent folder.")};
     case InstallStatus::kForeignFolder:
         return {Tr("Could not install the game"),
                 Tr("The port's game folder holds other files. Move them out and try again.")};

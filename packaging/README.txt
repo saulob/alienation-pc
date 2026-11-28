@@ -12,7 +12,8 @@ https://github.com/saulob/alienation-pc
 NO GAME FILES ARE INCLUDED
 --------------------------
 You need your own legally obtained copy of the game: a decrypted Alienation
-PS4 package (.pkg). This port currently accepts these builds:
+PS4 package (.pkg) or an already extracted game folder (the folder with
+eboot.bin, sce_module and sce_sys). This port currently accepts these builds:
 
   Title ID CUSA00062, APP_VER 01.00 (content ID EP9000-CUSA00062_00-ALIENATIONGAMEEU, Europe)
   Title ID CUSA00062, APP_VER 01.06 (the European update, installed over 01.00)
@@ -42,9 +43,10 @@ INSTALL
 -------
 1. Extract the ZIP anywhere you can write to (not "Program Files").
 2. Run alienation.exe. The launcher opens.
-3. On the Play page, click "Install game..." and select your .pkg file.
-4. Wait while the launcher checks the package and unpacks it into the "game"
-   folder next to the program. The .pkg file is only read.
+3. On the Play page, click "Install game..." and choose "From PKG..." or
+   "From extracted folder...".
+4. Wait while the launcher checks the game files and installs them into the
+   "game" folder next to the program. The source files are only read.
 5. When the Play page says "Ready to play", press PLAY.
 
 

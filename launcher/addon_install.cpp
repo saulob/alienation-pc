@@ -232,12 +232,12 @@ std::string CleanupAddonStaging(const fs::path& directory) {
 }
 
 fs::path AddonRoot(const GameRoots& roots, std::string_view title_id) {
-    if (!IsSafeTitleId(title_id)) {
+    if (!IsSafeTitleId(title_id) || roots.prepared.empty() || !roots.prepared.is_absolute()) {
         return {};
     }
     std::error_code ec;
-    const fs::path game = fs::weakly_canonical(fs::absolute(roots.prepared.parent_path(), ec), ec);
-    return ec ? fs::path() : game / "addcont" / std::string(title_id);
+    const fs::path game = fs::weakly_canonical(roots.prepared.parent_path(), ec);
+    return ec || game.empty() || game == game.root_path() ? fs::path() : game / "addcont" / std::string(title_id);
 }
 
 GameRoots AddonRootsForApp0(const fs::path& app0) {

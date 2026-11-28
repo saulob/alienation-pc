@@ -44,6 +44,7 @@
 #include "header_art.h"
 #include "host.h"
 #include "incident_page.h"
+#include "install_source.h"
 #include "launcher_quit.h"
 #include "localization/ui_text.h"
 #include "log_scrubber.h"
@@ -87,7 +88,6 @@ const ImVec4 kActionPressed = Rgb(0x12, 0x84, 0x77);
 const ImVec4 kActionEdge = Rgb(0xF0, 0x5A, 0x3C);
 const ImVec4 kActionLink = Rgb(0x72, 0xE6, 0xD9);
 constexpr double kPlayFeedbackSeconds = 0.4;
-constexpr char kInstallTitle[] = "Select your Alienation base game package";
 constexpr char kInstallUpdateTitle[] = "Select your Alienation update package";
 constexpr char kInstallDlcTitle[] = "Select your Alienation DLC package";
 constexpr char kInstallDlcFolderTitle[] = "Select folder containing Alienation DLC packages";
@@ -108,9 +108,11 @@ int ScancodeOf(ImGuiKey key) {
     return 0;
 }
 std::string GameFilesHelp() {
-    return Tr("Select your own legally obtained Alienation package (.pkg). Supported: ") + SupportedBuildsText() +
+    return Tr("Select your own legally obtained Alienation PKG, or an already extracted game folder (the one with "
+              "eboot.bin, sce_module and sce_sys). Supported: ") +
+           SupportedBuildsText() +
            Tr(". The base game is required and plays on its own; an update is optional and can be added later. The game "
-              "is unpacked into the game folder next to the program (about 2.5 GB). No game files are included. "
+              "is installed into the game folder next to the program (about 2.5 GB). No game files are included. "
               "Reinstalling keeps your saves and settings.");
 }
 constexpr char kUpdateHelp[] =
@@ -493,10 +495,12 @@ private:
             }
         }
         if (const std::optional<std::filesystem::path> picked = browser_.Draw(fonts_.regular, fonts_.size, LauncherTheme())) {
-            if (browsing_folder_) {
-                StartDlcFolderInstall(Utf8(*picked));
-            } else if (browsing_for_ == PackageKind::kAddon) {
-                StartDlcInstall(Utf8(*picked));
+            if (browsing_for_ == PackageKind::kAddon) {
+                if (browsing_folder_) {
+                    StartDlcFolderInstall(Utf8(*picked));
+                } else {
+                    StartDlcInstall(Utf8(*picked));
+                }
             } else {
                 StartInstall(Utf8(*picked), browsing_for_);
             }
@@ -857,9 +861,7 @@ private:
         if (!ui.TaskProgress(install_)) {
             const bool clicked = ready ? ImGui::Button(Tr("Reinstall game..."), ImVec2(-FLT_MIN, 0))
                                        : ui.AccentButton("Install game...");
-            if (clicked) {
-                BrowseAndInstall(PackageKind::kBase);
-            }
+            InstallSourceMenu(clicked);
         }
         ui.EndRows();
         ui.Help(GameFilesHelp().c_str());
@@ -912,6 +914,32 @@ private:
         }
         return std::system("command -v zenity >/dev/null 2>&1 || command -v kdialog >/dev/null 2>&1") != 0;
 #endif
+    }
+
+    void InstallSourceMenu(bool open) {
+        constexpr char kPopup[] = "install_source";
+        const ImVec2 button_min = ImGui::GetItemRectMin(), button_max = ImGui::GetItemRectMax();
+        if (open) {
+            ImGui::OpenPopup(kPopup);
+        }
+        ImGui::SetNextWindowPos(ImVec2(button_min.x, button_max.y + 4.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(button_max.x - button_min.x, 0.0f), ImVec2(FLT_MAX, FLT_MAX));
+        if (!ImGui::BeginPopup(kPopup)) {
+            return;
+        }
+        std::optional<InstallSource> chosen;
+        for (const InstallSource source : {InstallSource::kPackage, InstallSource::kFolder}) {
+            if (ImGui::Selectable(InstallSourceLabel(source))) {
+                chosen = source;
+            }
+            if (source == InstallSource::kPackage) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndPopup();
+        if (chosen) {
+            BrowseAndInstall(PackageKind::kBase, *chosen);
+        }
     }
 
     void RemoveUpdates() {
@@ -1108,7 +1136,8 @@ private:
         if (UseBuiltInChooser()) {
             browsing_for_ = PackageKind::kAddon;
             browsing_folder_ = true;
-            browser_.OpenFolder(paths_.app0.parent_path().parent_path().parent_path());
+            browser_.Open(paths_.app0.parent_path().parent_path().parent_path(), InstallSource::kFolder,
+                          kInstallDlcFolderTitle, "Open the folder with your DLC .pkg files, then select it.");
             return;
         }
         StartDlcFolderInstall(trg::BrowseForFolder(Tr(kInstallDlcFolderTitle)));
@@ -1187,19 +1216,26 @@ private:
         }
     }
 
-    void BrowseAndInstall(PackageKind kind) {
+    void BrowseAndInstall(PackageKind kind, InstallSource source = InstallSource::kPackage) {
         if (install_.running() || browser_.active() || BuildPinned()) {
             return;
         }
         if (UseBuiltInChooser()) {
             browsing_for_ = kind;
-            browsing_folder_ = false;
-            browser_.Open(paths_.app0.parent_path().parent_path().parent_path());
+            browsing_folder_ = source == InstallSource::kFolder;
+            browser_.Open(paths_.app0.parent_path().parent_path().parent_path(), source);
             return;
         }
-        StartInstall(trg::BrowseForFile(Tr(kind == PackageKind::kUpdate ? kInstallUpdateTitle : kInstallTitle),
-                                        {{Tr("PS4 packages (*.pkg)"), "*.pkg;*.PKG"}}),
-                     kind);
+        if (kind == PackageKind::kUpdate) {
+            StartInstall(trg::BrowseForFile(Tr(kInstallUpdateTitle), {{Tr("PS4 packages (*.pkg)"), "*.pkg;*.PKG"}}), kind);
+            return;
+        }
+        SourceChoosers choosers;
+        choosers.file = [](const std::string& title, const std::vector<trg::FileFilter>& filters) {
+            return trg::BrowseForFile(title, filters);
+        };
+        choosers.folder = [](const std::string& title) { return trg::BrowseForFolder(title); };
+        StartInstall(ChooseInstallSource(source, choosers), kind);
     }
 
     // A test instance keeps its ALN_GAME_BUILD: installing or activating another build would move the active build
@@ -1225,7 +1261,7 @@ private:
         install_job_ = InstallJobKind::kGame;
         outcome_ = std::make_shared<InstallResult>();
         const bool started = install_.Start(
-            "Checking the package...",
+            kInstallStartLabel,
             [outcome = outcome_, source = PathFromUtf8(picked), roots = RootsOf(paths_),
              replace = files_ == GameFileState::kValid, kind, replace_complete_package](trg::Task& task) {
                 InstallHooks hooks;

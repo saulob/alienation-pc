@@ -3,6 +3,8 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -66,7 +68,55 @@ inline std::string FinishedSfo(const GameBuild& build) {
     return PackageSfo(build.title_id, build.content_id, layer.update ? "gp" : "gd", layer.app_ver, layer.sfo_version);
 }
 
+inline fs::path& IsolatedScratchRoot() {
+    static fs::path root;
+    return root;
+}
+
+inline fs::path NormalizeTestPath(const fs::path& path) {
+    std::error_code ec;
+    const fs::path resolved = fs::weakly_canonical(path, ec);
+    return (ec ? path : resolved).lexically_normal();
+}
+
+inline bool HasForbiddenTestSegment(const fs::path& path) {
+    for (const fs::path& part : path) {
+        std::string name = Utf8(part);
+        for (char& ch : name) {
+            if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+        }
+        if (name == ".git" || name == ".claude") return true;
+    }
+    return false;
+}
+
+inline void AssertIsolatedTestPath(const fs::path& path) {
+    const fs::path& scratch = IsolatedScratchRoot();
+    if (path.empty() || !path.is_absolute() || HasForbiddenTestSegment(path)) {
+        std::fprintf(stderr, "FATAL: unsafe test path rejected: %s\n", Utf8(path).c_str());
+        std::exit(2);
+    }
+    if (!scratch.empty()) {
+        const fs::path norm_path = NormalizeTestPath(path);
+        const fs::path norm_scratch = NormalizeTestPath(scratch);
+        const fs::path rel = norm_path.lexically_relative(norm_scratch);
+        if (rel.empty() || *rel.begin() == ".." || HasForbiddenTestSegment(norm_path)) {
+            std::fprintf(stderr, "FATAL: test path escapes scratch root: %s\n", Utf8(path).c_str());
+            std::exit(2);
+        }
+    }
+}
+
+inline void SetIsolatedScratchRoot(const fs::path& scratch) {
+    if (scratch.empty() || !scratch.is_absolute() || HasForbiddenTestSegment(scratch)) {
+        std::fprintf(stderr, "FATAL: invalid scratch root: %s\n", Utf8(scratch).c_str());
+        std::exit(2);
+    }
+    IsolatedScratchRoot() = NormalizeTestPath(scratch);
+}
+
 inline void Write(const fs::path& file, const std::string& text) {
+    AssertIsolatedTestPath(file);
     fs::create_directories(file.parent_path());
     std::ofstream(file, std::ios::binary | std::ios::trunc) << text;
 }
