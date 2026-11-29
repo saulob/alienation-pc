@@ -19,6 +19,7 @@
 #include "aln_cheat_menu.h"
 #include "aln_menu_input.h"
 #include "aln_options_menu.h"
+#include "aln_visual_diag.h"
 #include "aln_perf_monitor.h"
 #include "localization/ui_text.h"
 #include "aln_options_ui.h"
@@ -192,7 +193,7 @@ struct Indicator {
     float detail_size, dot, gap, title_height;
 };
 
-// Shown while the Options menu's Visual Diagnostics is On; no window, so it takes no input or focus.
+// Shown while Visual Diagnostics is recording; no window, so it takes no input or focus.
 std::optional<Indicator> VisualDiagnosticsIndicator() {
     if (!AlnVisualDiag::session.Active()) {
         return std::nullopt;

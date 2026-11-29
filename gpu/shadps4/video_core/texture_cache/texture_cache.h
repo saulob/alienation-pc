@@ -12,6 +12,8 @@
 #include "aln_toggles.h"
 #include <optional>
 #include <cstdlib>
+#include <functional>
+#include <memory>
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 
 #include <condition_variable>
@@ -126,6 +128,22 @@ public:
     bool ResolveReadbacks(VAddr address, u64 size, bool assume_locks = true,
                           ReadbackSource source = ReadbackSource::Unknown);
     void CancelReadbacks(VAddr address, u64 size);
+
+    /// aln: one GPU-read sample of a live image for Visual Diagnostics. Only valid from the GPU command thread.
+    struct ImageDiagnostic {
+        bool found = false, tiled = false, gpu_sampled = false, gpu_modified = false, gpu_dirty = false;
+        bool size_limited = false, guest_stable = true;
+        u64 uid = 0, address = 0, guest_bytes = 0, download_bytes = 0, uploads = 0;
+        u64 guest_hash = 0, uploaded_hash = 0, gpu_hash = 0;
+        bool uploaded_known = false;
+        u32 format = 0, width = 0, height = 0;
+        std::array<u32, 8> gpu_words{};
+    };
+    struct PendingImageSample {
+        std::shared_ptr<ImageDiagnostic> result;
+        std::function<void()> complete; ///< call after a GPU wait; fills the GPU hash and words
+    };
+    std::optional<PendingImageSample> SampleImage(u64 uid);
 
     /// Retrieves the image handle of the image with the provided attributes.
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
@@ -468,6 +486,7 @@ private:
     u64 pressure_gc_samplers = 0;
     u64 critical_gc_samplers = 0;
     u64 gc_tick = 0;
+    u64 last_gc_tick = 0;
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     const bool readback_linear_images;

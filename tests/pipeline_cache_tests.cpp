@@ -1444,6 +1444,21 @@ void TestBackgroundWarmupClaimAndShutdown() {
     CHECK(rejected_pushes.load() >= 0);
 }
 
+void TestWarmupReaderCount() {
+    CHECK(PipelineCachePolicy::WarmupReaderCount(32, 816) == 4);
+    CHECK(PipelineCachePolicy::WarmupReaderCount(6, 816) == 3);
+    CHECK(PipelineCachePolicy::WarmupReaderCount(2, 816) == 1);
+    CHECK(PipelineCachePolicy::WarmupReaderCount(32, 64) == 1);
+    const auto serialization =
+        ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp");
+    CHECK(Count(serialization, "warm.reader_stages.resize(readers);") == 1);
+    CHECK(Count(serialization, "warm.readers_left.store(readers") == 1);
+    CHECK(Count(serialization, "for (size_t i = r; i < names->size(); i += readers)") == 1);
+    CHECK(Count(serialization, "for (size_t stored = 0; stored < Serialization::MaxStoredPermutations; ++stored)") == 1);
+    CHECK(Count(serialization, "if (try_slot(perm_idx))") == 1);
+    CHECK(Count(serialization, "spec != wanted") == 1);
+}
+
 void TestFastStartSourceContracts() {
     const auto serialization =
         ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp");
@@ -1558,6 +1573,24 @@ void TestWarmRestoreNeverReusesAnotherPermutationsSlot() {
         std::vector<int>{}, 0, 7, [](int s) { return s; }, false, [](std::size_t) -> bool { throw 1; });
     CHECK(!cold.found && cold.index == 0);
 
+    // The store may hold the wanted specialization in another slot: the restore places it in the next slot.
+    PermutationModel moved;
+    moved.modules = {1};
+    moved.store = {{0, 1}, {1, 2}, {2, 3}};
+    const PermutationSlot found = FindPermutation(
+        moved.modules, 0, 3, [](int s) { return s; }, true, [&](std::size_t index) {
+            for (const auto& [slot, spec] : moved.store) {
+                if (spec == 3) {
+                    moved.modules.resize(std::max(moved.modules.size(), index + 1));
+                    moved.modules[index] = spec;
+                    ++moved.restores;
+                    return true;
+                }
+            }
+            return false;
+        });
+    CHECK(found.found && found.index == 1 && moved.modules.size() == 2 && moved.modules[1] == 3);
+
     // Sessions over one store, each drawing the specializations in its own order: the first is cold.
     for (const bool upstream : {true, false}) {
         PermutationModel session;
@@ -1632,6 +1665,7 @@ int main() {
     TestStartupOrderPriorityAndFallback();
     TestBackgroundWarmupClaimAndShutdown();
     TestFastStartSourceContracts();
+    TestWarmupReaderCount();
     TestWarmRestoreNeverReusesAnotherPermutationsSlot();
     std::printf("pipeline cache tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

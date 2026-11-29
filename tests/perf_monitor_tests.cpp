@@ -46,7 +46,7 @@ constexpr std::uint64_t Ms = 1000000;
 // What a frame costs on top of a healthy one, in the units of the monitor's counters.
 struct Extra {
     double readback_ms = 0, present_slot_ms = 0, acquire_ms = 0, upload_ms = 0, pipeline_ms = 0, background_ms = 0,
-           file_ms = 0, save_ms = 0, idle_ms = 0;
+           file_ms = 0, save_ms = 0, idle_ms = 0, gpu_cpu_ms = 0;
     std::uint64_t evictions = 0, recreations = 0, uploads = 0, pipelines = 0, saves = 0;
 };
 
@@ -96,7 +96,8 @@ struct Sim {
         m[Readbacks] += 3;
         m[ReadbackWaitNs] += N(0.44 + extra.readback_ms);
         m[GpuTickWaitNs] += N(0.64 + extra.readback_ms);
-        m[GpuCpuUs] += std::uint64_t((9.0 + extra.upload_ms + extra.pipeline_ms) * 1e3);
+        m[GpuCpuUs] += std::uint64_t((9.0 + extra.upload_ms + extra.pipeline_ms + extra.gpu_cpu_ms) * 1e3);
+        m[GpuCpuCycles] += std::uint64_t((9.0 + extra.upload_ms + extra.pipeline_ms + extra.gpu_cpu_ms) * 2e6);
         m[PresentWaits] += 1;
         m[PresentWaitNs] += N(0.6 + extra.present_slot_ms);
         m[AcquireNs] += N(0.2 + extra.acquire_ms);
@@ -225,7 +226,8 @@ void TestSingleFrames() {
     for (const char* id : {"P1", "P2", "P3"}) {
         const std::string block = Block(log, id);
         CHECK(Has(block, std::string(id) + ": stutter at") && Has(block, std::string(id) + " before 5.0 s: ") &&
-              Has(block, std::string(id) + " slowest frames: f") && Has(block, std::string(id) + " after 5."));
+              Has(block, std::string(id) + " slowest frames: f") && Has(block, std::string(id) + " after 5.") &&
+              Has(block, "GPU cycles "));
         CHECK(!Has(block, std::string(id) + " during +"));
     }
     CHECK(Has(Block(log, "P4"), "P4: stall at") && Has(Block(log, "P5"), "P5: severe stall at"));
@@ -466,6 +468,20 @@ void TestSlowLogAndOverhead() {
     CHECK(sizeof(AlnPerf::Monitor) < 1024 * 1024);
 }
 
+void TestCommandThreadMetrics() {
+    Sim sim;
+    sim.Run(10, 60);
+    sim.extra.gpu_cpu_ms = 20.0;
+    sim.Run(3, 33);
+    sim.extra = {};
+    sim.Run(10, 60);
+    const std::string block = Block(sim.Finish(), "P1");
+    CHECK(!block.empty());
+    CHECK(Has(block, "other GPU command thread CPU"));
+    CHECK(Has(block, "submissions ") && !Has(block, "submissions 0-0"));
+    CHECK(Has(block, "GPU thread CPU"));
+}
+
 void TestSources() {
     const std::string header = ReadSource("gpu/shim/aln_perf_monitor.h");
     CHECK(!Has(header, "scheduler") && !Has(header, "fopen") && !Has(header, "vk::"));
@@ -473,6 +489,12 @@ void TestSources() {
     CHECK(Has(driver, "AlnPerf::monitor.OnFrame(") && Has(driver, "double(port->flip_rate + 1)") &&
           Has(driver, "runtime_file_perf(") && Has(driver, "runtime_savedata_perf(") &&
           Has(driver, "timed(C::pipeline_blocking"));
+    // The incident monitor reads the always-on submission counter, and Windows samples the GPU thread's CPU time.
+    CHECK(Has(driver, "m[AlnPerf::Submissions] = load(visual[std::size_t(AlnVisualDiag::Count::Submissions)]);"));
+    const std::string liverpool = ReadSource("gpu/shadps4/video_core/amdgpu/liverpool.cpp");
+    CHECK(Has(liverpool, "GetThreadTimes(GetCurrentThread()") && !Has(liverpool, "seq != NoSeq && AlnStats::enabled"));
+    CHECK(Has(liverpool, "QueryThreadCycleTime(GetCurrentThread()"));
+    CHECK(Has(ReadSource("gpu/shim/aln_early_submit.h"), "flushed_"));
     CHECK(Has(ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_swapchain.cpp"),
               "AlnPerfCounters::Scoped timing{AlnPerfCounters::acquire};"));
     CHECK(Has(ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp"), "AlnPerfCounters::queue_submit"));
@@ -498,6 +520,7 @@ int main() {
     TestTargetChange();
     TestRetention();
     TestSlowLogAndOverhead();
+    TestCommandThreadMetrics();
     TestSources();
     std::printf("perf monitor tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

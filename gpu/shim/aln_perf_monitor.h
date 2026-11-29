@@ -80,6 +80,7 @@ enum Metric : unsigned {
     SaveOps,
     SaveNs,
     VideoStarts,
+    GpuCpuCycles, // exact thread cycles (Windows QueryThreadCycleTime); 0 elsewhere
     MetricCount
 };
 
@@ -689,15 +690,21 @@ private:
     }
 
     std::string SlowFrameText(const SlowFrame& w) const {
-        return Fmt("f%llu %.1f ms at %.1f s (GPU thread idle %.1f, readback waits %.1f, other GPU waits %.1f, GPU thread "
-                   "CPU %.1f, uploads %llu "
-                   "%.1f ms, evictions %llu, pipelines %llu %.1f ms, translations %llu, file reads %.1f ms, save %.1f ms, "
-                   "stepper %.1f ms)",
-                   U(w.frame), Ms(w.dt), double(w.ns - first_ns_) / 1e9, Ms(w.d[GpuIdleNs]), Ms(w.d[ReadbackWaitNs]),
-                   Ms(w.d[GpuTickWaitNs] - std::min(w.d[GpuTickWaitNs], w.d[ReadbackWaitNs])), double(w.d[GpuCpuUs]) / 1e3,
-                   U(w.d[Uploads]), Ms(w.d[UploadNs]), U(w.d[Evictions]), U(w.d[PipelinesBlocking]),
-                   Ms(w.d[PipelineBlockingNs]), U(w.d[TranslationsBlocking]), Ms(w.d[FileReadNs]), Ms(w.d[SaveNs]),
-                   double(w.d[StepperUs]) / 1e3);
+        std::string text = Fmt("f%llu %.1f ms at %.1f s (GPU thread idle %.1f, readback waits %.1f, other GPU waits %.1f, GPU thread "
+                           "CPU %.1f, uploads %llu "
+                           "%.1f ms, evictions %llu, pipelines %llu %.1f ms, translations %llu, file reads %.1f ms, save %.1f ms, "
+                           "stepper %.1f ms",
+                           U(w.frame), Ms(w.dt), double(w.ns - first_ns_) / 1e9, Ms(w.d[GpuIdleNs]), Ms(w.d[ReadbackWaitNs]),
+                           Ms(w.d[GpuTickWaitNs] - std::min(w.d[GpuTickWaitNs], w.d[ReadbackWaitNs])), double(w.d[GpuCpuUs]) / 1e3,
+                           U(w.d[Uploads]), Ms(w.d[UploadNs]), U(w.d[Evictions]), U(w.d[PipelinesBlocking]),
+                           Ms(w.d[PipelineBlockingNs]), U(w.d[TranslationsBlocking]), Ms(w.d[FileReadNs]), Ms(w.d[SaveNs]),
+                           double(w.d[StepperUs]) / 1e3);
+        // The thread timer above is quantized to ~15.6 ms; cycles are exact and let a slow frame be matched to CPU work.
+        if (w.d[GpuCpuCycles]) {
+            text += Fmt(", GPU cycles %llu", U(w.d[GpuCpuCycles]));
+        }
+        text += ")";
+        return text;
     }
 
     std::vector<std::string> Lines(bool incomplete, const Attribution& a) const {

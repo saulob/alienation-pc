@@ -18,6 +18,8 @@
 
 #include "aln_overlay_box.h"
 #include "aln_visual_diag.h"
+#include "aln_diag_copy.h"
+#include "video_core/texture_cache/recheck_range.h"
 #include "video_core/texture_cache/uploaded_content.h"
 
 namespace {
@@ -63,22 +65,21 @@ struct Texture {
     std::vector<u8> bytes;
     VideoCore::UploadedContent uploaded;
     std::vector<u8> on_gpu;
-    // RefreshImage's one-page branch: skip when unchanged, else upload and forget the hash.
+    // RefreshImage: skip when the bytes still equal the last upload, else upload and remember them.
     void Refresh() {
         if (!uploaded.Unchanged(bytes.data(), bytes.size())) {
             on_gpu = bytes;
-            uploaded.Uploaded();
+            uploaded.Uploaded(VideoCore::UploadedContent::Hash(bytes.data(), bytes.size()));
         }
     }
-    void NeighbourFault() {
-        uploaded.BeforeFirstWrite(bytes.data(), bytes.size());
-    }
+    void NeighbourFault() {}
 };
 
 Texture MakeTexture(size_t size, u8 fill) {
     Texture t;
     t.bytes.assign(size, fill);
     t.on_gpu = t.bytes;
+    t.Refresh();
     return t;
 }
 
@@ -117,9 +118,9 @@ void TestUnchangedBytesSkipUpload() {
     t.on_gpu.assign(2048, 0x00); // marks that no upload happened
     t.NeighbourFault();
     t.Refresh();
-    // The first check after a snapshot with the same bytes does not upload.
+    // A check with the same bytes as the last upload does not upload.
     CHECK(t.on_gpu == std::vector<u8>(2048, 0x00));
-    // A later neighbour fault keeps the snapshot of the uploaded bytes, not of bytes written since.
+    // A later neighbour fault keeps the uploaded baseline, not bytes written since.
     t.NeighbourFault();
     t.bytes[7] = 0x44;
     t.NeighbourFault();
@@ -127,14 +128,35 @@ void TestUnchangedBytesSkipUpload() {
     CHECK(t.on_gpu == t.bytes);
 }
 
-void TestUnknownContentIsNeverUnchanged() {
+void TestRecheckRanges() {
+    using VideoCore::HeadRecheckRange;
+    using VideoCore::TailRecheckRange;
+    // A 2 KiB table inside one 4 KiB page: both checks cover the whole image, the page's neighbours are the risk.
+    CHECK((HeadRecheckRange(0x1600, 0x1E00, 0x2000) == VideoCore::RecheckRange{0x1600, 0x1E00}));
+    CHECK((TailRecheckRange(0x1600, 0x1E00, 0x1000) == VideoCore::RecheckRange{0x1600, 0x1E00}));
+    // The same table starting 0x200 before the page end spans two pages: the head and tail are split there.
+    CHECK((HeadRecheckRange(0x1E00, 0x2600, 0x2000) == VideoCore::RecheckRange{0x1E00, 0x2000}));
+    CHECK((TailRecheckRange(0x1E00, 0x2600, 0x2000) == VideoCore::RecheckRange{0x2000, 0x2600}));
+    // A page-aligned end has no tail bytes.
+    CHECK(TailRecheckRange(0x1E00, 0x2000, 0x2000).Empty());
+    CHECK(!HeadRecheckRange(0x1E00, 0x2000, 0x2000).Empty());
+}
+
+void TestUploadedContentIdentity() {
     VideoCore::UploadedContent content;
-    const std::vector<u8> bytes(64, 0);
-    CHECK(!content.Unchanged(bytes.data(), bytes.size()));
-    content.BeforeFirstWrite(bytes.data(), bytes.size());
-    CHECK(content.Unchanged(bytes.data(), bytes.size()));
-    content.Uploaded();
-    CHECK(!content.Unchanged(bytes.data(), bytes.size()));
+    std::vector<u8> a(64, 0x10), b = a;
+    b[9] = 0x20;
+    CHECK(!content.Unchanged(a.data(), a.size()));
+    content.Uploaded(VideoCore::UploadedContent::Hash(a.data(), a.size()));
+    CHECK(content.Valid() && content.Unchanged(a.data(), a.size()));
+    CHECK(!content.Unchanged(b.data(), b.size()));
+    // A -> B -> A: the bytes are what the image already holds, so no upload is needed.
+    content.Uploaded(VideoCore::UploadedContent::Hash(b.data(), b.size()));
+    CHECK(!content.Unchanged(a.data(), a.size()));
+    content.Uploaded(VideoCore::UploadedContent::Hash(a.data(), a.size()));
+    CHECK(content.Unchanged(a.data(), a.size()));
+    content.Invalidate();
+    CHECK(!content.Valid() && !content.Unchanged(a.data(), a.size()));
 }
 
 // --- Counters, tally and history ---------------------------------------------------------------------------------
@@ -436,6 +458,15 @@ void TestClassification() {
     CHECK(Diag::textures.Ranked(64).empty());
 }
 
+void TestCurrentShaderStages() {
+    Diag::SetCurrentShaders(0x11, 0x22, 0x33);
+    CHECK(Diag::current_shaders[0] == 0x11 && Diag::current_shaders[1] == 0x22 && Diag::current_shaders[2] == 0x33);
+    CHECK(Diag::current_shader_stages[0] == Diag::ShaderVs && Diag::current_shader_stages[1] == Diag::ShaderGs &&
+          Diag::current_shader_stages[2] == Diag::ShaderPs);
+    Diag::SetCurrentComputeShader(0x44);
+    CHECK(Diag::current_shaders[0] == 0x44 && Diag::current_shader_stages[0] == Diag::ShaderCs);
+}
+
 void TestTextureTracker() {
     using D = Diag::Discrepancy;
     Diag::TextureTracker t;
@@ -448,12 +479,14 @@ void TestTextureTracker() {
     t.NoteCheck(0x110a753600, 43, Diag::PackImage(37, 4, 4), 256, Diag::Check::PartialPage, D::Unchanged, 12);
     // The same address with a new image (recreated) is its own entry.
     t.NoteCheck(0x110a5e1400, 99, table, 2048, Diag::Check::OnePage, D::MissedInvalidation, 31);
-    // Evidence of use: only shaders seen with the texture bound.
+    // Evidence of use: only shaders seen with the texture bound, with the stage that bound them.
     const std::uint64_t ps[] = {0xeac28fcc, 0, 0};
-    t.NoteUse(0x110a5e1400, 41, Diag::AccessSampled, ps, 3);
+    const std::uint8_t ps_stages[] = {Diag::ShaderPs, 0, 0};
+    t.NoteUse(0x110a5e1400, 41, Diag::AccessSampled, ps, ps_stages, 3);
     const std::uint64_t cs[] = {0x9b475fb2};
-    t.NoteUse(0x110a5e1400, 41, Diag::AccessStorage, cs, 1);
-    t.NoteUse(0x999, 1, Diag::AccessSampled, ps, 3); // not tracked: nothing recorded
+    const std::uint8_t cs_stages[] = {Diag::ShaderCs};
+    t.NoteUse(0x110a5e1400, 41, Diag::AccessStorage, cs, cs_stages, 1);
+    t.NoteUse(0x999, 1, Diag::AccessSampled, ps, ps_stages, 3); // not tracked: nothing recorded
     t.NoteUpload(0x110a5e1400, 41, true);
     t.NoteUpload(0x110a5e1400, 41, false);
     t.NoteCpuWrite(0x110a5e1400, 41);
@@ -464,6 +497,7 @@ void TestTextureTracker() {
     CHECK(top.Stale() == 8 && top.first_frame == 10 && top.last_frame == 20 && top.frames == 7 && top.longest_run == 6);
     CHECK(top.uploads == 2 && top.counts[std::size_t(D::UnchangedReupload)] == 1 && top.cpu_writes == 1 && top.recovered == 8);
     CHECK(top.readers[0] == 0xeac28fcc && top.readers[1] == 0 && top.writers[0] == 0x9b475fb2);
+    CHECK(top.reader_stages[0] == Diag::ShaderPs && top.writer_stages[0] == Diag::ShaderCs);
     CHECK(top.access == (Diag::AccessSampled | Diag::AccessStorage));
     CHECK(ranked[1].uid == 42 && ranked[1].frames == 21 && ranked[1].Stale() == 0);
     CHECK(ranked[2].uid == 99 && ranked[2].counts[std::size_t(D::MissedInvalidation)] == 1);
@@ -614,8 +648,8 @@ void TestCaptureFourCompleteFrames() {
     }
     CHECK(Has(block, "s287-293 (7)"));
     CHECK(Has(block, "recurring textures (most stale first"));
-    CHECK(Has(block, "texture 0x110a5e1400 uid 41 fmt 109 8x16 2048 bytes (rewritten table): 6 stale: changed with no "
-                     "upload since the last check; frames 40-45, 6 affected, 6 in a row"));
+    CHECK(Has(block, "texture 0x110a5e1400 uid 41 fmt 109 R32G32B32A32Sfloat 8x16 2048 bytes (rewritten table): 6 stale: "
+                     "changed with no upload since the last check; frames 40-45, 6 affected, 6 in a row"));
     CHECK(Has(block, "GDS copy-out (verified write)"));
     CHECK(Has(block, "f41-44 draw vs 0xa24eeb20 ps 0xeac28fcc args 0x1129000000 <- GDS copy-out offset 12 x28"));
     CHECK(Has(block, "f41-44 dispatch cs 0x4047a33c args 0x112a000100 <- writer binding cs 0x9b475fb2 x28"));
@@ -669,13 +703,19 @@ void TestSessionsAndSummaries() {
     static Game g;
     for (int f = 0; f < 10; ++f) g.Frame();
     g.Start();
-    CHECK(g.log.back() == "Visual diagnostics: capture 1 of session 1 requested");
+    CHECK(std::any_of(g.log.begin(), g.log.end(), [](const std::string& line) {
+        return line == "Visual diagnostics: capture 1 of session 1 requested (detailed)";
+    }));
     for (int f = 0; f < 40; ++f) g.Frame(2);
+    g.session.NoteSample("VISUAL DIAGNOSTICS PERIODIC SAMPLE S1 f=40 relations=2 textures=1 complete");
     g.Stop(false);
     const std::string summary = g.Block(Diag::SummaryBegin, Diag::SummaryEnd);
     CHECK(!summary.empty() && summary.size() <= Diag::MaxBlockBytes);
     CHECK(Has(summary, "session 1 summary: 0 s, guest frames 10-49; last 30 frames: 20-49; no GPU wait"));
+    CHECK(Has(summary, "recent automatic samples (newest last):"));
+    CHECK(Has(summary, "VISUAL DIAGNOSTICS PERIODIC SAMPLE S1 f=40 relations=2 textures=1 complete"));
     CHECK(Has(summary, "this session: 40 guest frames, 80 submissions"));
+    CHECK(Has(summary, "last capture 1: 3 distinct indirect relations (1 GDS copy-out, 1 writer binding, 1 unknown)"));
     CHECK(Has(summary, "texture 0x110a5e1400 uid 41"));
     CHECK(Has(summary, "Visual diagnostics: f49 done/"));
     CHECK(!Has(summary, "Visual diagnostics: f19 "));
@@ -685,6 +725,9 @@ void TestSessionsAndSummaries() {
     g.log.clear();
     g.Start();
     CHECK(Has(g.log.front(), "session 2 started at guest frame 55"));
+    CHECK(std::any_of(g.log.begin(), g.log.end(), [](const std::string& line) {
+        return line.starts_with("VISUAL DIAGNOSTICS PROBLEM MARKER S2 linked=S1");
+    }));
     CHECK(g.tracker.Ranked(64).empty());
     g.Frame(1);
     g.Stop(true);
@@ -722,11 +765,313 @@ void TestSessionMarkers() {
     const auto t0 = Clock::time_point{} + std::chrono::hours(2);
     CHECK(s.RequestCapture(cap, c).empty() && s.Stop(t0, false, cap, c, h, tracker).empty());
     auto lines = s.Start(t0, cap, c, h, tracker);
-    CHECK(lines.size() == 2 && lines[0].starts_with("Visual diagnostics: session 1 started at guest frame 0"));
+    CHECK(lines.size() == 4 && lines[0].starts_with("Visual diagnostics: session 1 started at guest frame 0"));
+    CHECK(lines[1].starts_with("VISUAL DIAGNOSTICS MARKER S1 start f=0"));
+    CHECK(lines[2] == "Visual diagnostics: capture 1 of session 1 requested (detailed)");
+    CHECK(lines[3].starts_with("VISUAL DIAGNOSTICS MARKER S1 capture 1 request detailed=1"));
     CHECK(s.RequestCapture(cap, c) == std::vector<std::string>{"Visual diagnostics: a capture is already running"});
     lines = s.Stop(t0 + std::chrono::seconds(95), false, cap, c, h, tracker);
     CHECK(lines[0] == "Visual diagnostics: session 1 stopped after 95 s, 1 captures; the running capture finishes on its own");
-    CHECK(lines[1] == Diag::SummaryBegin && lines.back() == Diag::SummaryEnd);
+    CHECK(lines[1].starts_with("VISUAL DIAGNOSTICS MARKER S1 stop f=0 captures=1"));
+    CHECK(lines[2] == Diag::SummaryBegin && lines.back() == Diag::SummaryEnd);
+}
+
+void TestIndirectValueSamples() {
+    Diag::IndirectValueSample dispatch;
+    dispatch.consumer_vs = 0x3631c25b;
+    dispatch.producer = 0xfdde2b6e;
+    dispatch.args = 0x10943e7730;
+    dispatch.dispatch = true;
+    dispatch.relation = Diag::IndirectValueSample::WriterBinding;
+    dispatch.sampled = true;
+    dispatch.words = {4, 1, 1, 0, 0};
+    const std::string groups = Diag::IndirectValueLine(3, 21005, 21008, dispatch);
+    CHECK(Has(groups, "VISUAL DIAGNOSTICS INDIRECT SAMPLE S3 f21005-21008 dispatch cs 0x3631c25b"));
+    CHECK(Has(groups, "args 0x10943e7730 <- writer binding cs 0xfdde2b6e: groups 4x1x1"));
+
+    Diag::IndirectValueSample draw;
+    draw.consumer_vs = 0x8ea00669;
+    draw.consumer_ps = 0xe0298386;
+    draw.producer = 0x52dca996;
+    draw.relation = Diag::IndirectValueSample::GdsCopy;
+    draw.args = 0x1070442c40;
+    draw.indexed = true;
+    draw.sampled = true;
+    draw.words = {12, 1, 0, 0, 0};
+    const std::string indexed = Diag::IndirectValueLine(3, 21005, 21008, draw);
+    CHECK(Has(indexed, "draw vs 0x8ea00669 ps 0xe0298386 args 0x1070442c40"));
+    CHECK(Has(indexed, "<- GDS copy-out offset 1390193046"));
+    CHECK(Has(indexed, "indexCount 12, instanceCount 1, firstIndex 0, vertexOffset 0, firstInstance 0"));
+
+    draw.indexed = false;
+    draw.words = {6, 1, 0, 0, 0};
+    draw.sampled = false;
+    draw.relation = Diag::IndirectValueSample::Unknown;
+    draw.status = Diag::IndirectValueSample::Unavailable;
+    CHECK(Has(Diag::IndirectValueLine(3, 21005, 21008, draw), "no readable buffer for the range"));
+    draw.status = Diag::IndirectValueSample::NotGpuWritten;
+    CHECK(Has(Diag::IndirectValueLine(3, 21005, 21008, draw), "not marked GPU-written at capture end"));
+    draw.status = Diag::IndirectValueSample::InvalidMapping;
+    CHECK(Has(Diag::IndirectValueLine(3, 21005, 21008, draw), "guest range is no longer mapped"));
+    CHECK(Has(Diag::IndirectValueLine(3, 21005, 21008, draw), "producer unknown"));
+
+    std::vector<Diag::Event> events(1);
+    events[0].kind = Diag::Kind::IndirectDraw;
+    events[0].frame = 21005;
+    events[0].detail = 5; // GPU-written arguments and indexed
+    events[0].c = 0x1070442c40;
+    const auto deps = Diag::FindDependencies(events, 21005, 21009);
+    CHECK(deps.size() == 1 && deps[0].indexed);
+}
+
+void TestResourceSamples() {
+    Diag::ResourceSample sample;
+    sample.found = true;
+    sample.gpu_sampled = true;
+    sample.gpu_comparable = true;
+    sample.uid = 2108;
+    sample.address = 0x110a2c3200;
+    sample.guest_bytes = sample.download_bytes = 2048;
+    sample.uploads = 4223;
+    sample.format = 109;
+    sample.width = 8;
+    sample.height = 16;
+    sample.guest_hash = 0x1234;
+    sample.gpu_hash = 0x1234;
+    std::string line = Diag::ResourceSampleLine(3, sample);
+    CHECK(Has(line, "VISUAL DIAGNOSTICS RESOURCE SAMPLE S3 uid 2108 0x110a2c3200"));
+    CHECK(Has(line, "8x16 R32G32B32A32Sfloat 2048 bytes: uploads 4223"));
+    CHECK(Has(line, "GPU matches guest bytes"));
+    CHECK(Has(line, "first GPU texel"));
+
+    sample.uploaded_known = true;
+    sample.uploaded_hash = sample.guest_hash;
+    sample.gpu_hash = 0x5678;
+    line = Diag::ResourceSampleLine(3, sample);
+    CHECK(Has(line, "last upload held the guest bytes: verified stale"));
+    CHECK(Has(Diag::VerifiedDiscrepancyLine(3, sample), "VISUAL DIAGNOSTICS VERIFIED DISCREPANCY S3 texture"));
+    CHECK(Has(Diag::VerifiedDiscrepancyLine(3, sample), "held the guest bytes (stale)"));
+
+    sample.uploaded_hash = 0x9999;
+    line = Diag::ResourceSampleLine(3, sample);
+    CHECK(Has(line, "guest changed after the last upload, shader consumption not established"));
+
+    sample.tiled = true;
+    sample.gpu_comparable = false;
+    line = Diag::ResourceSampleLine(3, sample);
+    CHECK(Has(line, "tiled image: not comparable byte for byte with guest memory"));
+
+    sample.tiled = false;
+    sample.gpu_comparable = true;
+    sample.gpu_modified = true;
+    sample.gpu_hash = 0x9abc;
+    line = Diag::ResourceSampleLine(3, sample);
+    CHECK(Has(line, "GPU-written image: divergence expected, not a cache discrepancy"));
+
+    sample.gpu_modified = false;
+    sample.guest_stable = false;
+    line = Diag::ResourceSampleLine(3, sample);
+    CHECK(Has(line, "guest memory changed during sampling: comparison inconclusive"));
+}
+
+void TestDependencyWindowFallback() {
+    std::vector<Diag::Event> events(1);
+    events[0].kind = Diag::Kind::IndirectDraw;
+    events[0].frame = 1;
+    events[0].detail = 1;
+    events[0].a = 0x8ea00669;
+    events[0].b = 0xe0298386;
+    events[0].c = 0x1070442c40;
+    Diag::Snapshot scope{};
+    scope[std::size_t(Diag::Count::IndirectDraws)] = 5;
+    scope[std::size_t(Diag::Count::IndirectDispatches)] = 2;
+
+    Diag::BlockWriter w;
+    const auto summary = Diag::AddDependencies(w, events, 10, 20, &scope, true);
+    CHECK(summary.relations == 0);
+    std::string block;
+    for (const auto& l : w.Finish(Diag::BlockBegin, Diag::BlockEnd)) block += l + "\n";
+    // The retained window genuinely held none: the session's indirect work is named, not reported as zero.
+    CHECK(Has(block, "indirect arguments written on the GPU in the frames shown: 0 distinct relations"));
+    CHECK(Has(block, "the retained frames contained none; this session's counters: 5 indirect draws and 2 indirect dispatches"));
+
+    Diag::BlockWriter unavailable;
+    Diag::AddDependencies(unavailable, {}, 10, 20, &scope, false);
+    block.clear();
+    for (const auto& l : unavailable.Finish(Diag::BlockBegin, Diag::BlockEnd)) block += l + "\n";
+    CHECK(Has(block, "no retained events cover these frames"));
+}
+
+void TestAutomaticCaptureCadence() {
+    std::atomic<bool> active{false};
+    Diag::History h;
+    Diag::Capture cap;
+    Diag::Counters c{};
+    Diag::TextureTracker tracker;
+    Diag::Session s{&active};
+    const auto t0 = Clock::time_point{} + std::chrono::hours(3);
+
+    const auto start = s.Start(t0, cap, c, h, tracker);
+    CHECK(cap.State() == Diag::Phase::Requested && cap.Detailed());
+    CHECK(std::any_of(start.begin(), start.end(), [](const std::string& line) {
+        return line == "Visual diagnostics: capture 1 of session 1 requested (detailed)";
+    }));
+    CHECK(s.AutoCapture(t0 + std::chrono::seconds(11), cap, c).empty());
+
+    cap.Finished(t0 + std::chrono::seconds(11));
+    s.NoteCaptureFinished(t0 + std::chrono::seconds(11), true);
+    CHECK(s.AutoCapture(t0 + std::chrono::seconds(12), cap, c).empty());
+
+    const auto periodic = s.AutoCapture(t0 + std::chrono::seconds(21), cap, c);
+    CHECK(!periodic.empty() && cap.State() == Diag::Phase::Requested && !cap.Detailed());
+    CHECK(std::any_of(periodic.begin(), periodic.end(), [](const std::string& line) {
+        return line == "Visual diagnostics: capture 2 of session 1 requested (periodic)";
+    }));
+    cap.Finished(t0 + std::chrono::seconds(21));
+    s.NoteCaptureFinished(t0 + std::chrono::seconds(21), false);
+
+    const auto detailed = s.AutoCapture(t0 + std::chrono::seconds(71), cap, c);
+    CHECK(!detailed.empty() && cap.State() == Diag::Phase::Requested && cap.Detailed());
+}
+
+void TestRapidToggleIsProblemMarker() {
+    std::atomic<bool> active{false};
+    Diag::History h;
+    Diag::Capture cap;
+    Diag::Counters c{};
+    Diag::TextureTracker tracker;
+    Diag::Session s{&active};
+    const auto t0 = Clock::time_point{} + std::chrono::hours(4);
+
+    s.Start(t0, cap, c, h, tracker);
+    cap.Finished(t0 + std::chrono::seconds(5));
+    s.Stop(t0 + std::chrono::seconds(5), false, cap, c, h, tracker);
+
+    const auto again = s.Start(t0 + std::chrono::seconds(6), cap, c, h, tracker);
+    CHECK(std::any_of(again.begin(), again.end(), [](const std::string& line) {
+        return line.starts_with("VISUAL DIAGNOSTICS PROBLEM MARKER S2 linked=S1 gap=1.0 s");
+    }));
+    CHECK(cap.State() == Diag::Phase::Requested && cap.Detailed());
+}
+
+void TestCaptureScopes() {
+    Diag::Capture cap;
+    const auto now = Clock::time_point{} + std::chrono::hours(5);
+    CHECK(cap.Request(false));
+    CHECK(cap.State() == Diag::Phase::Requested);
+    cap.OnSubmit(0, now);
+    CHECK(!cap.Detailed() && cap.Frames() == 1);
+    cap.Finished(now);
+    CHECK(cap.Request(true));
+    cap.OnSubmit(1, now);
+    CHECK(cap.Detailed() && cap.Frames() == Diag::CapturedFrames);
+}
+
+void TestPeriodicCollector() {
+    std::atomic<bool> active{false};
+    Diag::History h;
+    Diag::Capture cap;
+    Diag::Counters c{};
+    Diag::TextureTracker tracker;
+    Diag::Session s{&active};
+    Diag::Collector collector;
+    const auto now = Clock::time_point{} + std::chrono::hours(6);
+    s.Start(now, cap, c, h, tracker);
+    cap.Finished(now);
+    CHECK(cap.Request(false));
+    const auto header = [] { return std::vector<std::string>{}; };
+    int samples = 0;
+    auto lines = collector.OnSubmit([&](Diag::GdsSample&) { ++samples; }, header, s, cap, h, c, tracker, now);
+    CHECK(samples == 0 && std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
+        return line.starts_with("VISUAL DIAGNOSTICS MARKER S1 capture 1 begin f=1 frames=1 detailed=0");
+    }));
+    h.EndFrame(false);
+    h.EndFrame(false);
+    lines = collector.OnSubmit([&](Diag::GdsSample&) { ++samples; }, header, s, cap, h, c, tracker,
+                               now + std::chrono::milliseconds(33));
+    CHECK(samples == 1 && cap.State() == Diag::Phase::Done);
+    CHECK(std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
+        return line.starts_with("VISUAL DIAGNOSTICS PERIODIC SAMPLE S1 f=1");
+    }));
+    CHECK(!std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
+        return line == Diag::BlockBegin;
+    }));
+    CHECK(!s.RecentSamples().empty());
+}
+
+void TestAnomalyCaptureHint() {
+    std::atomic<bool> active{false};
+    Diag::History h;
+    Diag::Capture cap;
+    Diag::Counters c{};
+    Diag::TextureTracker tracker;
+    Diag::Session s{&active};
+    const auto t0 = Clock::time_point{} + std::chrono::hours(7);
+    s.Start(t0, cap, c, h, tracker);
+    cap.Finished(t0);
+    s.NoteCaptureFinished(t0, true);
+    Diag::capture_stale_hint.store(1);
+    const auto lines = s.AutoCapture(t0 + std::chrono::seconds(2), cap, c);
+    CHECK(!lines.empty() && cap.State() == Diag::Phase::Requested && cap.Detailed());
+    CHECK(Diag::capture_stale_hint.load() == 0);
+}
+
+void TestDiagnosticStringOwnership() {
+    std::atomic<bool> active{false};
+    Diag::History h;
+    Diag::Capture cap;
+    Diag::Counters c{};
+    Diag::TextureTracker tracker;
+    Diag::Session s{&active};
+    const auto now = Clock::time_point{} + std::chrono::hours(8);
+    s.Start(now, cap, c, h, tracker);
+    {
+        std::string line = "VISUAL DIAGNOSTICS RESOURCE SAMPLE S1 uid 1646 0x110ae63d00: image not live at capture end";
+        s.NoteSample(line);
+        line.assign(200, 'x');
+    }
+    auto lines = s.Stop(now + std::chrono::seconds(1), false, cap, c, h, tracker);
+    std::string block;
+    for (const auto& line : lines) block += line + "\n";
+    CHECK(Has(block, "recent automatic samples (newest last):"));
+    CHECK(Has(block, "VISUAL DIAGNOSTICS RESOURCE SAMPLE S1 uid 1646 0x110ae63d00: image not live at capture end"));
+    CHECK(!Has(block, std::string(200, 'x')));
+}
+
+void TestManyPeriodicCaptures() {
+    std::atomic<bool> active{false};
+    Diag::History h;
+    Diag::Capture cap;
+    Diag::Counters c{};
+    Diag::TextureTracker tracker;
+    Diag::Session s{&active};
+    auto now = Clock::time_point{} + std::chrono::hours(9);
+    s.Start(now, cap, c, h, tracker);
+    cap.Finished(now);
+    s.NoteCaptureFinished(now, true);
+    int requested = 0;
+    for (int i = 0; i < 120; ++i) {
+        now += std::chrono::seconds(11);
+        const auto lines = s.AutoCapture(now, cap, c);
+        if (!lines.empty()) {
+            ++requested;
+            cap.Finished(now);
+            s.NoteCaptureFinished(now, cap.Detailed());
+        }
+    }
+    CHECK(requested >= 100);
+}
+
+void TestDiagnosticCopyBounds() {
+    std::array<unsigned char, 20> destination{};
+    const std::array<unsigned char, 4> source{1, 2, 3, 4};
+    CHECK(AlnDiag::CopyBytes(source.data(), source.size(), destination));
+    CHECK(destination[0] == 1 && destination[3] == 4 && destination[4] == 0);
+    destination.fill(0);
+    CHECK(!AlnDiag::CopyBytes(source.data(), 21, destination));
+    CHECK(destination[0] == 0);
+    CHECK(!AlnDiag::CopyBytes(nullptr, 4, destination));
+    CHECK(AlnDiag::CopyBytes(nullptr, 0, destination));
 }
 
 void TestNonzeroDwordsBounded() {
@@ -747,12 +1092,11 @@ void TestStartupLine() {
     const std::string nvidia = Diag::StartupLine("32 lanes, fixed by the device", true, true, true, 2);
     CHECK(Has(nvidia, "64-lane ballots emulated") && Has(nvidia, "VK_EXT_attachment_feedback_loop_layout") &&
           Has(nvidia, "clip distances emulated"));
-    CHECK(Has(amd, "Visual Diagnostics: F3 toggles it, also in the Options menu (F1), Graphics"));
-    CHECK(Has(Diag::StartupLine("x", false, false, false, 2, "Home"), "Visual Diagnostics: Home toggles it"));
-    CHECK(Has(Diag::StartupLine("x", false, false, false, 2, ""), "Visual Diagnostics: no keyboard shortcut, also in"));
+    CHECK(Has(amd, "Visual Diagnostics: F3 starts and stops recording; captures repeat automatically"));
+    CHECK(Has(Diag::StartupLine("x", false, false, false, 2, "Home"), "Visual Diagnostics: Home starts and stops recording"));
+    CHECK(Has(Diag::StartupLine("x", false, false, false, 2, ""), "Visual Diagnostics: no keyboard shortcut"));
     CHECK(Has(Diag::StartupLine("x", false, false, false, 2, "F9", true),
-              "Visual Diagnostics: F9 is pad recording's while ALN_PAD_RECORD is set, not a toggle, also in the Options "
-              "menu (F1)"));
+              "Visual Diagnostics: F9 is pad recording's while ALN_PAD_RECORD is set, not a toggle"));
 }
 
 void TestIndicatorPlacement() {
@@ -781,14 +1125,25 @@ void TestSources() {
     const std::string menu = ReadSource("gpu/shim/aln_options_menu.cpp");
     const std::string spawn = ReadSource("gpu/shadps4/shader_recompiler/ir/passes/spawn_loop_bound.cpp");
 
-    // RefreshImage: no first-texels shortcut; whole-image check; content forgotten at every upload.
+    // RefreshImage: no first-texels shortcut; whole-image check; the last uploaded bytes stay known for small images.
     const std::string refresh = Function(texture, "void TextureCache::RefreshImage(Image& image)");
     CHECK(!refresh.empty());
     CHECK(!Has(refresh, "std::min(image.info.size.width, u32(8))"));
-    CHECK(Has(refresh, "image.uploaded_content.Unchanged("));
-    CHECK(refresh.find("image.uploaded_content.Uploaded();") < refresh.find("runtime.UploadImage("));
+    CHECK(Has(refresh, "image.uploaded_content.Unchanged(guest_bytes"));
+    CHECK(Has(refresh, "upload_hash = UploadedContent::Hash(guest_bytes"));
+    CHECK(Has(refresh, "image.uploaded_content.Uploaded(upload_hash);"));
+    CHECK(refresh.find("image.uploaded_content.Uploaded(upload_hash);") > refresh.find("runtime.UploadImage("));
     CHECK(Has(refresh, "unchanged && False(image.flags & ImageFlagBits::GpuDirty)"));
-    CHECK(Has(Function(texture, "void TextureCache::MarkAsMaybeDirty("), "image.uploaded_content.BeforeFirstWrite("));
+    CHECK(!Has(Function(texture, "void TextureCache::MarkAsMaybeDirty("), "BeforeFirstWrite"));
+    CHECK(Has(Function(texture, "void TextureCache::SnapshotUnprotected("), "HeadRecheckRange("));
+    CHECK(Has(Function(texture, "bool TextureCache::UnprotectedPartsUnchanged("), "TailRecheckRange("));
+    const std::string runtime = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp");
+    for (const char* fn : {"void Runtime::CopyImage(", "void Runtime::CopyAliasImage(",
+                           "void Runtime::CopyImageWithBuffer(", "void Runtime::CopyMip(",
+                           "void Runtime::ResolveImage(", "void Runtime::ClearImage("}) {
+        CHECK(Has(Function(runtime, fn), "uploaded_content.Invalidate();"));
+    }
+    CHECK(Has(Function(runtime, "void Runtime::CopyColorAndDepth("), "uploaded_content.Invalidate();"));
     CHECK(Has(image, "UploadedContent uploaded_content{};") && !Has(image, "    u64 hash{};"));
     // UpdateImage tracks the image before RefreshImage forgets the uploaded content.
     const std::string header = ReadSource("gpu/shadps4/video_core/texture_cache/texture_cache.h");
@@ -806,16 +1161,53 @@ void TestSources() {
     const std::string begin = Function(raster, "RenderState Rasterizer::BeginRendering(const GraphicsPipeline");
     CHECK(!begin.empty() && !Has(begin, "AlnVisualDiag"));
     CHECK(Has(Function(raster, "void Rasterizer::OnSubmit("), "visual_diag.OnSubmit("));
+    CHECK(Has(Function(raster, "void Rasterizer::OnSubmit("), "AlnVisualDiag::session.AutoCapture("));
     const std::string sample = Function(raster, "void Rasterizer::SampleGds(");
     CHECK(Has(sample, "scheduler.Finish();") && Has(sample, "GetGdsBuffer()"));
-    CHECK(!Has(sample, "memory->") && !Has(sample, "guest"));
+    CHECK(!Has(sample, "memory->") && !Has(sample, "TryWriteBacking"));
+    std::size_t finish_calls = 0;
+    for (std::size_t at = sample.find("scheduler.Finish();"); at != std::string::npos;
+         at = sample.find("scheduler.Finish();", at + 1)) {
+        ++finish_calls;
+    }
+    CHECK(finish_calls == 1);
+    CHECK(Has(sample, "VISUAL DIAGNOSTICS PARTICLE SAMPLE") && Has(sample, "VISUAL DIAGNOSTICS COUNTER SAMPLE"));
+    CHECK(Has(sample, "DiagnosticReadback(") && Has(sample, "texture_cache.SampleImage("));
+    CHECK(Has(sample, "ResourceSampleLine(") && Has(sample, "VerifiedDiscrepancyLine("));
+    const std::string gpu_cache = ReadSource("gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp");
+    const std::string readback = Function(gpu_cache, "BufferCache::DiagnosticReadbackCompletion BufferCache::DiagnosticReadback(");
+    CHECK(Has(readback, "IsRegionGpuModified(") && !Has(readback, "TryWriteBacking") &&
+          !Has(readback, "scheduler.Finish"));
+    CHECK(!Has(readback, "&requests") && Has(readback, "item.size") &&
+          Has(readback, "AlnDiag::CopyBytes(") && Has(readback, "gpu_written"));
+    CHECK(Has(readback, "NotGpuWritten") && Has(readback, "InvalidMapping"));
+    const std::string diagnostic_buffer =
+        Function(gpu_cache, "std::pair<const Buffer*, u64> BufferCache::ObtainBufferForDiagnostics(");
+    CHECK(Has(diagnostic_buffer, "FindArena(") && Has(diagnostic_buffer, "RangeResident(") &&
+          !Has(diagnostic_buffer, "EnsureResident(") && Has(diagnostic_buffer, "Offset") &&
+          Has(diagnostic_buffer, "Handle()") && Has(diagnostic_buffer, "SizeBytes") &&
+          Has(diagnostic_buffer, "IsRegionCpuModified"));
+    CHECK(Has(sample, "gpu_written = true"));
+    const std::string texture_source = ReadSource("gpu/shadps4/video_core/texture_cache/texture_cache.cpp");
+    const std::string image_sample =
+        Function(texture_source, "std::optional<TextureCache::PendingImageSample> TextureCache::SampleImage(");
+    CHECK(Has(image_sample, "runtime.DownloadImage(") && !Has(image_sample, "scheduler.Finish") &&
+          Has(image_sample, "XXH3_64bits") && Has(image_sample, "FreeDeferred("));
+    const std::string diag_source = ReadSource("gpu/shim/aln_visual_diag.h");
+    CHECK(Has(diag_source, "VISUAL DIAGNOSTICS MARKER S%llu start"));
+    CHECK(Has(diag_source, "VISUAL DIAGNOSTICS MARKER S%llu capture %llu begin"));
+    CHECK(Has(diag_source, "VISUAL DIAGNOSTICS MARKER S%llu capture %llu end"));
+    CHECK(Has(diag_source, "VISUAL DIAGNOSTICS MARKER S%llu stop"));
+    CHECK(Has(diag_source, "the retained frames contained none; this session's counters:"));
+    CHECK(!Has(diag_source, "capture_missed_hint") && Has(diag_source, "MaxAnomalyDetailed") &&
+          Has(diag_source, "MaxScheduledDetailed"));
+    const std::string auto_capture = Function(diag_source, "std::vector<std::string> AutoCapture(");
+    CHECK(!auto_capture.empty() && !Has(auto_capture, "MissedInvalidation"));
     CHECK(Has(driver, "visual_report_.Poll(now)") && Has(driver, "visual_report_.Final(now)"));
-    // The Graphics page: the session toggle, and its capture row only while it runs; every action logged.
-    CHECK(Has(menu, "rows.push_back({Kind::VisualDiagnostics, 0});\n            if (AlnVisualDiag::session.Active()) {\n"
-                    "                rows.push_back({Kind::VisualCapture, 0});"));
-    CHECK(Has(menu, "LogLines(AlnVisualDiag::session.Active() ? AlnVisualDiag::session.Stop(now, false)"));
-    CHECK(Has(menu, "LogLines(AlnVisualDiag::session.RequestCapture());"));
-    CHECK(!Has(menu, "AlnVisualDiag::capture.Request()"));
+    // F3 is the only control: no Visual Diagnostics or capture rows remain in the F1 menu.
+    CHECK(!Has(menu, "Kind::VisualDiagnostics") && !Has(menu, "Kind::VisualCapture"));
+    CHECK(!Has(menu, "Capture now") && !Has(menu, "kVisualCaptureHelp"));
+    CHECK(!Has(menu, "AlnVisualDiag::session.Active()"));
     // Passes are recorded while a session or a capture runs; the game's close ends a session.
     CHECK(Has(Function(raster, "RenderState Rasterizer::BeginRenderingFull("), "if (AlnVisualDiag::RecordingPasses()) {"));
     CHECK(Has(Function(raster, "void Rasterizer::RecordPass("), "Count::SessionPasses"));
@@ -843,7 +1235,7 @@ void TestSources() {
     const std::string reset = Function(raster, "void Rasterizer::ResetBindings(");
     CHECK(reset.find("NoteImageUses();") < reset.find("texture_cache.GetImage(image_id).binding = {};"));
     const std::string common = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_common.cpp");
-    CHECK(Has(common, "AlnVisualDiag::SetCurrentShaders(cs);") && Has(common, "AlnVisualDiag::SetCurrentShaders(vs, gs, ps);"));
+    CHECK(Has(common, "AlnVisualDiag::SetCurrentComputeShader(cs);") && Has(common, "AlnVisualDiag::SetCurrentShaders(vs, gs, ps);"));
     CHECK(Has(raster, "if (AlnVisualDiag::RecordingPasses()) {\n                        "
                       "AlnVisualDiag::Record(AlnVisualDiag::Kind::BufferWrite"));
     CHECK(refresh.find("NoteUpload(image);") < refresh.find("runtime.UploadImage("));
@@ -1309,7 +1701,8 @@ int main() {
     TestChangePastFirstTexelsUploads();
     TestContentBackToAnOlderGenerationUploads();
     TestUnchangedBytesSkipUpload();
-    TestUnknownContentIsNeverUnchanged();
+    TestRecheckRanges();
+    TestUploadedContentIdentity();
     TestShaderTally();
     TestHistoryFramesAndWrap();
     TestHistoryConcurrentPublication();
@@ -1317,6 +1710,7 @@ int main() {
     TestGrowShrinkWithWriters();
     TestHeavyWorkload264();
     TestClassification();
+    TestCurrentShaderStages();
     TestTextureTracker();
     TestMinuteLine();
     TestCaptureFourCompleteFrames();
@@ -1324,6 +1718,17 @@ int main() {
     TestSessionsAndSummaries();
     TestBlockWriterBudget();
     TestSessionMarkers();
+    TestAutomaticCaptureCadence();
+    TestRapidToggleIsProblemMarker();
+    TestCaptureScopes();
+    TestPeriodicCollector();
+    TestAnomalyCaptureHint();
+    TestDiagnosticStringOwnership();
+    TestManyPeriodicCaptures();
+    TestDiagnosticCopyBounds();
+    TestIndirectValueSamples();
+    TestResourceSamples();
+    TestDependencyWindowFallback();
     TestNonzeroDwordsBounded();
     TestStartupLine();
     TestTimelineFormat();

@@ -248,6 +248,8 @@ void TestStagingLayout() {
 
 namespace Early = AlnEarlySubmit;
 
+constexpr std::uint64_t Wait = Early::MinWaitNs;
+
 struct FakeClock {
     Early::Clock::time_point now{};
     Early::Clock::time_point operator()() const {
@@ -266,67 +268,87 @@ void TestEarlySubmitNeedsReadbackWaits() {
     policy.EndGuestSubmission(0);
     CHECK(!policy.Armed(0));
     CHECK(!policy.OnCommand(6, 0, clock));
+    const auto stats = policy.GetStats();
+    CHECK(stats.submissions == 1 && stats.waited == 0 && stats.below_threshold == 1 && stats.flushes == 0);
 }
 
-// A readback wait in this guest submission arms it; submission needs MinCommands and MinRecording since the last one.
+// A readback wait in this guest submission arms it; submission needs MinCommands and MinRecording since the last one,
+// and happens at most once before the guest submission ends.
 void TestEarlySubmitThresholds() {
     Early::Policy policy;
     FakeClock clock;
     u64 tick = 10;
-    CHECK(!policy.OnCommand(tick, 1, clock));
+    CHECK(!policy.OnCommand(tick, Wait, clock));
     for (u32 i = 1; i < Early::MinCommands - 1; ++i) {
         clock.now += std::chrono::milliseconds(1);
-        CHECK(!policy.OnCommand(tick, 1, clock));
+        CHECK(!policy.OnCommand(tick, Wait, clock));
     }
     clock.now += std::chrono::milliseconds(1);
-    CHECK(policy.OnCommand(tick, 1, clock));
-    ++tick;
+    CHECK(policy.OnCommand(tick, Wait, clock));
     for (u32 i = 0; i < 100; ++i) {
-        CHECK(!policy.OnCommand(tick, 1, clock));
+        clock.now += std::chrono::milliseconds(1);
+        CHECK(!policy.OnCommand(tick, Wait, clock));
     }
-    clock.now += Early::MinRecording - std::chrono::microseconds(1);
-    CHECK(!policy.OnCommand(tick, 1, clock));
-    clock.now += std::chrono::microseconds(1);
-    CHECK(policy.OnCommand(tick, 1, clock));
-    // A readback wait submits too (new tick): counting starts again.
+    // A later guest submission starts with a clean budget.
+    policy.EndGuestSubmission(2 * Wait);
     ++tick;
     clock.now += std::chrono::seconds(1);
-    CHECK(!policy.OnCommand(tick, 2, clock));
+    CHECK(!policy.OnCommand(tick, 2 * Wait, clock));
+    for (u32 i = 1; i < Early::MinCommands - 1; ++i) {
+        clock.now += std::chrono::milliseconds(1);
+        CHECK(!policy.OnCommand(tick, 2 * Wait, clock));
+    }
+    clock.now += std::chrono::milliseconds(1);
+    CHECK(policy.OnCommand(tick, 2 * Wait, clock));
+    const auto stats = policy.GetStats();
+    CHECK(stats.submissions == 1 && stats.waited == 1 && stats.below_threshold == 0 && stats.flushes == 2 &&
+          stats.commands_at_flush == 2 * Early::MinCommands);
 }
 
 // Armed for the guest submission after one that waited, disarmed after one that did not.
 void TestEarlySubmitArmingAcrossSubmissions() {
     Early::Policy policy;
-    policy.EndGuestSubmission(3);
-    CHECK(policy.Armed(3));
-    policy.EndGuestSubmission(3);
-    CHECK(!policy.Armed(3));
-    CHECK(policy.Armed(4));
-    policy.EndGuestSubmission(4);
-    CHECK(policy.Armed(4));
+    policy.EndGuestSubmission(Wait);
+    CHECK(policy.Armed(Wait));
+    policy.EndGuestSubmission(Wait);
+    CHECK(!policy.Armed(Wait));
+    CHECK(policy.Armed(2 * Wait));
+    policy.EndGuestSubmission(2 * Wait);
+    CHECK(policy.Armed(2 * Wait));
     FakeClock clock;
-    u32 submits = 0;
-    for (u32 i = 0; i < 64; ++i) {
-        clock.now += std::chrono::microseconds(100);
-        submits += policy.OnCommand(20 + submits, 4, clock);
-    }
-    CHECK(submits > 0);
+    auto run = [&](u64 waits) {
+        u32 submits = 0;
+        for (u32 i = 0; i < 64; ++i) {
+            clock.now += std::chrono::milliseconds(1);
+            submits += policy.OnCommand(90, waits, clock);
+        }
+        return submits;
+    };
+    CHECK(run(2 * Wait) == 1);
+    // No new wait: the next guest submission is not armed.
+    policy.EndGuestSubmission(2 * Wait);
+    CHECK(!policy.Armed(2 * Wait) && run(2 * Wait) == 0);
+    // Another wait arms it again.
+    policy.EndGuestSubmission(3 * Wait);
+    CHECK(run(3 * Wait) == 1);
 }
 
-// The submission rate stays bounded: 1000 commands over 10 ms give at most one submission per MinRecording.
+// One flush per guest submission: the frame is not fragmented into a queue submission every MinRecording.
 void TestEarlySubmitRateIsBounded() {
     Early::Policy policy;
     FakeClock clock;
     u64 tick = 1;
     u32 submits = 0;
-    for (int i = 0; i < 1000; ++i) {
-        clock.now += std::chrono::microseconds(10);
-        if (policy.OnCommand(tick, 1, clock)) {
-            ++submits;
-            ++tick;
+    for (u32 frame = 0; frame < 100; ++frame) {
+        const u64 waits = (frame + 1) * Wait;
+        policy.EndGuestSubmission(waits);
+        for (int i = 0; i < 10; ++i) {
+            clock.now += std::chrono::milliseconds(1);
+            submits += policy.OnCommand(tick, waits, clock);
         }
+        ++tick;
     }
-    CHECK(submits >= 15 && submits <= 20);
+    CHECK(submits == 100);
 }
 
 void Add(std::atomic<u64>& counter, u64 value) {
@@ -347,6 +369,7 @@ void TestReadbackLine() {
     Add(counters.read_downloads, 30);
     Add(counters.invalidate_downloads, 20);
     Add(counters.download_waits, 33601);
+    Add(counters.blocked_waits, 33500);
     Add(counters.download_bytes, 33601ull * 64 * 1024);
     Stats::AddWait(counters, 21'760'000'000ull - 12'500'000);
     Stats::AddWait(counters, 12'500'000);
@@ -360,9 +383,9 @@ void TestReadbackLine() {
         CHECK(lines[0].rfind("GPU Write-Through OFF, last 60 s: 33650 write faults", 0) == 0);
         CHECK(lines[1] ==
               "GPU buffer readbacks, last 60 s: 33650 requests (33600 write faults, 30 reads, 20 invalidations), "
-              "33601 GPU waits (21760.0 ms, max 21747.50 ms, avg 0.65 ms), 2150464.0 KiB, 49 without GPU data, "
-              "3 batched, 2 full overwrites (8.0 KiB), 900 early submissions; session: 33650 requests, 33601 GPU "
-              "waits (21760.0 ms, max 21747.50 ms), 2 full overwrites, 900 early submissions");
+              "33601 GPU waits (33500 blocked, 21760.0 ms, max 21747.50 ms, avg 0.65 ms), 2150464.0 KiB, 49 without "
+              "GPU data, 3 batched, 2 full overwrites (8.0 KiB), 900 early submissions; session: 33650 requests, 33601 "
+              "GPU waits (21760.0 ms, max 21747.50 ms), 2 full overwrites, 900 early submissions");
     }
     // The next window has its own maximum; the session keeps the largest.
     Add(counters.downloads, 1);
@@ -373,7 +396,7 @@ void TestReadbackLine() {
     CHECK(next.size() == 2);
     if (next.size() == 2) {
         CHECK(next[1].rfind("GPU buffer readbacks, window closed, last 10 s: 1 requests (1 write faults, 0 reads, 0 "
-                            "invalidations), 1 GPU waits (2.0 ms, max 2.00 ms, avg 2.00 ms)",
+                            "invalidations), 1 GPU waits (0 blocked, 2.0 ms, max 2.00 ms, avg 2.00 ms)",
                             0) == 0);
         CHECK(next[1].find("session: 33651 requests, 33602 GPU waits (21762.0 ms, max 21747.50 ms)") !=
               std::string::npos);
@@ -449,6 +472,11 @@ void TestSources() {
     CHECK(Count(cache, "scheduler.Finish();") == 2);
     CHECK(Count(Function(cache, "bool BufferCache::ReclaimForBacking("), "scheduler.Finish();") == 1);
     CHECK(!Has(cache, "void BufferCache::DownloadMemory("));
+    // Small per-frame textures are snapshotted under the texture cache lock, not while the copy threads run.
+    const std::string image = Function(cache, "std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(");
+    CHECK(Has(image, "size <= SMALL_IMAGE_SNAPSHOT && !AlnToggle::Disabled(AlnToggle::SmallImageSnapshot)"));
+    CHECK(image.find("memory->CopySparseMemory(") < image.find("if (!AlnToggle::Disabled(AlnToggle::DeferredUploads))"));
+    CHECK(Has(ReadSource("gpu/shadps4/video_core/buffer_cache/buffer_cache.h"), "SMALL_IMAGE_SNAPSHOT = 64_KB"));
 
     // Early submission at the end of every recorded draw and dispatch, after the hand-off to the recording thread.
     CHECK(Count(raster, "    EndRecordedCommand();\n}") == 4);
@@ -459,7 +487,7 @@ void TestSources() {
     }
     const std::string end = Function(raster, "void Rasterizer::EndRecordedCommand(");
     CHECK(end.find("scheduler.KickRecording();") < end.find("AlnToggle::Disabled(AlnToggle::EarlySubmit)"));
-    CHECK(end.find("early_submit.OnCommand(scheduler.CurrentTick(), readback_waits") < end.find("scheduler.Flush();"));
+    CHECK(end.find("early_submit.OnCommand(scheduler.CurrentTick(), readback_wait_ns") < end.find("scheduler.Flush();"));
     CHECK(Has(end, "counters.early_submits.fetch_add(1"));
     CHECK(!Has(end, "Finish(") && !Has(end, "Wait("));
     const std::string submit = Function(raster, "void Rasterizer::OnSubmit(");

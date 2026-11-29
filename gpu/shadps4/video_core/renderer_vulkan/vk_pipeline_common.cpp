@@ -37,7 +37,7 @@ void Pipeline::TraceUse(u64 groups) const {
         const u64 cs = hash(Shader::SwStage::Compute);
         SetLastDispatch(cs, groups);
         if (AlnVisualDiag::SessionActive()) {
-            AlnVisualDiag::SetCurrentShaders(cs);
+            AlnVisualDiag::SetCurrentComputeShader(cs);
         }
         if (note) {
             NoteShaders(PipelineKind::Compute, cs);

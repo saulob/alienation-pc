@@ -15,25 +15,29 @@ public:
         return XXH3_64bits(bytes, size);
     }
 
-    /// At the first write fault next to the image since its upload, before the write lands.
-    void BeforeFirstWrite(const void* bytes, std::size_t size) noexcept {
-        if (hash_ == 0) {
-            hash_ = Hash(bytes, size);
-        }
+    /// The bytes the last upload read; invalid when the image was last written by the GPU.
+    void Uploaded(u64 hash) noexcept {
+        hash_ = hash;
+        valid_ = true;
     }
 
-    /// Whether the image's whole guest bytes still equal the upload: a change anywhere, or bytes back to an older
-    /// generation, is not.
-    bool Unchanged(const void* bytes, std::size_t size) const noexcept {
-        return hash_ != 0 && hash_ == Hash(bytes, size);
-    }
-
-    void Uploaded() noexcept {
+    void Invalidate() noexcept {
         hash_ = 0;
+        valid_ = false;
+    }
+
+    /// Whether the image's whole guest bytes still equal the last upload: only that content can be skipped.
+    bool Unchanged(const void* bytes, std::size_t size) const noexcept {
+        return valid_ && hash_ == Hash(bytes, size);
+    }
+
+    bool Valid() const noexcept {
+        return valid_;
     }
 
 private:
     u64 hash_ = 0;
+    bool valid_ = false;
 };
 
 } // namespace VideoCore

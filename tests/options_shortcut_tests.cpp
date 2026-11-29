@@ -288,15 +288,15 @@ void TestVisualDiagKey() {
     // The help names the key, or says the shortcut is disabled.
     aln::LauncherSettings help(aln::PathFromUtf8(WriteSettings("help.ini", "")));
     CHECK(aln::VisualDiagnosticsHelp(help) ==
-          "Press F3 during gameplay to enable or disable Visual Diagnostics. While it is On, additional rendering "
-          "information is recorded continuously until you turn it Off or close the game, to help investigate graphical "
-          "artifacts, flickering and missing effects. You can submit it through Bug Report; nothing is sent "
+          "Press F3 during gameplay to start recording; the first detailed capture and the automatic periodic samples "
+          "need no other action. Press it again to stop. If the problem appears while recording, turn it off and "
+          "immediately on again to mark that period. You can submit the log through Bug Report; nothing is sent "
           "automatically.");
     help.Set(aln::kVisualDiagKeyKey, "pgdown");
     CHECK(aln::VisualDiagnosticsHelp(help).starts_with("Press PageDown during gameplay"));
     help.Set(aln::kVisualDiagKeyKey, "off");
     CHECK(aln::VisualDiagnosticsHelp(help).starts_with("The Visual Diagnostics keyboard shortcut is disabled."));
-    CHECK(Contains(aln::VisualDiagnosticsHelp(help), "in-game Options menu (F1)"));
+    CHECK(Contains(aln::VisualDiagnosticsHelp(help), "Choose a key here to record"));
 
     // In game: F1 opens the menu with any modifiers, as before; the diagnostics key alone toggles; never F1 or F2.
     for (unsigned mods : {unsigned(SDL_KMOD_NONE), unsigned(SDL_KMOD_LSHIFT), unsigned(SDL_KMOD_LCTRL)}) {
@@ -334,14 +334,15 @@ void TestVisualDiagKey() {
     const std::string toggle_body = overlay.substr(toggle, overlay.find("\n}\n", toggle) - toggle);
     CHECK(Contains(toggle_body, "AlnVisualDiag::session.Stop(now, false)") &&
           Contains(toggle_body, "AlnVisualDiag::session.Start(now)") && !Contains(toggle_body, "options_open"));
-    // The shortcut and the Options menu row drive the one session.
+    // F3 is the only diagnostic control: the F1 menu has no session toggle or capture row.
     const std::string options_menu = ReadSource("gpu/shim/aln_options_menu.cpp");
-    CHECK(Contains(options_menu, "LogLines(AlnVisualDiag::session.Active() ? AlnVisualDiag::session.Stop(now, false)"));
+    CHECK(!Contains(options_menu, "Kind::VisualDiagnostics") && !Contains(options_menu, "Kind::VisualCapture") &&
+          !Contains(options_menu, "Capture now"));
     CHECK(Contains(overlay, "static const bool pad_recording = aln_pad_record_active() != 0;"));
-    // The menu row does not depend on the keyboard shortcut: it is there whatever the key, Off or blocked.
     const size_t rows_at = options_menu.find("std::vector<RowRef> RowsOf(Page page) {");
     const std::string rows = options_menu.substr(rows_at, options_menu.find("\n}\n", rows_at) - rows_at);
-    CHECK(Contains(rows, "rows.push_back({Kind::VisualDiagnostics, 0});") && !Contains(rows, "visual_diag_key"));
+    CHECK(!Contains(rows, "Kind::VisualDiagnostics") && !Contains(rows, "Kind::VisualCapture") &&
+          !Contains(rows, "visual_diag_key"));
 
     // The launcher: the shortcut row with the port hotkeys on Controls, the explanation on Graphics.
     const std::string launcher = ReadSource("launcher/launcher.cpp");

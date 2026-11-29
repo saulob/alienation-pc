@@ -1263,7 +1263,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         program->modules, program->last_used, spec,
         [](const Program::Module& m) -> const Shader::StageSpecialization& { return m.spec; },
         disk_restore_allowed && !program->pending,
-        [&](size_t idx) { return TryLoadPermutationFromDisk(*program, params.hash, idx); });
+        [&](size_t idx) { return TryLoadPermutationFromDisk(*program, params.hash, spec, idx); });
     const size_t perm_idx = slot.index;
     const u64 perm_hash = HashCombine(params.hash, perm_idx);
 

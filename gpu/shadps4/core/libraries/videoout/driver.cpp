@@ -779,6 +779,7 @@ AlnPerf::Metrics PerfMetrics() {
     const auto& visual = AlnVisualDiag::counters;
     AlnPerf::Metrics m{};
     m[AlnPerf::GpuCpuUs] = load(AlnStats::gpu_user_us) + load(AlnStats::gpu_sys_us);
+    m[AlnPerf::GpuCpuCycles] = load(AlnStats::gpu_thread_cycles);
     m[AlnPerf::GpuIdleNs] = load(AlnStats::gpu_idle_ns);
     m[AlnPerf::GpuTickWaitNs] = load(AlnStats::tick_wait_ns);
     m[AlnPerf::RecordingWaitNs] = load(AlnStats::sync_recording_ns);
@@ -787,7 +788,7 @@ AlnPerf::Metrics PerfMetrics() {
     m[AlnPerf::PresentWaitNs] = load(AlnStats::present_frame_wait_ns);
     m[AlnPerf::Draws] = load(AlnStats::draws);
     m[AlnPerf::Dispatches] = load(AlnStats::dispatches);
-    m[AlnPerf::Submissions] = load(AlnStats::submissions);
+    m[AlnPerf::Submissions] = load(visual[std::size_t(AlnVisualDiag::Count::Submissions)]);
     m[AlnPerf::Readbacks] = load(readbacks.downloads);
     m[AlnPerf::ReadbackWaits] = load(readbacks.download_waits);
     m[AlnPerf::ReadbackWaitNs] = load(readbacks.wait_ns);

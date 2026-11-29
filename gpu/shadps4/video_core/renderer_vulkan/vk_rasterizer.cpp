@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
+#include <memory>
 #include <xxhash.h>
 #include "aln_toggles.h"
 #include "aln_write_through_stats.h"
@@ -1122,7 +1123,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         const auto* info = stages[u32(stage)];
         return info ? info->pgm_hash : 0;
     };
-    AlnVisualDiag::Record(AlnVisualDiag::Kind::IndirectDraw, u8(gpu_args) | u8(count_address != 0) << 1,
+    AlnVisualDiag::Record(AlnVisualDiag::Kind::IndirectDraw,
+                          u8(gpu_args) | u8(count_address != 0) << 1 | u8(is_indexed) << 2,
                           stage_hash(Shader::SwStage::Vertex), stage_hash(Shader::SwStage::Fragment),
                           indirect.args);
     auto [buffer, base] = buffer_cache.ObtainBuffer(indirect.args, args_size, false);
@@ -1353,9 +1355,9 @@ void Rasterizer::EndRecordedCommand() {
     if (AlnToggle::Disabled(AlnToggle::EarlySubmit)) {
         return;
     }
-    const u64 readback_waits =
-        AlnWriteThroughStats::counters.download_waits.load(std::memory_order_relaxed);
-    if (early_submit.OnCommand(scheduler.CurrentTick(), readback_waits,
+    const u64 readback_wait_ns =
+        AlnWriteThroughStats::counters.wait_ns.load(std::memory_order_relaxed);
+    if (early_submit.OnCommand(scheduler.CurrentTick(), readback_wait_ns,
                                [] { return AlnEarlySubmit::Clock::now(); })) {
         scheduler.Flush();
         AlnWriteThroughStats::counters.early_submits.fetch_add(1, std::memory_order_relaxed);
@@ -1365,7 +1367,7 @@ void Rasterizer::EndRecordedCommand() {
 void Rasterizer::OnSubmit() {
     DrainDrawPipe();
     early_submit.EndGuestSubmission(
-        AlnWriteThroughStats::counters.download_waits.load(std::memory_order_relaxed));
+        AlnWriteThroughStats::counters.wait_ns.load(std::memory_order_relaxed));
     if (fault_process_pending) {
         fault_process_pending = false;
         buffer_cache.ProcessFaultBuffer();
@@ -1374,23 +1376,277 @@ void Rasterizer::OnSubmit() {
     texture_cache.RunGarbageCollector();
     runtime.TickFrame();
     buffer_cache.RetireMigratedArenas();
-    for (const auto& line : visual_diag.OnSubmit([this](auto& sample) { SampleGds(sample); },
-                                                 [this] { return VisualDiagHeader(); })) {
+    for (const auto& line : visual_diag.OnSubmit(
+             [this](auto& sample, bool final, bool detailed, const auto& events, u64 first, u64 last) {
+                 SampleGds(sample, final, detailed, events, first, last);
+             },
+             [this] { return VisualDiagHeader(); })) {
         aln_log_line(stdout, line.c_str());
+    }
+    for (const auto& line : AlnVisualDiag::session.AutoCapture(std::chrono::steady_clock::now())) {
+        aln_log_line(stdout, line.c_str());
+    }
+    // Every two seconds of a diagnostics session: why early submission fired or did not, and the GPU thread's exact
+    // cycle count beside the coarse Windows thread timer (GetThreadTimes advances in ~15.6 ms steps).
+    static std::uint64_t next_counter_sample = 0, last_user_us = 0, last_sys_us = 0, last_cycles = 0;
+    static AlnEarlySubmit::Policy::Stats baseline{};
+    static bool was_active = false;
+    if (!AlnVisualDiag::SessionActive()) {
+        next_counter_sample = 0;
+        last_user_us = last_sys_us = last_cycles = 0;
+        baseline = {};
+        was_active = false;
+    } else {
+        const std::uint64_t frame = AlnVisualDiag::history.Frame();
+        if (!was_active) {
+            baseline = early_submit.GetStats();
+            last_user_us = AlnStats::gpu_user_us.load(std::memory_order_relaxed);
+            last_sys_us = AlnStats::gpu_sys_us.load(std::memory_order_relaxed);
+            last_cycles = AlnStats::gpu_thread_cycles.load(std::memory_order_relaxed);
+            next_counter_sample = frame + 120;
+            was_active = true;
+        }
+        if (frame >= next_counter_sample) {
+            next_counter_sample = frame + 120;
+            const auto stats = early_submit.GetStats();
+            const auto stat = [&](std::uint64_t AlnEarlySubmit::Policy::Stats::*member) {
+                return stats.*member - std::min(stats.*member, baseline.*member);
+            };
+            const std::uint64_t user = AlnStats::gpu_user_us.load(std::memory_order_relaxed);
+            const std::uint64_t sys = AlnStats::gpu_sys_us.load(std::memory_order_relaxed);
+            const std::uint64_t cycles = AlnStats::gpu_thread_cycles.load(std::memory_order_relaxed);
+            const std::uint64_t user_delta = user > last_user_us ? user - last_user_us : 0;
+            const std::uint64_t sys_delta = sys > last_sys_us ? sys - last_sys_us : 0;
+            const std::uint64_t cycle_delta = cycles > last_cycles ? cycles - last_cycles : 0;
+            const std::uint64_t frames = 120;
+            const std::uint64_t flushes = stat(&AlnEarlySubmit::Policy::Stats::flushes);
+            std::string line = fmt::format(
+                "VISUAL DIAGNOSTICS COUNTER SAMPLE S{} f={} early-submit: submissions {}, waited>=0.5ms {}, below "
+                "threshold {}, flushes {}, commands/flush {:.1f}, armed but unflushed {}; GPU thread CPU {:.2f} ms/frame "
+                "(user+sys), {} cycles/frame",
+                AlnVisualDiag::session.Id(), frame, stat(&AlnEarlySubmit::Policy::Stats::submissions),
+                stat(&AlnEarlySubmit::Policy::Stats::waited), stat(&AlnEarlySubmit::Policy::Stats::below_threshold),
+                flushes, flushes ? double(stat(&AlnEarlySubmit::Policy::Stats::commands_at_flush)) / double(flushes) : 0.0,
+                stat(&AlnEarlySubmit::Policy::Stats::armed_unflushed),
+                double(user_delta + sys_delta) / 1e3 / double(frames), cycle_delta / frames);
+            aln_log_line(stdout, line.c_str());
+            last_user_us = user;
+            last_sys_us = sys;
+            last_cycles = cycles;
+        }
     }
 }
 
-// Only for an explicit capture: the GDS buffer holds the counters the game's effect shaders append to.
-void Rasterizer::SampleGds(AlnVisualDiag::GdsSample& sample) {
+// Only for a capture: the GDS buffer holds the counters the game's effect shaders append to. GPU-read extras are
+// recorded before the same finish, so a captured frame still spends at most one synchronous wait.
+void Rasterizer::SampleGds(AlnVisualDiag::GdsSample& sample, bool final, bool detailed,
+                           const std::vector<AlnVisualDiag::Event>& events, std::uint64_t first_frame,
+                           std::uint64_t last_frame) {
+    static std::uint64_t rotation = 0;
+    const std::uint64_t session_id = AlnVisualDiag::session.Id();
+    const std::uint64_t round = detailed ? 0 : rotation++;
+    std::vector<AlnVisualDiag::Dependency> deps;
+    std::vector<const AlnVisualDiag::Dependency*> selected;
+    std::shared_ptr<VideoCore::BufferCache::DiagnosticResults> results;
+    std::vector<VideoCore::BufferCache::DiagnosticReadbackRequest> requests;
+    std::vector<std::pair<AlnVisualDiag::TextureTracker::Entry, VideoCore::TextureCache::PendingImageSample>> images;
+    VideoCore::BufferCache::DiagnosticReadbackCompletion readback_done;
+    if (final) {
+        deps = AlnVisualDiag::FindDependencies(events, first_frame, last_frame + 1);
+        const std::size_t max_indirect = detailed ? 32 : 4;
+        for (std::size_t n = 0; n < deps.size() && selected.size() < max_indirect; ++n) {
+            const auto& dep = deps[(round + n) % deps.size()];
+            const bool seen = std::any_of(selected.begin(), selected.end(),
+                                          [&](const auto* other) { return other->args == dep.args; });
+            if (!seen) {
+                selected.push_back(&dep);
+            }
+        }
+        requests.reserve(selected.size());
+        results = std::make_shared<VideoCore::BufferCache::DiagnosticResults>();
+        results->resize(selected.size());
+        for (const auto* dep : selected) {
+            requests.push_back({.address = dep->args,
+                                .size = dep->dispatch ? 12u : (dep->indexed ? 20u : 16u),
+                                .gpu_written = true});
+        }
+        readback_done = buffer_cache.DiagnosticReadback(requests, results);
+
+        std::vector<AlnVisualDiag::TextureTracker::Entry> resources;
+        for (const auto& entry : AlnVisualDiag::textures.Ranked(AlnVisualDiag::RankedTextures)) {
+            if ((entry.image & 0xFFFF) == 109) {
+                resources.push_back(entry);
+            }
+        }
+        const std::size_t max_resources = std::min<std::size_t>(detailed ? 4 : 1, resources.size());
+        for (std::size_t n = 0; n < max_resources; ++n) {
+            const auto& entry = resources[(round + n) % resources.size()];
+            if (auto pending = texture_cache.SampleImage(entry.uid)) {
+                images.emplace_back(entry, std::move(*pending));
+            } else {
+                AlnVisualDiag::ResourceSample missing;
+                missing.uid = entry.uid;
+                missing.address = entry.address;
+                missing.guest_bytes = entry.bytes;
+                missing.format = u32(entry.image & 0xFFFF);
+                missing.width = u32((entry.image >> 16) & 0xFFFF);
+                missing.height = u32((entry.image >> 32) & 0xFFFF);
+                const std::string line = AlnVisualDiag::ResourceSampleLine(session_id, missing);
+                aln_log_line(stdout, line.c_str());
+                AlnVisualDiag::session.NoteSample(line);
+            }
+        }
+    }
+
     const auto start = std::chrono::steady_clock::now();
     scheduler.Finish();
     sample.wait_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (readback_done) {
+        readback_done();
+    }
+    for (auto& [entry, pending] : images) {
+        if (pending.complete) {
+            pending.complete();
+        }
+    }
     const auto* gds = buffer_cache.GetGdsBuffer();
     std::array<u32, AlnVisualDiag::GdsDwordsRead> dwords{};
     const size_t bytes = std::min(gds->mapped_data.size(), sizeof(dwords));
     std::memcpy(dwords.data(), gds->mapped_data.data(), bytes);
     sample.values = AlnVisualDiag::NonzeroDwords(dwords.data(), bytes / sizeof(u32));
+
+    static std::array<u32, AlnVisualDiag::GdsDwordsRead> previous{};
+    static std::uint64_t previous_frame = ~0ull;
+    const bool continuous = previous_frame != ~0ull && sample.frame == previous_frame + 1;
+    std::string counters = AlnVisualDiag::Format(
+        "VISUAL DIAGNOSTICS COUNTER SAMPLE S%llu f%llu GDS raw nonzero dwords 0-63:", AlnVisualDiag::U(session_id),
+        AlnVisualDiag::U(sample.frame));
+    std::size_t shown = 0;
+    for (std::size_t i = 0; i < 64 && shown < 12; ++i) {
+        if (dwords[i] == 0 && (!continuous || previous[i] == 0)) {
+            continue;
+        }
+        counters += AlnVisualDiag::Format(" [%zu]=%u", i, dwords[i]);
+        if (continuous) {
+            counters += AlnVisualDiag::Format("(%+lld)", static_cast<long long>(std::int64_t(dwords[i]) -
+                                                                               std::int64_t(previous[i])));
+        }
+        ++shown;
+    }
+    if (shown == 0) {
+        counters += " none";
+    }
+    counters += continuous ? "; delta against the previous captured frame; semantics not assumed"
+                           : "; first captured frame, no delta; semantics not assumed";
+    aln_log_line(stdout, counters.c_str());
+
+    std::string particle = AlnVisualDiag::Format("VISUAL DIAGNOSTICS PARTICLE SAMPLE S%llu f%llu GDS [1]=%u [2]=%u "
+                                                 "[3]=%u [4]=%u [5]=%u",
+                                                 AlnVisualDiag::U(session_id), AlnVisualDiag::U(sample.frame), dwords[1],
+                                                 dwords[2], dwords[3], dwords[4], dwords[5]);
+    if (continuous) {
+        particle += AlnVisualDiag::Format("; delta [1..5] %+lld %+lld %+lld %+lld %+lld",
+                                          static_cast<long long>(std::int64_t(dwords[1]) - std::int64_t(previous[1])),
+                                          static_cast<long long>(std::int64_t(dwords[2]) - std::int64_t(previous[2])),
+                                          static_cast<long long>(std::int64_t(dwords[3]) - std::int64_t(previous[3])),
+                                          static_cast<long long>(std::int64_t(dwords[4]) - std::int64_t(previous[4])),
+                                          static_cast<long long>(std::int64_t(dwords[5]) - std::int64_t(previous[5])));
+    }
+    particle += AlnVisualDiag::Format("; %llu GDS-writing shaders seen; append/spawn roles not proven",
+                                      AlnVisualDiag::U(AlnVisualDiag::gds_shaders.Keys()));
+    // If a counter holds a plausible dword offset into the 64 KiB GDS buffer, show the eight dwords there. This is a
+    // raw follow, not a proven pointer: it keeps the particle buffers visible without assuming their layout.
+    const auto* gds_dwords = reinterpret_cast<const u32*>(gds->mapped_data.data());
+    const std::size_t gds_count = gds->mapped_data.size() / sizeof(u32);
+    const auto follow = [&](u32 offset, const char* label) {
+        if (offset == 0 || std::uint64_t(offset) + 8 > gds_count) {
+            return std::string{};
+        }
+        std::string text = AlnVisualDiag::Format("; at %s=%u (raw dwords):", label, offset);
+        for (u32 i = 0; i < 8; ++i) {
+            text += AlnVisualDiag::Format(" %08x", gds_dwords[offset + i]);
+        }
+        return text;
+    };
+    particle += follow(dwords[4], "[4]");
+    particle += follow(dwords[5], "[5]");
+    if (final) {
+        particle += "; final captured frame";
+    }
+    aln_log_line(stdout, particle.c_str());
+    if (!detailed) {
+        AlnVisualDiag::session.NoteSample(particle);
+    }
+    previous = dwords;
+    previous_frame = sample.frame;
+
+    if (final) {
+        for (std::size_t i = 0; i < selected.size(); ++i) {
+            const auto& dep = *selected[i];
+            AlnVisualDiag::IndirectValueSample value;
+            value.consumer_vs = dep.consumer_vs;
+            value.consumer_ps = dep.consumer_ps;
+            value.args = dep.args;
+            value.producer = dep.producer;
+            value.relation = AlnVisualDiag::IndirectValueSample::Relation(dep.relation);
+            value.dispatch = dep.dispatch;
+            value.indexed = dep.indexed;
+            value.sampled = requests[i].status ==
+                            VideoCore::BufferCache::DiagnosticReadbackStatus::Sampled;
+            value.status = AlnVisualDiag::IndirectValueSample::Status(requests[i].status);
+            if (value.sampled) {
+                std::memcpy(value.words.data(), (*results)[i].data(), requests[i].size);
+            }
+            std::string line = AlnVisualDiag::IndirectValueLine(session_id, dep.first_frame, dep.last_frame, value);
+            aln_log_line(stdout, line.c_str());
+            if (!detailed || i < 4) {
+                AlnVisualDiag::session.NoteSample(line);
+            }
+        }
+        std::size_t resource_index = 0;
+        for (const auto& [entry, pending] : images) {
+            const auto& image = *pending.result;
+            AlnVisualDiag::ResourceSample sample;
+            sample.found = image.found;
+            sample.tiled = image.tiled;
+            sample.gpu_sampled = image.gpu_sampled;
+            sample.gpu_comparable = !image.tiled;
+            sample.gpu_modified = image.gpu_modified;
+            sample.gpu_dirty = image.gpu_dirty;
+            sample.size_limited = image.size_limited;
+            sample.guest_stable = image.guest_stable;
+            sample.uid = image.uid;
+            sample.address = image.address;
+            sample.guest_bytes = image.guest_bytes;
+            sample.download_bytes = image.download_bytes;
+            sample.uploads = image.uploads;
+            sample.guest_hash = image.guest_hash;
+            sample.uploaded_hash = image.uploaded_hash;
+            sample.uploaded_known = image.uploaded_known;
+            sample.gpu_hash = image.gpu_hash;
+            sample.format = image.format;
+            sample.width = image.width;
+            sample.height = image.height;
+            sample.gpu_words = image.gpu_words;
+            std::string line = AlnVisualDiag::ResourceSampleLine(session_id, sample);
+            line += "; readers " + AlnVisualDiag::ShaderList(entry.readers, entry.reader_stages);
+            line += "; writers " + AlnVisualDiag::ShaderList(entry.writers, entry.writer_stages);
+            aln_log_line(stdout, line.c_str());
+            if (!detailed || resource_index < 2) {
+                AlnVisualDiag::session.NoteSample(line);
+            }
+            if (sample.gpu_sampled && sample.gpu_comparable && sample.guest_stable && !sample.gpu_modified &&
+                !sample.gpu_dirty &&
+                (entry.access & (AlnVisualDiag::AccessStorage | AlnVisualDiag::AccessAttachment)) == 0 &&
+                sample.gpu_hash != sample.guest_hash) {
+                const std::string verified = AlnVisualDiag::VerifiedDiscrepancyLine(session_id, sample);
+                aln_log_line(stdout, verified.c_str());
+                AlnVisualDiag::session.NoteSample(verified);
+            }
+            ++resource_index;
+        }
+    }
 }
 
 std::vector<std::string> Rasterizer::VisualDiagHeader() const {
@@ -1906,7 +2162,7 @@ void Rasterizer::NoteImageUses() {
                              (image.binding.is_bound && !image.binding.force_general ? AlnVisualDiag::AccessSampled : 0));
         if (access) {
             AlnVisualDiag::textures.NoteUse(image.info.guest_address, image.image_uid, access, shaders.data(),
-                                            shaders.size());
+                                            AlnVisualDiag::current_shader_stages.data(), shaders.size());
         }
     }
 }

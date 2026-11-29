@@ -61,6 +61,7 @@ enum : std::uint64_t {
     PartialPageRecheck = 1ull << 51, ///< hash image bytes a neighbour's write fault unprotected
     CpuRewrittenRecheck = 1ull << 52, ///< hash small CPU-rewritten images once per GC tick
     EarlySubmit = 1ull << 53, ///< submit recorded work early while buffer readbacks wait for the GPU
+    SmallImageSnapshot = 1ull << 54, ///< small CPU-sourced images are copied while their pages are still protected
     UpdateImageFastPath = 1u << 30,
 };
 inline bool Disabled(std::uint64_t bit) {
@@ -121,7 +122,7 @@ struct WaitTimer {
     }
 };
 /// GPU thread rusage, refreshed after each graphics submission.
-inline std::atomic<std::uint64_t> gpu_sys_us{0}, gpu_user_us{0}, gpu_invol_switches{0},
+inline std::atomic<std::uint64_t> gpu_sys_us{0}, gpu_user_us{0}, gpu_thread_cycles{0}, gpu_invol_switches{0},
     gpu_vol_switches{0}, gpu_minor_faults{0};
 /// Protection faults (signals) taken by the GPU thread itself.
 inline std::atomic<std::uint64_t> gpu_signal_faults{0};

@@ -15,11 +15,12 @@
 namespace AlnWriteThroughStats {
 
 struct Counters {
-    std::atomic<std::uint64_t> write_faults{0}, downloads{0}, read_downloads{0}, download_waits{0}, download_bytes{0},
-        download_ns{0}, write_throughs{0}, write_through_bytes{0}, write_through_ns{0}, source_fallbacks{0},
-        other_fallbacks{0};
+    std::atomic<std::uint64_t> write_faults{0}, downloads{0}, read_downloads{0}, download_waits{0}, blocked_waits{0},
+        download_bytes{0}, download_ns{0}, write_throughs{0}, write_through_bytes{0}, write_through_ns{0},
+        source_fallbacks{0}, other_fallbacks{0};
     // ALN-SRRNAQ: downloads counts every readback request, split by cause into read_downloads, write_fault_downloads
-    // and invalidate_downloads. wait_ns is scheduler.Finish alone; each report resets wait_max_ns.
+    // and invalidate_downloads. wait_ns is scheduler.Finish alone; each report resets wait_max_ns. blocked_waits counts
+    // the waits that actually held the GPU command thread.
     std::atomic<std::uint64_t> write_fault_downloads{0}, invalidate_downloads{0}, wait_ns{0}, wait_max_ns{0},
         batched_waits{0}, full_overwrites{0}, full_overwrite_bytes{0}, early_submits{0};
 };
@@ -34,9 +35,9 @@ inline void AddWait(Counters& c, std::uint64_t ns) {
 inline Counters counters;
 
 struct Snapshot {
-    std::uint64_t write_faults = 0, downloads = 0, read_downloads = 0, download_waits = 0, download_bytes = 0,
-                  download_ns = 0, write_throughs = 0, write_through_bytes = 0, write_through_ns = 0,
-                  source_fallbacks = 0, other_fallbacks = 0;
+    std::uint64_t write_faults = 0, downloads = 0, read_downloads = 0, download_waits = 0, blocked_waits = 0,
+                  download_bytes = 0, download_ns = 0, write_throughs = 0, write_through_bytes = 0,
+                  write_through_ns = 0, source_fallbacks = 0, other_fallbacks = 0;
     std::uint64_t write_fault_downloads = 0, invalidate_downloads = 0, wait_ns = 0, batched_waits = 0,
                   full_overwrites = 0, full_overwrite_bytes = 0, early_submits = 0;
 
@@ -53,11 +54,12 @@ struct Snapshot {
 inline Snapshot Take(const Counters& c) {
     const auto load = [](const std::atomic<std::uint64_t>& value) { return value.load(std::memory_order_relaxed); };
     return {load(c.write_faults),         load(c.downloads),            load(c.read_downloads),
-            load(c.download_waits),       load(c.download_bytes),       load(c.download_ns),
-            load(c.write_throughs),       load(c.write_through_bytes),  load(c.write_through_ns),
-            load(c.source_fallbacks),     load(c.other_fallbacks),      load(c.write_fault_downloads),
-            load(c.invalidate_downloads), load(c.wait_ns),              load(c.batched_waits),
-            load(c.full_overwrites),      load(c.full_overwrite_bytes), load(c.early_submits)};
+            load(c.download_waits),       load(c.blocked_waits),         load(c.download_bytes),
+            load(c.download_ns),          load(c.write_throughs),        load(c.write_through_bytes),
+            load(c.write_through_ns),     load(c.source_fallbacks),      load(c.other_fallbacks),
+            load(c.write_fault_downloads), load(c.invalidate_downloads), load(c.wait_ns),
+            load(c.batched_waits),        load(c.full_overwrites),       load(c.full_overwrite_bytes),
+            load(c.early_submits)};
 }
 
 inline Snapshot Since(const Snapshot& now, const Snapshot& before) {
@@ -65,6 +67,7 @@ inline Snapshot Since(const Snapshot& now, const Snapshot& before) {
             now.downloads - before.downloads,
             now.read_downloads - before.read_downloads,
             now.download_waits - before.download_waits,
+            now.blocked_waits - before.blocked_waits,
             now.download_bytes - before.download_bytes,
             now.download_ns - before.download_ns,
             now.write_throughs - before.write_throughs,
@@ -130,13 +133,13 @@ inline std::string ReadbackLine(bool window_closed, int seconds, const Snapshot&
     char text[768];
     std::snprintf(text, sizeof(text),
                   "GPU buffer readbacks, %slast %d s: %llu requests (%llu write faults, %llu reads, %llu invalidations), "
-                  "%llu GPU waits (%.1f ms, max %.2f ms, avg %.2f ms), %.1f KiB, %llu without GPU data, %llu batched, "
-                  "%llu full overwrites (%.1f KiB), %llu early submissions; session: %llu requests, %llu GPU waits "
-                  "(%.1f ms, max %.2f ms), %llu full overwrites, %llu early submissions",
+                  "%llu GPU waits (%llu blocked, %.1f ms, max %.2f ms, avg %.2f ms), %.1f KiB, %llu without GPU data, "
+                  "%llu batched, %llu full overwrites (%.1f KiB), %llu early submissions; session: %llu requests, %llu "
+                  "GPU waits (%.1f ms, max %.2f ms), %llu full overwrites, %llu early submissions",
                   window_closed ? "window closed, " : "", seconds, u(window.downloads), u(window.write_fault_downloads),
                   u(window.read_downloads), u(window.invalidate_downloads), u(window.download_waits),
-                  window.wait_ns / 1e6, window_max_ns / 1e6, avg_ms, window.download_bytes / 1024.0, u(empty),
-                  u(window.batched_waits), u(window.full_overwrites), window.full_overwrite_bytes / 1024.0,
+                  u(window.blocked_waits), window.wait_ns / 1e6, window_max_ns / 1e6, avg_ms, window.download_bytes / 1024.0,
+                  u(empty), u(window.batched_waits), u(window.full_overwrites), window.full_overwrite_bytes / 1024.0,
                   u(window.early_submits), u(session.downloads), u(session.download_waits), session.wait_ns / 1e6,
                   session_max_ns / 1e6, u(session.full_overwrites), u(session.early_submits));
     return text;

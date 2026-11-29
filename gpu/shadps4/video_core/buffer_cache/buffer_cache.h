@@ -6,7 +6,10 @@
 #include "aln_copy_pool.h"
 
 #include <atomic>
+#include <array>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <span>
 #include <vector>
 #include <boost/container/small_vector.hpp>
@@ -53,6 +56,8 @@ public:
     /// Read-only bindings up to this size are copied into a stream buffer (aln: public for
     /// the draw pipeline's constant ring).
     static constexpr u64 STREAM_THRESHOLD = 16_KB;
+    /// aln: small CPU-sourced images are copied while the texture cache still holds their pages.
+    static constexpr u64 SMALL_IMAGE_SNAPSHOT = 64_KB;
 
     explicit BufferCache(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
                          Vulkan::Runtime& runtime, AmdGpu::Liverpool* liverpool,
@@ -101,6 +106,26 @@ public:
 
     /// aln: see GuestWriteThrough::Apply; from a guest thread, false when nothing was written.
     bool WriteGuestThrough(VAddr device_addr, std::span<const u8> bytes);
+
+    /// aln: records copies of small GPU-written ranges for Visual Diagnostics. The returned function must run after a
+    /// GPU wait; it fills `results` and releases the staging. Never writes guest memory.
+    enum class DiagnosticReadbackStatus : u8 {
+        Sampled,
+        NotGpuWritten,
+        InvalidMapping,
+        Unavailable,
+    };
+    struct DiagnosticReadbackRequest {
+        VAddr address = 0;
+        u32 size = 0;
+        bool gpu_written = false;
+        DiagnosticReadbackStatus status = DiagnosticReadbackStatus::Unavailable;
+    };
+    using DiagnosticResults = std::vector<std::array<u8, 20>>;
+    using DiagnosticReadbackCompletion = std::function<void()>;
+    DiagnosticReadbackCompletion DiagnosticReadback(std::vector<DiagnosticReadbackRequest>& requests,
+                                                     std::shared_ptr<DiagnosticResults> results);
+    std::pair<const Buffer*, u64> ObtainBufferForDiagnostics(VAddr device_addr, u32 size);
 
     /// aln: from a guest thread, writes `bytes` when GuestWriteThrough::IsFullOverwrite holds on the GPU thread,
     /// dropping the GPU data they replace instead of downloading it; false when nothing was written.
@@ -168,6 +193,8 @@ private:
     }
 
     const Buffer* GetArena(u64 first_block, u64 last_block);
+    const Buffer* FindArena(u64 first_block, u64 last_block) const;
+    bool RangeResident(u64 first_block, u64 last_block);
 
     const Buffer* GetResidentArena(u64 first_block, u64 last_block);
 

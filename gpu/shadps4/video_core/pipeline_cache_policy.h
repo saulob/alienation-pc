@@ -32,6 +32,14 @@ struct PermutationSlot {
     bool found;
 };
 
+/// Readers for the background warm-up: enough to overlap the per-blob file IO, while half the pool stays free to build.
+inline std::uint32_t WarmupReaderCount(std::uint32_t threads, std::size_t entries) {
+    if (entries < 128) {
+        return 1;
+    }
+    return std::clamp(threads / 2, 1u, 4u);
+}
+
 /// Where `spec` sits in a program's `modules` (`spec_of(module)` reads each one's), else the slot
 /// a new compile appends to. `restore(index)` may load that slot's stored permutation, which can
 /// be another specialization: the new one then goes after it, never into the restored slot.

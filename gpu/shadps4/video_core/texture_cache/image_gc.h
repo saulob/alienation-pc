@@ -16,6 +16,7 @@ enum class GcCandidate { Free, WriteBackThenFree, Pinned };
 struct GcLimits {
     u64 pressure;
     u64 critical;
+    u64 stop_below = 0; ///< a pass stops once usage is below this (the collection trigger), 0: only the budget
 };
 
 inline constexpr s64 GcDefaultPressure = 1_GB + 512_MB;
@@ -287,6 +288,14 @@ constexpr u64 GcMinimumAge(bool pressured, bool aggressive) {
     return aggressive ? 16 : pressured ? 80 : 160;
 }
 
+/// Below the pressure mark a pass that evicted ten images is not worth repeating every submission: the freed images
+/// are recreated before the driver's usage has moved.
+inline constexpr u64 GcMinimumIntervalTicks = 120;
+
+inline bool GcDue(bool recovery, bool pressured, u64 tick, u64 last_pass_tick) {
+    return recovery || pressured || tick - last_pass_tick >= GcMinimumIntervalTicks;
+}
+
 /// One collection over `lru`, oldest first. `usage()` is read again after every eviction,
 /// `classify(id)` says what evicting the entry takes and `evict(id, write_back)` frees it. Only
 /// evictions spend a pass's budget, so pinned entries cannot hide younger ones behind them.
@@ -314,6 +323,10 @@ GcRun CollectUnused(Lru& lru, u64 gc_tick, const GcLimits& limits, Usage&& usage
         --budget;
         evict(id, candidate == GcCandidate::WriteBackThenFree);
         ++run.evicted;
+        if (limits.stop_below && usage() < limits.stop_below) {
+            budget = 0;
+            return true;
+        }
         if (usage() < limits.critical) {
             if (run.aggressive) {
                 budget >>= 2;

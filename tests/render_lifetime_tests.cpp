@@ -104,6 +104,25 @@ void AgesShrinkWithPressure() {
     CHECK(GcMinimumAge(true, false) > GcMinimumAge(true, true));
 }
 
+// The cache held ~1.4 GiB of an 11 GiB budget and still collected ten images every ~1 s: non-pressured passes wait.
+void NonPressuredPassesWaitBetweenCollections() {
+    CHECK(!GcDue(false, false, 0, 0));
+    CHECK(!GcDue(false, false, GcMinimumIntervalTicks - 1, 0));
+    CHECK(GcDue(false, false, GcMinimumIntervalTicks, 0));
+    CHECK(GcDue(false, true, 1, 0));
+    CHECK(GcDue(true, false, 1, 0));
+    CHECK(GcDue(false, false, 1000, 500));
+}
+
+void PassStopsBelowTheTrigger() {
+    ImageCache cache;
+    for (int i = 0; i < 20; ++i) {
+        cache.Add(100, false, 0);
+    }
+    const GcRun run = cache.Collect(1000, {.pressure = 10000, .critical = 20000, .stop_below = 1500});
+    CHECK(run.evicted == 6 && cache.usage == 1400);
+}
+
 // ALN-XXJJ7R: over the critical mark, images unused for 50 ticks were never evicted (the aggressive pass
 // waited for 160).
 void CriticalPressureEvictsRecentImages() {
@@ -1208,6 +1227,8 @@ void CollectorUsesTheLiveBudget() {
 
 int main() {
     AgesShrinkWithPressure();
+    NonPressuredPassesWaitBetweenCollections();
+    PassStopsBelowTheTrigger();
     CriticalPressureEvictsRecentImages();
     PinnedImagesDoNotStopEviction();
     PressuredPassesReachPastPinnedPrefix();

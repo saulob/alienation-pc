@@ -40,6 +40,7 @@ namespace Serialization {
 static constexpr u32 ShaderBinaryVersion = 8u; // aln: geometry output mode and vertex count
 static constexpr u32 ShaderMetaVersion = 7u; // aln: ImageResource::needs_native
 static constexpr u32 PipelineKeyVersion = 5u; // aln: Info layout (ImageResource::needs_native)
+static constexpr size_t MaxStoredPermutations = 32;
 } // namespace Serialization
 
 namespace Vulkan {
@@ -895,7 +896,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 bool PipelineCache::TryLoadProgramFromDisk(u64 pgm_hash) {
     auto& db = Storage::DataBase::Instance();
     std::unique_ptr<Program> program;
-    for (size_t expected_idx = 0; expected_idx < 32; ++expected_idx) {
+    for (size_t expected_idx = 0; expected_idx < Serialization::MaxStoredPermutations; ++expected_idx) {
         const u64 perm_hash = HashCombine(pgm_hash, expected_idx);
         std::vector<u8> meta_blob;
         db.Load(Storage::BlobType::ShaderMeta, fmt::format("{:#018x}", perm_hash), meta_blob);
@@ -946,43 +947,59 @@ bool PipelineCache::TryLoadProgramFromDisk(u64 pgm_hash) {
     return true;
 }
 
-bool PipelineCache::TryLoadPermutationFromDisk(Program& program, u64 pgm_hash, size_t perm_idx) {
+bool PipelineCache::TryLoadPermutationFromDisk(Program& program, u64 pgm_hash,
+                                               const Shader::StageSpecialization& wanted,
+                                               size_t perm_idx) {
     auto& db = Storage::DataBase::Instance();
-    const u64 perm_hash = HashCombine(pgm_hash, perm_idx);
-    std::vector<u8> meta_blob;
-    db.Load(Storage::BlobType::ShaderMeta, fmt::format("{:#018x}", perm_hash), meta_blob);
-    if (meta_blob.empty()) {
-        return false;
-    }
-    Shader::Info loaded_info{};
-    Shader::StageSpecialization spec{};
-    spec.info = &loaded_info;
-    std::optional<Shader::Gcn::FetchShaderData> fetch;
-    size_t loaded_idx{};
-    Serialization::Archive meta_ar{std::move(meta_blob)};
-    if (!LoadShaderMeta(meta_ar, loaded_info, fetch, spec, loaded_idx) ||
-        loaded_idx != perm_idx || loaded_info.pgm_hash != pgm_hash) {
-        return false;
-    }
-    std::vector<u32> spv;
-    db.Load(Storage::BlobType::ShaderBinary, SpirvBlobName(loaded_info, loaded_idx), spv);
-    if (spv.empty()) {
-        return false;
-    }
-    const auto spv_hash = HashSpirv(spv);
-    const auto module = CompileSPV(spv, instance.GetDevice());
-    spec.info = &program.info;
-    {
-        std::unique_lock lk{programs_mutex};
-        if (perm_idx < program.modules.size() && program.modules[perm_idx].module) {
-            instance.GetDevice().destroyShaderModule(module);
+    const auto try_slot = [&](size_t stored) {
+        Shader::Info loaded_info{};
+        Shader::StageSpecialization spec{};
+        spec.info = &loaded_info;
+        std::optional<Shader::Gcn::FetchShaderData> fetch;
+        size_t loaded_idx{};
+        std::vector<u8> meta_blob;
+        db.Load(Storage::BlobType::ShaderMeta, fmt::format("{:#018x}", HashCombine(pgm_hash, stored)),
+                meta_blob);
+        if (meta_blob.empty()) {
             return false;
         }
-        program.InsertPermut(module, std::move(spec), perm_idx, spv_hash);
+        Serialization::Archive meta_ar{std::move(meta_blob)};
+        if (!LoadShaderMeta(meta_ar, loaded_info, fetch, spec, loaded_idx) ||
+            loaded_idx != stored || loaded_info.pgm_hash != pgm_hash || spec != wanted) {
+            return false;
+        }
+        std::vector<u32> spv;
+        db.Load(Storage::BlobType::ShaderBinary, SpirvBlobName(loaded_info, loaded_idx), spv);
+        if (spv.empty()) {
+            return false;
+        }
+        const auto spv_hash = HashSpirv(spv);
+        const auto module = CompileSPV(spv, instance.GetDevice());
+        spec.info = &program.info;
+        {
+            std::unique_lock lk{programs_mutex};
+            if (perm_idx < program.modules.size() && program.modules[perm_idx].module) {
+                instance.GetDevice().destroyShaderModule(module);
+                return false;
+            }
+            program.InsertPermut(module, std::move(spec), perm_idx, spv_hash);
+        }
+        on_demand_shader_restores.fetch_add(1, std::memory_order_relaxed);
+        Common::GpuTrace::NoteShaderRestored();
+        return true;
+    };
+    // A draw order that differs from the one that wrote the store can leave the same specialization in another slot.
+    // Reusing it there avoids translating and compiling the shader again; the pipeline key still uses this run's slot.
+    // The slot the old code would have loaded is tried first, so the common case reads one blob.
+    if (try_slot(perm_idx)) {
+        return true;
     }
-    on_demand_shader_restores.fetch_add(1, std::memory_order_relaxed);
-    Common::GpuTrace::NoteShaderRestored();
-    return true;
+    for (size_t stored = 0; stored < Serialization::MaxStoredPermutations; ++stored) {
+        if (stored != perm_idx && try_slot(stored)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void PipelineCache::LoadBinaryIndex() {
@@ -1216,12 +1233,13 @@ struct PipelineCache::BackgroundWarmup {
         std::unique_ptr<ComputePipeline> compute;
     };
 
-    std::unordered_map<u64, std::shared_ptr<WarmStage>> stages; ///< read job only
+    std::vector<std::unordered_map<u64, std::shared_ptr<WarmStage>>> reader_stages; ///< one map per reader
     WarmupClaimSet<GraphicsPipelineKey> game_graphics;
     WarmupClaimSet<ComputePipelineKey> game_compute;
     WarmupInbox<Built> built;
     std::atomic<u32> total{0}, startup_total{0}, done{0}, skipped_game{0};
-    std::atomic<bool> reading{true}, stopping{false};
+    std::atomic<u32> readers_left{0};
+    std::atomic<bool> stopping{false};
     std::atomic<u64> reader_ns{0}, entry_ns{0}, shader_io_ns{0}, module_ns{0};
     std::atomic<u64> build_queue_ns{0}, build_ns{0};
     std::atomic<u32> entries{0}, modules{0}, submitted{0}, completed{0};
@@ -1286,32 +1304,49 @@ bool PipelineCache::StartBackgroundWarmUp() {
             }
         });
     const size_t startup_hint = saved_startup_order.size();
-    // The reader orders blobs with startup-critical entries first and pushes builds immediately.
+    // One distributor lists and orders the entries; several readers load their stages (the metadata cost is file IO)
+    // and push builds, so the priority entries reach the builders without a single reader thread in front of them.
     warm.pool->Push([this, &warm, saved_order = std::move(saved_startup_order)]() mutable {
-        const auto reader_started = std::chrono::steady_clock::now();
-        SCOPE_EXIT {
-            warm.stages.clear();
-            warm.reader_ns = ElapsedNs(reader_started);
-            warm.reading.store(false, std::memory_order_release);
-        };
         auto& db = Storage::DataBase::Instance();
         const auto blobs = db.ListBlobs(Storage::BlobType::PipelineKey);
-        const auto ordered = PipelineCachePolicy::OrderWarmupEntries(blobs, saved_order);
+        auto ordered = PipelineCachePolicy::OrderWarmupEntries(blobs, saved_order);
         warm.total.store(u32(ordered.names.size()), std::memory_order_relaxed);
         warm.startup_total.store(u32(ordered.priority_count), std::memory_order_relaxed);
-        for (size_t i = 0; i < ordered.names.size(); ++i) {
-            if (warm.stopping.load(std::memory_order_relaxed)) {
-                break;
-            }
-            std::vector<u8> data;
-            db.Load(Storage::BlobType::PipelineKey, ordered.names[i], data);
-            if (data.empty()) {
-                warm.done.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            if (!ReadWarmEntry(warm, std::move(data), ordered.names[i],
-                               i < ordered.priority_count)) {
-                break;
+        auto names = std::make_shared<const std::vector<std::string>>(std::move(ordered.names));
+        const size_t priority_count = ordered.priority_count;
+        const u32 readers = PipelineCachePolicy::WarmupReaderCount(warm.threads, names->size());
+        warm.reader_stages.resize(readers);
+        warm.readers_left.store(readers, std::memory_order_release);
+        for (u32 r = 0; r < readers; ++r) {
+            const bool queued =
+                warm.pool->Push([this, &warm, names, r, readers, priority_count] {
+                    SCOPE_EXIT {
+                        warm.reader_stages[r].clear();
+                        if (warm.readers_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                            warm.reader_ns.store(ElapsedNs(warm.started), std::memory_order_relaxed);
+                        }
+                    };
+                    auto& db = Storage::DataBase::Instance();
+                    for (size_t i = r; i < names->size(); i += readers) {
+                        if (warm.stopping.load(std::memory_order_relaxed)) {
+                            break;
+                        }
+                        std::vector<u8> data;
+                        db.Load(Storage::BlobType::PipelineKey, (*names)[i], data);
+                        if (data.empty()) {
+                            warm.done.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
+                        if (!ReadWarmEntry(warm, warm.reader_stages[r], std::move(data), (*names)[i],
+                                           i < priority_count)) {
+                            break;
+                        }
+                    }
+                    return true;
+                });
+            if (!queued &&
+                warm.readers_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                warm.reader_ns.store(ElapsedNs(warm.started), std::memory_order_relaxed);
             }
         }
         return true;
@@ -1321,8 +1356,9 @@ bool PipelineCache::StartBackgroundWarmUp() {
     return true;
 }
 
-bool PipelineCache::ReadWarmEntry(BackgroundWarmup& warm, std::vector<u8>&& data,
-                                  const std::string& name, bool priority) {
+bool PipelineCache::ReadWarmEntry(BackgroundWarmup& warm,
+                                  std::unordered_map<u64, std::shared_ptr<WarmStage>>& stages,
+                                  std::vector<u8>&& data, const std::string& name, bool priority) {
     const auto entry_started = std::chrono::steady_clock::now();
     SCOPE_EXIT { warm.entry_ns += ElapsedNs(entry_started); ++warm.entries; };
     const auto skip = [&] {
@@ -1380,7 +1416,7 @@ bool PipelineCache::ReadWarmEntry(BackgroundWarmup& warm, std::vector<u8>&& data
         if (!hashes[i]) {
             continue;
         }
-        auto& stage = warm.stages[hashes[i]];
+        auto& stage = stages[hashes[i]];
         if (!stage) {
             stage = std::make_shared<WarmStage>();
             stage->device = instance.GetDevice();
@@ -1602,10 +1638,10 @@ void PipelineCache::PumpWarmUp() {
                     "batches %u, reading %u\n",
                     std::chrono::duration<double>(now - warm.started).count(),
                     warm.entries.load(), warm.submitted.load(), warm.completed.load(),
-                    warm.done.load(), warm.total.load(), warm.batches, unsigned(warm.reading.load()));
+                    warm.done.load(), warm.total.load(), warm.batches, unsigned(warm.readers_left.load()));
     }
 
-    if (warm.reading.load(std::memory_order_acquire) || !warm.pool->Idle() || !warm.built.Empty()) {
+    if (warm.readers_left.load(std::memory_order_acquire) != 0 || !warm.pool->Idle() || !warm.built.Empty()) {
         return;
     }
     std::printf("Pipeline warm-up: %u of %u pipelines in %.2f s in the background (%u threads; "
@@ -1617,8 +1653,8 @@ void PipelineCache::PumpWarmUp() {
                 on_demand_shader_restores.load());
     LOG_INFO(Render, "Preloaded {} pipelines in the background", warm.loaded);
     ReportPipelineBinaryCache();
-    std::printf("Warm-up profile: reader wall %.3f s, entries %.3f s, shader IO/meta %.3f s, "
-                "modules %.3f s (%u); GPU pump %.3f s, max %.3f ms, gap max %.3f ms, "
+    std::printf("Warm-up profile: reader wall %.3f s, entries %.3f thread-s, shader IO/meta %.3f thread-s, "
+                "modules %.3f thread-s (%u); GPU pump %.3f s, max %.3f ms, gap max %.3f ms, "
                 "batches %u; builds %.3f thread-s, build queue %.3f item-s\n",
                 warm.reader_ns.load() / 1e9, warm.entry_ns.load() / 1e9,
                 warm.shader_io_ns.load() / 1e9, warm.module_ns.load() / 1e9, warm.modules.load(),

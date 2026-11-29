@@ -21,7 +21,6 @@
 #include "aln_menu_input.h"
 #include "aln_options_shortcut.h"
 #include "aln_settings.h"
-#include "aln_visual_diag.h"
 
 namespace AlnOptions {
 
@@ -233,26 +232,8 @@ constexpr bool SettingsInOrder() {
 }
 static_assert(SettingsInOrder());
 
-inline constexpr char kVisualDiagnosticsLabel[] = "Visual Diagnostics";
-inline constexpr char kVisualDiagnosticsHelp[] =
-    "Records additional graphics telemetry in the game log to help investigate flickering, leftover effects and other "
-    "visual artifacts. Turn it On when they appear, then send the log with Bug Report in the launcher. Off at every "
-    "game start.";
 inline constexpr char kIndicatorTitle[] = "VISUAL DIAGNOSTICS ON";
 inline constexpr char kIndicatorDetail[] = "Recording diagnostic telemetry";
-inline constexpr char kVisualCaptureLabel[] = "Capture now";
-inline constexpr char kVisualCaptureHelp[] =
-    "Records the next frames in detail into the log. Use it while the artifact is on screen.";
-
-constexpr const char* VisualCaptureState(AlnVisualDiag::Phase phase) {
-    switch (phase) {
-    case AlnVisualDiag::Phase::Idle: return "Capture";
-    case AlnVisualDiag::Phase::Requested:
-    case AlnVisualDiag::Phase::Capturing: return "Capturing...";
-    case AlnVisualDiag::Phase::Done: return "Saved in the log";
-    }
-    return "";
-}
 
 inline int ChoiceIndex(const Setting& setting, std::string_view value) {
     for (size_t i = 0; i < setting.choices.size(); ++i) {

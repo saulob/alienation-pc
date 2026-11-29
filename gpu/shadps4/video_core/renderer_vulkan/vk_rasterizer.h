@@ -158,7 +158,9 @@ private:
     bool OverwriteGpuPages(VAddr dst, const void* src, int value, u64 size);
     /// End of a recorded draw or dispatch: hands it to the recording thread, submits early while readbacks wait.
     void EndRecordedCommand();
-    void SampleGds(AlnVisualDiag::GdsSample& sample);
+    void SampleGds(AlnVisualDiag::GdsSample& sample, bool final, bool detailed,
+                   const std::vector<AlnVisualDiag::Event>& events, std::uint64_t first_frame,
+                   std::uint64_t last_frame);
     void RecordPass(const RenderState& state, bool general_feedback_loop);
     void NoteImageUses();
     std::vector<std::string> VisualDiagHeader() const;

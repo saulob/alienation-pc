@@ -1408,7 +1408,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     if (draw_prep) {
         draw_prep->EndSubmission();
     }
-    if (seq != NoSeq && AlnStats::enabled) {
+    if (seq != NoSeq) {
         AlnStats::submissions.fetch_add(1, std::memory_order_relaxed);
 #ifndef _WIN32 // aln: per-thread rusage statistics are Linux-only
         if (rusage usage{}; getrusage(RUSAGE_THREAD, &usage) == 0) {
@@ -1419,6 +1419,19 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             AlnStats::gpu_invol_switches.store(usage.ru_nivcsw, std::memory_order_relaxed);
             AlnStats::gpu_vol_switches.store(usage.ru_nvcsw, std::memory_order_relaxed);
             AlnStats::gpu_minor_faults.store(usage.ru_minflt, std::memory_order_relaxed);
+        }
+#else
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) {
+            const auto ticks = [](const FILETIME& time) {
+                return ((u64(time.dwHighDateTime) << 32) | time.dwLowDateTime) / 10;
+            };
+            AlnStats::gpu_user_us.store(ticks(user), std::memory_order_relaxed);
+            AlnStats::gpu_sys_us.store(ticks(kernel), std::memory_order_relaxed);
+        }
+        ULONG64 cycles{};
+        if (QueryThreadCycleTime(GetCurrentThread(), &cycles)) {
+            AlnStats::gpu_thread_cycles.store(cycles, std::memory_order_relaxed);
         }
 #endif
     }

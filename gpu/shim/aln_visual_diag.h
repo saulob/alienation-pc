@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "aln_visual_timeline.h"
@@ -62,6 +63,9 @@ using Counters = std::array<std::atomic<std::uint64_t>, std::size_t(Count::Num)>
 using Snapshot = std::array<std::uint64_t, std::size_t(Count::Num)>;
 
 inline Counters counters{};
+/// A confirmed stale finding or a general-layout feedback loop requests one automatic detailed capture. Read and
+/// cleared by Session::AutoCapture.
+inline std::atomic<std::uint64_t> capture_stale_hint{0};
 
 inline void Add(Count count, std::uint64_t n = 1, Counters& c = counters) {
     c[std::size_t(count)].fetch_add(n, std::memory_order_relaxed);
@@ -1168,13 +1172,17 @@ inline std::uint64_t HistoryOverShare(const History& h) {
 
 inline void Record(Kind kind, std::uint8_t detail, std::uint64_t a, std::uint64_t b = 0, std::uint64_t c = 0) noexcept {
     history.Record(kind, detail, a, b, c);
-    if (kind == Kind::Pass && (detail & PassGeneralLayout)) recorder.Feedback(a, b, history.Frame(), history.Submit());
+    if (kind == Kind::Pass && (detail & PassGeneralLayout)) {
+        recorder.Feedback(a, b, history.Frame(), history.Submit());
+        capture_stale_hint.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Recurring texture discrepancies: a bounded table, filled only while a session runs.
 
 enum Access : std::uint8_t { AccessSampled = 1, AccessStorage = 2, AccessAttachment = 4 };
+enum ShaderStage : std::uint8_t { ShaderVs = 1, ShaderGs = 2, ShaderPs = 4, ShaderCs = 8 };
 
 class TextureTracker {
 public:
@@ -1190,6 +1198,7 @@ public:
         std::uint8_t access = 0;           ///< Access bits seen in bindings
         std::uint32_t cpu_writes = 0;      ///< write faults that invalidated it
         std::array<std::uint64_t, ShadersPerEntry> readers{}, writers{};
+        std::array<std::uint8_t, ShadersPerEntry> reader_stages{}, writer_stages{};
         bool used = false;
 
         std::uint32_t Discrepancies() const {
@@ -1247,19 +1256,27 @@ public:
 
     // A binding seen at the end of a draw or dispatch: evidence of who read or wrote the texture.
     void NoteUse(std::uint64_t address, std::uint64_t uid, std::uint8_t access, const std::uint64_t* shaders,
-                 std::size_t count) {
+                 const std::uint8_t* stages, std::size_t count) {
         if (size_.load(std::memory_order_relaxed) == 0) return;
         std::lock_guard lock{mutex_};
         Entry* e = Find(address, uid);
         if (!e) return;
         e->access |= access;
-        auto& list = access & (AccessStorage | AccessAttachment) ? e->writers : e->readers;
+        const bool written = access & (AccessStorage | AccessAttachment);
+        auto& list = written ? e->writers : e->readers;
+        auto& slot_stages = written ? e->writer_stages : e->reader_stages;
         for (std::size_t i = 0; i < count; ++i) {
             if (!shaders[i]) continue;
             auto it = std::find(list.begin(), list.end(), shaders[i]);
-            if (it != list.end()) continue;
+            if (it != list.end()) {
+                slot_stages[std::size_t(it - list.begin())] |= stages ? stages[i] : 0;
+                continue;
+            }
             auto free = std::find(list.begin(), list.end(), 0ull);
-            if (free != list.end()) *free = shaders[i];
+            if (free != list.end()) {
+                *free = shaders[i];
+                slot_stages[std::size_t(free - list.begin())] = stages ? stages[i] : 0;
+            }
         }
     }
 
@@ -1331,18 +1348,33 @@ private:
 inline TextureTracker textures;
 
 // ---------------------------------------------------------------------------------------------------------------
-// The session (the shortcut or the Options menu's Visual Diagnostics). Declared before the hooks that consult it.
+// The session (the configured shortcut). Declared before the hooks that consult it.
 
 enum class Phase : int { Idle, Requested, Capturing, Done };
 
 inline constexpr std::uint64_t CapturedFrames = 4;
 inline constexpr std::uint64_t HistoryFrames = 30;
+inline constexpr std::uint64_t SummaryEventFrames = 300; ///< about five seconds at 60 FPS
 inline constexpr std::chrono::seconds CaptureTimeLimit{10};
+inline constexpr std::chrono::seconds PeriodicInterval{10};
+inline constexpr std::chrono::seconds ProblemInterval{5};
+inline constexpr std::chrono::seconds DetailedInterval{60};
+inline constexpr std::chrono::seconds ProblemLinkWindow{30};
+inline constexpr std::chrono::seconds ProblemWindow{30};
+inline constexpr std::chrono::seconds ProblemCaptureSpacing{2};
+inline constexpr std::uint64_t MaxScheduledDetailed = 6;
+inline constexpr std::uint64_t MaxAnomalyDetailed = 4;
+inline constexpr std::size_t MaxRecentSamples = 8;
 
 class Capture {
 public:
     /// UI thread: false while one is already pending or running.
-    bool Request() noexcept {
+    bool Request(bool detailed = true) noexcept {
+        const int state = phase_.load(std::memory_order_relaxed);
+        if (state == int(Phase::Requested) || state == int(Phase::Capturing)) {
+            return false;
+        }
+        pending_detailed_.store(detailed, std::memory_order_relaxed);
         int expected = int(Phase::Idle);
         if (phase_.compare_exchange_strong(expected, int(Phase::Requested)) ||
             (expected == int(Phase::Done) && phase_.compare_exchange_strong(expected, int(Phase::Requested)))) {
@@ -1355,6 +1387,13 @@ public:
     Phase State() const noexcept {
         return Phase(phase_.load(std::memory_order_acquire));
     }
+    bool Detailed() const noexcept {
+        const bool pending = State() != Phase::Capturing;
+        return (pending ? pending_detailed_ : current_detailed_).load(std::memory_order_relaxed) != 0;
+    }
+    std::uint64_t Frames() const noexcept {
+        return Detailed() ? CapturedFrames : 1;
+    }
     std::uint64_t Requests() const noexcept {
         return requests_.load(std::memory_order_relaxed);
     }
@@ -1365,20 +1404,21 @@ public:
     enum class Step { None, Began, Sample, Finish, Expired };
 
     // GPU thread, at the end of each guest submission. `frame` is the guest frame in progress (History::Frame).
-    // Frames [first, first + CapturedFrames) are captured; one GDS sample at the first submission after each ends.
+    // Frames [first, first + Frames()) are captured; one GDS sample at the first submission after each ends.
     Step OnSubmit(std::uint64_t frame, std::chrono::steady_clock::time_point now) noexcept {
         const Phase phase = State();
         if (phase == Phase::Requested) {
             first_frame_ = frame + 1;
             sampled_frame_ = first_frame_;
             began_ = now;
+            current_detailed_.store(pending_detailed_.load(std::memory_order_relaxed), std::memory_order_relaxed);
             phase_.store(int(Phase::Capturing), std::memory_order_release);
             return Step::Began;
         }
         if (phase != Phase::Capturing) return Step::None;
         if (frame > sampled_frame_) {
             sampled_frame_ = frame;
-            return frame >= first_frame_ + CapturedFrames ? Step::Finish : Step::Sample;
+            return frame >= first_frame_ + Frames() ? Step::Finish : Step::Sample;
         }
         return now - began_ > CaptureTimeLimit ? Step::Expired : Step::None;
     }
@@ -1386,15 +1426,17 @@ public:
     std::uint64_t FirstFrame() const noexcept {
         return first_frame_;
     }
-    void Finished() noexcept {
+    void Finished(std::chrono::steady_clock::time_point now) noexcept {
+        finished_at_ = now;
         phase_.store(int(Phase::Done), std::memory_order_release);
     }
 
 private:
     std::atomic<int> phase_{int(Phase::Idle)};
+    std::atomic<int> pending_detailed_{1}, current_detailed_{1};
     std::atomic<std::uint64_t> requests_{0};
     std::uint64_t first_frame_ = 0, sampled_frame_ = 0;
-    std::chrono::steady_clock::time_point began_{};
+    std::chrono::steady_clock::time_point began_{}, finished_at_{};
 };
 
 inline Capture capture;
@@ -1428,9 +1470,17 @@ inline bool RecordingPasses() noexcept {
 
 // The shaders of the draw or dispatch being recorded on this thread, for the texture uses noted at its end.
 inline thread_local std::array<std::uint64_t, 3> current_shaders{};
+inline thread_local std::array<std::uint8_t, 3> current_shader_stages{};
 
 inline void SetCurrentShaders(std::uint64_t a, std::uint64_t b = 0, std::uint64_t c = 0) noexcept {
     current_shaders = {a, b, c};
+    current_shader_stages = {std::uint8_t(a ? ShaderVs : 0), std::uint8_t(b ? ShaderGs : 0),
+                             std::uint8_t(c ? ShaderPs : 0)};
+}
+
+inline void SetCurrentComputeShader(std::uint64_t cs) noexcept {
+    current_shaders = {cs, 0, 0};
+    current_shader_stages = {ShaderCs, 0, 0};
 }
 
 inline void NoteTextureCheck(Check check, Discrepancy d, std::uint64_t address, std::uint64_t bytes, std::uint64_t uid,
@@ -1445,6 +1495,9 @@ inline void NoteTextureCheck(Check check, Discrepancy d, std::uint64_t address, 
     if (SessionActive()) {
         textures.NoteCheck(address, uid, image, bytes, check, d, history.Frame());
         recorder.Texture(d, check, address, bytes, uid, image, history.Frame(), history.Submit(), current_shaders);
+        if (IsStale(d)) {
+            capture_stale_hint.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1631,7 +1684,7 @@ public:
 private:
     static constexpr std::size_t Reserved = 1024;
     std::size_t Budget(Section section) const {
-        static constexpr std::size_t share[] = {11, 30, 16, 5, 16, 3, 6, 13};
+        static constexpr std::size_t share[] = {11, 23, 16, 12, 16, 3, 6, 13};
         std::size_t sum = 0;
         for (int i = 0; i <= section; ++i) sum += share[i];
         std::size_t before = 0;
@@ -1650,9 +1703,28 @@ inline std::string Hex(std::uint64_t value) {
     return Format("%#llx", U(value));
 }
 
+inline const char* FormatName(std::uint32_t format) {
+    // VkFormat values, named for the textures and pass targets this game uses.
+    switch (format) {
+    case 37: return "R8G8B8A8Unorm";
+    case 43: return "R8G8B8A8Srgb";
+    case 44: return "B8G8R8A8Unorm";
+    case 50: return "B8G8R8A8Srgb";
+    case 77: return "R16G16Unorm";
+    case 97: return "R16G16B16A16Sfloat";
+    case 109: return "R32G32B32A32Sfloat";
+    default: return nullptr;
+    }
+}
+
 inline std::string ImageText(std::uint64_t packed) {
-    return Format("fmt %u %ux%u", unsigned(packed & 0xFFFF), unsigned((packed >> 16) & 0xFFFF),
-                  unsigned((packed >> 32) & 0xFFFF));
+    const unsigned format = unsigned(packed & 0xFFFF);
+    const unsigned width = unsigned((packed >> 16) & 0xFFFF);
+    const unsigned height = unsigned((packed >> 32) & 0xFFFF);
+    if (const char* name = FormatName(format)) {
+        return Format("fmt %u %s %ux%u", format, name, width, height);
+    }
+    return Format("fmt %u %ux%u", format, width, height);
 }
 
 inline const char* CheckName(Check check) {
@@ -1664,10 +1736,20 @@ inline const char* CheckName(Check check) {
     return "?";
 }
 
-inline std::string ShaderList(const std::array<std::uint64_t, TextureTracker::ShadersPerEntry>& list) {
+inline const char* ShaderStageName(std::uint8_t stages) {
+    if (stages & ShaderCs) return ":cs";
+    if (stages & ShaderPs) return ":ps";
+    if (stages & ShaderGs) return ":gs";
+    if (stages & ShaderVs) return ":vs";
+    return "";
+}
+
+inline std::string ShaderList(const std::array<std::uint64_t, TextureTracker::ShadersPerEntry>& list,
+                              const std::array<std::uint8_t, TextureTracker::ShadersPerEntry>& stages) {
     std::string out;
-    for (std::uint64_t h : list) {
-        if (h) out += Format("%s%#010llx", out.empty() ? "" : " ", U(h));
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        const std::uint64_t h = list[i];
+        if (h) out += Format("%s%#010llx%s", out.empty() ? "" : " ", U(h), ShaderStageName(stages[i]));
     }
     return out.empty() ? std::string("none seen") : out;
 }
@@ -1702,8 +1784,8 @@ inline void AddTextureSummaries(BlockWriter& w, const std::vector<TextureTracker
                      "uploads, %u forced from guest memory, %u CPU write faults; %sreaders %s; writers %s",
                      Hex(e.address).c_str(), U(e.uid), ImageText(e.image).c_str(), U(e.bytes), reasons.c_str(),
                      kinds.c_str(), U(e.first_frame), U(e.last_frame), U(e.frames), U(e.longest_run), e.uploads,
-                     e.recovered, e.cpu_writes, access.c_str(), ShaderList(e.readers).c_str(),
-                     ShaderList(e.writers).c_str()));
+                     e.recovered, e.cpu_writes, access.c_str(), ShaderList(e.readers, e.reader_stages).c_str(),
+                     ShaderList(e.writers, e.writer_stages).c_str()));
     }
 }
 
@@ -1713,7 +1795,7 @@ struct Dependency {
     std::uint64_t consumer_vs = 0, consumer_ps = 0, args = 0, producer = 0;
     std::uint64_t first_frame = 0, last_frame = 0, times = 0;
     enum Relation : std::uint8_t { GdsCopy, WriterBinding, Unknown } relation = Unknown;
-    bool dispatch = false;
+    bool dispatch = false, indexed = false;
 };
 
 inline std::vector<Dependency> FindDependencies(const std::vector<Event>& events, std::uint64_t first_frame,
@@ -1728,6 +1810,7 @@ inline std::vector<Dependency> FindDependencies(const std::vector<Event>& events
         d.consumer_ps = draw ? e.b : 0;
         d.args = e.c;
         d.dispatch = dispatch;
+        d.indexed = draw && (e.detail & 4);
         for (std::size_t j = i; j-- > 0 && events[j].frame + 1 >= e.frame;) {
             const Event& p = events[j];
             if (p.kind == Kind::GdsCopyOut && p.c == e.c) {
@@ -1764,20 +1847,37 @@ inline std::string FrameRange(std::uint64_t first, std::uint64_t last) {
     return first == last ? Format("f%llu", U(first)) : Format("f%llu-%llu", U(first), U(last));
 }
 
-inline void AddDependencies(BlockWriter& w, const std::vector<Event>& events, std::uint64_t first_frame,
-                            std::uint64_t end_frame) {
+struct DependencySummary {
+    std::size_t relations = 0, verified = 0, binding = 0, unknown = 0;
+};
+
+// `scope` is the whole session: it lets an empty retained window be told apart from a session without indirect work.
+inline DependencySummary AddDependencies(BlockWriter& w, const std::vector<Event>& events, std::uint64_t first_frame,
+                                         std::uint64_t end_frame, const Snapshot* scope = nullptr,
+                                         bool history_available = true) {
     const auto deps = FindDependencies(events, first_frame, end_frame);
-    std::size_t verified = 0, binding = 0, unknown = 0;
+    DependencySummary out;
+    out.relations = deps.size();
     for (const auto& d : deps) {
-        verified += d.relation == Dependency::GdsCopy;
-        binding += d.relation == Dependency::WriterBinding;
-        unknown += d.relation == Dependency::Unknown;
+        out.verified += d.relation == Dependency::GdsCopy;
+        out.binding += d.relation == Dependency::WriterBinding;
+        out.unknown += d.relation == Dependency::Unknown;
     }
-    w.Add(BlockWriter::Dependencies,
-          Format("indirect arguments written on the GPU: %zu distinct relations: %zu GDS copy-out (verified write), %zu "
-                 "compute buffer bound for writing (binding verified, write not proven), %zu producer unknown; "
-                 "columns: frames, consumer, args, producer, uses",
-                 deps.size(), verified, binding, unknown));
+    std::string header =
+        Format("indirect arguments written on the GPU in the frames shown: %zu distinct relations: %zu GDS copy-out "
+               "(verified write), %zu compute buffer bound for writing (binding verified, write not proven), %zu "
+               "producer unknown; columns: frames, consumer, args, producer, uses",
+               out.relations, out.verified, out.binding, out.unknown);
+    if (deps.empty()) {
+        if (!history_available) {
+            header += "; no retained events cover these frames";
+        } else if (scope && Get(*scope, Count::IndirectDraws) + Get(*scope, Count::IndirectDispatches) != 0) {
+            header += Format("; the retained frames contained none; this session's counters: %llu indirect draws and %llu "
+                             "indirect dispatches",
+                             U(Get(*scope, Count::IndirectDraws)), U(Get(*scope, Count::IndirectDispatches)));
+        }
+    }
+    w.Add(BlockWriter::Dependencies, std::move(header));
     for (const auto& d : deps) {
         const std::string consumer = d.dispatch ? Format("dispatch cs %#010llx", U(d.consumer_vs))
                                                 : Format("draw vs %#010llx ps %#010llx", U(d.consumer_vs), U(d.consumer_ps));
@@ -1787,6 +1887,7 @@ inline void AddDependencies(BlockWriter& w, const std::vector<Event>& events, st
         w.Add(BlockWriter::Dependencies, Format("%s %s args %s <- %s x%llu", FrameRange(d.first_frame, d.last_frame).c_str(),
                                                 consumer.c_str(), Hex(d.args).c_str(), producer.c_str(), U(d.times)));
     }
+    return out;
 }
 
 inline constexpr char FrameLegend[] =
@@ -1985,6 +2086,27 @@ struct GdsSample {
     std::vector<std::pair<std::uint32_t, std::uint32_t>> values; ///< (dword index, value), nonzero only
 };
 
+// A capture's final, GPU-read check of the recurring float4 tables: the guest bytes, the upload generation and the
+// image bytes as Vulkan holds them. A tiled image is not comparable byte for byte with guest memory.
+struct ResourceSample {
+    bool found = false, tiled = false, gpu_sampled = false, gpu_comparable = false, gpu_modified = false, gpu_dirty = false;
+    bool size_limited = false, guest_stable = true;
+    std::uint64_t uid = 0, address = 0, guest_bytes = 0, download_bytes = 0, uploads = 0;
+    std::uint64_t guest_hash = 0, uploaded_hash = 0, gpu_hash = 0;
+    bool uploaded_known = false;
+    std::uint32_t format = 0, width = 0, height = 0;
+    std::array<std::uint32_t, 8> gpu_words{};
+};
+
+// A GPU-written indirect argument buffer, read back once when the capture ends.
+struct IndirectValueSample {
+    std::uint64_t consumer_vs = 0, consumer_ps = 0, args = 0, producer = 0;
+    enum Relation : std::uint8_t { GdsCopy, WriterBinding, Unknown } relation = Unknown;
+    enum Status : std::uint8_t { Sampled, NotGpuWritten, InvalidMapping, Unavailable } status = Unavailable;
+    bool dispatch = false, indexed = false, sampled = false;
+    std::array<std::uint32_t, 5> words{};
+};
+
 // The nonzero dwords of the first GdsDwordsRead, at most MaxGdsValues.
 inline std::vector<std::pair<std::uint32_t, std::uint32_t>> NonzeroDwords(const std::uint32_t* dwords,
                                                                           std::size_t count) {
@@ -2031,16 +2153,114 @@ inline std::string StatsLine(const char* what, const Snapshot& s) {
                   U(Get(s, Count::CapturesRequested)));
 }
 
+inline std::string ResourceSampleLine(std::uint64_t session_id, const ResourceSample& s) {
+    std::string line = Format("VISUAL DIAGNOSTICS RESOURCE SAMPLE S%llu uid %llu %s", U(session_id), U(s.uid),
+                              Hex(s.address).c_str());
+    if (!s.found) {
+        line += ": image not live at capture end";
+        return line;
+    }
+    line += Format(" %ux%u %s %llu bytes: uploads %llu, guest hash %s, uploaded hash %s (%s)", s.width, s.height,
+                   FormatName(s.format) ? FormatName(s.format) : "unknown format", U(s.guest_bytes), U(s.uploads),
+                   Hex(s.guest_hash).c_str(), Hex(s.uploaded_hash).c_str(),
+                   s.uploaded_known ? "known" : "not kept");
+    if (!s.gpu_sampled) {
+        line += s.size_limited ? "; GPU bytes not sampled (image larger than the 64 KiB capture bound)"
+                               : "; GPU bytes not sampled";
+    } else {
+        line += Format(", GPU hash %s at capture end (not proof of earlier draw inputs)", Hex(s.gpu_hash).c_str());
+        if (!s.guest_stable) {
+            line += " (guest memory changed during sampling: comparison inconclusive)";
+        } else if (s.tiled || !s.gpu_comparable) {
+            line += " (tiled image: not comparable byte for byte with guest memory)";
+        } else if (s.gpu_hash == s.guest_hash) {
+            line += " (GPU matches guest bytes)";
+        } else if (s.gpu_modified || s.gpu_dirty) {
+            line += " (GPU-written image: divergence expected, not a cache discrepancy)";
+        } else if (s.uploaded_known && s.guest_bytes == s.download_bytes && s.uploaded_hash == s.guest_hash) {
+            line += " (GPU DIFFERS from guest bytes; the last upload held the guest bytes: verified stale)";
+        } else {
+            line += " (GPU DIFFERS from guest bytes: verified divergence; guest changed after the last upload, shader "
+                    "consumption not established)";
+        }
+        std::string words;
+        for (std::size_t i = 0; i < s.gpu_words.size(); ++i) {
+            if (s.gpu_words[i] || i < 4) words += Format("%s%08x", words.empty() ? "" : " ", s.gpu_words[i]);
+        }
+        if (!words.empty()) line += "; GPU words " + words;
+        if (!s.tiled && s.format == 109 && s.gpu_sampled) {
+            std::array<float, 4> texel{};
+            std::memcpy(texel.data(), s.gpu_words.data(), sizeof(texel));
+            line += Format("; first GPU texel %.6g %.6g %.6g %.6g", texel[0], texel[1], texel[2], texel[3]);
+        }
+    }
+    return line;
+}
+
+inline std::string IndirectValueLine(std::uint64_t session_id, std::uint64_t first_frame, std::uint64_t last_frame,
+                                     const IndirectValueSample& s) {
+    std::string line = Format("VISUAL DIAGNOSTICS INDIRECT SAMPLE S%llu %s ", U(session_id),
+                              FrameRange(first_frame, last_frame).c_str());
+    if (s.dispatch) {
+        line += Format("dispatch cs %#010llx args %s", U(s.consumer_vs), Hex(s.args).c_str());
+    } else {
+        line += Format("draw vs %#010llx ps %#010llx args %s", U(s.consumer_vs), U(s.consumer_ps), Hex(s.args).c_str());
+    }
+    line += s.relation == IndirectValueSample::GdsCopy        ? Format(" <- GDS copy-out offset %llu: ", U(s.producer))
+            : s.relation == IndirectValueSample::WriterBinding ? Format(" <- writer binding cs %#010llx: ", U(s.producer))
+                                                               : std::string(" <- producer unknown: ");
+    if (!s.sampled) {
+        switch (s.status) {
+        case IndirectValueSample::NotGpuWritten: line += "not marked GPU-written at capture end"; break;
+        case IndirectValueSample::InvalidMapping: line += "guest range is no longer mapped or resident"; break;
+        case IndirectValueSample::Unavailable: line += "no readable buffer for the range"; break;
+        case IndirectValueSample::Sampled: line += "copy did not complete"; break;
+        }
+        return line;
+    }
+    if (s.dispatch) {
+        line += Format("groups %ux%ux%u (read after the capture finish; not proof of earlier draw inputs)", s.words[0],
+                       s.words[1], s.words[2]);
+    } else if (s.indexed) {
+        line += Format("indexCount %u, instanceCount %u, firstIndex %u, vertexOffset %d, firstInstance %u "
+                       "(read after the capture finish; not proof of earlier draw inputs)",
+                       s.words[0], s.words[1], s.words[2], std::int32_t(s.words[3]), s.words[4]);
+    } else {
+        line += Format("vertexCount %u, instanceCount %u, firstVertex %u, firstInstance %u "
+                       "(read after the capture finish; not proof of earlier draw inputs)",
+                       s.words[0], s.words[1], s.words[2], s.words[3]);
+    }
+    return line;
+}
+
+inline std::string VerifiedDiscrepancyLine(std::uint64_t session_id, const ResourceSample& s) {
+    return Format("VISUAL DIAGNOSTICS VERIFIED DISCREPANCY S%llu texture %s uid %llu %ux%u %s: GPU hash %s differs "
+                  "from guest hash %s; uploads %llu, last upload %s",
+                  U(session_id), Hex(s.address).c_str(), U(s.uid), s.width, s.height,
+                  FormatName(s.format) ? FormatName(s.format) : "unknown format", Hex(s.gpu_hash).c_str(),
+                  Hex(s.guest_hash).c_str(), U(s.uploads),
+                  s.uploaded_known ? (s.guest_bytes == s.download_bytes && s.uploaded_hash == s.guest_hash
+                                          ? "held the guest bytes (stale)"
+                                          : "held other bytes (diverged)")
+                                   : "hash not kept");
+}
+
+inline bool HasDetailedHistory(const std::vector<FrameSummary>& frames) {
+    return std::any_of(frames.begin(), frames.end(), [](const FrameSummary& s) {
+        return s.detail == FrameSummary::Detail::Full || s.detail == FrameSummary::Detail::Partial;
+    });
+}
+
 inline std::vector<std::string> CaptureLines(const CaptureReport& r) {
     BlockWriter w;
     const std::uint64_t history_from = r.first_frame > HistoryFrames ? r.first_frame - HistoryFrames : 0;
     w.Add(BlockWriter::Meta,
           Format("capture %llu of session %llu: guest frames %llu-%llu (%llu complete frames requested), %s; history "
-                 "frames %llu-%llu; capture GPU waits %.2f ms in %zu samples (at most one per captured frame, for the GDS "
-                 "values); rendering unchanged",
+                 "frames %llu-%llu; capture GPU waits %.2f ms (one wait per captured frame, including its GDS and "
+                 "GPU-read samples); rendering unchanged",
                  U(r.capture_index), U(r.session_id), U(r.first_frame), U(r.last_frame), U(CapturedFrames),
                  r.complete ? "complete" : ("INCOMPLETE: " + r.incomplete_reason).c_str(), U(history_from),
-                 U(r.first_frame ? r.first_frame - 1 : 0), r.capture_wait_ms, r.gds.size()));
+                 U(r.first_frame ? r.first_frame - 1 : 0), r.capture_wait_ms));
     for (const auto& line : r.header) w.Add(BlockWriter::Meta, line);
     w.Add(BlockWriter::Meta, StatsLine("this session", r.session));
     w.Add(BlockWriter::Meta, StatsLine("whole game", r.game));
@@ -2055,41 +2275,52 @@ inline std::vector<std::string> CaptureLines(const CaptureReport& r) {
         for (const auto& [index, value] : s.values) line += Format(" [%u]=%u", index, value);
         w.Add(BlockWriter::Gds, line);
     }
-    AddDependencies(w, r.events, r.first_frame, r.last_frame + 1);
+    AddDependencies(w, r.events, r.first_frame, r.last_frame + 1, &r.session, HasDetailedHistory(r.frames));
     AddUnusual(w, r.events, r.first_frame, r.last_frame + 1);
     AddOrdinary(w, r.events, r.first_frame, r.last_frame + 1);
     return w.Finish(BlockBegin, BlockEnd);
 }
 
 struct SummaryReport {
-    std::uint64_t session_id = 0, first_frame = 0, last_frame = 0;
+    std::uint64_t session_id = 0, first_frame = 0, last_frame = 0, event_from = 0;
     long long seconds = 0;
     bool game_closed = false, capture_cut = false;
-    std::vector<Event> events; ///< the last HistoryFrames complete frames
+    std::vector<Event> events; ///< up to the last five seconds (SummaryEventFrames), clipped by the ring
     std::vector<FrameSummary> frames;
     std::vector<TextureTracker::Entry> textures;
     std::uint64_t textures_evicted = 0;
     Retention retention;
     Snapshot session{};
+    std::string capture_note;
+    std::vector<std::string> recent_samples;
 };
 
 inline std::vector<std::string> SummaryLines(const SummaryReport& r) {
     BlockWriter w;
     const std::uint64_t from = r.last_frame + 1 > HistoryFrames ? r.last_frame + 1 - HistoryFrames : 0;
-    const std::uint64_t first = std::max(from, r.first_frame);
+    const std::uint64_t detail_first = std::max(from, r.first_frame);
+    const std::uint64_t event_first = std::max(r.event_from, r.first_frame);
     w.Add(BlockWriter::Meta,
           Format("session %llu summary: %lld s, guest frames %llu-%llu; last %llu frames: %llu-%llu%s%s; no GPU wait",
-                 U(r.session_id), r.seconds, U(r.first_frame), U(r.last_frame), U(r.last_frame + 1 - first), U(first),
-                 U(r.last_frame), r.game_closed ? "; the game closed" : "",
+                 U(r.session_id), r.seconds, U(r.first_frame), U(r.last_frame), U(r.last_frame + 1 - detail_first),
+                 U(detail_first), U(r.last_frame), r.game_closed ? "; the game closed" : "",
                  r.capture_cut ? "; a capture was still running and did not complete" : ""));
+    w.Add(BlockWriter::Meta, Format("event window: up to %llu frames (about five seconds at 60 FPS), clipped by the "
+                                    "detailed history",
+                                    U(SummaryEventFrames)));
     w.Add(BlockWriter::Meta, StatsLine("this session", r.session));
+    if (!r.capture_note.empty()) w.Add(BlockWriter::Meta, r.capture_note);
     w.Add(BlockWriter::Meta, "this session: " + DiscrepancyText(r.session));
     w.Add(BlockWriter::Meta,
           RetentionLine(r.frames, r.retention.capacity, r.retention.dropped, r.retention.over_share));
     AddFrames(w, r.frames);
     AddTextureSummaries(w, r.textures, r.textures_evicted);
-    AddDependencies(w, r.events, first, r.last_frame + 1);
-    AddUnusual(w, r.events, first, r.last_frame + 1);
+    if (!r.recent_samples.empty()) {
+        w.Add(BlockWriter::Gds, "recent automatic samples (newest last):");
+        for (const auto& line : r.recent_samples) w.Add(BlockWriter::Gds, line);
+    }
+    AddDependencies(w, r.events, event_first, r.last_frame + 1, &r.session, HasDetailedHistory(r.frames));
+    AddUnusual(w, r.events, event_first, r.last_frame + 1);
     return w.Finish(SummaryBegin, SummaryEnd);
 }
 
@@ -2112,12 +2343,30 @@ public:
     std::vector<std::string> Start(Clock::time_point now, Capture& cap = capture, Counters& c = counters,
                                    History& h = history, TextureTracker& tracker = textures) {
         if (active_->load(std::memory_order_acquire)) return {};
-        tracker.Reset();
+        const Phase starting_phase = cap.State();
+        const bool capture_running = starting_phase == Phase::Requested || starting_phase == Phase::Capturing;
+        if (!capture_running) {
+            tracker.Reset();
+        }
         h.Grow();
+        long long previous_stop = 0;
+        std::uint64_t previous_id = 0;
         {
             std::lock_guard lock{mutex_};
+            previous_stop = previous_stop_ns_;
+            previous_id = previous_id_;
             start_ = {next_id_++, h.Frame(), h.Submit(), h.Dropped(), Take(c), Ns(now), h.BudgetDropped()};
             captures_ = 0;
+            last_capture_ = {};
+            recent_samples_.clear();
+            problem_ = previous_stop != 0 && Ns(now) - previous_stop <= ProblemLinkWindow.count() * 1000000000ll;
+            problem_until_ns_ = problem_ ? Ns(now) + ProblemWindow.count() * 1000000000ll : 0;
+            scheduled_detailed_ = 0;
+            anomaly_detailed_ = 0;
+            capture_stale_hint.store(0, std::memory_order_relaxed);
+            next_periodic_ns_ = Ns(now) + PeriodicInterval.count() * 1000000000ll;
+            next_detailed_ns_ = Ns(now) + DetailedInterval.count() * 1000000000ll;
+            next_problem_capture_ns_ = 0;
         }
         active_->store(true, std::memory_order_release);
         if (timeline_) {
@@ -2125,20 +2374,118 @@ public:
                              tracker.Seen(), h.Dropped(), HistoryOverShare(h));
         }
         std::vector<std::string> lines{Format(
-            "Visual diagnostics: session %llu started at guest frame %llu; render passes are recorded until it is turned "
-            "off, captures cover the next %llu complete guest frames each",
-            U(Id()), U(start_.frame), U(CapturedFrames))};
-        for (auto& line : RequestCapture(cap, c)) lines.push_back(std::move(line));
+            "Visual diagnostics: session %llu started at guest frame %llu; captures repeat automatically while it is on",
+            U(Id()), U(start_.frame))};
+        lines.push_back(Format("VISUAL DIAGNOSTICS MARKER S%llu start f=%llu sub=%llu", U(start_.id), U(start_.frame),
+                               U(start_.submit)));
+        if (problem_) {
+            const double gap = double(Ns(now) - previous_stop) / 1e9;
+            lines.push_back(Format("VISUAL DIAGNOSTICS PROBLEM MARKER S%llu linked=S%llu gap=%.1f s", U(start_.id),
+                                   U(previous_id), gap));
+        }
+        const Phase phase = cap.State();
+        initial_pending_ = phase == Phase::Requested || phase == Phase::Capturing;
+        if (initial_pending_) {
+            lines.push_back("Visual diagnostics: the initial detailed capture is queued after the running one");
+        }
+        auto request = RequestCapture(cap, c, true);
+        if (!request.empty() && request.front() != "Visual diagnostics: a capture is already running") {
+            initial_pending_ = false;
+        } else {
+            initial_pending_ = true;
+        }
+        for (auto& line : request) lines.push_back(std::move(line));
         return lines;
     }
 
-    std::vector<std::string> RequestCapture(Capture& cap = capture, Counters& c = counters) {
+    std::vector<std::string> RequestCapture(Capture& cap = capture, Counters& c = counters, bool detailed = true) {
         if (!Active()) return {};
-        if (!cap.Request()) return {"Visual diagnostics: a capture is already running"};
+        if (!cap.Request(detailed)) return {"Visual diagnostics: a capture is already running"};
         Add(Count::CapturesRequested, 1, c);
         std::lock_guard lock{mutex_};
         ++captures_;
-        return {Format("Visual diagnostics: capture %llu of session %llu requested", U(captures_), U(start_.id))};
+        return {Format("Visual diagnostics: capture %llu of session %llu requested (%s)", U(captures_), U(start_.id),
+                       detailed ? "detailed" : "periodic"),
+                Format("VISUAL DIAGNOSTICS MARKER S%llu capture %llu request detailed=%u", U(start_.id), U(captures_),
+                       unsigned(detailed))};
+    }
+
+    // GPU thread, once per submission: starts a periodic sample or a detailed capture when due. No GPU wait.
+    std::vector<std::string> AutoCapture(Clock::time_point now, Capture& cap = capture, Counters& c = counters) {
+        if (!Active()) return {};
+        const Phase phase = cap.State();
+        if (phase == Phase::Requested || phase == Phase::Capturing) return {};
+        if (initial_pending_) {
+            initial_pending_ = false;
+            auto lines = RequestCapture(cap, c, true);
+            if (lines.empty() || lines.front() == "Visual diagnostics: a capture is already running") {
+                initial_pending_ = true;
+            }
+            return lines;
+        }
+        const long long at = Ns(now);
+        const auto requested = [](const std::vector<std::string>& lines) {
+            return !lines.empty() && lines.front() != "Visual diagnostics: a capture is already running";
+        };
+        const bool stale = capture_stale_hint.load(std::memory_order_relaxed) != 0;
+        if (stale && anomaly_detailed_.load(std::memory_order_relaxed) < MaxAnomalyDetailed &&
+            at >= next_problem_capture_ns_.load(std::memory_order_relaxed)) {
+            auto lines = RequestCapture(cap, c, true);
+            if (requested(lines)) {
+                capture_stale_hint.store(0, std::memory_order_relaxed);
+                ++anomaly_detailed_;
+                next_problem_capture_ns_.store(at + ProblemCaptureSpacing.count() * 1000000000ll,
+                                               std::memory_order_relaxed);
+                next_periodic_ns_.store(at + PeriodicInterval.count() * 1000000000ll, std::memory_order_relaxed);
+            }
+            return lines;
+        }
+        if (at >= next_detailed_ns_.load(std::memory_order_relaxed) &&
+            scheduled_detailed_.load(std::memory_order_relaxed) < MaxScheduledDetailed) {
+            auto lines = RequestCapture(cap, c, true);
+            if (requested(lines)) {
+                ++scheduled_detailed_;
+                next_detailed_ns_.store(at + DetailedInterval.count() * 1000000000ll, std::memory_order_relaxed);
+            }
+            return lines;
+        }
+        if (at >= next_periodic_ns_.load(std::memory_order_relaxed)) {
+            auto lines = RequestCapture(cap, c, false);
+            if (requested(lines)) {
+                next_periodic_ns_.store(
+                    at + (ProblemActive(now) ? ProblemInterval : PeriodicInterval).count() * 1000000000ll,
+                    std::memory_order_relaxed);
+            }
+            return lines;
+        }
+        return {};
+    }
+
+    // Called after a capture finishes: space the next periodic sample and detailed capture. No GPU wait.
+    void NoteCaptureFinished(Clock::time_point now, bool detailed) const {
+        const long long at = Ns(now);
+        next_periodic_ns_.store(at + (ProblemActive(now) ? ProblemInterval : PeriodicInterval).count() * 1000000000ll,
+                                std::memory_order_relaxed);
+        if (detailed) {
+            next_detailed_ns_.store(at + DetailedInterval.count() * 1000000000ll, std::memory_order_relaxed);
+        }
+    }
+
+    void NoteSample(const std::string& line) const {
+        std::lock_guard lock{mutex_};
+        if (recent_samples_.size() >= MaxRecentSamples) {
+            recent_samples_.erase(recent_samples_.begin());
+        }
+        recent_samples_.push_back(line);
+    }
+
+    std::vector<std::string> RecentSamples() const {
+        std::lock_guard lock{mutex_};
+        return recent_samples_;
+    }
+
+    bool ProblemActive(Clock::time_point now) const {
+        return problem_ && Ns(now) < problem_until_ns_;
     }
 
     // Ends the session and writes its summary from the history: no GPU wait, safe from any thread.
@@ -2175,15 +2522,31 @@ public:
         r.seconds = seconds;
         r.game_closed = game_closed;
         r.capture_cut = running && game_closed;
-        const std::uint64_t from = std::max(r.last_frame + 1 > HistoryFrames ? r.last_frame + 1 - HistoryFrames : 0,
-                                            start.frame);
-        r.events = h.Read(from);
-        r.frames = h.Summaries(from, r.last_frame + 1);
+        const std::uint64_t detail_from = std::max(
+            r.last_frame + 1 > HistoryFrames ? r.last_frame + 1 - HistoryFrames : 0, start.frame);
+        r.event_from = std::max(
+            r.last_frame + 1 > SummaryEventFrames ? r.last_frame + 1 - SummaryEventFrames : 0, start.frame);
+        r.events = h.Read(r.event_from);
+        r.frames = h.Summaries(detail_from, r.last_frame + 1);
         r.textures = tracker.Ranked(RankedTextures);
         r.textures_evicted = tracker.Evicted();
         r.retention = {h.DetailCapacity(), h.Dropped() - start.dropped, OverShareSince(h.BudgetDropped(), start.over_share)};
         r.session = Since(Take(c), start.counters);
-        std::vector<std::string> lines{line};
+        r.recent_samples = RecentSamples();
+        {
+            std::lock_guard lock{mutex_};
+            previous_stop_ns_ = Ns(now);
+            previous_id_ = start.id;
+        }
+        if (const auto last = CapturedDependencies(); last.relations) {
+            r.capture_note = Format("last capture %llu: %llu distinct indirect relations (%llu GDS copy-out, %llu writer "
+                                    "binding, %llu unknown), kept apart from the last %llu frames",
+                                    U(last.index), U(last.relations), U(last.verified), U(last.binding), U(last.unknown),
+                                    U(HistoryFrames));
+        }
+        std::vector<std::string> lines{line,
+                                       Format("VISUAL DIAGNOSTICS MARKER S%llu stop f=%llu captures=%llu%s", U(start.id),
+                                              U(r.last_frame), U(captures), game_closed ? " game-closed" : "")};
         for (auto& l : SummaryLines(r)) lines.push_back(std::move(l));
         if (!running) h.Shrink();
         return lines;
@@ -2206,6 +2569,27 @@ public:
         std::lock_guard lock{mutex_};
         return start_.counters;
     }
+    std::uint64_t StartDropped() const {
+        std::lock_guard lock{mutex_};
+        return start_.dropped;
+    }
+
+    struct LastCapture {
+        std::uint64_t index = 0, relations = 0, verified = 0, binding = 0, unknown = 0;
+    };
+    // Keeps the capture's dependency totals for the session summary even when the last 30 frames contain no indirect
+    // work (the capture block itself is bounded and may omit individual relation lines).
+    void NoteCaptureDependencies(std::uint64_t index, const DependencySummary& summary, bool detailed = true) const {
+        std::lock_guard lock{mutex_};
+        if (!detailed && last_capture_.relations != 0) {
+            return;
+        }
+        last_capture_ = {index, summary.relations, summary.verified, summary.binding, summary.unknown};
+    }
+    LastCapture CapturedDependencies() const {
+        std::lock_guard lock{mutex_};
+        return last_capture_;
+    }
 
 private:
     static long long Ns(Clock::time_point t) {
@@ -2216,7 +2600,16 @@ private:
     Recorder* timeline_;
     mutable std::mutex mutex_;
     SessionStart start_;
+    mutable LastCapture last_capture_{};
     std::uint64_t next_id_ = 1, captures_ = 0;
+    mutable std::atomic<long long> next_periodic_ns_{0}, next_detailed_ns_{0}, next_problem_capture_ns_{0};
+    mutable std::atomic<std::uint64_t> scheduled_detailed_{0}, anomaly_detailed_{0};
+    std::atomic<bool> problem_{false};
+    std::atomic<long long> problem_until_ns_{0};
+    std::atomic<bool> initial_pending_{false};
+    long long previous_stop_ns_ = 0;
+    std::uint64_t previous_id_ = 0;
+    mutable std::vector<std::string> recent_samples_;
 };
 
 inline Session session{&session_active, &recorder};
@@ -2240,44 +2633,95 @@ public:
         const std::uint64_t frame = events.Frame();
         const Capture::Step step = cap.OnSubmit(frame, now);
         if (step == Capture::Step::None) return {};
+        const bool final = step == Capture::Step::Finish;
+        const bool detailed = cap.Detailed();
+        const std::uint64_t frames = cap.Frames();
         if (step == Capture::Step::Began) {
             report_ = {};
             report_.first_frame = cap.FirstFrame();
-            return {};
+            return {Format("VISUAL DIAGNOSTICS MARKER S%llu capture %llu begin f=%llu frames=%llu detailed=%u",
+                           U(owner.Id()), U(owner.Captures()), U(report_.first_frame), U(frames), unsigned(detailed))};
+        }
+        if (final) {
+            report_.complete = true;
+            report_.last_frame = report_.first_frame + frames - 1;
+            const std::uint64_t history_from =
+                report_.first_frame > HistoryFrames ? report_.first_frame - HistoryFrames : 0;
+            report_.events = events.Read(history_from);
+            report_.frames = events.Summaries(history_from, report_.last_frame + 1);
         }
         if (step != Capture::Step::Expired) {
             GdsSample sample;
             sample.frame = frame - 1;
             sample.submit = submit;
-            sample_gds(sample);
+            if constexpr (std::is_invocable_v<SampleGds&, GdsSample&, bool, bool, const std::vector<Event>&,
+                                              std::uint64_t, std::uint64_t>) {
+                sample_gds(sample, final, detailed, report_.events, report_.first_frame, report_.last_frame);
+            } else if constexpr (std::is_invocable_v<SampleGds&, GdsSample&, bool>) {
+                sample_gds(sample, final);
+            } else {
+                sample_gds(sample);
+            }
             report_.capture_wait_ms += sample.wait_ms;
             report_.gds.push_back(std::move(sample));
             if (step == Capture::Step::Sample) return {};
         }
-        report_.complete = step == Capture::Step::Finish;
-        if (!report_.complete) {
+        if (!final) {
+            report_.complete = false;
             report_.incomplete_reason = "no complete guest frame within 10 s (loading or paused?)";
             if (owner.Timeline()) {
                 owner.Timeline()->Note(AnomalyKind::CaptureIncomplete, "capture no complete guest frame within 10 s",
                                        frame, submit);
             }
+            report_.last_frame = std::max(frame, report_.first_frame);
         }
-        report_.last_frame = report_.complete ? report_.first_frame + CapturedFrames - 1 : std::max(frame, report_.first_frame);
         report_.session_id = owner.Id();
         report_.capture_index = owner.Captures();
-        report_.header = header();
-        const std::uint64_t history_from = report_.first_frame > HistoryFrames ? report_.first_frame - HistoryFrames : 0;
-        report_.events = events.Read(history_from);
-        report_.frames = events.Summaries(history_from, report_.last_frame + 1);
-        report_.retention = {events.DetailCapacity(), events.Dropped(),
+        report_.retention = {events.DetailCapacity(), events.Dropped() - owner.StartDropped(),
                              OverShareSince(events.BudgetDropped(), owner.StartOverShare())};
         report_.game = Take(source);
         report_.session = Since(report_.game, owner.StartCounters());
         report_.textures = tracker.Ranked(RankedTextures);
         report_.textures_evicted = tracker.Evicted();
-        std::vector<std::string> lines = CaptureLines(report_);
+        std::vector<std::string> lines{Format(
+            "VISUAL DIAGNOSTICS MARKER S%llu capture %llu end f=%llu %s detailed=%u", U(report_.session_id),
+            U(report_.capture_index), U(report_.last_frame), report_.complete ? "complete" : "incomplete",
+            unsigned(detailed))};
+        if (final) {
+            const auto deps = FindDependencies(report_.events, report_.first_frame, report_.last_frame + 1);
+            DependencySummary summary;
+            summary.relations = deps.size();
+            for (const auto& dep : deps) {
+                summary.verified += dep.relation == Dependency::GdsCopy;
+                summary.binding += dep.relation == Dependency::WriterBinding;
+                summary.unknown += dep.relation == Dependency::Unknown;
+            }
+            owner.NoteCaptureDependencies(report_.capture_index, summary, detailed);
+            if (detailed) {
+                report_.header = header();
+                for (auto& line : CaptureLines(report_)) lines.push_back(std::move(line));
+            } else {
+                const std::string sample =
+                    Format("VISUAL DIAGNOSTICS PERIODIC SAMPLE S%llu f=%llu relations=%zu textures=%zu complete",
+                           U(report_.session_id), U(report_.last_frame), summary.relations, report_.textures.size());
+                lines.push_back(sample);
+                owner.NoteSample(sample);
+            }
+        } else {
+            if (detailed) {
+                report_.header = header();
+                for (auto& line : CaptureLines(report_)) lines.push_back(std::move(line));
+            } else {
+                const std::string sample = Format("VISUAL DIAGNOSTICS PERIODIC SAMPLE S%llu f=%llu unavailable (no "
+                                                  "complete frame within 10 s)",
+                                                  U(report_.session_id), U(report_.last_frame));
+                lines.push_back(sample);
+                owner.NoteSample(sample);
+            }
+        }
+        owner.NoteCaptureFinished(now, detailed);
         report_ = {};
-        cap.Finished();
+        cap.Finished(now);
         if (!owner.Active()) events.Shrink();
         return lines;
     }
@@ -2300,8 +2744,7 @@ inline std::string StartupLine(std::string_view subgroups, bool wave64_lowered, 
     line += "; Visual Diagnostics: ";
     line += shortcut.empty()   ? std::string("no keyboard shortcut")
             : shortcut_blocked ? std::string(shortcut) + " is pad recording's while ALN_PAD_RECORD is set, not a toggle"
-                               : std::string(shortcut) + " toggles it";
-    line += ", also in the Options menu (F1), Graphics";
+                               : std::string(shortcut) + " starts and stops recording; captures repeat automatically";
     return line;
 }
 

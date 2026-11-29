@@ -152,17 +152,16 @@ std::vector<VisualDiagKeyChoice> VisualDiagKeyChoices(const trg::SettingsStore& 
 std::string VisualDiagnosticsHelp(const trg::SettingsStore& settings) {
     const int key = SavedVisualDiagKey(settings);
     if (key == 0) {
-        return Tr("The Visual Diagnostics keyboard shortcut is disabled. Visual Diagnostics can still be turned On on the "
-                  "Graphics page of the in-game Options menu (F1). While it is On, additional rendering information is "
-                  "recorded continuously until you turn it Off or close the game, to help investigate graphical "
-                  "artifacts, flickering and missing effects. You can submit it through Bug Report; nothing is sent "
+        return Tr("The Visual Diagnostics keyboard shortcut is disabled. Choose a key here to record additional "
+                  "rendering information while you play: the first press starts recording and captures, the second "
+                  "stops it and writes the session summary. You can submit the log through Bug Report; nothing is sent "
                   "automatically.");
     }
     return std::string(Tr("Press ")) + KeyDisplayName(key) +
-           Tr(" during gameplay to enable or disable Visual Diagnostics. While it is On, additional rendering "
-              "information is recorded continuously until you turn it Off or close the game, to help investigate "
-              "graphical artifacts, flickering and missing effects. You can submit it through Bug Report; nothing is "
-              "sent automatically.");
+           Tr(" during gameplay to start recording; the first detailed capture and the automatic periodic samples "
+              "need no other action. Press it again to stop. If the problem appears while recording, turn it off and "
+              "immediately on again to mark that period. You can submit the log through Bug Report; nothing is sent "
+              "automatically.");
 }
 
 } // namespace aln

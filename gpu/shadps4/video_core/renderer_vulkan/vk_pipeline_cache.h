@@ -198,13 +198,15 @@ private:
     auto CreateGamePipeline(std::string_view kind, Make&& make);
     struct BackgroundWarmup;
     struct WarmStage;
-    bool ReadWarmEntry(BackgroundWarmup& warm, std::vector<u8>&& data, const std::string& name,
-                       bool priority);
+    using WarmStages = std::unordered_map<u64, std::shared_ptr<WarmStage>>;
+    bool ReadWarmEntry(BackgroundWarmup& warm, WarmStages& stages, std::vector<u8>&& data,
+                       const std::string& name, bool priority);
     bool MergeWarmStage(WarmStage& stage);
     void PumpWarmUp();
     void StopWarmUp();
     bool TryLoadProgramFromDisk(u64 pgm_hash);
-    bool TryLoadPermutationFromDisk(Program& program, u64 pgm_hash, size_t perm_idx);
+    bool TryLoadPermutationFromDisk(Program& program, u64 pgm_hash,
+                                    const Shader::StageSpecialization& wanted, size_t perm_idx);
     void NoteStartupPipeline(std::string_view blob_name);
     void FlushFastStartMetadata();
     void MarkGameOwnedGraphics(const GraphicsPipelineKey& key);

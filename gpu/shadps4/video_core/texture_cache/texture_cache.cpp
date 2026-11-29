@@ -25,6 +25,7 @@
 #include "video_core/texture_cache/aliasing.h"
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/image_gc.h"
+#include "video_core/texture_cache/recheck_range.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
 
@@ -309,6 +310,84 @@ std::optional<TextureCache::PendingDownload> TextureCache::RecordImageDownload(I
     return PendingDownload{image.info.guest_address, download_size, download};
 }
 
+std::optional<TextureCache::PendingImageSample> TextureCache::SampleImage(u64 uid) {
+    // GPU command thread only: the slot vector is not mutated while this runs, and the sample is bounded to one copy.
+    Image* source = nullptr;
+    for (Image& image : slot_images) {
+        if (image.image_uid == uid) {
+            source = &image;
+            break;
+        }
+    }
+    if (!source) {
+        return std::nullopt;
+    }
+    Image& image = *source;
+    auto out = std::make_shared<ImageDiagnostic>();
+    out->found = true;
+    out->tiled = image.info.props.is_tiled;
+    out->gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
+    out->gpu_dirty = True(image.flags & ImageFlagBits::GpuDirty);
+    out->uid = uid;
+    out->address = image.info.guest_address;
+    out->guest_bytes = image.info.guest_size;
+    out->format = u32(image.info.pixel_format);
+    out->width = image.info.size.width;
+    out->height = image.info.size.height;
+    out->uploads = image.upload_count;
+    out->uploaded_known = image.uploaded_hash_valid;
+    out->uploaded_hash = image.uploaded_hash;
+    if (image.info.num_samples != 1) {
+        return PendingImageSample{out, {}};
+    }
+    const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
+                              image.info.resources.layers * (image.info.num_bits / 8);
+    // Capture-time sampling is bounded: the rewritten float4 tables are a few KiB, a large float target is not.
+    constexpr u32 MaxDiagnosticImageBytes = 64 * 1024;
+    if (download_size == 0 || download_size > image.info.guest_size) {
+        return PendingImageSample{out, {}};
+    }
+    if (download_size > MaxDiagnosticImageBytes) {
+        out->size_limited = true;
+        return PendingImageSample{out, {}};
+    }
+    out->download_bytes = download_size;
+    out->guest_hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address), download_size);
+    const auto staging = runtime.GetStagingPool().Request(download_size, MemoryType::HostCached, 16, true);
+    const vk::BufferImageCopy region = {
+        .bufferOffset = staging.offset,
+        .bufferRowLength = image.info.pitch,
+        .bufferImageHeight = image.info.size.height,
+        .imageSubresource =
+            {
+                .aspectMask = image.info.props.is_depth ? vk::ImageAspectFlagBits::eDepth
+                                                        : vk::ImageAspectFlagBits::eColor,
+                .mipLevel = 0,
+                .baseArrayLayer = 0,
+                .layerCount = image.info.resources.layers,
+            },
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {image.info.size.width, image.info.size.height, image.info.size.depth},
+    };
+    runtime.DownloadImage(&image, staging.buffer, std::span{&region, 1});
+    const VAddr guest_address = image.info.guest_address;
+    return PendingImageSample{out, [this, out, staging, download_size, guest_address] {
+                                  if (staging.mapped == nullptr) {
+                                      runtime.GetStagingPool().FreeDeferred(staging);
+                                      return;
+                                  }
+                                  staging.Invalidate();
+                                  out->gpu_sampled = true;
+                                  out->gpu_hash = XXH3_64bits(staging.mapped, download_size);
+                                  std::memcpy(out->gpu_words.data(), staging.mapped,
+                                              std::min<std::size_t>(download_size, sizeof(out->gpu_words)));
+                                  out->guest_stable =
+                                      XXH3_64bits(std::bit_cast<const u8*>(guest_address), download_size) ==
+                                      out->guest_hash;
+                                  runtime.GetStagingPool().FreeDeferred(staging);
+                              }};
+}
+
 void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     Image& image = slot_images[image_id];
     ResolveReadbacks(image.info.guest_address, image.info.guest_size, true,
@@ -517,13 +596,14 @@ void TextureCache::SnapshotUnprotected(Image& image, bool head) {
     }
     const VAddr image_begin = image.info.guest_address;
     const VAddr image_end = image_begin + image.info.guest_size;
-    const VAddr begin = head ? image_begin : std::max(image_begin, tracker.GetPageAddr(image_end));
-    const VAddr end = head ? std::min(image_end, tracker.GetNextPageAddr(image_begin)) : image_end;
-    if (end <= begin) {
+    const RecheckRange range =
+        head ? HeadRecheckRange(image_begin, image_end, tracker.GetNextPageAddr(image_begin))
+             : TailRecheckRange(image_begin, image_end, tracker.GetPageAddr(image_end));
+    if (range.Empty()) {
         return;
     }
-    const u64 hash = XXH3_64bits(std::bit_cast<const u8*>(begin), end - begin);
-    (head ? image.head_hash : image.tail_hash) = hash;
+    (head ? image.head_hash : image.tail_hash) = XXH3_64bits(std::bit_cast<const u8*>(range.begin),
+                                                             range.end - range.begin);
     image.unprotected_parts |= head ? 1 : 2;
     image.flags |= ImageFlagBits::MaybeCpuDirty;
 }
@@ -532,14 +612,20 @@ bool TextureCache::UnprotectedPartsUnchanged(const Image& image) const {
     const VAddr image_begin = image.info.guest_address;
     const VAddr image_end = image_begin + image.info.guest_size;
     if (image.unprotected_parts & 1) {
-        const VAddr end = std::min(image_end, tracker.GetNextPageAddr(image_begin));
-        if (XXH3_64bits(std::bit_cast<const u8*>(image_begin), end - image_begin) != image.head_hash) {
+        const RecheckRange range =
+            HeadRecheckRange(image_begin, image_end, tracker.GetNextPageAddr(image_begin));
+        if (!range.Empty() &&
+            XXH3_64bits(std::bit_cast<const u8*>(range.begin), range.end - range.begin) !=
+                image.head_hash) {
             return false;
         }
     }
     if (image.unprotected_parts & 2) {
-        const VAddr begin = std::max(image_begin, tracker.GetPageAddr(image_end));
-        if (XXH3_64bits(std::bit_cast<const u8*>(begin), image_end - begin) != image.tail_hash) {
+        const RecheckRange range =
+            TailRecheckRange(image_begin, image_end, tracker.GetPageAddr(image_end));
+        if (!range.Empty() &&
+            XXH3_64bits(std::bit_cast<const u8*>(range.begin), range.end - range.begin) !=
+                image.tail_hash) {
             return false;
         }
     }
@@ -547,8 +633,6 @@ bool TextureCache::UnprotectedPartsUnchanged(const Image& image) const {
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
-    image.uploaded_content.BeforeFirstWrite(std::bit_cast<const u8*>(image.info.guest_address),
-                                            image.info.guest_size);
     image.flags |= ImageFlagBits::MaybeCpuDirty;
     UntrackImage(image_id);
 }
@@ -1233,6 +1317,11 @@ void TextureCache::RefreshImage(Image& image) {
     RENDERER_TRACE;
     TRACE_HINT(fmt::format("{:x}:{:x}", image.info.guest_address, image.info.guest_size));
 
+    const bool is_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
+    const bool is_gpu_dirty = True(image.flags & ImageFlagBits::GpuDirty);
+    const u8* const guest_bytes = std::bit_cast<const u8*>(image.info.guest_address);
+    const bool small_image = image.info.guest_size <= RewrittenMaxBytes;
+
     if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
         False(image.flags & ImageFlagBits::CpuDirty) && image.unprotected_parts != 0) {
         const bool unchanged = UnprotectedPartsUnchanged(image);
@@ -1256,14 +1345,27 @@ void TextureCache::RefreshImage(Image& image) {
             return;
         }
     }
+    // Rewritten tables change and change back between uses: an upload of the same bytes would only cost CPU and GPU
+    // time, and the image already holds exactly them.
+    const bool gpu_source =
+        is_gpu_modified || is_gpu_dirty ||
+        buffer_cache.IsRegionGpuModified(image.info.guest_address, image.info.guest_size);
+    if (!gpu_source && !image.usage.storage && small_image &&
+        image.uploaded_content.Unchanged(guest_bytes, image.info.guest_size)) {
+        image.unprotected_parts = 0;
+        image.flags &= ~ImageFlagBits::Dirty;
+        return;
+    }
     image.unprotected_parts = 0;
-    image.uploaded_content.Uploaded();
     const AlnPerfCounters::Scoped upload_timing{AlnPerfCounters::image_upload};
 
     const u32 num_layers = image.info.resources.layers;
     const u32 num_mips = image.info.resources.levels;
-    const bool is_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
-    const bool is_gpu_dirty = True(image.flags & ImageFlagBits::GpuDirty);
+    u64 upload_hash = 0;
+    const bool keep_upload_hash = !gpu_source && small_image;
+    if (keep_upload_hash) {
+        upload_hash = UploadedContent::Hash(guest_bytes, image.info.guest_size);
+    }
 
     AlnStats::image_upload_bytes.fetch_add(image.info.guest_size, std::memory_order_relaxed);
     boost::container::small_vector<vk::BufferImageCopy, 14> image_copies;
@@ -1302,6 +1404,9 @@ void TextureCache::RefreshImage(Image& image) {
     }
 
     if (image_copies.empty()) {
+        if (gpu_source) {
+            image.uploaded_content.Invalidate();
+        }
         image.flags &= ~ImageFlagBits::Dirty;
         return;
     }
@@ -1318,6 +1423,11 @@ void TextureCache::RefreshImage(Image& image) {
 
     NoteUpload(image);
     runtime.UploadImage(&image, buffer, image_copies);
+    if (keep_upload_hash) {
+        image.uploaded_content.Uploaded(upload_hash);
+    } else {
+        image.uploaded_content.Invalidate();
+    }
 }
 
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
@@ -1530,6 +1640,10 @@ void TextureCache::GarbageCollectImages() {
     if (total_used_memory < trigger_gc_memory && !recovery) {
         return;
     }
+    if (!GcDue(recovery, total_used_memory >= pressure_gc_memory, gc_tick, last_gc_tick)) {
+        return;
+    }
+    last_gc_tick = gc_tick;
     std::scoped_lock lock{mutex};
     const u64 usage_before = total_used_memory;
     const auto verdict = [](const Image& image) {
@@ -1563,7 +1677,7 @@ void TextureCache::GarbageCollectImages() {
         }
         FreeImage(image_id);
     };
-    GcLimits limits{pressure_gc_memory, critical_gc_memory};
+    GcLimits limits{pressure_gc_memory, critical_gc_memory, trigger_gc_memory};
     if (instance.CanReportMemoryUsage() && !instance.IsIntegrated()) {
         const u64 image_bytes = device_image_bytes.load(std::memory_order_relaxed);
         const u64 fixed_usage = usage_before > image_bytes ? usage_before - image_bytes : 0;

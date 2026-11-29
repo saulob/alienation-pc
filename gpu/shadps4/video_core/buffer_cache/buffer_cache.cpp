@@ -7,12 +7,14 @@
 #include <map>
 #include <tuple>
 #include <unordered_map>
+#include <vector>
 #include <algorithm>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <magic_enum/magic_enum.hpp>
 #include "aln_copy_pool.h"
+#include "aln_diag_copy.h"
 #include "aln_log_repeat.h"
 #include "aln_toggles.h"
 #include "aln_write_through_stats.h"
@@ -236,6 +238,74 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, BufferReadback cause, 
     }
 }
 
+BufferCache::DiagnosticReadbackCompletion BufferCache::DiagnosticReadback(
+    std::vector<DiagnosticReadbackRequest>& requests, std::shared_ptr<DiagnosticResults> results) {
+    struct Pending {
+        std::size_t index;
+        u32 size;
+        Vulkan::StagingBufferRef staging;
+    };
+    std::vector<Pending> pending;
+    for (std::size_t i = 0; i < requests.size() && results && i < results->size(); ++i) {
+        DiagnosticReadbackRequest& request = requests[i];
+        if (request.size == 0 || request.size > (*results)[i].size()) {
+            request.status = DiagnosticReadbackStatus::Unavailable;
+            continue;
+        }
+        const bool tracked = IsRegionGpuModified(request.address, request.size);
+        if (!tracked && !request.gpu_written) {
+            request.status = DiagnosticReadbackStatus::NotGpuWritten;
+            continue;
+        }
+        const auto [buffer, offset] = tracked ? ObtainBuffer(request.address, request.size, false)
+                                              : ObtainBufferForDiagnostics(request.address, request.size);
+        if (!buffer) {
+            request.status = DiagnosticReadbackStatus::InvalidMapping;
+            continue;
+        }
+        const auto staging = staging_pool.Request(request.size, VideoCore::MemoryType::HostCached, 16, true);
+        const vk::BufferCopy copy{
+            .srcOffset = offset,
+            .dstOffset = staging.offset,
+            .size = request.size,
+        };
+        runtime.CopyBuffer(buffer, staging.buffer, std::span{&copy, 1});
+        request.status = DiagnosticReadbackStatus::Sampled;
+        pending.push_back({i, request.size, staging});
+    }
+    if (pending.empty() || !results) {
+        return {};
+    }
+    return [this, pending = std::move(pending), results = std::move(results)] {
+        for (const Pending& item : pending) {
+            if (item.index >= results->size() || item.staging.mapped == nullptr ||
+                !AlnDiag::CopyBytes(item.staging.mapped, item.size, (*results)[item.index])) {
+                staging_pool.FreeDeferred(item.staging);
+                continue;
+            }
+            item.staging.Invalidate();
+            staging_pool.FreeDeferred(item.staging);
+        }
+    };
+}
+
+std::pair<const Buffer*, u64> BufferCache::ObtainBufferForDiagnostics(VAddr device_addr, u32 size) {
+    if (size == 0 || !memory->IsValidGpuMapping(device_addr, size) ||
+        (!IsRegionGpuModified(device_addr, size) && !IsRegionCpuModified(device_addr, size))) {
+        return {nullptr, 0};
+    }
+    const u64 first_block = device_addr >> block_shift;
+    const u64 last_block = (u64(device_addr) + size - 1) >> block_shift;
+    const auto* arena = FindArena(first_block, last_block);
+    const u64 offset = arena ? arena->Offset(device_addr) : 0;
+    if (!arena || arena->Handle() == VK_NULL_HANDLE ||
+        (sparse_arenas && !RangeResident(first_block, last_block)) ||
+        offset + size > arena->SizeBytes()) {
+        return {nullptr, 0};
+    }
+    return {arena, offset};
+}
+
 bool BufferCache::WriteGuestThrough(VAddr device_addr, std::span<const u8> bytes) {
     bool written = false;
     liverpool->SendCommand<true>([&] {
@@ -318,9 +388,13 @@ struct BufferCache::DownloadOps {
         stats.download_bytes.fetch_add(bytes, std::memory_order_relaxed);
         const auto start = std::chrono::steady_clock::now();
         cache.scheduler.Finish();
-        AlnWriteThroughStats::AddWait(stats, u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                     std::chrono::steady_clock::now() - start)
-                                                     .count()));
+        const u64 waited = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - start)
+                                   .count());
+        if (waited >= 50'000) {
+            stats.blocked_waits.fetch_add(1, std::memory_order_relaxed);
+        }
+        AlnWriteThroughStats::AddWait(stats, waited);
         staging.buffer->Invalidate(staging.offset, bytes);
     }
     void WriteBack(VAddr addr, const Vulkan::StagingBufferRef& staging, u64 offset, u64 size) {
@@ -409,6 +483,13 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
     }
     const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,
                                               instance.StorageMinAlignment());
+    // Small tables are rewritten every frame. Copying them on the copy threads lets the guest write the source while
+    // the copy runs, so the upload can mix two frames; a copy this small is cheap on the calling thread.
+    if (size <= SMALL_IMAGE_SNAPSHOT && !AlnToggle::Disabled(AlnToggle::SmallImageSnapshot)) {
+        memory->CopySparseMemory(device_addr, staging.mapped, staging.size);
+        staging.Flush();
+        return {staging.buffer, staging.offset};
+    }
     if (!AlnToggle::Disabled(AlnToggle::DeferredUploads)) {
         // aln: texture data is copied on the copy threads (streaming: 100+ MB per frame);
         // the upload reads the staging only after submission, which waits for the copies.
@@ -455,8 +536,23 @@ void BufferCache::SynchronizeDmaBuffers() {
     }
 }
 
-const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+const Buffer* BufferCache::FindArena(u64 first_block, u64 last_block) const {
     if (!sparse_arenas) {
+        const auto run = ArenaLayout::NextOwnedRun<Buffer>(resident_owners, blocks_per_arena_page_shift,
+                                                           first_block, last_block + 1);
+        return run.arena;
+    }
+    const u64 page = arena_map.PageFor(first_block, last_block);
+    return arena_map.At(page);
+}
+
+bool BufferCache::RangeResident(u64 first_block, u64 last_block) {
+    bool missing = false;
+    resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64, u64) { missing = true; });
+    return !missing;
+}
+
+const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {    if (!sparse_arenas) {
         return GetResidentArena(first_block, last_block);
     }
     const u64 page = arena_map.PageFor(first_block, last_block);
