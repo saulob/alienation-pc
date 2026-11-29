@@ -49,7 +49,7 @@ void CaptureGpuTrace(const RootCause& root) {
                       static_cast<unsigned long long>(root.tick));
         AlnVisualDiag::recorder.Note(AlnVisualDiag::AnomalyKind::GpuError, what, AlnVisualDiag::history.Frame(),
                                      AlnVisualDiag::history.Submit());
-        AlnVisualDiag::recorder.Flush(std::chrono::milliseconds(500));
+        AlnVisualDiag::recorder.Drain();
     }
 }
 

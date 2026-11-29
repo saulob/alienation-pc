@@ -853,7 +853,7 @@ void TestWiring() {
                             "        AlnOptionsUi::SendToMenu(button);\n        return true;"));
     CHECK(!Contains(overlay, "AddKeyEvent(key, event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)") &&
           !Contains(overlay, "KeyFromGamepad"));
-    CHECK(Contains(overlay, "case SDL_EVENT_WINDOW_FOCUS_LOST: AlnOptionsUi::ForgetAllPads(); break;"));
+    CHECK(Contains(overlay, "case SDL_EVENT_WINDOW_FOCUS_LOST:\n        AlnOptionsUi::ForgetAllPads();\n"));
     CHECK(Contains(overlay, "case SDL_EVENT_GAMEPAD_REMOVED: AlnOptionsUi::ForgetPad(event.gdevice.which); break;"));
     CHECK(Contains(overlay, "case SDL_EVENT_GAMEPAD_ADDED: AlnOptionsUi::ForgetPadChord(event.gdevice.which); break;"));
 

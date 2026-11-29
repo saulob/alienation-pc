@@ -5,6 +5,7 @@
  * Paths containing ".." components are rejected rather than normalized. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "aln_runtime_perf.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -442,7 +443,7 @@ static void observe_read(int fd,int64_t offset,int64_t n) {
     pthread_mutex_unlock(&lock);
     if (f) observe(path,(uint64_t)offset,(uint64_t)n);
 }
-static int64_t do_read(int fd,void *buffer,uint64_t size) {
+static int64_t do_read_untimed(int fd,void *buffer,uint64_t size) {
     int h=host_fd(fd);
     if (h<0) return -EBADF;
     touch_for_write(buffer,size);
@@ -463,7 +464,7 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
     observe_read(fd,at,n);
     return n;
 }
-static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
+static int64_t do_pread_untimed(int fd,void *buffer,uint64_t size,int64_t offset) {
     int h=host_fd(fd);
     if (h<0) return -EBADF;
     touch_for_write(buffer,size);
@@ -479,6 +480,25 @@ static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
     observe_read(fd,offset,n);
     return n;
+}
+/* The time the game's own threads spend reading its files (asset streaming), for the performance monitor. */
+static uint64_t read_ns;
+static int64_t do_read(int fd,void *buffer,uint64_t size) {
+    const uint64_t start=aln_runtime_perf_now_ns();
+    const int64_t n=do_read_untimed(fd,buffer,size);
+    __atomic_add_fetch(&read_ns,aln_runtime_perf_now_ns()-start,__ATOMIC_RELAXED);
+    return n;
+}
+static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
+    const uint64_t start=aln_runtime_perf_now_ns();
+    const int64_t n=do_pread_untimed(fd,buffer,size,offset);
+    __atomic_add_fetch(&read_ns,aln_runtime_perf_now_ns()-start,__ATOMIC_RELAXED);
+    return n;
+}
+void runtime_file_perf(uint64_t *read_count, uint64_t *read_bytes, uint64_t *read_time_ns) {
+    *read_count=(uint64_t)__atomic_load_n(&reads,__ATOMIC_RELAXED);
+    *read_bytes=__atomic_load_n(&bytes_read,__ATOMIC_RELAXED);
+    *read_time_ns=__atomic_load_n(&read_ns,__ATOMIC_RELAXED);
 }
 static int64_t do_write(int fd,const void *buffer,uint64_t size) {
     int h=host_fd(fd);

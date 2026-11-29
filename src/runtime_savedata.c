@@ -10,6 +10,7 @@
  * mount, and a work copy without it (the game stopped before unmounting) is dropped. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "aln_runtime_perf.h"
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -478,13 +479,29 @@ static int32_t mount_logged(const char *api, int32_t user, const char *title, co
     printf("Runtime: save data mount '%s' failed (%s, error=%#x, mode=%#x): %s%s\n",name,api,(unsigned)r,mode,why.reason,host);
     return r;
 }
+/* Mounts and unmounts (an unmount writes the save) block the game's calling thread. */
+static uint64_t save_ops, save_ns;
+void runtime_savedata_perf(uint64_t *ops, uint64_t *ns) {
+    *ops=__atomic_load_n(&save_ops,__ATOMIC_RELAXED);
+    *ns=__atomic_load_n(&save_ns,__ATOMIC_RELAXED);
+}
+static void count_save_op(uint64_t start) {
+    __atomic_add_fetch(&save_ops,1,__ATOMIC_RELAXED);
+    __atomic_add_fetch(&save_ns,aln_runtime_perf_now_ns()-start,__ATOMIC_RELAXED);
+}
 static ABI int32_t save_mount(const Mount1 *m, MountResult *result) {
     if (!m) return ERR_PARAMETER;
-    return mount_logged("sceSaveDataMount",m->user,m->title ? m->title->data : NULL,m->dir,m->blocks,m->mode,result);
+    const uint64_t start=aln_runtime_perf_now_ns();
+    const int32_t r=mount_logged("sceSaveDataMount",m->user,m->title ? m->title->data : NULL,m->dir,m->blocks,m->mode,result);
+    count_save_op(start);
+    return r;
 }
 static ABI int32_t save_mount2(const Mount2 *m, MountResult *result) {
     if (!m) return ERR_PARAMETER;
-    return mount_logged("sceSaveDataMount2",m->user,NULL,m->dir,m->blocks,m->mode,result);
+    const uint64_t start=aln_runtime_perf_now_ns();
+    const int32_t r=mount_logged("sceSaveDataMount2",m->user,NULL,m->dir,m->blocks,m->mode,result);
+    count_save_op(start);
+    return r;
 }
 static int slot_of(const MountPoint *point) {
     if (!point || strncmp(point->data,"/savedata",9)) return -1;
@@ -514,7 +531,14 @@ static void print_save(const char *name, int committed, uint64_t seq, const Save
     else if (committed>0) printf("Save: '%s' written; its folder is swapped in at the next mount%s\n",name,detail);
     else printf("Save: '%s' could not be written; the previous save is kept%s\n",name,detail);
 }
+static ABI int32_t save_umount_untimed(const MountPoint *point);
 static ABI int32_t save_umount(const MountPoint *point) {
+    const uint64_t start=aln_runtime_perf_now_ns();
+    const int32_t r=save_umount_untimed(point);
+    count_save_op(start);
+    return r;
+}
+static ABI int32_t save_umount_untimed(const MountPoint *point) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     runtime_thread_note_wait("save data unmount",0);
     SaveTiming timing={0};

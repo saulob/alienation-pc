@@ -11,6 +11,7 @@
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
 #include "aln_present.h"
+#include "aln_perf_counters.h"
 #include "aln_settings.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
@@ -160,6 +161,7 @@ bool AcquireHandsOutImage(vk::Result result) {
 }
 
 bool Swapchain::AcquireNextImage() {
+    const AlnPerfCounters::Scoped timing{AlnPerfCounters::acquire};
     vk::Device device = instance.GetDevice();
     const s32 result = Common::DeviceLost::CallWhileHealthy(
         Common::DeviceLost::Global(), Common::DeviceLost::Operation::AcquireNextImage, "acquire", 0,
@@ -180,6 +182,7 @@ bool Swapchain::AcquireNextImage() {
 }
 
 bool Swapchain::Present() {
+    const AlnPerfCounters::Scoped timing{AlnPerfCounters::present};
     const vk::PresentInfoKHR present_info = {
         .waitSemaphoreCount = 1,
         .pWaitSemaphores = &present_ready[image_index],

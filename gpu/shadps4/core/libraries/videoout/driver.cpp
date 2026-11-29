@@ -22,6 +22,9 @@
 #include "aln_flip_stall.h"
 #include "aln_frame_report.h"
 #include "aln_latency_trace.h"
+#include "aln_perf_counters.h"
+#include "aln_perf_monitor.h"
+#include "aln_runtime_perf.h"
 #include "aln_present.h"
 #include "aln_settings.h"
 #include "aln_stall_probe.h"
@@ -769,11 +772,93 @@ unsigned RepeatCadence(int frame_rate, double display_hz) {
     return AlnFramePacing::RepeatCadenceHz(frame_rate, display_hz);
 }
 
+// Counters the performance monitor reads once a guest frame: relaxed loads of what the minute lines already count.
+AlnPerf::Metrics PerfMetrics() {
+    const auto load = [](const auto& value) { return std::uint64_t(value.load(std::memory_order_relaxed)); };
+    const auto& readbacks = AlnWriteThroughStats::counters;
+    const auto& visual = AlnVisualDiag::counters;
+    AlnPerf::Metrics m{};
+    m[AlnPerf::GpuCpuUs] = load(AlnStats::gpu_user_us) + load(AlnStats::gpu_sys_us);
+    m[AlnPerf::GpuIdleNs] = load(AlnStats::gpu_idle_ns);
+    m[AlnPerf::GpuTickWaitNs] = load(AlnStats::tick_wait_ns);
+    m[AlnPerf::RecordingWaitNs] = load(AlnStats::sync_recording_ns);
+    m[AlnPerf::HostCopyWaitNs] = load(AlnStats::host_copies_wait_ns);
+    m[AlnPerf::PresentWaits] = load(AlnStats::present_frame_waits);
+    m[AlnPerf::PresentWaitNs] = load(AlnStats::present_frame_wait_ns);
+    m[AlnPerf::Draws] = load(AlnStats::draws);
+    m[AlnPerf::Dispatches] = load(AlnStats::dispatches);
+    m[AlnPerf::Submissions] = load(AlnStats::submissions);
+    m[AlnPerf::Readbacks] = load(readbacks.downloads);
+    m[AlnPerf::ReadbackWaits] = load(readbacks.download_waits);
+    m[AlnPerf::ReadbackWaitNs] = load(readbacks.wait_ns);
+    m[AlnPerf::ReadbackBytes] = load(readbacks.download_bytes);
+    m[AlnPerf::BatchedWaits] = load(readbacks.batched_waits);
+    m[AlnPerf::FullOverwrites] = load(readbacks.full_overwrites);
+    m[AlnPerf::EarlySubmits] = load(readbacks.early_submits);
+    m[AlnPerf::ImageUploadBytes] = load(AlnStats::image_upload_bytes);
+    m[AlnPerf::BufferUploadBytes] = load(AlnStats::buffer_upload_bytes);
+    m[AlnPerf::PipelinesBuilt] = load(AlnStats::pipelines_built);
+    m[AlnPerf::IndirectDraws] = load(visual[std::size_t(AlnVisualDiag::Count::IndirectDraws)]);
+    m[AlnPerf::IndirectDispatches] = load(visual[std::size_t(AlnVisualDiag::Count::IndirectDispatches)]);
+    m[AlnPerf::MissedInvalidations] = load(visual[std::size_t(AlnVisualDiag::Count::MissedInvalidations)]);
+    m[AlnPerf::StaleTextures] = load(visual[std::size_t(AlnVisualDiag::Count::StaleNoUpload)]) +
+                                load(visual[std::size_t(AlnVisualDiag::Count::ChangedAfterUpload)]);
+    m[AlnPerf::Captures] = load(visual[std::size_t(AlnVisualDiag::Count::CapturesRequested)]);
+    std::uint64_t steps = 0, skipped = 0, stepper_us = 0;
+    stepper_diag_totals(&steps, &skipped, &stepper_us);
+    m[AlnPerf::Steps] = steps;
+    m[AlnPerf::SkippedSteps] = skipped;
+    m[AlnPerf::StepperUs] = stepper_us;
+    m[AlnPerf::DeviceImageBytes] = load(VideoCore::device_image_bytes);
+    namespace C = AlnPerfCounters;
+    const auto timed = [&](const C::Timed& t, AlnPerf::Metric count, AlnPerf::Metric ns) {
+        if (count != AlnPerf::MetricCount) m[count] = load(t.count);
+        m[ns] = load(t.ns);
+    };
+    timed(C::acquire, AlnPerf::MetricCount, AlnPerf::AcquireNs);
+    timed(C::queue_submit, AlnPerf::MetricCount, AlnPerf::QueueSubmitNs);
+    timed(C::present, AlnPerf::MetricCount, AlnPerf::PresentNs);
+    timed(C::image_upload, AlnPerf::Uploads, AlnPerf::UploadNs);
+    timed(C::translation_blocking, AlnPerf::TranslationsBlocking, AlnPerf::TranslationBlockingNs);
+    timed(C::translation_background, AlnPerf::TranslationsBackground, AlnPerf::TranslationBackgroundNs);
+    timed(C::pipeline_blocking, AlnPerf::PipelinesBlocking, AlnPerf::PipelineBlockingNs);
+    timed(C::pipeline_background, AlnPerf::PipelinesBackground, AlnPerf::PipelineBackgroundNs);
+    m[AlnPerf::PipelinesRestored] = load(C::pipeline_restored.count);
+    m[AlnPerf::Invalidations] = load(C::invalidations);
+    m[AlnPerf::GcPasses] = load(C::gc_passes);
+    m[AlnPerf::Evictions] = load(C::evictions);
+    m[AlnPerf::Recreations] = load(C::recreations);
+    m[AlnPerf::Expansions] = load(C::expansions);
+    m[AlnPerf::AllocationFallbacks] = load(C::allocation_fallbacks);
+    m[AlnPerf::VideoStarts] = load(C::video_starts);
+    runtime_file_perf(&m[AlnPerf::FileReads], &m[AlnPerf::FileReadBytes], &m[AlnPerf::FileReadNs]);
+    runtime_savedata_perf(&m[AlnPerf::SaveOps], &m[AlnPerf::SaveNs]);
+    return m;
+}
+
 // Present thread: the frame rate, the game's stepper, the GPU data downloads and buffer readbacks, a line each a minute
 // while the game runs. ALN_FRAME_STATS replaces the frame rate line and resets the counters it reads.
 class FrameRateSummary {
 public:
-    explicit FrameRateSummary(std::chrono::steady_clock::time_point now) : clock_{now} { Restart(now); }
+    explicit FrameRateSummary(std::chrono::steady_clock::time_point now) : clock_{now} {
+        Restart(now);
+        AlnVisualDiag::recorder.SetLog([](const char* line) { aln_log_line(stdout, line); });
+        AlnPerf::monitor.SetSink([](const std::string& line) { aln_log_line(stdout, line.c_str()); });
+        AlnPerf::monitor.SetProbe([] {
+            return AlnPerf::StallProbe{AlnStats::gpu_idle_since_ns.load(std::memory_order_relaxed),
+                                       AlnStats::pipeline_builds_running.load(std::memory_order_relaxed), true,
+                                       PerfMetrics()};
+        });
+        AlnPerf::runner.SetAlso([] { AlnVisualDiag::recorder.DrainIfQueued(); });
+        AlnPerf::runner.Start();
+    }
+
+    static AlnVisualDiag::Waits TimelineWaits() {
+        const auto& readbacks = AlnWriteThroughStats::counters;
+        return {readbacks.download_waits.load(std::memory_order_relaxed), readbacks.wait_ns.load(std::memory_order_relaxed),
+                AlnStats::present_frame_waits.load(std::memory_order_relaxed),
+                AlnStats::present_frame_wait_ns.load(std::memory_order_relaxed)};
+    }
 
     void Tick(std::chrono::steady_clock::time_point now) {
         const bool write_through = AlnSettings::Get().gpu_write_through.load();
@@ -783,8 +868,7 @@ public:
         for (const auto& line : visual_report_.Poll(now)) {
             aln_log_line(stdout, line.c_str());
         }
-        AlnVisualDiag::TickTimeline(now, AlnStats::present_frame_waits.load(std::memory_order_relaxed),
-                                    AlnStats::present_frame_wait_ns.load(std::memory_order_relaxed));
+        AlnVisualDiag::TickTimeline(now, TimelineWaits());
         auto& final_summary = AlnFrameReport::WindowCloseSummary();
         const auto report = AlnFrameReport::ReportDue(clock_, now, final_summary.Pending());
         if (report == AlnFrameReport::Report::None) {
@@ -812,7 +896,9 @@ public:
             for (const auto& line : AlnVisualDiag::session.Stop(now, true)) {
                 aln_log_line(stdout, line.c_str());
             }
-            AlnVisualDiag::recorder.Shutdown(std::chrono::seconds(2));
+            AlnVisualDiag::recorder.Drain();
+            AlnPerf::SetContext(AlnPerf::ShuttingDown, true);
+            AlnPerf::runner.Stop();
             final_summary.Done();
         }
     }
@@ -902,6 +988,12 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
     // The GPU command thread, after the frame's commands: the guest frame boundary of the visual diagnostics.
     AlnVisualDiag::history.EndFrame(index == -1);
     AlnVisualDiag::Add(AlnVisualDiag::Count::GuestFrames);
+    // The game's own frame rate: a flip every flip_rate + 1 vblanks (30 FPS gameplay at 60 Hz is not a drop).
+    AlnPerf::monitor.OnFrame(
+        std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(submitted.time_since_epoch()).count()),
+        AlnVisualDiag::history.Frame() - 1,
+        double(EmulatorSettings.GetVblankFrequency()) / double(port->flip_rate + 1),
+        AlnPerf::FrameContext(), PerfMetrics());
     VideoCore::PresentFrame* frame;
     if (index == -1) {
         frame = presenter->PrepareBlankFrame(false);
@@ -1054,14 +1146,3 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 }
 
 } // namespace Libraries::VideoOut
-
-namespace {
-void LogTimelineLine(const char* line) {
-    aln_log_line(stdout, line);
-}
-} // namespace
-
-extern "C" void aln_visual_diag_set_log_path(const char* path) {
-    AlnVisualDiag::recorder.SetLog(LogTimelineLine);
-    AlnVisualDiag::recorder.SetLogPath(path ? path : "");
-}

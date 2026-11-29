@@ -13,6 +13,7 @@
 #include "core/emulator_settings.h"
 #include "core/memory.h"
 #include "aln_visual_diag.h"
+#include "aln_perf_counters.h"
 #include "log_line.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
@@ -553,6 +554,7 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
 }
 
 void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
+    AlnPerfCounters::invalidations.fetch_add(1, std::memory_order_relaxed);
     std::scoped_lock lock{mutex};
     const auto pages_start = PageManager::GetPageAddr(addr);
     const auto pages_end = PageManager::GetNextPageAddr(addr + size - 1);
@@ -927,6 +929,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 }
 
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
+    AlnPerfCounters::expansions.fetch_add(1, std::memory_order_relaxed);
     const auto new_image_id = slot_images.insert(instance, runtime, slot_image_views, info);
     RegisterImage(new_image_id);
 
@@ -1056,6 +1059,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         if (eviction_history.Recreated({info.guest_address, info.guest_size,
                                         static_cast<u32>(info.pixel_format)})) {
             gc_report.Recreated(info.guest_size);
+            AlnPerfCounters::recreations.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -1254,6 +1258,7 @@ void TextureCache::RefreshImage(Image& image) {
     }
     image.unprotected_parts = 0;
     image.uploaded_content.Uploaded();
+    const AlnPerfCounters::Scoped upload_timing{AlnPerfCounters::image_upload};
 
     const u32 num_layers = image.info.resources.layers;
     const u32 num_mips = image.info.resources.levels;
@@ -1575,6 +1580,8 @@ void TextureCache::GarbageCollectImages() {
                                     [this] { return total_used_memory; }, classify, evict);
     if (run.pressured || run.evicted != 0 || written_back != 0) {
         gc_report.Pass(usage_before, run.evicted, written_back);
+        AlnPerfCounters::gc_passes.fetch_add(1, std::memory_order_relaxed);
+        AlnPerfCounters::evictions.fetch_add(run.evicted, std::memory_order_relaxed);
     }
     const auto now = GcReport::Clock::now();
     if (gc_report.Due(now)) {

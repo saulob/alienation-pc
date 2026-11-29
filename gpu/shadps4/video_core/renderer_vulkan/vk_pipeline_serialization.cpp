@@ -22,6 +22,7 @@
 #include "common/thread.h"
 #include "aln_overlay.h"
 #include "aln_toggles.h"
+#include "aln_perf_counters.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
@@ -251,6 +252,7 @@ vk::ResultValue<vk::UniquePipeline> CreateCachedPipeline(
         if (!is_compute) {
             Vulkan::g_aln_pipeline_driver_ns += ns;
         }
+        AlnPerfCounters::Add(restored ? AlnPerfCounters::pipeline_restored : AlnPerfCounters::PipelineCompile(), ns);
         if (enabled) {
             (restored ? binary_restore_ns : binary_compile_ns) += ns;
             ++(restored ? binary_restore_calls : binary_compile_calls);

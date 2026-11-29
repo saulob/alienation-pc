@@ -28,6 +28,7 @@
 #include "video_core/amdgpu/command_memory.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "aln_write_log.h"
+#include "aln_perf_counters.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -118,6 +119,7 @@ void Liverpool::Process(std::stop_token stoken) {
     AlnStats::gpu_thread_id.store(GetCurrentThreadId());
 #endif
     gpu_id = std::this_thread::get_id();
+    AlnPerfCounters::gpu_command_thread = true;
 #if defined(__linux__) || defined(_WIN32)
     gpu_tid = gettid();
 #endif

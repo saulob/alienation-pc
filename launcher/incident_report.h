@@ -189,16 +189,22 @@ std::string LastVisualDiagnosticsOf(const std::filesystem::path& file);
 std::string WithVisualDiagnostics(std::string_view scrubbed, std::span<const std::string_view> blocks, size_t most);
 std::string WithVisualDiagnostics(std::string_view scrubbed, std::string_view block, size_t most);
 
-// The Visual Diagnostics timeline the game writes beside a log (alienation_NNN_visual.txt).
-std::filesystem::path TimelinePathOf(const std::filesystem::path& log);
-// Its report block (src/aln_visual_timeline.h), compacted to fit; empty when there is no timeline.
-std::string TimelineReportOf(const std::filesystem::path& log);
+// The game writes the Visual Diagnostics timeline (src/aln_visual_timeline.h) and its performance incidents
+// (gpu/shim/aln_perf_monitor.h) into the log itself; these are their report sections, read from the whole log.
+inline constexpr char kPerformanceReportBegin[] = "PERFORMANCE REPORT BEGIN";
+inline constexpr char kPerformanceReportEnd[] = "PERFORMANCE REPORT END";
+inline constexpr size_t kPerformanceReportBytes = 16 * 1024;
+struct LogDiagnostics {
+    std::string timeline, performance;
+};
+LogDiagnostics DiagnosticsOf(const std::filesystem::path& log);
+LogDiagnostics DiagnosticsOfText(std::string_view text);
 
-// The log text a report sends, at most `most` bytes of whole lines: the log's start when its end does not reach it, the
-// timeline, the capture and summary blocks, then as much of the log's end as is left. Sections that do not fit are
-// named in a line of their own.
+// The log text a report sends, at most `most` bytes of whole lines: the log's start when its end does not reach it,
+// the performance incidents, the timeline, the capture and summary blocks, then as much of the log's end as is left
+// without the records those sections already hold. Sections that do not fit are named in a line of their own.
 std::string ComposeReportLog(std::string_view scrubbed, std::string_view log_start, std::string_view timeline,
-                             std::span<const std::string_view> blocks, size_t most);
+                             std::string_view performance, std::span<const std::string_view> blocks, size_t most);
 
 // Scrubs the log's text and bounds it. nullopt when the log cannot be read or holds nothing. With `attach_crash_dump` the log's
 // own dump goes along when it can; the dump is read from the file again when it is sent, never kept in memory.

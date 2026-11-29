@@ -6,6 +6,7 @@
 #include <ranges>
 #include "common/assert.h"
 #include "common/gpu_trace.h"
+#include "aln_perf_counters.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -123,6 +124,7 @@ VkResult AllocateImageWithFallback(const vk::ImageCreateInfo& image_ci,
         Common::GpuTrace::Record(Common::GpuTrace::Event::AllocationFallback, image_ci.extent.width,
                                  image_ci.extent.height,
                                  u64(Common::GpuTrace::Fallback::ImageOverBudget));
+        AlnPerfCounters::allocation_fallbacks.fetch_add(1, std::memory_order_relaxed);
         result = attempt(alloc_ci);
     }
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {

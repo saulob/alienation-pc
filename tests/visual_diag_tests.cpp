@@ -855,7 +855,7 @@ void TestSources() {
 
 } // namespace
 
-// --- Session timeline (ALN-E6B429) ---------------------------------------------------------------------------------
+// --- Session timeline in the log (ALN-E6B429, ALN-4D9E72) --------------------------------------------------------
 
 namespace TL = AlnVisualTimeline;
 namespace fs = std::filesystem;
@@ -866,48 +866,21 @@ std::size_t CountOccurrences(const std::string& text, const std::string& part) {
     return n;
 }
 
-// The writer's disk in memory: optional failure and delay, the largest size each file reached.
-struct MemoryDisk : Diag::Disk {
-    std::mutex m;
-    std::map<std::string, std::string> files;
-    std::map<std::string, std::size_t> largest;
-    std::atomic<bool> fail{false};
-    std::atomic<int> delay_ms{0};
-    std::size_t appends = 0, replaces = 0;
-
-    std::string Read(const std::string& path, std::size_t most) override {
-        std::lock_guard lock{m};
-        const auto f = files.find(path);
-        return f == files.end() ? std::string() : f->second.substr(0, most);
-    }
-    bool Append(const std::string& path, std::string_view text) override {
-        if (delay_ms) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms.load()));
-        std::lock_guard lock{m};
-        if (fail) return false;
-        files[path] += text;
-        largest[path] = std::max(largest[path], files[path].size());
-        ++appends;
-        return true;
-    }
-    bool Replace(const std::string& path, std::string_view text) override {
-        std::lock_guard lock{m};
-        if (fail) return false;
-        files[path] = std::string(text);
-        largest[path] = std::max(largest[path], files[path].size());
-        ++replaces;
-        return true;
-    }
-    std::string Get(const std::string& path) {
-        std::lock_guard lock{m};
-        return files[path];
-    }
-};
-
-std::vector<std::string> logged_lines;
+// The run's log, as the recorder writes it (one call a line, like aln_log_line).
+std::string logged;
 std::mutex logged_mutex;
+std::uint64_t logged_lines = 0;
 void CollectLog(const char* line) {
     std::lock_guard lock{logged_mutex};
-    logged_lines.push_back(line);
+    logged += line;
+    logged += '\n';
+    ++logged_lines;
+}
+std::string TakeLog() {
+    std::lock_guard lock{logged_mutex};
+    std::string out;
+    out.swap(logged);
+    return out;
 }
 
 // One guest frame of alienation_264's gameplay, counted as the renderer counts it.
@@ -930,47 +903,42 @@ void CountFrame264(Diag::Counters& c, int frame) {
 }
 
 struct TimelineRun {
-    MemoryDisk disk;
     Diag::Recorder rec;
     Diag::Counters c{};
     std::chrono::steady_clock::time_point now{std::chrono::hours(1)};
     std::uint64_t frame = 100, session = 0;
-    const std::string log = "C:/Users/Zefa Tester/AppData/Alienation/logs/alienation_264.log";
+    // As log 265 measured them in a minute: 9401 readback waits for 1587 ms, presentation waits about one a frame.
+    std::uint64_t readbacks = 0, readback_ns = 0, presents = 0, present_ns = 0;
 
-    explicit TimelineRun(std::size_t budget = TL::RunBudgetBytes) : rec(&disk, Options(budget)) {
-        rec.SetLogPath(log);
-        rec.SetLog(CollectLog);
-    }
-    static Diag::Recorder::Options Options(std::size_t budget) {
-        Diag::Recorder::Options o;
-        o.budget = budget;
-        return o;
-    }
-    std::string Path() const { return rec.Path(); }
-    void Start() {
-        rec.Start(++session, frame, frame * 3, now, Diag::Take(c), 0, 0, 0, 0);
-    }
-    // `seconds` of play at 60 frames a second; `anomalies` runs once a frame.
+    TimelineRun() { rec.SetLog(CollectLog); }
+    void Start() { rec.Start(++session, frame, frame * 3, now, Diag::Take(c), 0, 0, 0, 0); }
+    Diag::Waits Waits() const { return {readbacks, readback_ns, presents, present_ns}; }
     template <typename Fn>
     void Play(int seconds, Fn&& anomalies) {
         for (int s = 0; s < seconds; ++s) {
             for (int f = 0; f < 60; ++f) {
                 CountFrame264(c, int(frame));
-                anomalies(frame, now);
+                anomalies(frame);
                 ++frame;
                 now += std::chrono::microseconds(16667);
-                rec.Tick(now, c, frame, 12, 30, 0, 0, frame * 2, frame * 1000000);
+                if (f == 59) {
+                    readbacks += 157;
+                    readback_ns += 26450000;
+                }
+                presents += 1;
+                present_ns += 9000;
+                rec.Tick(now, c, frame, 12, 30, 0, 0, Waits());
+                rec.DrainIfQueued();
             }
-            if (s % 10 == 9) rec.Flush(std::chrono::seconds(5));
         }
     }
     void Play(int seconds) {
-        Play(seconds, [](std::uint64_t, auto) {});
+        Play(seconds, [](std::uint64_t) {});
     }
     void Stop(bool closed = false) {
-        rec.Stop(now, closed, 1, c, frame, 12, 30, 0, 0);
-        rec.Flush(std::chrono::seconds(5));
-        for (int i = 0; i < 500 && rec.Running(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        rec.Stop(now, closed, 1, c, frame, 12, 30, 0, 0, Waits());
+        rec.Tick(now, c, frame, 12, 30, 0, 0, Waits());
+        rec.Drain();
     }
 };
 
@@ -983,11 +951,14 @@ void TestTimelineFormat() {
     cp[TL::Done] = 600;
     cp[TL::Submissions] = 1800;
     cp[TL::Missed] = 120;
-    cp[TL::Waits] = TL::Unknown;
-    cp[TL::WaitMs] = TL::Unknown;
+    cp[TL::ReadbackWaits] = 1567;
+    cp[TL::ReadbackWaitMs] = 264;
+    cp[TL::PresentWaits] = 600;
+    cp[TL::PresentWaitMs] = 2;
     cp[TL::Merged] = 1;
     const std::string line = TL::CheckpointLine(3, cp);
-    CHECK(line == "S3 cp t=10.0-20.0 f=700-1299 done=600 fps=60.0 sub=1800 pass=0 miss=120 n=1");
+    CHECK(line == "VISUAL DIAGNOSTICS CHECKPOINT S3 t=10.0-20.0 f=700-1299 done=600 fps=60.0 sub=1800 pass=0 miss=120 "
+                  "rbwaits=1567 rbwaitms=264 pwaits=600 pwaitms=2 n=1");
     TL::Anomaly a;
     a.kind = "stale-texture";
     a.key = "0x110a5e1400/41";
@@ -1000,15 +971,16 @@ void TestTimelineFormat() {
     a.count = 34;
     a.detail = "uid=41 fmt=109 size=8x16 bytes=2048 check=partial-page";
     const std::string an = TL::AnomalyLine(3, a);
-    CHECK(an == "S3 an t=61.2 kind=stale-texture key=0x110a5e1400/41 conf=confirmed n=34 last=95.0 f=3772-5800 "
-                "sub=11300 | uid=41 fmt=109 size=8x16 bytes=2048 check=partial-page");
-    // Appended copies fold into one; a line cut off by a crash is left out and counted.
+    CHECK(an == "VISUAL DIAGNOSTICS ANOMALY S3 t=61.2 kind=stale-texture key=0x110a5e1400/41 conf=confirmed n=34 "
+                "last=95.0 f=3772-5800 sub=11300 | uid=41 fmt=109 size=8x16 bytes=2048 check=partial-page");
+    // Records among ordinary log lines; appended copies fold into one; a record cut off by a crash is counted.
     TL::Anomaly first = a;
     first.count = 1;
     first.last_ms = 61200;
     first.f1 = 3772;
-    const std::string text = std::string(TL::Magic) + " 1 log=alienation_264.log\nS3 start t=0.0 f=100\n" + line + "\n" +
-                             TL::AnomalyLine(3, first) + "\n" + an + "\nS3 cp t=20.0-3";
+    const std::string text = "Frame rate: game 59.9 FPS\nVISUAL DIAGNOSTICS SESSION BEGIN S3 t=0.0 f=100\n" + line +
+                             "\nTexture cache: pressure\n" + TL::AnomalyLine(3, first) + "\n" + an +
+                             "\nVisual effects, last 60 s: 1 GDS dispatches\nVISUAL DIAGNOSTICS CHECKPOINT S3 t=20.0-3";
     const TL::Model m = TL::Parse(text);
     CHECK(m.sessions.size() == 1 && m.partial_lines == 1 && m.unknown_lines == 0);
     if (m.sessions.size() != 1) return;
@@ -1017,15 +989,17 @@ void TestTimelineFormat() {
     CHECK(s.anomalies.size() == 1 && s.anomalies[0].count == 34 && s.anomalies[0].first_ms == 61200 &&
           s.anomalies[0].last_ms == 95000 && s.anomalies[0].f0 == 3772 && s.anomalies[0].f1 == 5800);
     CHECK(TL::Status(s, true).starts_with("interrupted"));
-    // Rendering what was parsed gives the same records back.
     const TL::Model again = TL::Parse(TL::Render(m));
     CHECK(again.sessions.size() == 1 && TL::Render(again) == TL::Render(m));
-    CHECK(TL::Parse("S1 cp t=x f=1-2\nS0 cp t=1.0-2.0 f=1-2\nrandom text\n").unknown_lines == 3);
+    CHECK(TL::Parse("VISUAL DIAGNOSTICS CHECKPOINT S1 t=x f=1-2\nVISUAL DIAGNOSTICS CHECKPOINT S0 t=1.0-2.0 f=1-2\n"
+                    "VISUAL DIAGNOSTICS BEGIN\nordinary\n")
+              .unknown_lines == 2);
+    // A partial ordinary line at the end of a log is no partial record.
+    CHECK(TL::Parse("VISUAL DIAGNOSTICS SESSION BEGIN S1 t=0.0\nFrame rate: ga").partial_lines == 0);
 }
 
 void TestTimelineCompaction() {
     TL::Model m;
-    m.header = TL::Header("alienation_264.log");
     for (std::uint64_t id = 1; id <= 2; ++id) {
         TL::SessionModel& s = m.Session(id);
         s.has_start = true;
@@ -1061,7 +1035,6 @@ void TestTimelineCompaction() {
     const std::string after = TL::Render(m);
     CHECK(before > 4 * 64 * 1024 && after.size() <= 64 * 1024);
     for (const TL::SessionModel& s : m.sessions) {
-        // The whole session is still covered, in order, with every frame counted once.
         std::uint64_t done = 0, last_t1 = 0;
         bool ordered = true;
         for (const TL::Checkpoint& cp : s.checkpoints) {
@@ -1069,17 +1042,13 @@ void TestTimelineCompaction() {
             last_t1 = cp[TL::T1];
             done += cp[TL::Done];
         }
-        CHECK(ordered && done == 1500 * 600 && last_t1 == 15000000 && s.has_start);
-        CHECK(s.compacted_checkpoints > 0);
+        CHECK(ordered && done == 1500 * 600 && last_t1 == 15000000 && s.has_start && s.compacted_checkpoints > 0);
         std::size_t confirmed = 0;
         for (const TL::Anomaly& a : s.anomalies) confirmed += a.confidence == TL::Confidence::Confirmed;
         CHECK(confirmed == 20);
     }
-    // The newest checkpoints of the last session keep their 10 s.
-    const auto& last = m.sessions.back().checkpoints;
-    CHECK(last.size() >= 2 && last.back()[TL::Merged] == 1);
-    CHECK(Has(after, "S1 compacted cp=") && Has(after, "S1 end t=15000.0"));
-    // Down to a report's budget, recovered findings go before confirmed ones.
+    CHECK(m.sessions.back().checkpoints.back()[TL::Merged] == 1);
+    CHECK(Has(after, "VISUAL DIAGNOSTICS COMPACTED S1 cp=") && Has(after, "VISUAL DIAGNOSTICS SESSION END S1 t=15000.0"));
     TL::Compact(m, 12 * 1024);
     std::size_t stale = 0, recovered = 0;
     for (const TL::SessionModel& s : m.sessions) {
@@ -1089,25 +1058,25 @@ void TestTimelineCompaction() {
         }
     }
     CHECK(TL::Render(m).size() <= 12 * 1024 && stale >= recovered);
-    CHECK(Has(TL::Render(m), " an=") && m.sessions[0].omitted_anomalies + m.sessions[1].omitted_anomalies > 0);
+    CHECK(m.sessions[0].omitted_anomalies + m.sessions[1].omitted_anomalies > 0);
 }
 
 struct TimelineResult {
-    std::size_t file = 0, largest = 0, report = 0, checkpoints = 0;
+    std::size_t log_bytes = 0, report = 0, checkpoints = 0, lines = 0;
     std::uint64_t done = 0;
     bool halfway = false, covered = false, complete = false;
-    double tick_ns = 0;
+    double frame_ns = 0;
 };
 
-// One session of `seconds` (simulated): the 264 workload, a missed invalidation every 5th frame on one texture, a burst of
-// stale findings on another for 30 s from the middle, and one stale texture exactly halfway.
-TimelineResult SimulateSession(int seconds, std::size_t budget = TL::RunBudgetBytes) {
-    TimelineRun run(budget);
+// One session of `seconds` (simulated) with the 264 workload: a missed invalidation every 5th frame on one texture, a
+// 30 s burst of changed-after-upload findings from the middle, one stale texture exactly halfway.
+TimelineResult SimulateSession(int seconds) {
+    TakeLog();
+    TimelineRun run;
     run.Start();
-    const std::uint64_t first = run.frame;
-    const std::uint64_t half = first + std::uint64_t(seconds) * 30;
+    const std::uint64_t first = run.frame, half = first + std::uint64_t(seconds) * 30;
     const auto t0 = std::chrono::steady_clock::now();
-    run.Play(seconds, [&](std::uint64_t f, auto) {
+    run.Play(seconds, [&](std::uint64_t f) {
         if (f % 5 == 0)
             run.rec.Texture(Diag::Discrepancy::MissedInvalidation, Diag::Check::PartialPage, 0x110a460c00, 6144, 42,
                             Diag::PackImage(109, 8, 48), f, f * 3, {0xeac28fcc, 0, 0});
@@ -1120,12 +1089,12 @@ TimelineResult SimulateSession(int seconds, std::size_t budget = TL::RunBudgetBy
     });
     const double elapsed = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
     run.Stop();
+    const std::string log = TakeLog();
     TimelineResult r;
-    r.tick_ns = elapsed / double(seconds * 60);
-    const std::string file = run.disk.Get(run.Path());
-    r.file = file.size();
-    r.largest = run.disk.largest[run.Path()];
-    const TL::Model m = TL::Parse(file);
+    r.frame_ns = elapsed / double(seconds * 60);
+    r.log_bytes = log.size();
+    r.lines = CountOccurrences(log, "\n");
+    const TL::Model m = TL::Parse(log);
     if (m.sessions.size() != 1) return r;
     const TL::SessionModel& s = m.sessions[0];
     r.checkpoints = s.checkpoints.size();
@@ -1137,14 +1106,15 @@ TimelineResult SimulateSession(int seconds, std::size_t budget = TL::RunBudgetBy
         r.done += cp[TL::Done];
     }
     r.covered = ordered && r.done == std::uint64_t(seconds) * 60 && last + 100 >= std::uint64_t(seconds) * 1000;
-    const std::string report = TL::ReportBlock(file);
+    const std::string report = TL::ReportBlock(log);
     r.report = report.size();
     r.halfway = Has(report, "kind=stale-texture key=0x110a5e1400/41 conf=confirmed n=1") &&
                 Has(report, "kind=texture-changed-after-upload key=0x1077000000/7 conf=confirmed n=" +
                                 std::to_string(std::min<std::uint64_t>(1800, first + std::uint64_t(seconds) * 60 - half))) &&
                 Has(report, "shaders=0xeac28fcc,0xa24eeb20");
-    r.complete = Has(report, "session 1 completed (turned off)") && Has(file, "S1 end t=") &&
-                 !Has(file, "Zefa Tester");
+    r.complete = Has(report, "session 1 completed (turned off)") && Has(log, "VISUAL DIAGNOSTICS SESSION END S1 t=");
+    // Readback waits and presentation waits are told apart, with the units of the log's own lines.
+    if (seconds >= 20) r.complete &= Has(log, " rbwaits=1570 rbwaitms=264 pwaits=600 pwaitms=5");
     return r;
 }
 
@@ -1155,159 +1125,79 @@ void TestTimelineSessions() {
     } cases[] = {{"10 s", 10}, {"2 min", 120}, {"20 min", 1200}, {"2 h", 7200}};
     for (const Case& c : cases) {
         const TimelineResult r = SimulateSession(c.seconds);
-        CHECK(r.covered && r.halfway && r.complete);
+        CHECK(r.covered && r.halfway && r.complete && r.report <= TL::ReportBudgetBytes);
         if (!(r.covered && r.halfway && r.complete))
             std::printf("timeline %s: covered %d (%llu frames) halfway %d complete %d\n", c.name, r.covered,
                         static_cast<unsigned long long>(r.done), r.halfway, r.complete);
-        CHECK(r.largest <= TL::RunBudgetBytes && r.report <= TL::ReportBudgetBytes);
-        std::printf("timeline %s: %zu checkpoints, file %zu bytes (largest %zu), report block %zu bytes, %.0f ns a frame "
-                    "on the present thread (counters and anomalies included)\n",
-                    c.name, r.checkpoints, r.file, r.largest, r.report, r.tick_ns);
+        std::printf("timeline %s: %zu checkpoints, %zu log lines, %zu bytes in the log, report block %zu bytes, %.0f ns a "
+                    "frame on the present thread (counting and anomalies included)\n",
+                    c.name, r.checkpoints, r.lines, r.log_bytes, r.report, r.frame_ns);
     }
-    // Ten hours with a small budget: compaction keeps the file bounded and the halfway anomaly.
-    const TimelineResult small = SimulateSession(36000, 128 * 1024);
-    CHECK(small.covered && small.halfway && small.largest <= 128 * 1024);
-    std::printf("timeline 10 h in a 128 KiB budget: %zu intervals, file %zu bytes, report block %zu bytes\n", small.checkpoints,
-                small.file, small.report);
 }
 
 void TestTimelineMultipleSessionsAndStop() {
+    TakeLog();
     TimelineRun run;
-    CHECK(!run.rec.Active() && !run.rec.Running() && run.rec.QueueCapacity() == 0);
+    CHECK(!run.rec.Active() && !run.rec.Busy() && run.rec.QueueCapacity() == 0);
     run.Start();
     run.Play(30);
     run.Stop();
-    const std::size_t after_first = run.disk.Get(run.Path()).size();
-    // Off: nothing is recorded, the writer and its queue are gone.
-    run.Play(30, [&](std::uint64_t f, auto) {
+    CHECK(!run.rec.Busy() && run.rec.QueueCapacity() == 0);
+    const std::size_t after_first = TakeLog().size();
+    // Off: nothing is recorded and nothing is written.
+    run.Play(30, [&](std::uint64_t f) {
         run.rec.Texture(Diag::Discrepancy::StaleNoUpload, Diag::Check::OnePage, 0x1, 1, 1, 0, f, f, {});
     });
-    CHECK(!run.rec.Running() && run.rec.QueueCapacity() == 0 && run.disk.Get(run.Path()).size() == after_first);
+    CHECK(!run.rec.Busy() && TakeLog().empty() && after_first > 0);
     run.Start();
     run.Play(25);
     run.Stop(true);
-    const TL::Model m = TL::Parse(run.disk.Get(run.Path()));
-    CHECK(m.sessions.size() == 2 && m.header.starts_with(TL::Magic));
-    if (m.sessions.size() != 2) return;
-    CHECK(m.sessions[0].checkpoints.size() == 3 && m.sessions[1].checkpoints.size() == 3);
-    CHECK(m.sessions[0].checkpoints[0][TL::F0] == 100 && m.sessions[1].checkpoints[0][TL::F0] == 100 + 60 * 60);
-    CHECK(m.sessions[1].checkpoints[0][TL::T0] == 0 && m.sessions[1].anomalies.empty());
-    const std::string report = TL::ReportBlock(run.disk.Get(run.Path()));
-    CHECK(Has(report, "session 1 completed (turned off)") && Has(report, "session 2 the game closed while diagnostics were on"));
-    CHECK(CountOccurrences(run.disk.Get(run.Path()), std::string(TL::Magic)) == 1);
+    const std::string log = TakeLog();
+    const TL::Model m = TL::Parse(log);
+    CHECK(m.sessions.size() == 1 && m.sessions[0].id == 2 && m.sessions[0].checkpoints.size() == 3);
+    CHECK(Has(TL::ReportBlock(log), "session 2 the game closed while diagnostics were on"));
 }
 
-void TestTimelineFailuresAndCrash() {
+void TestTimelineOverflowAndCrash() {
     {
-        // A disk that refuses writes: one line in the game's log, the game goes on, the next session tries again.
+        TakeLog();
         TimelineRun run;
-        logged_lines.clear();
-        run.disk.fail = true;
-        run.Start();
-        run.Play(40);
-        run.Stop();
-        CHECK(logged_lines.size() == 1 && Has(logged_lines[0], "could not be written") && run.rec.GetStats().failures == 1);
-        run.disk.fail = false;
-        run.Start();
-        run.Play(10);
-        run.Stop();
-        CHECK(Has(run.disk.Get(run.Path()), "S2 end t="));
-    }
-    {
-        // A slow disk: producers never wait, the overflow is counted and said in the file.
-        TimelineRun run;
-        run.disk.delay_ms = 40;
         run.Start();
         for (int i = 0; i < 20000; ++i) {
             run.rec.Texture(Diag::Discrepancy::StaleNoUpload, Diag::Check::OnePage, 0x2000 + std::uint64_t(i % 300) * 0x100,
                             256, 9, 0, run.frame, 0, {});
         }
         run.Play(10);
-        run.disk.delay_ms = 0;
         run.Stop();
+        const std::string log = TakeLog();
         const Diag::Recorder::Stats stats = run.rec.GetStats();
-        const std::string file = run.disk.Get(run.Path());
-        CHECK(stats.lost > 0 && Has(file, "kind=timeline-queue-full") && Has(file, "kind=stale-texture key=other"));
-        std::printf("timeline slow disk: %llu of 20000 anomaly records over the queue's %zu, counted in the file\n",
+        CHECK(stats.lost > 0 && Has(log, "kind=timeline-queue-full") && Has(log, "kind=stale-texture key=other"));
+        std::printf("timeline queue: %llu of 20000 anomaly records past the queue's %zu in one frame, counted in the log\n",
                     static_cast<unsigned long long>(stats.lost), Diag::Recorder::QueueItems);
     }
     {
-        // The game stops without an end record and in the middle of a line; the next session of the run starts on a
-        // line of its own and the report says what happened.
+        // The game stops without an end record and in the middle of a record: the earlier records stay readable.
+        TakeLog();
         TimelineRun run;
         run.Start();
-        run.Play(35, [&](std::uint64_t f, auto) {
+        run.Play(35, [&](std::uint64_t f) {
             if (f == 1000)
                 run.rec.Texture(Diag::Discrepancy::StaleNoUpload, Diag::Check::OnePage, 0x3000, 256, 9, 0, f, 0, {});
         });
-        run.rec.Flush(std::chrono::seconds(5));
-        std::string crashed = run.disk.Get(run.Path()) + "S1 cp t=30.0-3";
+        const std::string crashed = TakeLog() + "VISUAL DIAGNOSTICS CHECKPOINT S1 t=30.0-3";
         const std::string report = TL::ReportBlock(crashed);
         CHECK(Has(report, "session 1 interrupted") && Has(report, "cut off when the game stopped") &&
-              Has(report, "kind=stale-texture key=0x3000/9"));
-        TimelineRun next;
-        next.disk.files[next.Path()] = crashed;
-        next.Start();
-        next.Play(10);
-        next.Stop();
-        const TL::Model m = TL::Parse(next.disk.Get(next.Path()));
-        CHECK(m.sessions.size() == 1 && m.unknown_lines == 1 && m.partial_lines == 0);
-        CHECK(TL::ReportBlock(next.disk.Get(next.Path())).size() > 0);
+              Has(report, "kind=stale-texture key=0x3000/9") && CountOccurrences(report, "CHECKPOINT S1") == 3);
         run.Stop();
-    }
-}
-
-void TestTimelineRealFile() {
-    std::error_code ec;
-    const fs::path temp = fs::weakly_canonical(fs::temp_directory_path(), ec);
-    const fs::path dir = temp / ("aln-visual-timeline-tests-" +
-                                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    // Only a fresh folder of its own, directly in the system temp folder.
-    if (ec || temp.empty() || !temp.is_absolute() || fs::exists(dir) || !fs::create_directory(dir, ec) || ec) {
-        CHECK(!"isolated temp folder");
-        return;
-    }
-    {
-        Diag::Recorder::Options o;
-        o.budget = 4 * 1024;
-        Diag::Recorder rec(nullptr, o);
-        Diag::Counters c{};
-        rec.SetLogPath((dir / "alienation_007.log").string());
-        rec.SetLog(CollectLog);
-        auto now = std::chrono::steady_clock::time_point(std::chrono::hours(2));
-        rec.Start(1, 10, 30, now, Diag::Take(c), 0, 0, 0, 0);
-        for (int i = 0; i < 60 * 400; ++i) {
-            CountFrame264(c, i);
-            now += std::chrono::microseconds(16667);
-            rec.Tick(now, c, 10 + std::uint64_t(i), 0, 0, 0, 0);
-            if (i % 600 == 599) rec.Flush(std::chrono::seconds(5));
-        }
-        rec.Stop(now, false, 0, c, 24010, 0, 0, 0, 0);
-        rec.Shutdown(std::chrono::seconds(5));
-        const fs::path file = dir / "alienation_007_visual.txt";
-        CHECK(fs::is_regular_file(file) && fs::file_size(file) <= 4 * 1024 && !fs::exists(dir / "alienation_007_visual.txt.tmp"));
-        std::ifstream in(file, std::ios::binary);
-        std::ostringstream text;
-        text << in.rdbuf();
-        CHECK(Has(text.str(), "S1 compacted cp=") && Has(text.str(), "S1 end t=400.0"));
-        if (!Has(text.str(), "S1 compacted cp="))
-            std::printf("size %zu lines %zu compactions %llu failures %llu\n", text.str().size(),
-                        CountOccurrences(text.str(), "\n"), (unsigned long long)rec.GetStats().compactions,
-                        (unsigned long long)rec.GetStats().failures);
-    }
-    const fs::path own = fs::weakly_canonical(dir, ec);
-    if (!ec && own.parent_path() == temp && own.filename().string().starts_with("aln-visual-timeline-tests-")) {
-        fs::remove_all(own, ec);
-    } else {
-        std::printf("timeline test folder left in place: %s\n", dir.string().c_str());
+        TakeLog();
     }
 }
 
 void TestTimelineSessionHooks() {
-    // Session and capture drive the timeline: start, the expired capture as an anomaly, end; no GPU sample for it.
-    MemoryDisk disk;
-    Diag::Recorder rec(&disk, {});
-    rec.SetLogPath("alienation_001.log");
+    // Session and capture drive the timeline: begin, the expired capture as an anomaly, end; no GPU sample for it.
+    TakeLog();
+    Diag::Recorder rec;
+    rec.SetLog(CollectLog);
     std::atomic<bool> active{false};
     Diag::Session session(&active, &rec);
     Diag::History h;
@@ -1325,26 +1215,81 @@ void TestTimelineSessionHooks() {
     rec.Tick(now, c, h.Frame(), 0, 0, 0, 0);
     collector.OnSubmit([&](Diag::GdsSample&) { ++samples; }, header, session, cap, h, c, tracker, now);
     session.Stop(now, false, cap, c, h, tracker);
-    rec.Flush(std::chrono::seconds(5));
-    for (int i = 0; i < 500 && rec.Running(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    const std::string file = disk.Get("alienation_001_visual.txt");
-    CHECK(samples == 0 && Has(file, "S1 start t=0.0") && Has(file, "kind=capture-incomplete") && Has(file, "S1 end t=11.0"));
-    CHECK(!rec.Running() && rec.QueueCapacity() == 0);
+    rec.Drain();
+    const std::string log = TakeLog();
+    CHECK(samples == 0 && Has(log, "VISUAL DIAGNOSTICS SESSION BEGIN S1 t=0.0") && Has(log, "kind=capture-incomplete") &&
+          Has(log, "VISUAL DIAGNOSTICS SESSION END S1 t=11.0"));
+    CHECK(!rec.Busy() && rec.QueueCapacity() == 0);
+}
+
+// Frames before a session had only the small idle history: their missing events are not collected, not lost.
+void TestPreSessionFrames() {
+    static Diag::History h;
+    for (int f = 0; f < 5; ++f) {
+        for (int i = 0; i < 400; ++i) h.Record(Diag::Kind::GdsFill, 0, 0, 4, 0);
+        h.EndFrame(false);
+    }
+    h.Grow();
+    CHECK(h.SessionFrom() == 5);
+    for (int f = 0; f < 3; ++f) {
+        for (int i = 0; i < 400; ++i) h.Record(Diag::Kind::GdsFill, 0, 0, 4, 0);
+        h.EndFrame(false);
+    }
+    const auto frames = h.Summaries(2, 8);
+    CHECK(frames.size() == 6 && frames[0].detail == Diag::FrameSummary::Detail::BeforeSession &&
+          frames[2].detail == Diag::FrameSummary::Detail::BeforeSession && frames[3].detail == Diag::FrameSummary::Detail::Full);
+    std::array<std::uint64_t, Diag::KindCount> none{};
+    const std::string line = Diag::RetentionLine(frames, h.DetailCapacity(), 0, none);
+    CHECK(Has(line, "3 full, 0 partial") && Has(line, "this session, events left out over a frame's share: none") &&
+          Has(line, "frames 2-4 came before diagnostics was turned on") && Has(line, "never collected (not lost)"));
+    h.Shrink();
+    CHECK(h.SessionFrom() == 0);
+}
+
+void TestNoSidecar() {
+    // Everything goes to the run's log: no timeline file, no writer thread, no file handling in the recorder.
+    const std::string diag = ReadSource("gpu/shim/aln_visual_diag.h");
+    const std::string timeline = ReadSource("src/aln_visual_timeline.h");
+    CHECK(!Has(diag, "_visual.txt") && !Has(diag, "fopen") && !Has(diag, "std::thread(") && !Has(diag, "class Disk"));
+    CHECK(!Has(timeline, "_visual.txt") && !Has(timeline, "FileSuffix"));
+    CHECK(!Has(ReadSource("src/loader.c"), "aln_visual_diag_set_log_path") &&
+          !Has(ReadSource("src/runtime_session_log.c"), "_visual"));
+    const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
+    CHECK(Has(driver, "AlnVisualDiag::TickTimeline(now, TimelineWaits());") && Has(driver, "readbacks.download_waits") &&
+          Has(driver, "AlnStats::present_frame_waits"));
+}
+
+// The present thread only queues: the log lines are written by the performance monitor's thread.
+void TestPresentThreadWritesNothing() {
+    TakeLog();
+    TimelineRun run;
+    run.Start();
+    run.now += std::chrono::seconds(11);
+    run.rec.Tick(run.now, run.c, run.frame, 0, 0, 0, 0);
+    run.rec.Texture(Diag::Discrepancy::StaleNoUpload, Diag::Check::OnePage, 0x7000, 1, 1, 0, run.frame, 0, {});
+    CHECK(TakeLog().empty());
+    run.rec.DrainIfQueued();
+    const std::string log = TakeLog();
+    CHECK(Has(log, "SESSION BEGIN S1") && Has(log, "CHECKPOINT S1 t=0.0-11.0") && Has(log, "key=0x7000/1"));
+    run.Stop();
+    TakeLog();
+    const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
+    CHECK(Has(driver, "AlnPerf::runner.SetAlso([] { AlnVisualDiag::recorder.DrainIfQueued(); });"));
 }
 
 void TestTimelineOverhead() {
-    // Off: the per-frame call is one atomic load.
-    Diag::Recorder off(nullptr, {});
+    Diag::Recorder off;
     Diag::Counters c{};
     auto now = std::chrono::steady_clock::now();
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 1000000; ++i) off.Tick(now, c, std::uint64_t(i), 0, 0, 0, 0);
     off.Texture(Diag::Discrepancy::StaleNoUpload, Diag::Check::OnePage, 1, 1, 1, 0, 0, 0, {});
     const double off_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / 1e6;
-    CHECK(!off.Running() && off.QueueCapacity() == 0);
-    // On, between checkpoints, and one anomaly record.
+    CHECK(!off.Busy() && off.QueueCapacity() == 0);
+    TakeLog();
     TimelineRun run;
     run.Start();
+    run.rec.Tick(run.now, run.c, run.frame, 0, 0, 0, 0);
     const auto t1 = std::chrono::steady_clock::now();
     for (int i = 0; i < 1000000; ++i) run.rec.Tick(run.now, run.c, run.frame, 0, 0, 0, 0);
     const double on_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t1).count() / 1e6;
@@ -1353,12 +1298,12 @@ void TestTimelineOverhead() {
         run.rec.Texture(Diag::Discrepancy::MissedInvalidation, Diag::Check::OnePage, 0x5000, 1, 1, 0, run.frame, 0, {});
     const double anomaly_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t2).count() / 1e3;
     run.Stop();
+    TakeLog();
     std::printf("timeline overhead: %.1f ns a frame while Off, %.1f ns a frame while On between checkpoints, %.0f ns an "
                 "anomaly record; queue %zu records of %zu bytes (%zu KiB) only while a session runs\n",
                 off_ns, on_ns, anomaly_ns, Diag::Recorder::QueueItems, Diag::Recorder::ItemBytes(),
                 Diag::Recorder::QueueItems * Diag::Recorder::ItemBytes() / 1024);
 }
-
 
 int main() {
     TestChangePastFirstTexelsUploads();
@@ -1385,9 +1330,11 @@ int main() {
     TestTimelineCompaction();
     TestTimelineSessions();
     TestTimelineMultipleSessionsAndStop();
-    TestTimelineFailuresAndCrash();
-    TestTimelineRealFile();
+    TestTimelineOverflowAndCrash();
     TestTimelineSessionHooks();
+    TestPreSessionFrames();
+    TestNoSidecar();
+    TestPresentThreadWritesNothing();
     TestTimelineOverhead();
     TestIndicatorPlacement();
     TestSources();

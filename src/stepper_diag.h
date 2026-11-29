@@ -67,6 +67,8 @@ int stepper_window_format(const StepperWindow *window, double seconds, char *lin
 void stepper_diag_record(int32_t steps, int32_t skipped, float update_ms, float step_seconds);
 StepperWindow stepper_diag_take(void);
 int stepper_diag_report(double seconds, char *line, size_t size);
+/* Totals since the start: steps run, steps skipped, the stepper's time in microseconds. */
+void stepper_diag_totals(uint64_t *steps, uint64_t *skipped, uint64_t *update_us);
 
 void GUEST_HOOK_ABI stepper_diag_hook(GuestRegs *regs);
 

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <system_error>
 #include <thread>
 
@@ -545,25 +546,219 @@ std::string WithVisualDiagnostics(std::string_view scrubbed, std::string_view bl
     return WithVisualDiagnostics(scrubbed, blocks, most);
 }
 
-fs::path TimelinePathOf(const fs::path& log) {
-    fs::path path = log;
-    path.replace_filename(log.stem().string() + AlnVisualTimeline::FileSuffix);
-    return path;
-}
-
-std::string TimelineReportOf(const fs::path& log) {
-    std::error_code ec;
-    const fs::path path = TimelinePathOf(log);
-    if (!fs::is_regular_file(path, ec)) return {};
-    // The game keeps it under RunBudgetBytes; a bigger one is read only that far.
-    const std::string text = ReadPart(path, 0, 2 * AlnVisualTimeline::RunBudgetBytes);
-    return AlnVisualTimeline::ReportBlock(text);
-}
-
 namespace {
 
-// What the game logs when a session starts (gpu/shim/aln_visual_diag.h), so a missing timeline is said.
-constexpr std::string_view kTimelineSessionStarted = "Visual diagnostics: session ";
+constexpr std::string_view kVisualSessionStarted = "Visual diagnostics: session ";
+constexpr std::string_view kIncidentBegin = "PERFORMANCE INCIDENT BEGIN ";
+constexpr std::string_view kIncidentEnd = "PERFORMANCE INCIDENT END ";
+constexpr std::string_view kIncidentOneLine = "PERFORMANCE INCIDENT P";
+constexpr std::string_view kStutters = "PERFORMANCE STUTTERS ";
+constexpr std::string_view kTransition = "PERFORMANCE TRANSITION ";
+constexpr std::string_view kRunTotals = "Performance incidents this run: ";
+constexpr std::string_view kSoFar = "Performance incidents so far: ";
+constexpr std::string_view kOngoing = "PERFORMANCE STALL ONGOING ";
+constexpr std::string_view kAggregated = "PERFORMANCE INCIDENTS AGGREGATED ";
+constexpr size_t kMostIncidentBlocks = 300;
+constexpr size_t kMostSideLines = 60;
+
+std::string_view WithoutPrefix(std::string_view line, std::string_view marker) {
+    const size_t at = line.find(marker);
+    return at == std::string_view::npos ? std::string_view() : line.substr(at);
+}
+
+struct IncidentBlock {
+    std::vector<std::string> lines;
+    bool severe = false, complete = false;
+    double seconds = 0;
+    uint64_t order = 0;
+
+    std::string Summary() const {
+        std::string line = lines.size() > 1 ? lines[1] : lines.front();
+        if (line.size() > 240) line.resize(240);
+        return line + (complete ? "" : " [block cut off]");
+    }
+};
+
+// Reads the log's lines once, in order: the timeline records into a model, the performance incidents as whole blocks.
+class DiagnosticsReader {
+public:
+    void Line(std::string_view line) {
+        std::string_view rest;
+        if (AlnVisualTimeline::TypeOf(line, rest) != AlnVisualTimeline::LineType::None) {
+            if (!AlnVisualTimeline::ParseLine(model_, line)) ++model_.unknown_lines;
+            return;
+        }
+        if (!visual_started_ && line.find(kVisualSessionStarted) != std::string_view::npos &&
+            line.find("started at guest frame") != std::string_view::npos)
+            visual_started_ = true;
+        if (open_) {
+            open_->lines.emplace_back(line);
+            if (!WithoutPrefix(line, kIncidentEnd).empty()) {
+                open_->complete = true;
+                Keep(std::move(*open_));
+                open_.reset();
+            } else if (open_->lines.size() > 400) {
+                Keep(std::move(*open_));
+                open_.reset();
+            }
+            return;
+        }
+        if (const std::string_view begin = WithoutPrefix(line, kIncidentBegin); !begin.empty()) {
+            open_.emplace();
+            open_->order = ++order_;
+            open_->lines.emplace_back(begin);
+        } else if (const std::string_view one = WithoutPrefix(line, kIncidentOneLine); !one.empty()) {
+            Side(one_line_, one, one_line_dropped_);
+        } else if (const std::string_view s = WithoutPrefix(line, kStutters); !s.empty()) {
+            Side(side_, s, side_dropped_);
+        } else if (const std::string_view t = WithoutPrefix(line, kTransition); !t.empty()) {
+            Side(side_, t, side_dropped_);
+        } else if (const std::string_view g = WithoutPrefix(line, kAggregated); !g.empty()) {
+            Side(aggregated_, g, aggregated_dropped_);
+        } else if (const std::string_view o = WithoutPrefix(line, kOngoing); !o.empty()) {
+            Side(side_, o, side_dropped_);
+        } else if (const std::string_view total = WithoutPrefix(line, kRunTotals); !total.empty()) {
+            totals_.emplace_back(total);
+            if (totals_.size() > 4) totals_.erase(totals_.begin());
+        } else if (const std::string_view so_far = WithoutPrefix(line, kSoFar); !so_far.empty()) {
+            so_far_ = std::string(so_far);
+        }
+    }
+
+    // The log's last bytes without a line break: a record the game was still writing.
+    void Partial(std::string_view tail) {
+        std::string_view rest;
+        if (AlnVisualTimeline::TypeOf(tail, rest) != AlnVisualTimeline::LineType::None) ++model_.partial_lines;
+        if (open_) {
+            Keep(std::move(*open_));
+            open_.reset();
+        }
+    }
+
+    LogDiagnostics Take() {
+        if (open_) {
+            Keep(std::move(*open_));
+            open_.reset();
+        }
+        LogDiagnostics out;
+        out.timeline = AlnVisualTimeline::ReportBlock(std::move(model_));
+        if (out.timeline.empty() && visual_started_) {
+            out.timeline = std::string(AlnVisualTimeline::ReportBegin) +
+                           "\ntimeline: unavailable: Visual Diagnostics ran but the log holds no timeline records (a "
+                           "build before 0.2.2 wrote none, or the log was cut)\n" +
+                           AlnVisualTimeline::ReportEnd + "\n";
+        }
+        out.performance = Performance();
+        return out;
+    }
+
+private:
+    void Side(std::vector<std::string>& lines, std::string_view line, uint64_t& dropped) {
+        lines.emplace_back(line);
+        if (lines.size() > kMostSideLines) {
+            lines.erase(lines.begin());
+            ++dropped;
+        }
+    }
+
+    static double Degraded(const IncidentBlock& b) {
+        for (const std::string& line : b.lines) {
+            const size_t at = line.find(" result: ");
+            if (at != std::string::npos) return std::atof(line.c_str() + at + 9);
+        }
+        return 0;
+    }
+
+    // The least important incident gives way when the log holds more than can be kept; it stays as one line.
+    void Keep(IncidentBlock block) {
+        block.severe = block.lines.size() > 1 && block.lines[1].find(": severe") != std::string::npos;
+        block.seconds = Degraded(block);
+        blocks_.push_back(std::move(block));
+        if (blocks_.size() <= kMostIncidentBlocks) return;
+        const auto least = std::min_element(blocks_.begin(), blocks_.end(), [](const IncidentBlock& a, const IncidentBlock& b) {
+            return a.severe != b.severe ? !a.severe : a.seconds < b.seconds;
+        });
+        Side(one_line_, least->Summary(), one_line_dropped_);
+        blocks_.erase(least);
+    }
+
+    std::string Performance() const {
+        if (blocks_.empty() && one_line_.empty() && side_.empty() && totals_.empty() && aggregated_.empty()) return {};
+        // A run that ended without its totals line (a crash) still has the last periodic one.
+        std::vector<std::string> totals = totals_;
+        if (totals.empty() && !so_far_.empty()) totals.push_back(so_far_);
+        const std::string head = std::string(kPerformanceReportBegin) + "\n";
+        const std::string end = std::string(kPerformanceReportEnd) + "\n";
+        size_t used = head.size() + end.size() + 200;
+        for (const std::string& t : totals) used += t.size() + 1;
+        for (const std::string& g : aggregated_) used += g.size() + 1;
+        // Whole blocks by importance: the first and the last incident, then severe and long ones.
+        std::vector<size_t> order(blocks_.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            const auto edge = [&](size_t i) { return i == 0 || i + 1 == blocks_.size(); };
+            if (edge(a) != edge(b)) return edge(a);
+            if (blocks_[a].severe != blocks_[b].severe) return blocks_[a].severe;
+            return blocks_[a].seconds > blocks_[b].seconds;
+        });
+        const size_t whole_budget = kPerformanceReportBytes * 3 / 4;
+        std::vector<bool> whole(blocks_.size());
+        for (size_t i : order) {
+            size_t bytes = 0;
+            for (const std::string& line : blocks_[i].lines) bytes += line.size() + 1;
+            if (used + bytes > whole_budget) continue;
+            whole[i] = true;
+            used += bytes;
+        }
+        std::string body;
+        size_t summarized = 0, unlisted = 0;
+        for (size_t i = 0; i < blocks_.size(); ++i) {
+            if (whole[i]) {
+                for (const std::string& line : blocks_[i].lines) body += line + "\n";
+                if (!blocks_[i].complete) body += "(this incident's block was cut off: the game stopped while writing it)\n";
+                continue;
+            }
+            const std::string line = blocks_[i].Summary();
+            if (used + line.size() + 1 > kPerformanceReportBytes - 400) {
+                ++unlisted;
+                continue;
+            }
+            body += line + "\n";
+            used += line.size() + 1;
+            ++summarized;
+        }
+        std::string side;
+        size_t side_unlisted = 0;
+        for (const std::vector<std::string>* lines : {&one_line_, &side_}) {
+            for (auto it = lines->rbegin(); it != lines->rend(); ++it) {
+                if (used + it->size() + 1 > kPerformanceReportBytes - 200) {
+                    ++side_unlisted;
+                    continue;
+                }
+                side.insert(0, *it + "\n");
+                used += it->size() + 1;
+            }
+        }
+        std::string out = head;
+        for (const std::string& t : totals) out += t + "\n";
+        for (const std::string& g : aggregated_) out += g + "\n";
+        if (aggregated_dropped_) out += "performance: " + std::to_string(aggregated_dropped_) + " older aggregated lines left out\n";
+        out += "performance: " + std::to_string(blocks_.size()) + " incident blocks in the log, " +
+               std::to_string(blocks_.size() - summarized - unlisted) + " shown whole, " + std::to_string(summarized) +
+               " as their first line, " + std::to_string(unlisted) + " not listed; " +
+               std::to_string(side_unlisted + one_line_dropped_ + side_dropped_) +
+               " older one-line records (stutters, transitions, later incidents) left out\n";
+        return out + body + side + end;
+    }
+
+    AlnVisualTimeline::Model model_;
+    bool visual_started_ = false;
+    std::optional<IncidentBlock> open_;
+    std::vector<IncidentBlock> blocks_;
+    std::vector<std::string> one_line_, side_, totals_, aggregated_;
+    std::string so_far_;
+    uint64_t order_ = 0, one_line_dropped_ = 0, side_dropped_ = 0, aggregated_dropped_ = 0;
+};
 
 constexpr std::string_view kLogStartEnd = "--- end of the log's start; the lines up to the log's end below are left out ---\n";
 
@@ -574,45 +769,110 @@ std::string_view FirstLines(std::string_view text, size_t most) {
     return line == std::string_view::npos ? std::string_view() : text.substr(0, line + 1);
 }
 
-// The session line a minute repeats what the timeline's checkpoints hold.
-std::string WithoutSessionMinuteLines(std::string_view text) {
+// The log's end without what the sections in front already hold: timeline records and the session's minute line
+// when the timeline is there, performance records when they are.
+std::string WithoutSummarizedLines(std::string_view text, bool timeline, bool performance) {
     std::string out;
     out.reserve(text.size());
+    bool in_incident = false;
     while (!text.empty()) {
         const size_t nl = text.find('\n');
         const std::string_view line = text.substr(0, nl == std::string_view::npos ? text.size() : nl + 1);
-        if (line.find("Visual diagnostics session, ") == std::string_view::npos) out += line;
         text.remove_prefix(line.size());
+        std::string_view rest;
+        bool drop = false;
+        if (timeline) {
+            drop = AlnVisualTimeline::TypeOf(line, rest) != AlnVisualTimeline::LineType::None ||
+                   line.find("Visual diagnostics session, ") != std::string_view::npos;
+        }
+        if (performance) {
+            if (!WithoutPrefix(line, kIncidentBegin).empty()) in_incident = true;
+            drop = drop || in_incident || !WithoutPrefix(line, kIncidentOneLine).empty() ||
+                   !WithoutPrefix(line, kStutters).empty() || !WithoutPrefix(line, kTransition).empty() ||
+                   !WithoutPrefix(line, kRunTotals).empty() || !WithoutPrefix(line, kSoFar).empty() ||
+                   !WithoutPrefix(line, kOngoing).empty() || !WithoutPrefix(line, kAggregated).empty();
+            if (in_incident && !WithoutPrefix(line, kIncidentEnd).empty()) in_incident = false;
+        }
+        if (!drop) out += line;
     }
     return out;
 }
 
 } // namespace
 
+LogDiagnostics DiagnosticsOfText(std::string_view text) {
+    DiagnosticsReader reader;
+    while (!text.empty()) {
+        const size_t nl = text.find('\n');
+        if (nl == std::string_view::npos) {
+            reader.Partial(text);
+            break;
+        }
+        reader.Line(text.substr(0, nl));
+        text.remove_prefix(nl + 1);
+    }
+    return reader.Take();
+}
+
+LogDiagnostics DiagnosticsOf(const fs::path& log) {
+    constexpr size_t kChunk = 1024 * 1024;
+    constexpr uintmax_t kMostScanned = 256ull * 1024 * 1024;
+    std::error_code ec;
+    const uintmax_t size = fs::file_size(log, ec);
+    if (ec) return {};
+    DiagnosticsReader reader;
+    std::string carry;
+    for (uintmax_t offset = 0; offset < size && offset < kMostScanned;) {
+        const std::string chunk = ReadPart(log, offset, kChunk);
+        if (chunk.empty()) break;
+        offset += chunk.size();
+        std::string_view text = chunk;
+        if (!carry.empty()) {
+            const size_t nl = text.find('\n');
+            carry += text.substr(0, nl == std::string_view::npos ? text.size() : nl);
+            if (nl == std::string_view::npos) continue;
+            reader.Line(carry);
+            carry.clear();
+            text.remove_prefix(nl + 1);
+        }
+        while (!text.empty()) {
+            const size_t nl = text.find('\n');
+            if (nl == std::string_view::npos) {
+                carry = std::string(text);
+                break;
+            }
+            reader.Line(text.substr(0, nl));
+            text.remove_prefix(nl + 1);
+        }
+    }
+    if (!carry.empty()) reader.Partial(carry);
+    return reader.Take();
+}
+
 std::string ComposeReportLog(std::string_view scrubbed, std::string_view log_start, std::string_view timeline,
-                             std::span<const std::string_view> blocks, size_t most) {
-    const std::string body = timeline.empty() ? std::string(scrubbed) : WithoutSessionMinuteLines(scrubbed);
+                             std::string_view performance, std::span<const std::string_view> blocks, size_t most) {
+    const std::string body = WithoutSummarizedLines(scrubbed, !timeline.empty(), !performance.empty());
     // At least a fifth stays for the log's end, where errors and crashes are.
     const size_t front_most = most - most / 5;
     struct Section {
         std::string_view text, name;
         bool kept = false;
     };
-    std::vector<Section> sections;
-    sections.push_back({timeline, "Visual Diagnostics timeline"});
-    for (size_t i = 0; i < blocks.size(); ++i) {
-        sections.push_back({blocks[i], i == 0 ? "last Visual Diagnostics capture" : "last Visual Diagnostics summary"});
-    }
     std::string_view start = FirstLines(log_start, kLogStartBytes);
-    // Startup lines only: a capture block there would be an old one.
-    if (const size_t marker = start.find("VISUAL DIAGNOSTICS"); marker != std::string_view::npos) {
+    // Startup lines only: diagnostic records there are in their own sections already.
+    const size_t marker = std::min(start.find("VISUAL DIAGNOSTICS"), start.find("PERFORMANCE "));
+    if (marker != std::string_view::npos) {
         const size_t line = start.rfind('\n', marker);
         start = line == std::string_view::npos ? std::string_view() : start.substr(0, line + 1);
     }
-    sections.push_back({start, "log start"});
+    // In priority order; written in the order of the log (start, performance, timeline, capture, summary).
+    std::vector<Section> sections{{performance, "performance incidents"}, {timeline, "Visual Diagnostics timeline"},
+                                  {start, "log start"}};
+    for (size_t i = blocks.size(); i-- > 0;) {
+        sections.push_back({blocks[i], i == 0 ? "last Visual Diagnostics capture" : "last Visual Diagnostics summary"});
+    }
     std::string omitted;
     size_t used = 0;
-    // A section is kept in priority order (timeline, blocks, log start) while it fits and is not in the end anyway.
     for (Section& s : sections) {
         if (s.text.empty()) continue;
         const std::string_view first_line = s.text.substr(0, s.text.find('\n'));
@@ -630,11 +890,14 @@ std::string ComposeReportLog(std::string_view scrubbed, std::string_view log_sta
         front += text;
         if (!front.ends_with('\n')) front += '\n';
     };
-    if (sections.back().kept) {
+    if (sections[2].kept) {
         append(start);
         front += kLogStartEnd;
     }
-    for (size_t i = 0; i + 1 < sections.size(); ++i) {
+    for (size_t i : {size_t(0), size_t(1)}) {
+        if (sections[i].kept) append(sections[i].text);
+    }
+    for (size_t i = sections.size(); i-- > 3;) {
         if (sections[i].kept) append(sections[i].text);
     }
     if (!omitted.empty()) front += "Bug Report: left out to stay within " + std::to_string(most / 1024) + " KiB: " + omitted + "\n";
@@ -696,12 +959,10 @@ std::optional<IncidentPackage> BuildIncidentPackage(std::string_view description
         ScrubText(LastBlockOf(log.path, kVisualSummaryBegin, kVisualSummaryEnd), private_facts);
     const std::string_view blocks[] = {LastVisualDiagnostics(capture), LastVisualSummary(session_summary)};
     const std::string log_start = ScrubText(ReadPart(log.path, 0, kLogStartBytes), private_facts);
-    std::string timeline = ScrubText(TimelineReportOf(log.path), private_facts);
-    if (timeline.empty() && scrubbed.find(kTimelineSessionStarted) != std::string::npos) {
-        timeline = std::string(AlnVisualTimeline::ReportBegin) + "\ntimeline: unavailable: no " + TimelinePathOf(log.path).filename().string() +
-                   " beside the log (it could not be written, or it was removed)\n" + AlnVisualTimeline::ReportEnd + "\n";
-    }
-    std::string text = ComposeReportLog(scrubbed, log_start, timeline, blocks, kMostLogBytes);
+    const LogDiagnostics diagnostics = DiagnosticsOf(log.path);
+    const std::string timeline = ScrubText(diagnostics.timeline, private_facts);
+    const std::string performance = ScrubText(diagnostics.performance, private_facts);
+    std::string text = ComposeReportLog(scrubbed, log_start, timeline, performance, blocks, kMostLogBytes);
     std::string legacy = text.size() > kLegacyLogBytes ? WithVisualDiagnostics(scrubbed, blocks, kLegacyLogBytes) : std::string();
     if (text.find_first_not_of(" \t\n") == std::string::npos) return std::nullopt;
     const bool clipped = offset > 0 || text.size() < scrubbed.size() || !scrubbed.ends_with(text);

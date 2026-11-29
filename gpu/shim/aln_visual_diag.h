@@ -8,10 +8,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstring>
 #include <ctime>
-#include <filesystem>
 #include <map>
 #include <cstdint>
 #include <cstdio>
@@ -20,7 +18,6 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <system_error>
 #include <vector>
 
 #include "aln_visual_timeline.h"
@@ -266,7 +263,7 @@ inline bool Important(Kind kind, std::uint8_t detail) {
 
 // What one guest frame did, counted as its events are recorded: it survives the detailed history being overwritten.
 struct FrameSummary {
-    enum class Detail : std::uint8_t { Full, Partial, SummaryOnly, Incomplete, Unavailable };
+    enum class Detail : std::uint8_t { Full, Partial, SummaryOnly, Incomplete, Unavailable, BeforeSession };
     std::uint64_t frame = 0, first_submit = 0, last_submit = 0, submits = 0;
     std::uint64_t first_seq = 0, last_seq = 0;
     std::array<std::uint64_t, KindCount> kinds{};
@@ -290,6 +287,7 @@ inline const char* DetailName(FrameSummary::Detail d) {
     case FrameSummary::Detail::SummaryOnly: return "summary";
     case FrameSummary::Detail::Incomplete: return "incomplete";
     case FrameSummary::Detail::Unavailable: return "unavailable";
+    case FrameSummary::Detail::BeforeSession: return "before-diagnostics";
     }
     return "?";
 }
@@ -403,7 +401,11 @@ public:
         }
         important_.store(important_store_.get(), std::memory_order_release);
         current_.store(large_.get(), std::memory_order_release);
+        session_from_.store(Frame(), std::memory_order_release);
     }
+
+    // The first frame recorded with the session's history; earlier frames had only the small idle one.
+    std::uint64_t SessionFrom() const noexcept { return session_from_.load(std::memory_order_acquire); }
 
     /// Back to the permanent ring; the session rings are freed once no writer or reader uses them.
     void Shrink() {
@@ -413,6 +415,7 @@ public:
             if (!large_) return;
             current_.store(&base_, std::memory_order_release);
             important_.store(nullptr, std::memory_order_release);
+            session_from_.store(0, std::memory_order_release);
             large = std::move(large_);
             important = std::move(important_store_);
         }
@@ -475,7 +478,9 @@ public:
             s.clears = slot.clears.load(std::memory_order_relaxed);
             s.feedback = slot.feedback.load(std::memory_order_relaxed);
             s.general = slot.general.load(std::memory_order_relaxed);
-            if (!s.ended) {
+            if (s.ended && f < SessionFrom()) {
+                s.detail = FrameSummary::Detail::BeforeSession;
+            } else if (!s.ended) {
                 s.detail = FrameSummary::Detail::Incomplete;
             } else if (s.last_seq == 0 || s.last_seq < oldest) {
                 s.detail = FrameSummary::Detail::SummaryOnly;
@@ -603,6 +608,7 @@ private:
     mutable std::mutex grow_mutex_;
     std::array<FrameSlot, SummaryFrames> frames_{};
     std::array<std::atomic<std::uint64_t>, KindCount> budget_dropped_{};
+    std::atomic<std::uint64_t> session_from_{0};
     std::atomic<std::uint64_t> head_{0};
     std::atomic<std::uint64_t> submit_{0};
     std::atomic<std::uint64_t> frame_{0};
@@ -612,51 +618,11 @@ private:
 inline History history;
 
 // ---------------------------------------------------------------------------------------------------------------
-// The session timeline (aln_visual_timeline.h): a checkpoint every 10 s and anomalies as they are found, written by
-// its own thread beside the run's log. Producers only fill a bounded queue; nothing here waits on the GPU.
+// The session timeline (aln_visual_timeline.h) in the run's log: session begin and end, a checkpoint every 10 s and
+// anomalies as they are found. Threads that find anomalies only fill a bounded queue; the present thread writes the
+// lines once a frame, as it writes the minute lines.
 
 namespace Timeline = AlnVisualTimeline;
-
-class Disk {
-public:
-    virtual ~Disk() = default;
-
-    virtual std::string Read(const std::string& path, std::size_t most) {
-        std::string out;
-        if (FILE* f = std::fopen(path.c_str(), "rb")) {
-            out.resize(most);
-            out.resize(std::fread(out.data(), 1, most, f));
-            std::fclose(f);
-        }
-        return out;
-    }
-
-    // Opened and closed per write, so a reader (the launcher) or a crash never finds it held.
-    virtual bool Append(const std::string& path, std::string_view text) {
-        FILE* f = std::fopen(path.c_str(), "ab");
-        if (!f) return false;
-        const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-        return std::fclose(f) == 0 && ok;
-    }
-
-    virtual bool Replace(const std::string& path, std::string_view text) {
-        const std::string temp = path + ".tmp";
-        if (FILE* f = std::fopen(temp.c_str(), "wb")) {
-            const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-            if (std::fclose(f) == 0 && ok) {
-                std::error_code ec;
-                std::filesystem::rename(std::filesystem::path(temp), std::filesystem::path(path), ec);
-                if (!ec) return true;
-            }
-            std::remove(temp.c_str());
-        }
-        // A reader holding the file can refuse the rename; the file is then rewritten in place.
-        FILE* f = std::fopen(path.c_str(), "wb");
-        if (!f) return false;
-        const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-        return std::fclose(f) == 0 && ok;
-    }
-};
 
 enum class AnomalyKind : std::uint8_t {
     StaleNoUpload,
@@ -695,6 +661,11 @@ inline Timeline::Confidence AnomalyConfidence(AnomalyKind k) {
     }
 }
 
+// Cumulative wait counters of the caller; Timeline::Unknown where it has none.
+struct Waits {
+    std::uint64_t readback = Timeline::Unknown, readback_ns = 0, present = Timeline::Unknown, present_ns = 0;
+};
+
 class Recorder {
 public:
     using Clock = std::chrono::steady_clock;
@@ -705,39 +676,18 @@ public:
     static constexpr std::size_t UpdatesPerCheckpoint = 32;
 
     struct Options {
-        std::size_t budget = Timeline::RunBudgetBytes;
         std::chrono::milliseconds checkpoint{Timeline::CheckpointSeconds * 1000};
-        std::chrono::milliseconds flush{500};
     };
 
     Recorder() = default;
-    Recorder(Disk* disk, Options options) : disk_(disk ? disk : &default_disk_), options_(options) {}
+    explicit Recorder(Options options) : options_(options) {}
     Recorder(const Recorder&) = delete;
     Recorder& operator=(const Recorder&) = delete;
-    ~Recorder() { Shutdown(std::chrono::seconds(2)); }
 
-    // The run's log, alienation_NNN.log; the timeline is alienation_NNN_visual.txt beside it. Empty: no file.
-    void SetLogPath(std::string_view log_path) {
-        std::lock_guard lock{queue_mutex_};
-        if (log_path.empty()) {
-            path_.clear();
-            return;
-        }
-        const std::size_t dot = log_path.rfind('.');
-        const std::size_t slash = log_path.find_last_of("/\\");
-        const std::string_view stem = dot != std::string_view::npos && (slash == std::string_view::npos || dot > slash)
-                                          ? log_path.substr(0, dot)
-                                          : log_path;
-        path_ = std::string(stem) + Timeline::FileSuffix;
-        log_name_ = std::string(log_path.substr(slash == std::string_view::npos ? 0 : slash + 1));
-    }
     void SetLog(LogFn log) { log_ = log; }
-
-    std::string Path() const {
-        std::lock_guard lock{queue_mutex_};
-        return path_;
-    }
     bool Active() const noexcept { return on_.load(std::memory_order_acquire); }
+    // A session runs, or its end record is still to be written.
+    bool Busy() const noexcept { return busy_.load(std::memory_order_acquire); }
 
     void Start(std::uint64_t session, std::uint64_t frame, std::uint64_t submit, Clock::time_point now,
                const Snapshot& snapshot, std::uint64_t shaders_seen, std::uint64_t textures_seen,
@@ -748,7 +698,7 @@ public:
             session_id_.store(session, std::memory_order_relaxed);
             start_ns_.store(Ns(now), std::memory_order_relaxed);
             seen_ns_.store(Ns(now), std::memory_order_relaxed);
-            next_due_ns_.store(Ns(now) + Ms(options_.checkpoint) * 1000000ll, std::memory_order_relaxed);
+            next_due_ns_.store(Ns(now) + options_.checkpoint.count() * 1000000ll, std::memory_order_relaxed);
             last_ns_ = Ns(now);
             last_ = snapshot;
             last_frame_ = frame;
@@ -756,8 +706,7 @@ public:
             last_textures_ = textures_seen;
             last_dropped_ = history_dropped;
             last_over_ = over_share;
-            last_waits_ = Timeline::Unknown;
-            last_wait_ns_ = 0;
+            last_waits_ = {};
         }
         Item item{};
         item.type = Item::Start;
@@ -767,47 +716,47 @@ public:
         item.a = std::uint64_t(std::chrono::duration_cast<std::chrono::seconds>(
                                    std::chrono::system_clock::now().time_since_epoch())
                                    .count());
-        std::unique_lock lock{queue_mutex_};
+        std::lock_guard lock{queue_mutex_};
         if (queue_.capacity() < QueueItems) queue_.reserve(QueueItems);
         queue_.push_back(item);
-        ++pushed_;
-        stopping_ = false;
+        queued_.store(queue_.size(), std::memory_order_release);
+        busy_.store(true, std::memory_order_release);
         on_.store(true, std::memory_order_release);
-        if (!running_) {
-            if (thread_.joinable()) thread_.join();
-            running_ = true;
-            thread_ = std::thread([this] { Run(); });
-        }
-        wake_.notify_one();
     }
 
-    // Present thread, once a frame: a checkpoint when one is due.
+    // Present thread, once a frame: a checkpoint is queued when one is due; nothing is formatted or written here.
     void Tick(Clock::time_point now, const Counters& c, std::uint64_t frame, std::uint64_t shaders_seen,
               std::uint64_t textures_seen, std::uint64_t history_dropped, std::uint64_t over_share,
-              std::uint64_t waits = Timeline::Unknown, std::uint64_t wait_ns = 0) {
-        if (!on_.load(std::memory_order_acquire)) return;
+              const Waits& waits = {}) {
+        if (!busy_.load(std::memory_order_acquire)) return;
         const long long ns = Ns(now);
-        seen_ns_.store(ns, std::memory_order_relaxed);
-        if (ns < next_due_ns_.load(std::memory_order_relaxed)) return;
-        std::unique_lock state{state_mutex_, std::try_to_lock};
-        if (!state || !on_.load(std::memory_order_acquire)) return;
-        const long long due = next_due_ns_.load(std::memory_order_relaxed);
-        if (ns < due) return;
-        const long long step = Ms(options_.checkpoint) * 1000000ll;
-        next_due_ns_.store(ns - due > step ? ns + step : due + step, std::memory_order_relaxed);
-        PushCheckpoint(ns, c, frame, shaders_seen, textures_seen, history_dropped, over_share, waits, wait_ns);
+        if (on_.load(std::memory_order_acquire)) {
+            seen_ns_.store(ns, std::memory_order_relaxed);
+            if (ns >= next_due_ns_.load(std::memory_order_relaxed)) {
+                std::unique_lock state{state_mutex_, std::try_to_lock};
+                const long long due = next_due_ns_.load(std::memory_order_relaxed);
+                if (state && on_.load(std::memory_order_acquire) && ns >= due) {
+                    const long long step = options_.checkpoint.count() * 1000000ll;
+                    next_due_ns_.store(ns - due > step ? ns + step : due + step, std::memory_order_relaxed);
+                    PushCheckpoint(ns, c, frame, shaders_seen, textures_seen, history_dropped, over_share, waits);
+                }
+            }
+        }
     }
 
-    // The last, shorter interval and the end record; the writer finishes on its own.
+    // The monitor's thread, every 50 ms: the lines are written there, never on the present thread.
+    void DrainIfQueued() {
+        if (queued_.load(std::memory_order_acquire) != 0 || (busy_.load(std::memory_order_acquire) && !Active())) Drain();
+    }
+
+    // The last, shorter interval and the end record, written at the next Drain.
     void Stop(Clock::time_point now, bool game_closed, std::uint64_t captures, const Counters& c, std::uint64_t frame,
               std::uint64_t shaders_seen, std::uint64_t textures_seen, std::uint64_t history_dropped,
-              std::uint64_t over_share) {
+              std::uint64_t over_share, const Waits& waits = {}) {
         std::lock_guard state{state_mutex_};
         if (!on_.load(std::memory_order_acquire)) return;
         const long long ns = Ns(now);
-        if (ns > last_ns_) {
-            PushCheckpoint(ns, c, frame, shaders_seen, textures_seen, history_dropped, over_share, Timeline::Unknown, 0);
-        }
+        if (ns > last_ns_) PushCheckpoint(ns, c, frame, shaders_seen, textures_seen, history_dropped, over_share, waits);
         Item item{};
         item.type = Item::End;
         item.session = session_;
@@ -818,7 +767,6 @@ public:
         std::lock_guard lock{queue_mutex_};
         on_.store(false, std::memory_order_release);
         PushLocked(item, true);
-        wake_.notify_one();
     }
 
     void Texture(Discrepancy d, Check check, std::uint64_t address, std::uint64_t bytes, std::uint64_t uid,
@@ -870,48 +818,41 @@ public:
         Push(item);
     }
 
-    // Waits up to `most` for what was queued to reach the file (game close, device loss).
-    bool Flush(std::chrono::milliseconds most) {
-        std::unique_lock lock{queue_mutex_};
-        const std::uint64_t target = pushed_;
-        wake_.notify_one();
-        return done_.wait_for(lock, most, [&] { return written_ >= target || !running_; });
-    }
-
-    // Game close: lets the writer finish, never longer than `most`.
-    void Shutdown(std::chrono::milliseconds most) {
-        std::unique_lock lock{queue_mutex_};
-        on_.store(false, std::memory_order_release);
-        stopping_ = true;
-        wake_.notify_one();
-        done_.wait_for(lock, most, [&] { return !running_; });
-        if (!thread_.joinable()) return;
-        if (running_) {
-            thread_.detach();
-            return;
+    // Writes what is queued from the caller's thread: the monitor's thread, game close, device loss.
+    void Drain() {
+        std::lock_guard writing{write_mutex_};
+        std::vector<Item> batch;
+        {
+            std::lock_guard lock{queue_mutex_};
+            batch.swap(queue_);
+            queued_.store(0, std::memory_order_release);
+            if (on_.load(std::memory_order_acquire)) queue_.reserve(QueueItems);
         }
-        lock.unlock();
-        thread_.join();
+        for (const Item& item : batch) Apply(item);
+        std::lock_guard lock{queue_mutex_};
+        stats_.items += batch.size();
+        if (!on_.load(std::memory_order_acquire) && queue_.empty()) {
+            std::vector<Item>().swap(queue_);
+            anomalies_ = {};
+            written_counts_ = {};
+            busy_.store(false, std::memory_order_release);
+        }
     }
-
-    static constexpr std::size_t ItemBytes();
 
     struct Stats {
-        std::uint64_t items = 0, lost = 0, lines = 0, bytes_written = 0, compactions = 0, failures = 0;
-        std::size_t file_bytes = 0;
+        std::uint64_t items = 0, lost = 0, lines = 0;
     };
     Stats GetStats() const {
         std::lock_guard lock{queue_mutex_};
-        return stats_;
-    }
-    bool Running() const {
-        std::lock_guard lock{queue_mutex_};
-        return running_;
+        Stats s = stats_;
+        s.lines = lines_.load(std::memory_order_relaxed);
+        return s;
     }
     std::size_t QueueCapacity() const {
         std::lock_guard lock{queue_mutex_};
         return queue_.capacity();
     }
+    static constexpr std::size_t ItemBytes();
 
 private:
     struct Item {
@@ -927,7 +868,6 @@ private:
     static long long Ns(Clock::time_point t) {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
     }
-    static long long Ms(std::chrono::milliseconds m) { return m.count(); }
     std::uint64_t Elapsed(long long ns) const {
         const long long start = start_ns_.load(std::memory_order_relaxed);
         return ns > start ? std::uint64_t((ns - start) / 1000000) : 0;
@@ -938,7 +878,7 @@ private:
         PushLocked(item, false);
     }
 
-    // The end record always goes in; anything else past the bound is counted and reported with the next one.
+    // The end record always goes in; anything else past the bound is counted and reported with the next checkpoint.
     void PushLocked(Item& item, bool always) {
         if (item.type == Item::Anomaly) {
             item.session = session_id_.load(std::memory_order_relaxed);
@@ -952,12 +892,14 @@ private:
             return;
         }
         queue_.push_back(item);
-        ++pushed_;
+        queued_.store(queue_.size(), std::memory_order_release);
     }
+
+    static std::uint64_t Delta(std::uint64_t now, std::uint64_t before) { return now - std::min(now, before); }
 
     void PushCheckpoint(long long ns, const Counters& counters, std::uint64_t frame, std::uint64_t shaders_seen,
                         std::uint64_t textures_seen, std::uint64_t history_dropped, std::uint64_t over_share,
-                        std::uint64_t waits, std::uint64_t wait_ns) {
+                        const Waits& waits) {
         const Snapshot now = Take(counters);
         const Snapshot d = Since(now, last_);
         Item item{};
@@ -990,17 +932,20 @@ private:
         cp[Timeline::NotCompared] = Get(d, Count::ChangeAmbiguous);
         cp[Timeline::Pending] = Get(d, Count::PendingGpuUpdates);
         cp[Timeline::Reuploads] = Get(d, Count::UnchangedReuploads);
-        cp[Timeline::NewShaders] = shaders_seen - std::min(shaders_seen, last_shaders_);
-        cp[Timeline::NewTextures] = textures_seen - std::min(textures_seen, last_textures_);
-        if (waits == Timeline::Unknown || last_waits_ == Timeline::Unknown) {
-            cp[Timeline::Waits] = Timeline::Unknown;
-            cp[Timeline::WaitMs] = Timeline::Unknown;
-        } else {
-            cp[Timeline::Waits] = waits - std::min(waits, last_waits_);
-            cp[Timeline::WaitMs] = (wait_ns - std::min(wait_ns, last_wait_ns_)) / 1000000;
-        }
-        cp[Timeline::OverShare] = over_share - std::min(over_share, last_over_);
-        cp[Timeline::Dropped] = history_dropped - std::min(history_dropped, last_dropped_);
+        cp[Timeline::NewShaders] = Delta(shaders_seen, last_shaders_);
+        cp[Timeline::NewTextures] = Delta(textures_seen, last_textures_);
+        const auto wait_pair = [&](std::uint64_t n, std::uint64_t ns_now, std::uint64_t last_n, std::uint64_t last_ns,
+                                   Timeline::Field count, Timeline::Field ms) {
+            const bool known = n != Timeline::Unknown && last_n != Timeline::Unknown;
+            cp[count] = known ? Delta(n, last_n) : Timeline::Unknown;
+            cp[ms] = known ? Delta(ns_now, last_ns) / 1000000 : Timeline::Unknown;
+        };
+        wait_pair(waits.readback, waits.readback_ns, last_waits_.readback, last_waits_.readback_ns,
+                  Timeline::ReadbackWaits, Timeline::ReadbackWaitMs);
+        wait_pair(waits.present, waits.present_ns, last_waits_.present, last_waits_.present_ns, Timeline::PresentWaits,
+                  Timeline::PresentWaitMs);
+        cp[Timeline::OverShare] = Delta(over_share, last_over_);
+        cp[Timeline::Dropped] = Delta(history_dropped, last_dropped_);
         cp[Timeline::Merged] = 1;
         last_ = now;
         last_ns_ = ns;
@@ -1010,9 +955,7 @@ private:
         last_dropped_ = history_dropped;
         last_over_ = over_share;
         last_waits_ = waits;
-        last_wait_ns_ = wait_ns;
         std::lock_guard lock{queue_mutex_};
-        session_id_.store(session_, std::memory_order_relaxed);
         PushLocked(item, true);
         if (cp[Timeline::Dropped] != 0) {
             Item dropped{};
@@ -1031,49 +974,10 @@ private:
             lost_ = 0;
             PushLocked(lost, true);
         }
-        wake_.notify_one();
     }
 
-    // --- Writer thread ------------------------------------------------------------------------------------------
-
-    void Run() {
-        std::vector<Item> batch;
-        batch.reserve(QueueItems);
-        for (;;) {
-            std::string path;
-            {
-                std::unique_lock lock{queue_mutex_};
-                wake_.wait_for(lock, options_.flush, [&] { return !queue_.empty() || stopping_; });
-                batch.swap(queue_);
-                path = path_;
-                if (batch.empty() && (!on_.load(std::memory_order_acquire) || stopping_)) {
-                    running_ = false;
-                    ReleaseModel();
-                    done_.notify_all();
-                    return;
-                }
-            }
-            for (const Item& item : batch) Apply(item, path);
-            WriteOut(path);
-            {
-                std::lock_guard lock{queue_mutex_};
-                written_ += batch.size();
-                if (queue_.capacity() == 0 && on_.load(std::memory_order_acquire)) queue_.reserve(QueueItems);
-            }
-            done_.notify_all();
-            batch.clear();
-        }
-    }
-
-    void ReleaseModel() {
-        model_ = {};
-        written_counts_ = {};
-        pending_.clear();
-        pending_.shrink_to_fit();
-        std::vector<Item>().swap(queue_);
-    }
-
-    void Log(const std::string& line) {
+    void Write(const std::string& line) {
+        lines_.fetch_add(1, std::memory_order_relaxed);
         if (log_) {
             log_(line.c_str());
             return;
@@ -1083,58 +987,32 @@ private:
         std::fflush(stdout);
     }
 
-    Timeline::SessionModel& Current(std::uint64_t id) { return model_.Session(id); }
-
-    void Apply(const Item& item, const std::string& path) {
+    void Apply(const Item& item) {
+        const std::string id = "S" + std::to_string(item.session);
         switch (item.type) {
-        case Item::Start: StartModel(item, path); break;
-        case Item::Checkpoint: {
-            Current(item.session).checkpoints.push_back(item.cp);
-            pending_ += Timeline::CheckpointLine(item.session, item.cp) + "\n";
-            QueueUpdates(item.session, UpdatesPerCheckpoint);
-            break;
-        }
-        case Item::Anomaly: AddAnomaly(item); break;
-        case Item::End: {
-            Timeline::SessionModel& s = Current(item.session);
-            QueueUpdates(item.session, ~std::size_t(0));
-            s.end = "t=" + Timeline::Seconds(item.ms) + " f=" + std::to_string(item.frame) +
-                    " reason=" + (item.a ? "closed" : "off") + " captures=" + std::to_string(item.b);
-            pending_ += "S" + std::to_string(item.session) + " end " + s.end + "\n";
-            break;
-        }
-        }
-    }
-
-    void StartModel(const Item& item, const std::string& path) {
-        failed_ = false;
-        if (model_.header.empty() && model_.sessions.empty()) {
-            const std::string existing = path.empty() ? std::string() : disk_->Read(path, options_.budget * 2);
-            model_ = Timeline::Parse(existing);
-            file_bytes_ = existing.size();
-            // A record cut off by a crash would merge with the next line: the next write starts on a line of its own.
-            if (!existing.empty() && !existing.ends_with('\n')) pending_ += "\n";
-            if (model_.header.empty()) {
-                model_.header = Timeline::Header(log_name_);
-                pending_ += model_.header + "\n";
-            }
-            written_counts_.clear();
-            for (const auto& s : model_.sessions)
-                for (const auto& a : s.anomalies) written_counts_[Key(s.id, a)] = a.count;
-        }
-        Timeline::SessionModel& s = Current(item.session);
-        char wall[40] = "unknown";
-        const std::time_t t = std::time_t(item.a);
-        if (const std::tm* utc = std::gmtime(&t)) std::strftime(wall, sizeof(wall), "%Y-%m-%dT%H:%M:%SZ", utc);
-        s.start = std::string("t=0.0 wall=") + wall + " f=" + std::to_string(item.frame) +
+        case Item::Start: {
+            anomalies_ = {};
+            written_counts_ = {};
+            char wall[40] = "unknown";
+            const std::time_t t = std::time_t(item.a);
+            if (const std::tm* utc = std::gmtime(&t)) std::strftime(wall, sizeof(wall), "%Y-%m-%dT%H:%M:%SZ", utc);
+            Write(std::string(Timeline::SessionBeginPrefix) + id + " t=0.0 wall=" + wall + " f=" + std::to_string(item.frame) +
                   " sub=" + std::to_string(item.submit) + " every=" + std::to_string(options_.checkpoint.count() / 1000) +
-                  "s budget=" + std::to_string(options_.budget);
-        s.has_start = true;
-        pending_ += "S" + std::to_string(item.session) + " start " + s.start + "\n";
-    }
-
-    static std::string Key(std::uint64_t session, const Timeline::Anomaly& a) {
-        return std::to_string(session) + " " + a.kind + " " + a.key;
+                  "s v=" + std::to_string(Timeline::Version));
+            break;
+        }
+        case Item::Checkpoint:
+            Write(Timeline::CheckpointLine(item.session, item.cp));
+            WriteUpdates(item.session, UpdatesPerCheckpoint);
+            break;
+        case Item::Anomaly: AddAnomaly(item); break;
+        case Item::End:
+            WriteUpdates(item.session, ~std::size_t(0));
+            Write(std::string(Timeline::SessionEndPrefix) + id + " t=" + Timeline::Seconds(item.ms) +
+                  " f=" + std::to_string(item.frame) + " reason=" + (item.a ? "closed" : "off") +
+                  " captures=" + std::to_string(item.b));
+            break;
+        }
     }
 
     static std::string HexText(std::uint64_t v) {
@@ -1143,17 +1021,17 @@ private:
         return text;
     }
 
-    std::string Detail(const Item& item, const Timeline::SessionModel& s) const {
+    std::string Detail(const Item& item) const {
         char text[Timeline::MostDetailBytes];
         switch (item.kind) {
         case AnomalyKind::StaleNoUpload:
         case AnomalyKind::StaleAfterUpload:
         case AnomalyKind::MissedInvalidation: {
             static constexpr const char* checks[] = {"partial-page", "one-page", "rewritten-table"};
-            int n = std::snprintf(text, sizeof(text), "uid=%llu fmt=%u size=%ux%u bytes=%llu check=%s",
-                                  static_cast<unsigned long long>(item.b), unsigned(item.c & 0xFFFF),
-                                  unsigned((item.c >> 16) & 0xFFFF), unsigned((item.c >> 32) & 0xFFFF),
-                                  static_cast<unsigned long long>(item.d & 0xFFFFFFFFull), checks[item.check % 3]);
+            const int n = std::snprintf(text, sizeof(text), "uid=%llu fmt=%u size=%ux%u bytes=%llu check=%s",
+                                        static_cast<unsigned long long>(item.b), unsigned(item.c & 0xFFFF),
+                                        unsigned((item.c >> 16) & 0xFFFF), unsigned((item.c >> 32) & 0xFFFF),
+                                        static_cast<unsigned long long>(item.d & 0xFFFFFFFFull), checks[item.check % 3]);
             std::string out(text, std::size_t(std::clamp(n, 0, int(sizeof(text)) - 1)));
             std::string shaders;
             for (std::uint64_t sh : item.shaders)
@@ -1161,7 +1039,7 @@ private:
             if (!shaders.empty()) out += " shaders=" + shaders + " (bound when found)";
             // The same address under another image identity: the guest recreated or reused the memory.
             const std::string prefix = HexText(item.a) + "/";
-            for (const auto& other : s.anomalies) {
+            for (const auto& other : anomalies_) {
                 if (other.key.starts_with(prefix) && other.key != prefix + std::to_string(item.b)) {
                     out += " address-also-uid=" + other.key.substr(prefix.size());
                     break;
@@ -1174,13 +1052,16 @@ private:
                           unsigned((item.c >> 16) & 0xFFFF), unsigned((item.c >> 32) & 0xFFFF));
             return text;
         case AnomalyKind::HistoryDropped: return "events dropped while their history slot was written";
-        case AnomalyKind::QueueFull: return "timeline records dropped: the writer fell behind";
+        case AnomalyKind::QueueFull: return "timeline records dropped: more anomalies than the queue holds a frame";
         default: return std::string(item.text);
         }
     }
 
+    static std::string Key(std::uint64_t session, const Timeline::Anomaly& a) {
+        return std::to_string(session) + " " + a.kind + " " + a.key;
+    }
+
     void AddAnomaly(const Item& item) {
-        Timeline::SessionModel& s = Current(item.session);
         std::string kind = AnomalyName(item.kind), key;
         switch (item.kind) {
         case AnomalyKind::StaleNoUpload:
@@ -1188,13 +1069,20 @@ private:
         case AnomalyKind::MissedInvalidation: key = HexText(item.a) + "/" + std::to_string(item.b); break;
         case AnomalyKind::FeedbackGeneral: key = HexText(item.a); break;
         case AnomalyKind::GpuError:
-        case AnomalyKind::CaptureIncomplete: key = item.text[0] ? std::string(item.text, std::strcspn(item.text, " ")) : "-"; break;
+        case AnomalyKind::CaptureIncomplete:
+            key = item.text[0] ? std::string(item.text, std::strcspn(item.text, " ")) : "-";
+            break;
         default: key = "-"; break;
         }
-        Timeline::Anomaly* a = s.Find(kind, key);
-        if (!a && s.anomalies.size() >= Timeline::MostAnomalyKeys) {
+        const auto find = [&](const std::string& k) -> Timeline::Anomaly* {
+            for (auto& a : anomalies_)
+                if (a.kind == kind && a.key == k) return &a;
+            return nullptr;
+        };
+        Timeline::Anomaly* a = find(key);
+        if (!a && anomalies_.size() >= Timeline::MostAnomalyKeys) {
             key = "other";
-            a = s.Find(kind, key);
+            a = find(key);
         }
         if (!a) {
             Timeline::Anomaly fresh;
@@ -1204,31 +1092,28 @@ private:
             fresh.first_ms = fresh.last_ms = item.ms;
             fresh.f0 = fresh.f1 = item.frame;
             fresh.submit = item.submit;
-            fresh.detail = key == "other" ? "more keys than the timeline keeps" : Detail(item, s);
+            fresh.detail = key == "other" ? "more keys than the timeline keeps" : Detail(item);
             if (fresh.detail.size() > Timeline::MostDetailBytes) fresh.detail.resize(Timeline::MostDetailBytes);
-            s.anomalies.push_back(std::move(fresh));
-            a = &s.anomalies.back();
-            a->count = 0;
+            anomalies_.push_back(std::move(fresh));
+            a = &anomalies_.back();
         }
         a->count += item.count;
         a->last_ms = std::max(a->last_ms, item.ms);
         a->f0 = std::min(a->f0, item.frame);
         a->f1 = std::max(a->f1, item.frame);
         const std::string k = Key(item.session, *a);
-        const auto written = written_counts_.find(k);
         const bool recovered = a->confidence == Timeline::Confidence::Recovered;
-        // First occurrence at once; repeats wait for the next checkpoint so an anomaly of every frame is one line
+        // First occurrence at once; repeats wait for the next checkpoint, so an anomaly of every frame is one line
         // every 10 s.
-        if (written == written_counts_.end() && (!recovered || a->count >= RecoveredRepeats)) {
-            pending_ += Timeline::AnomalyLine(item.session, *a) + "\n";
+        if (!written_counts_.contains(k) && (!recovered || a->count >= RecoveredRepeats)) {
+            Write(Timeline::AnomalyLine(item.session, *a));
             written_counts_[k] = a->count;
         }
     }
 
-    void QueueUpdates(std::uint64_t session, std::size_t most) {
-        Timeline::SessionModel& s = Current(session);
+    void WriteUpdates(std::uint64_t session, std::size_t most) {
         std::size_t n = 0;
-        for (const Timeline::Anomaly& a : s.anomalies) {
+        for (const Timeline::Anomaly& a : anomalies_) {
             if (n >= most) break;
             const std::string k = Key(session, a);
             const auto written = written_counts_.find(k);
@@ -1237,85 +1122,36 @@ private:
             } else if (written->second == a.count) {
                 continue;
             }
-            pending_ += Timeline::AnomalyLine(session, a) + "\n";
+            Write(Timeline::AnomalyLine(session, a));
             written_counts_[k] = a.count;
             ++n;
         }
     }
 
-    void WriteOut(const std::string& path) {
-        if (pending_.empty()) return;
-        std::string text;
-        text.swap(pending_);
-        if (path.empty() || failed_) return;
-        std::size_t lines = std::size_t(std::count(text.begin(), text.end(), '\n'));
-        bool ok = true;
-        if (file_bytes_ + text.size() > options_.budget) {
-            Timeline::Compact(model_, options_.budget / 4 * 3);
-            const std::string whole = Timeline::Render(model_);
-            ok = disk_->Replace(path, whole);
-            if (ok) {
-                file_bytes_ = whole.size();
-                lines = std::size_t(std::count(whole.begin(), whole.end(), '\n'));
-                written_counts_.clear();
-                for (const auto& s : model_.sessions)
-                    for (const auto& a : s.anomalies) written_counts_[Key(s.id, a)] = a.count;
-                std::lock_guard lock{queue_mutex_};
-                ++stats_.compactions;
-                stats_.bytes_written += whole.size();
-            }
-        } else {
-            ok = disk_->Append(path, text);
-            if (ok) {
-                file_bytes_ += text.size();
-                std::lock_guard lock{queue_mutex_};
-                stats_.bytes_written += text.size();
-            }
-        }
-        std::lock_guard lock{queue_mutex_};
-        if (ok) {
-            stats_.lines += lines;
-            stats_.file_bytes = file_bytes_;
-            return;
-        }
-        ++stats_.failures;
-        failed_ = true;
-        Log("Visual diagnostics: the session timeline could not be written to " + path +
-            " (disk full, no permission or the folder is gone); diagnostics go on without it until the next session");
-    }
-
-    Disk default_disk_;
-    Disk* disk_ = &default_disk_;
     Options options_;
     LogFn log_ = nullptr;
 
     // Producer side.
     std::mutex state_mutex_;
-    std::uint64_t session_ = 0, last_frame_ = 0, last_shaders_ = 0, last_textures_ = 0, last_dropped_ = 0,
-                  last_over_ = 0, last_waits_ = Timeline::Unknown, last_wait_ns_ = 0;
-    std::atomic<long long> start_ns_{0}, seen_ns_{0};
+    std::uint64_t session_ = 0, last_frame_ = 0, last_shaders_ = 0, last_textures_ = 0, last_dropped_ = 0, last_over_ = 0;
+    Waits last_waits_;
     long long last_ns_ = 0;
-    std::atomic<long long> next_due_ns_{0};
+    std::atomic<long long> start_ns_{0}, seen_ns_{0}, next_due_ns_{0};
     Snapshot last_{};
-    std::atomic<bool> on_{false};
+    std::atomic<bool> on_{false}, busy_{false};
     std::atomic<std::uint64_t> session_id_{0};
+    std::atomic<std::size_t> queued_{0};
+    std::atomic<std::uint64_t> lines_{0};
 
-    // Queue, shared with the writer.
     mutable std::mutex queue_mutex_;
-    std::condition_variable wake_, done_;
     std::vector<Item> queue_;
-    std::uint64_t pushed_ = 0, written_ = 0, lost_ = 0;
-    bool running_ = false, stopping_ = false;
-    std::thread thread_;
-    std::string path_, log_name_;
+    std::uint64_t lost_ = 0;
     Stats stats_;
 
-    // Writer side.
-    Timeline::Model model_;
+    // Writer side (whoever drains).
+    std::mutex write_mutex_;
+    std::vector<Timeline::Anomaly> anomalies_;
     std::map<std::string, std::uint64_t> written_counts_;
-    std::string pending_;
-    std::size_t file_bytes_ = 0;
-    bool failed_ = false;
 };
 
 constexpr std::size_t Recorder::ItemBytes() {
@@ -1567,7 +1403,16 @@ struct SessionStart {
     std::uint64_t id = 0, frame = 0, submit = 0, dropped = 0;
     Snapshot counters{};
     long long ns = 0;
+    std::array<std::uint64_t, KindCount> over_share{};
 };
+
+// Since `start`: the history's over-share counts are process totals.
+inline std::array<std::uint64_t, KindCount> OverShareSince(const std::array<std::uint64_t, KindCount>& now,
+                                                           const std::array<std::uint64_t, KindCount>& start) {
+    std::array<std::uint64_t, KindCount> out{};
+    for (std::size_t i = 0; i < out.size(); ++i) out[i] = now[i] - std::min(now[i], start[i]);
+    return out;
+}
 
 // Snapshot of what a session needs at its end, kept apart from the process-wide counters.
 inline std::atomic<bool> session_active{false};
@@ -1986,13 +1831,18 @@ inline const char* KindName(Kind kind) {
 // Which frames still have their events, and what was left out of the history.
 inline std::string RetentionLine(const std::vector<FrameSummary>& frames, std::size_t capacity, std::uint64_t dropped,
                                  const std::array<std::uint64_t, KindCount>& over_share) {
-    std::size_t full = 0, partial = 0, summary = 0, other = 0;
-    std::uint64_t oldest_detailed = ~0ull, newest_detailed = 0;
+    std::size_t full = 0, partial = 0, summary = 0, other = 0, before = 0;
+    std::uint64_t oldest_detailed = ~0ull, newest_detailed = 0, not_collected = 0, first_before = 0, last_before = 0;
     for (const auto& s : frames) {
         switch (s.detail) {
         case FrameSummary::Detail::Full: ++full; break;
         case FrameSummary::Detail::Partial: ++partial; break;
         case FrameSummary::Detail::SummaryOnly: ++summary; break;
+        case FrameSummary::Detail::BeforeSession:
+            if (!before++) first_before = s.frame;
+            last_before = s.frame;
+            not_collected += s.BudgetDropped();
+            break;
         default: ++other; break;
         }
         if (s.detail == FrameSummary::Detail::Full || s.detail == FrameSummary::Detail::Partial) {
@@ -2006,9 +1856,17 @@ inline std::string RetentionLine(const std::vector<FrameSummary>& frames, std::s
     }
     const std::string range = oldest_detailed == ~0ull ? std::string("none")
                                                         : Format("%llu-%llu", U(oldest_detailed), U(newest_detailed));
-    return Format("detailed history (%zu events): frames with events %s: %zu full, %zu partial, %zu summary only, %zu "
-                  "open or unavailable; events left out over a frame's share: %s; dropped while their slot was written: %llu",
-                  capacity, range.c_str(), full, partial, summary, other, kinds.empty() ? "none" : kinds.c_str(), U(dropped));
+    std::string line = Format("detailed history (%zu events): frames with events %s: %zu full, %zu partial, %zu summary "
+                              "only, %zu open or unavailable; this session, events left out over a frame's share: %s; "
+                              "dropped while their slot was written: %llu",
+                              capacity, range.c_str(), full, partial, summary, other, kinds.empty() ? "none" : kinds.c_str(),
+                              U(dropped));
+    if (before) {
+        line += Format("; frames %llu-%llu came before diagnostics was turned on: only the small idle history ran, so "
+                       "%llu of their events were never collected (not lost)",
+                       U(first_before), U(last_before), U(not_collected));
+    }
+    return line;
 }
 
 inline void AddFrames(BlockWriter& w, const std::vector<FrameSummary>& frames) {
@@ -2258,7 +2116,7 @@ public:
         h.Grow();
         {
             std::lock_guard lock{mutex_};
-            start_ = {next_id_++, h.Frame(), h.Submit(), h.Dropped(), Take(c), Ns(now)};
+            start_ = {next_id_++, h.Frame(), h.Submit(), h.Dropped(), Take(c), Ns(now), h.BudgetDropped()};
             captures_ = 0;
         }
         active_->store(true, std::memory_order_release);
@@ -2323,7 +2181,7 @@ public:
         r.frames = h.Summaries(from, r.last_frame + 1);
         r.textures = tracker.Ranked(RankedTextures);
         r.textures_evicted = tracker.Evicted();
-        r.retention = {h.DetailCapacity(), h.Dropped() - start.dropped, h.BudgetDropped()};
+        r.retention = {h.DetailCapacity(), h.Dropped() - start.dropped, OverShareSince(h.BudgetDropped(), start.over_share)};
         r.session = Since(Take(c), start.counters);
         std::vector<std::string> lines{line};
         for (auto& l : SummaryLines(r)) lines.push_back(std::move(l));
@@ -2340,6 +2198,10 @@ public:
         return captures_;
     }
     Recorder* Timeline() const { return timeline_; }
+    std::array<std::uint64_t, KindCount> StartOverShare() const {
+        std::lock_guard lock{mutex_};
+        return start_.over_share;
+    }
     Snapshot StartCounters() const {
         std::lock_guard lock{mutex_};
         return start_.counters;
@@ -2360,10 +2222,10 @@ private:
 inline Session session{&session_active, &recorder};
 
 // Present thread, once a frame: the timeline's checkpoint when one is due.
-inline void TickTimeline(std::chrono::steady_clock::time_point now, std::uint64_t waits, std::uint64_t wait_ns) {
-    if (!recorder.Active()) return;
+inline void TickTimeline(std::chrono::steady_clock::time_point now, const Waits& waits) {
+    if (!recorder.Busy()) return;
     recorder.Tick(now, counters, history.Frame(), gds_shaders.Keys(), textures.Seen(), history.Dropped(),
-                  HistoryOverShare(history), waits, wait_ns);
+                  HistoryOverShare(history), waits);
 }
 
 class Collector {
@@ -2407,7 +2269,8 @@ public:
         const std::uint64_t history_from = report_.first_frame > HistoryFrames ? report_.first_frame - HistoryFrames : 0;
         report_.events = events.Read(history_from);
         report_.frames = events.Summaries(history_from, report_.last_frame + 1);
-        report_.retention = {events.DetailCapacity(), events.Dropped(), events.BudgetDropped()};
+        report_.retention = {events.DetailCapacity(), events.Dropped(),
+                             OverShareSince(events.BudgetDropped(), owner.StartOverShare())};
         report_.game = Take(source);
         report_.session = Since(report_.game, owner.StartCounters());
         report_.textures = tracker.Ranked(RankedTextures);

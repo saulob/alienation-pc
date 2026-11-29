@@ -6,6 +6,8 @@
 #include "core/libraries/avplayer/avplayer_error.h"
 #include "core/libraries/avplayer/avplayer_impl.h"
 #include "core/libraries/libs.h"
+#include "aln_perf_monitor.h"
+#include "aln_perf_counters.h"
 #include "boot_diagnostic.h"
 #include "skip_intro.h"
 #include "startup_phase.h"
@@ -57,6 +59,7 @@ s32 PS4_SYSV_ABI sceAvPlayerClose(AvPlayerHandle handle) {
     aln_boot_diag_event("AvPlayer %p: close", static_cast<void*>(handle));
     skip_intro_video_closed(handle);
     video_side_fill_stopped(handle);
+    AlnPerf::SetContext(AlnPerf::Video, false);
     delete handle;
     aln_boot_diag_count(ALN_DIAG_AVPLAYER_CLOSE_END);
     aln_boot_diag_event("AvPlayer %p: closed", static_cast<void*>(handle));
@@ -265,6 +268,8 @@ s32 PS4_SYSV_ABI sceAvPlayerStart(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+    AlnPerf::SetContext(AlnPerf::Video, true);
+    AlnPerfCounters::video_starts.fetch_add(1, std::memory_order_relaxed);
     return handle->Start();
 }
 
@@ -274,6 +279,7 @@ s32 PS4_SYSV_ABI sceAvPlayerStop(AvPlayerHandle handle) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
     video_side_fill_stopped(handle);
+    AlnPerf::SetContext(AlnPerf::Video, false);
     // Guest code cannot unwind a C++ exception.
     try {
         return handle->Stop();

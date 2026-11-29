@@ -26,6 +26,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "aln_threads.h"
+#include "aln_perf_counters.h"
 
 namespace Vulkan {
 
@@ -557,6 +558,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     const s32 submit_result = Common::DeviceLost::CallWhileHealthy(
         Common::DeviceLost::Global(), Common::DeviceLost::Operation::QueueSubmit, "submit",
         signal_value, trace_timeline, [&] {
+            const AlnPerfCounters::Scoped timing{AlnPerfCounters::queue_submit};
             const vk::Result result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
             TraceSubmission(signal_value, info, result);
             return result;

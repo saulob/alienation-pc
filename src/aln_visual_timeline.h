@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The Visual Diagnostics timeline: one text file per run beside its log (alienation_NNN_visual.txt), one record per
-// line. The game appends to it; the game and the launcher read it back and compact it into a smaller budget.
+// The Visual Diagnostics timeline: one line per record in the run's log (session begin and end, a checkpoint every
+// 10 s, anomalies as they are found). The launcher reads the records back from the log and compacts them.
 #pragma once
 
 #include <algorithm>
@@ -10,20 +10,22 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace AlnVisualTimeline {
 
-inline constexpr int Version = 1;
-inline constexpr char Magic[] = "ALN-VISUAL-TIMELINE";
-inline constexpr char FileSuffix[] = "_visual.txt";
+inline constexpr int Version = 2;
+inline constexpr char SessionBeginPrefix[] = "VISUAL DIAGNOSTICS SESSION BEGIN ";
+inline constexpr char CheckpointPrefix[] = "VISUAL DIAGNOSTICS CHECKPOINT ";
+inline constexpr char AnomalyPrefix[] = "VISUAL DIAGNOSTICS ANOMALY ";
+inline constexpr char SessionEndPrefix[] = "VISUAL DIAGNOSTICS SESSION END ";
+inline constexpr char CompactedPrefix[] = "VISUAL DIAGNOSTICS COMPACTED ";
+inline constexpr char NotePrefix[] = "VISUAL DIAGNOSTICS NOTE ";
 inline constexpr char ReportBegin[] = "VISUAL DIAGNOSTICS TIMELINE BEGIN";
 inline constexpr char ReportEnd[] = "VISUAL DIAGNOSTICS TIMELINE END";
 inline constexpr unsigned CheckpointSeconds = 10;
-// A checkpoint line is about 300 bytes: 2 hours of them (720) take about 220 KB, so a run with hours of diagnostics
-// and its anomalies stays whole; beyond that older checkpoints are merged.
-inline constexpr std::size_t RunBudgetBytes = 1024 * 1024;
-inline constexpr std::size_t ReportBudgetBytes = 40 * 1024;
+inline constexpr std::size_t ReportBudgetBytes = 20 * 1024;
 // The last 5 minutes of the newest session keep their 10 s resolution.
 inline constexpr std::size_t RecentCheckpoints = 30;
 inline constexpr std::size_t MostAnomalyKeys = 256;
@@ -32,16 +34,19 @@ inline constexpr std::size_t MostDetailBytes = 300;
 enum Field : unsigned {
     T0, T1, F0, F1, Done, Submissions, Passes, Clears, Feedback, FeedbackGeneral, GdsDispatches, GdsIndirect, Fills,
     CopiesIn, CopiesOut, IndirectDraws, GpuArgs, IndirectDispatches, Checks, Missed, Stale, ChangedAfterUpload,
-    Uploaded, NotCompared, Pending, Reuploads, NewShaders, NewTextures, Waits, WaitMs, OverShare, Dropped, Merged,
-    FieldCount
+    Uploaded, NotCompared, Pending, Reuploads, NewShaders, NewTextures, ReadbackWaits, ReadbackWaitMs, PresentWaits,
+    PresentWaitMs, OverShare, Dropped, Merged, FieldCount
 };
 
 inline constexpr const char* FieldNames[FieldCount] = {
     "t0",   "t1",   "f0",   "f1",   "done", "sub",  "pass",    "clr",  "fb",   "fbg",   "gds",
     "gdsi", "fill", "cin",  "cout", "ind",  "gpuargs", "idisp", "chk", "miss", "stale", "late",
-    "up",   "nc",   "pend", "reup", "newsh", "newtex", "waits", "waitms", "over", "drop", "n"};
+    "up",   "nc",   "pend", "reup", "newsh", "newtex", "rbwaits", "rbwaitms", "pwaits", "pwaitms", "over", "drop",
+    "n"};
 
-// Waits are unknown (not shown) when the build has no such counter.
+// GPU buffer readback waits (scheduler.Finish for a CPU access to GPU-written memory) and presentation frame waits
+// (the GPU command thread waiting for a free presentation frame, about one a frame) are different operations; a
+// value is unknown (not shown) when the caller has no such counter.
 inline constexpr std::uint64_t Unknown = ~0ull;
 
 struct Checkpoint {
@@ -104,7 +109,6 @@ struct SessionModel {
 };
 
 struct Model {
-    std::string header;
     std::vector<SessionModel> sessions;
     std::size_t partial_lines = 0, unknown_lines = 0;
 
@@ -126,12 +130,8 @@ inline std::string Seconds(std::uint64_t ms) {
     return text;
 }
 
-inline std::string Header(std::string_view log_name) {
-    return std::string(Magic) + " " + std::to_string(Version) + " log=" + std::string(log_name);
-}
-
 inline std::string CheckpointLine(std::uint64_t session, const Checkpoint& c) {
-    std::string line = "S" + std::to_string(session) + " cp t=" + Seconds(c[T0]) + "-" + Seconds(c[T1]) +
+    std::string line = std::string(CheckpointPrefix) + "S" + std::to_string(session) + " t=" + Seconds(c[T0]) + "-" + Seconds(c[T1]) +
                        " f=" + std::to_string(c[F0]) + "-" + std::to_string(c[F1]);
     const std::uint64_t ms = c[T1] > c[T0] ? c[T1] - c[T0] : 0;
     for (unsigned f = Done; f < FieldCount; ++f) {
@@ -151,7 +151,7 @@ inline std::string CheckpointLine(std::uint64_t session, const Checkpoint& c) {
 }
 
 inline std::string AnomalyLine(std::uint64_t session, const Anomaly& a) {
-    std::string line = "S" + std::to_string(session) + " an t=" + Seconds(a.first_ms) + " kind=" + a.kind +
+    std::string line = std::string(AnomalyPrefix) + "S" + std::to_string(session) + " t=" + Seconds(a.first_ms) + " kind=" + a.kind +
                        " key=" + a.key + " conf=" + ConfidenceNames[unsigned(a.confidence)] +
                        " n=" + std::to_string(a.count) + " last=" + Seconds(a.last_ms) + " f=" + std::to_string(a.f0) +
                        "-" + std::to_string(a.f1) + " sub=" + std::to_string(a.submit);
@@ -162,9 +162,9 @@ inline std::string AnomalyLine(std::uint64_t session, const Anomaly& a) {
 inline std::vector<std::string> SessionLines(const SessionModel& s) {
     std::vector<std::string> lines;
     const std::string id = "S" + std::to_string(s.id);
-    if (s.has_start) lines.push_back(id + " start " + s.start);
+    if (s.has_start) lines.push_back(SessionBeginPrefix + id + " " + s.start);
     if (s.compacted_checkpoints || s.omitted_anomalies) {
-        lines.push_back(id + " compacted cp=" + std::to_string(s.compacted_checkpoints) +
+        lines.push_back(CompactedPrefix + id + " cp=" + std::to_string(s.compacted_checkpoints) +
                         " an=" + std::to_string(s.omitted_anomalies) +
                         " anev=" + std::to_string(s.omitted_anomaly_events));
     }
@@ -181,13 +181,13 @@ inline std::vector<std::string> SessionLines(const SessionModel& s) {
             lines.push_back(CheckpointLine(s.id, s.checkpoints[c++]));
         }
     }
-    for (const std::string& n : s.notes) lines.push_back(id + " note " + n);
-    if (!s.end.empty()) lines.push_back(id + " end " + s.end);
+    for (const std::string& n : s.notes) lines.push_back(NotePrefix + id + " " + n);
+    if (!s.end.empty()) lines.push_back(SessionEndPrefix + id + " " + s.end);
     return lines;
 }
 
 inline std::string Render(const Model& m) {
-    std::string out = m.header.empty() ? std::string() : m.header + "\n";
+    std::string out;
     for (const SessionModel& s : m.sessions)
         for (const std::string& line : SessionLines(s)) out += line + "\n";
     return out;
@@ -231,7 +231,7 @@ inline void Tokens(std::string_view text, Fn&& fn) {
 inline bool ParseCheckpoint(std::string_view rest, Checkpoint& c) {
     bool times = false, frames = false;
     c[Merged] = 1;
-    c[Waits] = c[WaitMs] = Unknown;
+    c[ReadbackWaits] = c[ReadbackWaitMs] = c[PresentWaits] = c[PresentWaitMs] = Unknown;
     Tokens(rest, [&](std::string_view key, std::string_view value) {
         if (key == "t") times = Range(value, c.v[T0], c.v[T1], true);
         else if (key == "f") frames = Range(value, c.v[F0], c.v[F1], false);
@@ -275,34 +275,57 @@ inline void Fold(SessionModel& s, Anomaly a) {
     s.anomalies.push_back(std::move(a));
 }
 
-inline bool ParseLine(Model& m, std::string_view line) {
-    if (line.starts_with(Magic)) {
-        if (m.header.empty()) m.header = std::string(line);
-        return true;
+enum class LineType { None, Begin, Checkpoint, Anomaly, End, Compacted, Note };
+
+// A log line that is a timeline record, and what follows its prefix.
+inline LineType TypeOf(std::string_view line, std::string_view& rest) {
+    static constexpr std::pair<const char*, LineType> prefixes[] = {
+        {SessionBeginPrefix, LineType::Begin}, {CheckpointPrefix, LineType::Checkpoint}, {AnomalyPrefix, LineType::Anomaly},
+        {SessionEndPrefix, LineType::End},     {CompactedPrefix, LineType::Compacted},   {NotePrefix, LineType::Note}};
+    const std::size_t at = line.find("VISUAL DIAGNOSTICS ");
+    if (at == std::string_view::npos) return LineType::None;
+    line.remove_prefix(at);
+    for (const auto& [prefix, type] : prefixes) {
+        if (line.starts_with(prefix)) {
+            rest = line.substr(std::string_view(prefix).size());
+            return type;
+        }
     }
-    if (line.size() < 4 || line[0] != 'S') return false;
-    const std::size_t space = line.find(' ');
+    return LineType::None;
+}
+
+// False for a line that is not a timeline record; a record that cannot be read counts as unknown.
+inline bool ParseLine(Model& m, std::string_view line) {
+    std::string_view rest;
+    const LineType type = TypeOf(line, rest);
+    if (type == LineType::None) return true;
+    const std::size_t space = rest.find(' ');
     std::uint64_t id = 0;
-    if (space == std::string_view::npos || !Number(line.substr(1, space - 1), id) || id == 0) return false;
-    std::string_view rest = line.substr(space + 1);
-    const std::size_t type_end = rest.find(' ');
-    const std::string_view type = rest.substr(0, type_end);
-    rest = type_end == std::string_view::npos ? std::string_view() : rest.substr(type_end + 1);
-    if (type == "cp") {
+    if (rest.size() < 2 || rest[0] != 'S' || !Number(rest.substr(1, space == std::string_view::npos ? rest.size() - 1 : space - 1), id) ||
+        id == 0)
+        return false;
+    rest = space == std::string_view::npos ? std::string_view() : rest.substr(space + 1);
+    switch (type) {
+    case LineType::Checkpoint: {
         Checkpoint c;
         if (!ParseCheckpoint(rest, c)) return false;
         m.Session(id).checkpoints.push_back(c);
-    } else if (type == "an") {
+        break;
+    }
+    case LineType::Anomaly: {
         Anomaly a;
         if (!ParseAnomaly(rest, a)) return false;
         Fold(m.Session(id), std::move(a));
-    } else if (type == "start") {
+        break;
+    }
+    case LineType::Begin: {
         SessionModel& s = m.Session(id);
         s.start = std::string(rest);
         s.has_start = true;
-    } else if (type == "end") {
-        m.Session(id).end = std::string(rest);
-    } else if (type == "compacted") {
+        break;
+    }
+    case LineType::End: m.Session(id).end = std::string(rest); break;
+    case LineType::Compacted: {
         SessionModel& s = m.Session(id);
         Tokens(rest, [&](std::string_view k, std::string_view v) {
             std::uint64_t n = 0;
@@ -311,21 +334,22 @@ inline bool ParseLine(Model& m, std::string_view line) {
             else if (k == "an") s.omitted_anomalies = std::max(s.omitted_anomalies, n);
             else if (k == "anev") s.omitted_anomaly_events = std::max(s.omitted_anomaly_events, n);
         });
-    } else if (type == "note") {
-        m.Session(id).notes.push_back(std::string(rest));
-    } else {
-        return false;
+        break;
+    }
+    case LineType::Note: m.Session(id).notes.push_back(std::string(rest)); break;
+    case LineType::None: break;
     }
     return true;
 }
 
-// A line without its line break is a record the game was still writing when it stopped: left out and counted.
+// A record without its line break is one the game was still writing when it stopped: left out and counted.
 inline Model Parse(std::string_view text) {
     Model m;
     while (!text.empty()) {
         const std::size_t nl = text.find('\n');
         if (nl == std::string_view::npos) {
-            ++m.partial_lines;
+            std::string_view rest;
+            if (TypeOf(text, rest) != LineType::None) ++m.partial_lines;
             break;
         }
         const std::string_view line = text.substr(0, nl);
@@ -428,9 +452,8 @@ inline std::string Status(const SessionModel& s, bool last) {
 }
 
 // The timeline as it goes in a Bug Report: a status line per session, then the compacted records.
-inline std::string ReportBlock(std::string_view file_text, std::size_t budget = ReportBudgetBytes) {
-    Model m = Parse(file_text);
-    if (m.header.empty() && m.sessions.empty()) return {};
+inline std::string ReportBlock(Model m, std::size_t budget = ReportBudgetBytes) {
+    if (m.sessions.empty()) return {};
     std::string head = std::string(ReportBegin) + "\n";
     if (m.partial_lines) head += "timeline: the last record was cut off when the game stopped and is left out\n";
     if (m.unknown_lines) head += "timeline: " + std::to_string(m.unknown_lines) + " unreadable lines left out\n";
@@ -464,6 +487,10 @@ inline std::string ReportBlock(std::string_view file_text, std::size_t budget = 
         body = std::move(kept);
     }
     return head + body + tail;
+}
+
+inline std::string ReportBlock(std::string_view log_text, std::size_t budget = ReportBudgetBytes) {
+    return ReportBlock(Parse(log_text), budget);
 }
 
 }  // namespace AlnVisualTimeline

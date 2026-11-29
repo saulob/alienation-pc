@@ -571,16 +571,16 @@ void TestVisualCaptureAndSummaryKept() {
           kept->Value("log_text").ends_with(summary + "Error: the last line\n"));
 }
 
-// ALN-E6B429: a timeline of hours of Visual Diagnostics (two sessions, the first anomaly halfway through) and the log's start
-// reach a 128 KiB report beside the newest capture, summary and log end; scrubbed, nothing repeated, whole lines only.
-std::string TwoHourTimeline(bool ended) {
+// ALN-E6B429, ALN-4D9E72: the timeline of a 2 h session (the first anomaly halfway through) and the performance incidents,
+// all written into the log itself, reach a 128 KiB report beside the newest capture, summary and log end; scrubbed,
+// nothing repeated, whole records only.
+std::string TwoHourTimelineLines(bool ended) {
     namespace TL = AlnVisualTimeline;
     TL::Model m;
-    m.header = TL::Header("alienation_001.log");
     for (std::uint64_t id = 1; id <= 2; ++id) {
         TL::SessionModel& s = m.Session(id);
         s.has_start = true;
-        s.start = "t=0.0 wall=2026-11-29T10:00:00Z f=100 sub=300 every=10s budget=1048576";
+        s.start = "t=0.0 wall=2026-11-29T10:00:00Z f=100 sub=300 every=10s v=2";
         for (std::uint64_t i = 0; i < 720; ++i) {
             TL::Checkpoint cp;
             cp[TL::T0] = i * 10000;
@@ -593,7 +593,7 @@ std::string TwoHourTimeline(bool ended) {
             cp[TL::GdsDispatches] = 79200;
             cp[TL::Missed] = 120;
             cp[TL::Merged] = 1;
-            cp[TL::Waits] = cp[TL::WaitMs] = TL::Unknown;
+            cp[TL::ReadbackWaits] = cp[TL::ReadbackWaitMs] = cp[TL::PresentWaits] = cp[TL::PresentWaitMs] = TL::Unknown;
             s.checkpoints.push_back(cp);
         }
         TL::Anomaly a;
@@ -611,80 +611,142 @@ std::string TwoHourTimeline(bool ended) {
     return TL::Render(m);
 }
 
+std::string IncidentBlock(int id, bool severe, double seconds, size_t rows = 6) {
+    const std::string p = "P" + std::to_string(id);
+    std::string block = "PERFORMANCE INCIDENT BEGIN " + p + "\n";
+    block += p + ": " + (severe ? "severe FPS drop" : "FPS drop") + " at " + std::to_string(id * 60) +
+             ".0 s of play, guest frames 1-2; target 60.00 FPS\n";
+    char result[200];
+    std::snprintf(result, sizeof(result), "%s result: %.2f s degraded, recovered at %d.0 s; min 31.0 FPS (1 s)\n", p.c_str(),
+                  seconds, id * 60 + 5);
+    block += result;
+    for (size_t i = 0; i < rows; ++i) block += p + " during +" + std::to_string(i) + ".0 s: 1.0 s: 45.0 FPS, " + std::string(220, 'x') + "\n";
+    block += p + " likely cause: GPU buffer readback waits (measured: +2.15 ms a frame)\n";
+    return block + "PERFORMANCE INCIDENT END " + p + "\n";
+}
+
 void TestTimelineInReport() {
     TempFolder temp;
     const std::string capture = CaptureBlock("session-2-capture", 300);
     const std::string summary = SummaryBlock("session-2", 300);
     const std::string start = "[run] 2026-11-29T10:00:00\n[run] log C:\\Users\\Zefa Tester\\logs\\alienation_001.log\n"
                               "Vulkan: NVIDIA GeForce RTX 4070, driver 566.36\n";
-    std::string log = start + kGameplaySession + "Visual diagnostics: session 1 started at guest frame 100\n" +
-                      Filler(300 * 1024) + capture + Filler(20 * 1024) + summary +
-                      "Visual diagnostics session, last 60 s: 12 render passes recorded\n" + Filler(200 * 1024) +
-                      "Error: the last line\n";
+    std::string records = TwoHourTimelineLines(false);
+    // Records interleaved with ordinary lines, as the game writes them; one severe incident early in the run.
+    std::string body;
+    size_t at = 0, n = 0;
+    while (at < records.size()) {
+        const size_t nl = records.find('\n', at);
+        body += records.substr(at, nl + 1 - at);
+        at = nl + 1;
+        if (++n % 40 == 0) body += Filler(2 * 1024);
+        if (n == 100) body += IncidentBlock(1, true, 3.2);
+    }
+    for (int i = 2; i <= 30; ++i) body += IncidentBlock(i, i % 7 == 0, 1.0 + i % 4) + Filler(1024);
+    body += "PERFORMANCE STUTTERS last 60 s: 3 single frames\nPERFORMANCE TRANSITION 2.1 s without a guest frame\n";
+    std::string log = start + kGameplaySession + "Visual diagnostics: session 1 started at guest frame 100\n" + body +
+                      capture + Filler(20 * 1024) + summary +
+                      "Visual diagnostics session, last 60 s: 12 render passes recorded\n" + Filler(100 * 1024) +
+                      "Performance incidents this run: 30 (5 severe, 25 warnings, 0 stalls)\n" +
+                      "VISUAL DIAGNOSTICS CHECKPOINT S2 t=7200.0-72";
     const fs::path file = WriteLog(temp.path, LogName(1), log, 5);
-    CHECK(TimelinePathOf(file) == temp.path / "alienation_001_visual.txt");
-    std::ofstream(TimelinePathOf(file), std::ios::binary) << TwoHourTimeline(false) << "S2 cp t=7200.0-72";
     PrivateFacts facts;
     facts.user_names = {"Zefa Tester"};
     const auto package = BuildIncidentPackage("Corruption mid-session", FindGameLogs(temp.path, {})[0], SampleFacts(), facts);
     CHECK(package.has_value());
     if (!package) return;
     const std::string& text = package->Value("log_text");
-    CHECK(text.size() <= kMostLogBytes && text.size() > kMostLogBytes - 1024);
+    CHECK(log.size() > 400 * 1024 && text.size() <= kMostLogBytes && text.size() > kMostLogBytes - 2048);
     CHECK(text.starts_with("[run] 2026-11-29T10:00:00\n") && Has(text, "Vulkan: NVIDIA GeForce RTX 4070"));
-    CHECK(CountOf(text, AlnVisualTimeline::ReportBegin) == 1 && CountOf(text, AlnVisualTimeline::ReportEnd) == 1);
-    CHECK(Has(text, "kind=stale-texture key=0x110a5e1400/41 conf=confirmed n=1") && Has(text, "S1 an t=3600.0"));
+    CHECK(CountOf(text, AlnVisualTimeline::ReportBegin) == 1 && CountOf(text, kPerformanceReportBegin) == 1);
+    CHECK(Has(text, "kind=stale-texture key=0x110a5e1400/41 conf=confirmed n=1") && Has(text, "S1 t=3600.0"));
     CHECK(Has(text, "timeline: session 1 completed (turned off)") && Has(text, "timeline: session 2 interrupted") &&
           Has(text, "the last record was cut off"));
+    // The early severe incident survives whole; later ones whole or as their first line; the run's totals stay.
+    CHECK(Has(text, "PERFORMANCE INCIDENT BEGIN P1\n") && Has(text, "P1: severe FPS drop at 60.0 s") &&
+          Has(text, "Performance incidents this run: 30") && Has(text, "PERFORMANCE STUTTERS last 60 s"));
+    CHECK(Has(text, "P30: FPS drop") && Has(text, "performance: 30 incident blocks in the log"));
     CHECK(Has(text, capture + summary) && CountOf(text, kVisualDiagnosticsBegin) == 1);
-    CHECK(text.ends_with("Error: the last line\n") && !Has(text, "Zefa Tester"));
+    CHECK(!text.ends_with("VISUAL DIAGNOSTICS CHECKPOINT S2 t=7200.0-72") && !Has(text, "Zefa Tester"));
+    // No record twice: the tail no longer holds what the sections hold.
+    CHECK(CountOf(text, "PERFORMANCE INCIDENT BEGIN P30\n") <= 1 && CountOf(text, "CHECKPOINT S1 t=7190.0") <= 1);
     CHECK(!Has(text, "Visual diagnostics session, last 60 s"));
-    // Every line whole: each one of the timeline is a record the parser reads back.
     const size_t b = text.find(AlnVisualTimeline::ReportBegin), e = text.find(AlnVisualTimeline::ReportEnd);
     CHECK(b != std::string::npos && e != std::string::npos && b < e);
     if (b != std::string::npos && e != std::string::npos) {
         const std::string inner = text.substr(text.find('\n', b) + 1, e - text.find('\n', b) - 1);
         const AlnVisualTimeline::Model m = AlnVisualTimeline::Parse(inner);
-        CHECK(m.sessions.size() == 2 && m.partial_lines == 0);
-        size_t timeline_lines = 0;
-        for (size_t at = 0; at < inner.size(); at = inner.find('\n', at) + 1) ++timeline_lines;
-        CHECK(timeline_lines > 50);
-        std::printf("report with a 2 h timeline: %zu bytes, timeline block %zu bytes (%zu lines)\n", text.size(),
-                    e - b + std::strlen(AlnVisualTimeline::ReportEnd) + 1, timeline_lines);
+        CHECK(m.sessions.size() == 2 && m.partial_lines == 0 && m.unknown_lines == 0);
+        const size_t pb = text.find(kPerformanceReportBegin), pe = text.find(kPerformanceReportEnd);
+        std::printf("report from a %zu-byte log with a 2 h timeline and 30 incidents: %zu bytes; timeline %zu bytes, "
+                    "performance %zu bytes\n",
+                    log.size(), text.size(), e - b, pe - pb);
     }
-    // A lobby from before 0.2.2 gets the old 64 KiB text.
-    CHECK(!package->legacy_log_text.empty() && package->legacy_log_text.size() <= kLegacyLogBytes &&
-          package->legacy_log_text.ends_with("Error: the last line\n"));
+    CHECK(!package->legacy_log_text.empty() && package->legacy_log_text.size() <= kLegacyLogBytes);
+    // Nothing is looked for beside the log.
+    CHECK(!fs::exists(temp.path / "alienation_001_visual.txt"));
 }
 
 void TestTimelineMissingAndAbsent() {
     {
-        // A session started, the file is gone: the report says so.
+        // A session started but the log has no timeline records (a build that wrote them elsewhere): said, not guessed.
         TempFolder temp;
         WriteLog(temp.path, LogName(3), kGameplaySession + "Visual diagnostics: session 1 started at guest frame 9\nError: x\n", 5);
         const auto package = BuildIncidentPackage("Missing timeline", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
-        CHECK(package && Has(package->Value("log_text"), "timeline: unavailable: no alienation_003_visual.txt"));
-        CHECK(package && package->legacy_log_text.empty());
+        CHECK(package && Has(package->Value("log_text"), "timeline: unavailable: Visual Diagnostics ran but the log holds no"));
     }
     {
-        // No Visual Diagnostics: the whole small log as before, nothing added.
+        // No Visual Diagnostics, no incident: the whole small log as before, nothing added.
         TempFolder temp;
         WriteLog(temp.path, LogName(4), kGameSession, 5);
         const auto package = BuildIncidentPackage("Plain", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
         CHECK(package && package->Value("log_text") == kGameSession && package->Value("log_clipped") == "no");
     }
     {
-        // A timeline that fits the report goes whole, ahead of a log that fits as well.
+        // Without Visual Diagnostics a performance incident still goes in front, once.
         TempFolder temp;
-        const fs::path file = WriteLog(temp.path, LogName(5), kGameplaySession + "Error: y\n", 5);
-        const std::string timeline = std::string(AlnVisualTimeline::Magic) + " 1 log=alienation_005.log\nS1 start t=0.0 f=1\n"
-                                     "S1 cp t=0.0-10.0 f=1-600 done=600 sub=1800 pass=0 n=1\nS1 end t=10.0 f=601 reason=closed captures=0\n";
-        std::ofstream(TimelinePathOf(file), std::ios::binary) << timeline;
-        const auto package = BuildIncidentPackage("Short", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
-        CHECK(package && package->Value("log_text").starts_with(AlnVisualTimeline::ReportBegin) &&
-              Has(package->Value("log_text"), "session 1 the game closed while diagnostics were on") &&
-              package->Value("log_text").ends_with(kGameplaySession + "Error: y\n"));
+        WriteLog(temp.path, LogName(5), kGameplaySession + IncidentBlock(1, true, 2.5) + Filler(200 * 1024) + "Error: y\n", 5);
+        const auto package = BuildIncidentPackage("Slow", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
+        CHECK(package && CountOf(package->Value("log_text"), "PERFORMANCE INCIDENT BEGIN P1\n") == 1 &&
+              Has(package->Value("log_text"), kPerformanceReportBegin) &&
+              !Has(package->Value("log_text"), AlnVisualTimeline::ReportBegin) &&
+              package->Value("log_text").ends_with("Error: y\n"));
     }
+    {
+        // A crash during a long stall: the ongoing lines, the aggregated incidents and the last periodic totals survive.
+        const LogDiagnostics d = DiagnosticsOfText(
+            "PERFORMANCE INCIDENTS AGGREGATED 600.0-660.0 s: 37 incidents (37 stutter), 0.6 s affected, worst frame 52.1 ms\n"
+            "Performance incidents so far: 80 (2 severe, 3 warnings, 75 stutters)\n"
+            "PERFORMANCE STALL ONGOING P81: 5.0 s without a guest frame since 700.0 s of play; cause unknown so far\n");
+        CHECK(Has(d.performance, "AGGREGATED 600.0-660.0 s: 37 incidents") && Has(d.performance, "80 (2 severe") &&
+              Has(d.performance, "P81: 5.0 s without a guest frame"));
+        const std::string_view no_blocks[] = {std::string_view(), std::string_view()};
+        const std::string tail = "PERFORMANCE STALL ONGOING P81: 5.0 s\nPerformance incidents so far: 80\nError: z\n";
+        const std::string text = ComposeReportLog(tail, "", "", d.performance, no_blocks, kMostLogBytes);
+        CHECK(CountOf(text, "P81: 5.0 s") == 1 && text.ends_with("Error: z\n"));
+    }
+    {
+        // An incident block cut off by a crash is kept with what it has, and said.
+        const LogDiagnostics d = DiagnosticsOfText("PERFORMANCE INCIDENT BEGIN P1\nP1: severe stall at 1.0 s\nP1 before 5.0 s");
+        CHECK(Has(d.performance, "P1: severe stall") && Has(d.performance, "was cut off"));
+    }
+}
+
+void TestComposeOrderAndBudget() {
+    // Everything at its largest: sections in the log's order, the end of the log kept, what does not fit named.
+    const std::string start = "[run] start\n" + Filler(20 * 1024, "Start");
+    const std::string performance = std::string(kPerformanceReportBegin) + "\n" + Filler(15 * 1024, "Perf") + kPerformanceReportEnd + "\n";
+    const std::string timeline = std::string(AlnVisualTimeline::ReportBegin) + "\n" + Filler(19 * 1024, "Tl") + AlnVisualTimeline::ReportEnd + "\n";
+    const std::string capture = CaptureBlock("big", 600), summary = SummaryBlock("big", 600);
+    const std::string_view blocks[] = {capture, summary};
+    const std::string tail = Filler(300 * 1024, "Tail") + "Error: end\n";
+    const std::string text = ComposeReportLog(tail, start, timeline, performance, blocks, kMostLogBytes);
+    CHECK(text.size() <= kMostLogBytes && text.starts_with("[run] start\n") && text.ends_with("Error: end\n"));
+    const size_t p = text.find(kPerformanceReportBegin), t = text.find(AlnVisualTimeline::ReportBegin);
+    CHECK(p != std::string::npos && t != std::string::npos && p < t);
+    CHECK(text.size() - text.find("Tail: line ") >= kMostLogBytes / 5 - 1024);
+    std::printf("compose at the limits: %zu bytes; %s\n", text.size(),
+                Has(text, "Bug Report: left out") ? text.substr(text.find("Bug Report: left out"), 120).c_str() : "nothing left out");
 }
 
 void TestVisualDiagnosticsLimits() {
@@ -2381,6 +2443,7 @@ int main() {
     TestVisualCaptureAndSummaryKept();
     TestTimelineInReport();
     TestTimelineMissingAndAbsent();
+    TestComposeOrderAndBudget();
     TestReportNamesTheSessionBuild();
     TestNewestFiveFirst();
     TestBuildSectionBeforeTheSession();

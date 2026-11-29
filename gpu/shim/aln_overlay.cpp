@@ -19,6 +19,7 @@
 #include "aln_cheat_menu.h"
 #include "aln_menu_input.h"
 #include "aln_options_menu.h"
+#include "aln_perf_monitor.h"
 #include "localization/ui_text.h"
 #include "aln_options_ui.h"
 #include "aln_settings.h"
@@ -484,7 +485,13 @@ aln::menu::RoutedButton TrackOptionsShortcut(const SDL_Event& event) {
                                          event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, options_open);
     case SDL_EVENT_GAMEPAD_ADDED: AlnOptionsUi::ForgetPadChord(event.gdevice.which); break;
     case SDL_EVENT_GAMEPAD_REMOVED: AlnOptionsUi::ForgetPad(event.gdevice.which); break;
-    case SDL_EVENT_WINDOW_FOCUS_LOST: AlnOptionsUi::ForgetAllPads(); break;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        AlnOptionsUi::ForgetAllPads();
+        AlnPerf::SetContext(AlnPerf::Unfocused, true);
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED: AlnPerf::SetContext(AlnPerf::Unfocused, false); break;
+    case SDL_EVENT_WINDOW_MINIMIZED: AlnPerf::SetContext(AlnPerf::Minimized, true); break;
+    case SDL_EVENT_WINDOW_RESTORED: AlnPerf::SetContext(AlnPerf::Minimized, false); break;
     default: break;
     }
     return {};

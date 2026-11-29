@@ -56,9 +56,6 @@
 #include "fault_signal.h"
 #endif
 
-/* gpu/shadps4/core/libraries/videoout/driver.cpp: the Visual Diagnostics timeline goes beside this run's log. */
-void aln_visual_diag_set_log_path(const char *path);
-
 typedef struct { uint64_t address, size, flags; } Segment;
 typedef struct { uint64_t target, kind, value, addend; } Reloc;
 static char (*names)[128];
@@ -605,7 +602,6 @@ int main(int argc, char **argv) {
         atexit(log_process_exit);
         runtime_log_set_detailed(aln_detailed_logging(settings_file));
         runtime_log_install_cleanup();
-        aln_visual_diag_set_log_path(log_path);
         if (!aln_logs_directory(paths.logs_dir,log_path,log_folder,sizeof(log_folder)))
             snprintf(log_folder,sizeof(log_folder),"%s",paths.logs_dir);
     } else fprintf(stderr,"Cannot create the log %s\n",log_file ? log_file : paths.logs_dir);

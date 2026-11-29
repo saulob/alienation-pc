@@ -424,6 +424,14 @@ target_compile_definitions(aln-visual-diag-tests PRIVATE ALN_SOURCE_DIR="${CMAKE
 target_compile_options(aln-visual-diag-tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aln-visual-diag-tests PRIVATE Threads::Threads)
 
+# Automatic performance incidents (ALN-4D9E72): simulated frames and clocks, headless (tools/test.ps1).
+add_executable(aln-perf-monitor-tests EXCLUDE_FROM_ALL tests/perf_monitor_tests.cpp)
+set_target_properties(aln-perf-monitor-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-perf-monitor-tests PRIVATE gpu/shim)
+target_compile_definitions(aln-perf-monitor-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_compile_options(aln-perf-monitor-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-perf-monitor-tests PRIVATE Threads::Threads)
+
 # Focused tests of the persistent pipeline cache rules: seal, corrupt-data recovery, atomic writes, IO queue, identity,
 # warm-up mode, failure policy (tools/test.ps1); not part of the default build.
 add_executable(aln-pipeline-cache-tests EXCLUDE_FROM_ALL tests/pipeline_cache_tests.cpp)

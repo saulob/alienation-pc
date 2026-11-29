@@ -17,6 +17,7 @@
 #include "common/thread.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
+#include "aln_perf_counters.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
@@ -487,6 +488,7 @@ bool PipelineCache::QueueShader(Program& program, HwStage stage, SwStage l_stage
                                                      fmt::format("{}", build->info.sw_stage),
                                                      build->info.pgm_hash, build->permutation};
         // aln: the GPU thread waits until all guest reads and specialization are captured.
+        const AlnPerfCounters::Scoped translation{AlnPerfCounters::Translation()};
         build->ir.emplace(Shader::TranslateProgram(build->code, *build->pools, build->info,
                                                    build->runtime, profile));
         build->spec = Shader::StageSpecialization(build->info, build->runtime, profile, binding);
@@ -1106,7 +1108,10 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
     CompileTimer timer;
 
-    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
+    const auto ir_program = [&] {
+        const AlnPerfCounters::Scoped translation{AlnPerfCounters::Translation()};
+        return Shader::TranslateProgram(code, pools, info, runtime_info, profile);
+    }();
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 

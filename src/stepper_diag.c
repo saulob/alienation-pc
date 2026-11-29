@@ -218,10 +218,23 @@ static void unlock(void) {
     atomic_flag_clear_explicit(&g_lock, memory_order_release);
 }
 
+/* Never reset: the performance monitor takes differences. */
+static _Atomic uint64_t g_total_steps, g_total_skipped, g_total_update_us;
+
 void stepper_diag_record(int32_t steps, int32_t skipped, float update_ms, float step_seconds) {
     lock();
     stepper_window_add(&g_window, steps, skipped, update_ms, step_seconds);
     unlock();
+    if (steps > 0) atomic_fetch_add_explicit(&g_total_steps, (uint64_t)steps, memory_order_relaxed);
+    if (skipped > 0) atomic_fetch_add_explicit(&g_total_skipped, (uint64_t)skipped, memory_order_relaxed);
+    if (update_ms > 0 && update_ms < 1e6f)
+        atomic_fetch_add_explicit(&g_total_update_us, (uint64_t)(update_ms * 1000.0f), memory_order_relaxed);
+}
+
+void stepper_diag_totals(uint64_t *steps, uint64_t *skipped, uint64_t *update_us) {
+    *steps = atomic_load_explicit(&g_total_steps, memory_order_relaxed);
+    *skipped = atomic_load_explicit(&g_total_skipped, memory_order_relaxed);
+    *update_us = atomic_load_explicit(&g_total_update_us, memory_order_relaxed);
 }
 
 StepperWindow stepper_diag_take(void) {

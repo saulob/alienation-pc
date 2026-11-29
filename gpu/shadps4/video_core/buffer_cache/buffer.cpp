@@ -8,6 +8,7 @@
 #include "common/assert.h"
 #include "common/gpu_address_map.h"
 #include "common/gpu_trace.h"
+#include "aln_perf_counters.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -133,6 +134,7 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
             Common::GpuTrace::Record(Common::GpuTrace::Event::AllocationFallback, buffer_ci.size,
                                      Common::GpuTrace::Tag(BufferTypeName(mem_type).data()),
                                      u64(Common::GpuTrace::Fallback::BufferOverBudget));
+            AlnPerfCounters::allocation_fallbacks.fetch_add(1, std::memory_order_relaxed);
             static std::atomic<u64> over_budget{0};
             if (const u64 n = AlnLogRepeat::Next(over_budget); AlnLogRepeat::ShouldLog(n)) {
                 LOG_WARNING(Render_Vulkan, "Allocating a {} MiB {} buffer over budget: {}{} (event {})",
