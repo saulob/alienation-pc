@@ -494,7 +494,7 @@ void TestSources() {
     const std::string liverpool = ReadSource("gpu/shadps4/video_core/amdgpu/liverpool.cpp");
     CHECK(Has(liverpool, "GetThreadTimes(GetCurrentThread()") && !Has(liverpool, "seq != NoSeq && AlnStats::enabled"));
     CHECK(Has(liverpool, "QueryThreadCycleTime(GetCurrentThread()"));
-    CHECK(Has(ReadSource("gpu/shim/aln_early_submit.h"), "flushed_"));
+    CHECK(Has(ReadSource("gpu/shim/aln_early_submit.h"), "MaxFlushesPerSubmission"));
     CHECK(Has(ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_swapchain.cpp"),
               "AlnPerfCounters::Scoped timing{AlnPerfCounters::acquire};"));
     CHECK(Has(ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp"), "AlnPerfCounters::queue_submit"));

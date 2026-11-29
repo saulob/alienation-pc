@@ -152,6 +152,42 @@ test('the largest log the client can send, all newlines, fits the frame limit', 
   assert.ok(frame.length <= INCIDENT.frameChars, String(frame.length));
 });
 
+test('the exact 64 KiB and 128 KiB log byte boundaries are accepted or refused by their own limit', async () => {
+  assert.equal(INCIDENT.logBytes, 131072);
+  const env = makeLobby();
+  const client = greeted(env);
+  const exact = (bytes) => {
+    if (bytes % 2 === 0) return 'é'.repeat(bytes / 2);
+    return 'é'.repeat((bytes - 1) / 2) + 'a';
+  };
+  const accepted = [65535, 65536, 65537, 131071, 131072];
+  for (const bytes of accepted) {
+    const logText = exact(bytes);
+    assert.equal(Buffer.byteLength(logText, 'utf8'), bytes);
+    env.advance(HOUR_MS);
+    const answer = file(client, { log_text: logText });
+    assert.equal(answer.code, 'ok', String(bytes));
+    const stored = env.lobby.incident(answer.ticket);
+    assert.equal(stored.log_text, logText);
+    const body = Buffer.from(await (await adminGet(env, `/admin/api/incidents/${answer.ticket}/log`)).arrayBuffer());
+    assert.deepEqual(body, Buffer.from(logText, 'utf8'), String(bytes));
+  }
+  for (const bytes of [131073, 131074]) {
+    env.advance(HOUR_MS);
+    assert.equal(file(client, { log_text: exact(bytes) }).code, 'too_large', String(bytes));
+  }
+  assert.equal(env.lobby.incidentList().incidents.length, accepted.length);
+});
+
+test('the serialized request may be larger than the log byte limit but stays inside the frame', () => {
+  const body = report({ log_text: '\n'.repeat(INCIDENT.logBytes) });
+  const frame = JSON.stringify({ op: 'incident.file', seq: 7, ...body });
+  assert.ok(frame.length > INCIDENT.logBytes);
+  assert.ok(Buffer.byteLength(frame) > INCIDENT.logBytes);
+  assert.ok(frame.length <= INCIDENT.frameChars);
+  assert.ok(Buffer.byteLength(frame) <= INCIDENT.frameChars);
+});
+
 test('0.2.1 reports (64 KiB) and 0.2.2 reports (128 KiB, escaped and UTF-8) are stored and downloaded whole', async () => {
   assert.equal(INCIDENT.logBytes, 128 * 1024);
   const env = makeLobby();

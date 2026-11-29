@@ -45,8 +45,17 @@ Result Download(std::span<const Run<Arena>> runs, Ops&& ops) {
         const std::size_t first = copies.size();
         const VAddr base = run.arena->CpuAddr();
         ops.ForEachGpuRange(run.addr, run.size, [&](VAddr start, VAddr end) {
-            copies.push_back({start - base, total, end - start});
-            total += (end - start + STAGING_ALIGNMENT - 1) & ~(STAGING_ALIGNMENT - 1);
+            const u64 src = start - base;
+            const u64 size = end - start;
+            // Consecutive GPU ranges of one run share one copy, including the staging padding
+            // left by a previous copy that was not a multiple of the alignment.
+            if (!copies.empty() && copies.back().src_offset + copies.back().size == src &&
+                copies.back().dst_offset + copies.back().size + size <= total) {
+                copies.back().size += size;
+                return;
+            }
+            copies.push_back({src, total, size});
+            total += (size + STAGING_ALIGNMENT - 1) & ~(STAGING_ALIGNMENT - 1);
         });
         run_copies.emplace_back(first, copies.size());
     }

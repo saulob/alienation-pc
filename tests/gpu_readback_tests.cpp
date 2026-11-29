@@ -160,6 +160,20 @@ void TestOneRunOneWait() {
     CHECK(world.events.back() == "unmark");
 }
 
+// Consecutive GPU ranges are one copy and one staging slot, also across the padding of a copy
+// whose size was not aligned.
+void TestAdjacentGpuRangesShareOneCopy() {
+    World world;
+    const auto arena = MakeArena(0x18'0000, 0x2'0000, 8);
+    world.gpu_ranges = {{0x18'1000, 0x18'1001}, {0x18'1001, 0x18'1004}, {0x18'1004, 0x18'1020}};
+    const Batch::Run<FakeArena> run{&arena, 0x18'0000, 0x2'0000};
+    const auto result = Batch::Download<FakeArena>({&run, 1}, world);
+    CHECK(result.runs == 1 && world.waits == 1 && world.requests == 1);
+    CHECK(result.bytes == Batch::STAGING_ALIGNMENT);
+    CHECK(std::count(world.events.begin(), world.events.end(), std::string("copy")) == 1);
+    CHECK(GuestMatchesArena(world, arena, 0x18'1000, 0x18'1020));
+}
+
 // Repeated and overlapping requests: data already brought back is not downloaded again, no wait without GPU data,
 // and only new GPU data in an overlapping window is copied.
 void TestRepeatedAndOverlappingRequests() {
@@ -272,37 +286,82 @@ void TestEarlySubmitNeedsReadbackWaits() {
     CHECK(stats.submissions == 1 && stats.waited == 0 && stats.below_threshold == 1 && stats.flushes == 0);
 }
 
-// A readback wait in this guest submission arms it; submission needs MinCommands and MinRecording since the last one,
-// and happens at most once before the guest submission ends.
+// A readback wait in this guest submission arms it; every flush needs MinCommands and
+// MinRecording since the previous submission, and the same wait keeps it armed.
 void TestEarlySubmitThresholds() {
     Early::Policy policy;
     FakeClock clock;
     u64 tick = 10;
-    CHECK(!policy.OnCommand(tick, Wait, clock));
-    for (u32 i = 1; i < Early::MinCommands - 1; ++i) {
-        clock.now += std::chrono::milliseconds(1);
-        CHECK(!policy.OnCommand(tick, Wait, clock));
+    const u64 waits = Wait;
+    u32 flushes = 0;
+    for (u32 round = 0; round < 4; ++round) {
+        ++tick;
+        for (u32 i = 0; i < Early::MinCommands; ++i) {
+            clock.now += std::chrono::milliseconds(1);
+            flushes += policy.OnCommand(tick, waits, clock);
+        }
     }
-    clock.now += std::chrono::milliseconds(1);
-    CHECK(policy.OnCommand(tick, Wait, clock));
-    for (u32 i = 0; i < 100; ++i) {
-        clock.now += std::chrono::milliseconds(1);
-        CHECK(!policy.OnCommand(tick, Wait, clock));
-    }
-    // A later guest submission starts with a clean budget.
-    policy.EndGuestSubmission(2 * Wait);
-    ++tick;
-    clock.now += std::chrono::seconds(1);
-    CHECK(!policy.OnCommand(tick, 2 * Wait, clock));
-    for (u32 i = 1; i < Early::MinCommands - 1; ++i) {
-        clock.now += std::chrono::milliseconds(1);
-        CHECK(!policy.OnCommand(tick, 2 * Wait, clock));
-    }
-    clock.now += std::chrono::milliseconds(1);
-    CHECK(policy.OnCommand(tick, 2 * Wait, clock));
+    policy.EndGuestSubmission(waits);
     const auto stats = policy.GetStats();
-    CHECK(stats.submissions == 1 && stats.waited == 1 && stats.below_threshold == 0 && stats.flushes == 2 &&
-          stats.commands_at_flush == 2 * Early::MinCommands);
+    CHECK(flushes == 4 && stats.flushes == 4 && stats.commands_at_flush == 4 * Early::MinCommands);
+}
+
+// A long frame with repeated readback waits keeps feeding the GPU, one flush per wait.
+void TestEarlySubmitRepeatsWithinSubmission() {
+    Early::Policy policy;
+    FakeClock clock;
+    u64 tick = 20;
+    u64 waits = Wait;
+    policy.EndGuestSubmission(waits);
+    u32 flushes = 0;
+    for (u32 round = 0; round < 6; ++round) {
+        waits += Wait;
+        ++tick;
+        for (u32 i = 0; i < Early::MinCommands; ++i) {
+            clock.now += std::chrono::milliseconds(1);
+            flushes += policy.OnCommand(tick, waits, clock);
+        }
+    }
+    CHECK(flushes == 6);
+    policy.EndGuestSubmission(waits);
+    const auto stats = policy.GetStats();
+    CHECK(stats.submissions == 2 && stats.flushes == 6 && stats.commands_at_flush == 6 * Early::MinCommands);
+}
+
+// Without a readback wait nothing is submitted, even after a whole frame of commands.
+void TestEarlySubmitNeverEmpty() {
+    Early::Policy policy;
+    FakeClock clock;
+    u32 flushes = 0;
+    for (u32 i = 0; i < 5000; ++i) {
+        clock.now += std::chrono::milliseconds(1);
+        flushes += policy.OnCommand(50 + i / 100, 0, clock);
+    }
+    policy.EndGuestSubmission(0);
+    CHECK(flushes == 0 && policy.GetStats().flushes == 0);
+}
+
+// The per-guest-submission cap bounds a frame that keeps waiting; the next submission starts over.
+void TestEarlySubmitLimit() {
+    Early::Policy policy;
+    FakeClock clock;
+    u64 waits = Wait;
+    policy.EndGuestSubmission(waits);
+    u32 flushes = 0;
+    for (u32 round = 0; round < Early::MaxFlushesPerSubmission + 8; ++round) {
+        waits += Wait;
+        for (u32 i = 0; i < Early::MinCommands; ++i) {
+            clock.now += std::chrono::milliseconds(1);
+            flushes += policy.OnCommand(70 + round, waits, clock);
+        }
+    }
+    CHECK(flushes == Early::MaxFlushesPerSubmission);
+    policy.EndGuestSubmission(waits);
+    for (u32 i = 0; i < Early::MinCommands; ++i) {
+        clock.now += std::chrono::milliseconds(1);
+        flushes += policy.OnCommand(200, waits + Wait, clock);
+    }
+    CHECK(flushes == Early::MaxFlushesPerSubmission + 1);
 }
 
 // Armed for the guest submission after one that waited, disarmed after one that did not.
@@ -316,24 +375,28 @@ void TestEarlySubmitArmingAcrossSubmissions() {
     policy.EndGuestSubmission(2 * Wait);
     CHECK(policy.Armed(2 * Wait));
     FakeClock clock;
+    u64 tick = 90;
     auto run = [&](u64 waits) {
         u32 submits = 0;
         for (u32 i = 0; i < 64; ++i) {
             clock.now += std::chrono::milliseconds(1);
-            submits += policy.OnCommand(90, waits, clock);
+            if (policy.OnCommand(tick, waits, clock)) {
+                ++submits;
+                ++tick; // the scheduler's tick after a flush
+            }
         }
         return submits;
     };
-    CHECK(run(2 * Wait) == 1);
+    CHECK(run(2 * Wait) == 8);
     // No new wait: the next guest submission is not armed.
     policy.EndGuestSubmission(2 * Wait);
     CHECK(!policy.Armed(2 * Wait) && run(2 * Wait) == 0);
     // Another wait arms it again.
     policy.EndGuestSubmission(3 * Wait);
-    CHECK(run(3 * Wait) == 1);
+    CHECK(run(3 * Wait) == 8);
 }
 
-// One flush per guest submission: the frame is not fragmented into a queue submission every MinRecording.
+// One wait per frame gives one flush per frame; the cap bounds a frame that keeps waiting.
 void TestEarlySubmitRateIsBounded() {
     Early::Policy policy;
     FakeClock clock;
@@ -344,9 +407,12 @@ void TestEarlySubmitRateIsBounded() {
         policy.EndGuestSubmission(waits);
         for (int i = 0; i < 10; ++i) {
             clock.now += std::chrono::milliseconds(1);
-            submits += policy.OnCommand(tick, waits, clock);
+            if (policy.OnCommand(tick, waits, clock)) {
+                ++submits;
+                ++tick;
+            }
         }
-        ++tick;
+        ++tick; // the guest submission's own final submission
     }
     CHECK(submits == 100);
 }
@@ -493,6 +559,9 @@ void TestSources() {
     const std::string submit = Function(raster, "void Rasterizer::OnSubmit(");
     CHECK(submit.find("DrainDrawPipe();") < submit.find("early_submit.EndGuestSubmission("));
     CHECK(Has(toggles, "EarlySubmit = 1ull << 53"));
+    const std::string early = ReadSource("gpu/shim/aln_early_submit.h");
+    CHECK(Has(early, "MaxFlushesPerSubmission") && Has(early, "flushes_this_submission_") &&
+          Has(early, "flushed_since_end_"));
 
     // The CLANG64 include-order correction stays.
     CHECK(Has(cmake, "cmake_path(NORMAL_PATH dir OUTPUT_VARIABLE norm_dir)"));
@@ -503,6 +572,7 @@ void TestSources() {
 
 int main() {
     TestOneRunOneWait();
+    TestAdjacentGpuRangesShareOneCopy();
     TestRepeatedAndOverlappingRequests();
     TestSeveralArenasOneWait();
     TestMigrationDuringWait();
@@ -511,6 +581,9 @@ int main() {
     TestEarlySubmitThresholds();
     TestEarlySubmitArmingAcrossSubmissions();
     TestEarlySubmitRateIsBounded();
+    TestEarlySubmitRepeatsWithinSubmission();
+    TestEarlySubmitNeverEmpty();
+    TestEarlySubmitLimit();
     TestReadbackLine();
     TestWaitMaximumIsExact();
     TestSources();

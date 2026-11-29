@@ -16,8 +16,12 @@ inline constexpr std::uint32_t MinCommands = 8;
 inline constexpr Clock::duration MinRecording = std::chrono::microseconds(500);
 /// A wait this short is the GPU keeping up: splitting the frame would only add queue submissions.
 inline constexpr std::uint64_t MinWaitNs = 500'000;
+/// A long frame with a steady readback cost may flush many times; the cap keeps a stalled guest
+/// thread from filling the queue with tiny submissions.
+inline constexpr std::uint32_t MaxFlushesPerSubmission = 32;
 
-/// Armed for a guest submission that waited at least MinWaitNs for readbacks. A submission is flushed at most once.
+/// Armed for a guest submission that waited at least MinWaitNs for readbacks. A guest submission
+/// is flushed repeatedly while armed, at most MaxFlushesPerSubmission times.
 class Policy {
 public:
     struct Stats {
@@ -28,7 +32,7 @@ public:
     /// After each recorded draw or dispatch; `tick` changes with every submission. True: submit now.
     template <typename Now>
     bool OnCommand(std::uint64_t tick, std::uint64_t readback_wait_ns, Now&& now) {
-        if (flushed_ || !Armed(readback_wait_ns)) {
+        if (!Armed(readback_wait_ns)) {
             return false;
         }
         if (tick != tick_) {
@@ -42,7 +46,11 @@ public:
         if (now() - started_ < MinRecording) {
             return false;
         }
-        flushed_ = true;
+        if (flushes_this_submission_ >= MaxFlushesPerSubmission) {
+            return false;
+        }
+        flushed_since_end_ = true;
+        ++flushes_this_submission_;
         ++stats_.flushes;
         stats_.commands_at_flush += commands_;
         return true;
@@ -50,7 +58,7 @@ public:
 
     void EndGuestSubmission(std::uint64_t readback_wait_ns) {
         ++stats_.submissions;
-        if (armed_ && !flushed_) {
+        if (armed_ && !flushed_since_end_) {
             ++stats_.armed_unflushed;
         }
         armed_ = Waited(readback_wait_ns);
@@ -60,7 +68,8 @@ public:
             ++stats_.below_threshold;
         }
         waits_at_end_ = readback_wait_ns;
-        flushed_ = false;
+        flushes_this_submission_ = 0;
+        flushed_since_end_ = false;
     }
 
     [[nodiscard]] bool Armed(std::uint64_t readback_wait_ns) const {
@@ -79,9 +88,10 @@ private:
     std::uint64_t tick_ = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t waits_at_end_ = 0;
     std::uint32_t commands_ = 0;
+    std::uint32_t flushes_this_submission_ = 0;
     Clock::time_point started_{};
     bool armed_ = false;
-    bool flushed_ = false;
+    bool flushed_since_end_ = false;
     Stats stats_{};
 };
 

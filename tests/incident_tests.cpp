@@ -749,6 +749,193 @@ void TestComposeOrderAndBudget() {
                 Has(text, "Bug Report: left out") ? text.substr(text.find("Bug Report: left out"), 120).c_str() : "nothing left out");
 }
 
+// A log of exactly `bytes` bytes of whole lines; the last line may be long.
+std::string SizedLog(size_t bytes) {
+    std::string log = kGameplaySession;
+    const std::string line = "Runtime: line with startup, hardware and driver details\n";
+    while (log.size() + line.size() <= bytes) log += line;
+    const size_t remain = bytes - log.size();
+    if (remain == 1) {
+        log += '\n';
+    } else if (remain >= 2) {
+        log += 'Z';
+        log.append(remain - 2, 'x');
+        log += '\n';
+    }
+    return log;
+}
+
+// The same with three-byte characters in most lines, so truncation can split one.
+std::string Utf8SizedLog(size_t bytes) {
+    std::string log = kGameplaySession;
+    const std::string line = "\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC\n";
+    while (log.size() + line.size() + 2 <= bytes) log += line;
+    size_t remain = bytes - log.size();
+    while (remain >= 4) {
+        log += "\xE2\x82\xAC";
+        remain -= 3;
+    }
+    if (remain > 1) log.append(remain - 1, 'x');
+    log += '\n';
+    return log;
+}
+
+bool ValidUtf8(std::string_view text) {
+    for (size_t i = 0; i < text.size();) {
+        const unsigned char lead = static_cast<unsigned char>(text[i]);
+        size_t length = 0;
+        if (lead < 0x80) {
+            length = 1;
+        } else if ((lead & 0xE0) == 0xC0) {
+            length = 2;
+        } else if ((lead & 0xF0) == 0xE0) {
+            length = 3;
+        } else if ((lead & 0xF8) == 0xF0) {
+            length = 4;
+        } else {
+            return false;
+        }
+        if (i + length > text.size()) return false;
+        for (size_t j = 1; j < length; ++j) {
+            if ((static_cast<unsigned char>(text[i + j]) & 0xC0) != 0x80) return false;
+        }
+        i += length;
+    }
+    return true;
+}
+
+// Exactly below, at and above both report sizes. The production builder and its 64 KiB fallback
+// must keep whole lines and valid UTF-8, never more than their limits.
+void TestReportExactByteBoundaries() {
+    const size_t sizes[] = {kLegacyLogBytes - 1, kLegacyLogBytes, kLegacyLogBytes + 1, kMostLogBytes - 1,
+                            kMostLogBytes, kMostLogBytes + 1};
+    for (const size_t size : sizes) {
+        TempFolder temp;
+        const std::string log = SizedLog(size);
+        CHECK(log.size() == size);
+        WriteLog(temp.path, LogName(1), log, 5);
+        const auto package = BuildIncidentPackage("Boundary check", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
+        CHECK(package.has_value());
+        if (!package) continue;
+        const std::string& text = package->Value("log_text");
+        CHECK(text.size() <= kMostLogBytes);
+        CHECK(text.ends_with("\n"));
+        if (size <= kMostLogBytes) {
+            CHECK(text == log);
+            CHECK(package->Value("log_clipped") == "no");
+        } else {
+            CHECK(text.size() > kMostLogBytes - 256);
+            CHECK(text.ends_with(log.substr(log.rfind('\n', log.size() - 2) + 1)));
+            CHECK(package->Value("log_clipped") == "yes");
+        }
+        CHECK(ValidUtf8(text));
+        if (text.size() > kLegacyLogBytes) {
+            CHECK(!package->legacy_log_text.empty());
+            CHECK(package->legacy_log_text.size() <= kLegacyLogBytes);
+            CHECK(package->legacy_log_text.size() > kLegacyLogBytes - 128);
+            CHECK(package->legacy_log_text.ends_with("\n") && ValidUtf8(package->legacy_log_text));
+        } else {
+            CHECK(package->legacy_log_text.empty());
+        }
+        const net::Json body = IncidentRequestBody(*package);
+        const std::string serialized = body.dump();
+        CHECK(body["log_text"].as_string() == text);
+        CHECK(serialized.size() > text.size() && serialized.size() < 288 * 1024);
+    }
+}
+
+// Three-byte characters at the same limits: truncation starts on a line boundary and never
+// leaves half a character in the log text or in the legacy fallback.
+void TestReportUtf8Boundaries() {
+    const size_t sizes[] = {kMostLogBytes - 1, kMostLogBytes, kMostLogBytes + 1};
+    for (const size_t size : sizes) {
+        TempFolder temp;
+        const std::string log = Utf8SizedLog(size);
+        CHECK(log.size() == size && ValidUtf8(log));
+        WriteLog(temp.path, LogName(1), log, 5);
+        const auto package = BuildIncidentPackage("UTF-8 boundary", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
+        CHECK(package.has_value());
+        if (!package) continue;
+        const std::string& text = package->Value("log_text");
+        CHECK(text.size() <= kMostLogBytes && ValidUtf8(text) && text.ends_with("\n"));
+        if (size <= kMostLogBytes) CHECK(text == log);
+        CHECK(!package->legacy_log_text.empty() && package->legacy_log_text.size() <= kLegacyLogBytes &&
+              ValidUtf8(package->legacy_log_text) && package->legacy_log_text.ends_with("\n"));
+        const net::Json body = IncidentRequestBody(*package);
+        CHECK(body["log_text"].as_string() == text);
+        CHECK(body.dump().find("\xE2\x82\xAC") != std::string::npos);
+    }
+}
+
+// Startup and hardware lines, a performance incident, the last capture and summary, the F3
+// problem marker, automatic resource and indirect samples, the session markers and a device
+// loss all reach a 128 KiB report from a long session; the legacy 64 KiB text keeps the recent
+// evidence and nothing is repeated.
+void TestReportRetainsDiagnosticEvidence() {
+    TempFolder temp;
+    const std::string start = "[run] 2026-11-29T18:00:00\nLauncher: build 0.2.2\n"
+                              "GPU: Vulkan device NVIDIA GeForce RTX 4070 (NVIDIA 621.1.0.0, Vulkan 1.4.357)\n"
+                              "Settings: 2560x1080, Enhanced 60 FPS\n";
+    const std::string capture = CaptureBlock("report-capture", 12);
+    const std::string summary = SummaryBlock("report-session", 12);
+    const std::string marker = "VISUAL DIAGNOSTICS PROBLEM MARKER S2 linked=S1 gap=1.2 s\n";
+    const std::string resource = "VISUAL DIAGNOSTICS RESOURCE SAMPLE S1 uid 2605 0x110a56f100 8x16 "
+                                 "R32G32B32A32Sfloat 2048 bytes: uploads 115\n";
+    const std::string indirect = "VISUAL DIAGNOSTICS INDIRECT SAMPLE S1 f23557-23560 dispatch cs 0x934e0832 "
+                                 "args 0x1074b8a900 <- writer binding cs 0x934e0832: groups 1x1x1\n";
+    std::string log = start + kGameplaySession + IncidentBlock(1, true, 2.5) + capture + summary +
+                      Filler(600 * 1024) + "VISUAL DIAGNOSTICS SESSION END S1 t=332.6 f=21214 reason=off captures=34\n" +
+                      "VISUAL DIAGNOSTICS SESSION BEGIN S2 t=0.0 wall=2026-11-29T18:17:46Z f=21283 sub=21282 every=10s v=2\n" +
+                      marker + resource + indirect +
+                      "GPU device lost: first detected in vkWaitSemaphores (semwait), result -4, draw tick 211382\n" +
+                      "Error: the last line\n";
+    WriteLog(temp.path, LogName(1), log, 5);
+    const auto package = BuildIncidentPackage("Long session evidence", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
+    CHECK(package.has_value());
+    if (!package) return;
+    const std::string& text = package->Value("log_text");
+    CHECK(text.size() <= kMostLogBytes && text.size() > kMostLogBytes - 2048);
+    CHECK(text.starts_with("[run] 2026-11-29T18:00:00\n") && Has(text, "GPU: Vulkan device NVIDIA GeForce RTX 4070"));
+    CHECK(Has(text, "PERFORMANCE INCIDENT BEGIN P1\n") && CountOf(text, "PERFORMANCE INCIDENT BEGIN P1\n") == 1);
+    CHECK(Has(text, capture) && Has(text, summary));
+    CHECK(CountOf(text, kVisualDiagnosticsBegin) == 1 && CountOf(text, kVisualSummaryBegin) == 1);
+    CHECK(Has(text, marker) && Has(text, resource) && Has(text, indirect));
+    CHECK(CountOf(text, marker) == 1 && Has(text, "VISUAL DIAGNOSTICS SESSION END S1") &&
+          Has(text, "VISUAL DIAGNOSTICS SESSION BEGIN S2"));
+    CHECK(text.find(capture) < text.find(marker) && text.find(marker) < text.find("GPU device lost"));
+    CHECK(text.ends_with("Error: the last line\n"));
+    CHECK(!Has(text, "\r") && ValidUtf8(text));
+
+    const std::string& legacy = package->legacy_log_text;
+    CHECK(!legacy.empty() && legacy.size() <= kLegacyLogBytes && legacy.ends_with("Error: the last line\n"));
+    CHECK(Has(legacy, marker) && Has(legacy, resource) && Has(legacy, indirect) && Has(legacy, "GPU device lost"));
+    CHECK(Has(legacy, "VISUAL DIAGNOSTICS SESSION BEGIN S2") && Has(legacy, "VISUAL DIAGNOSTICS SESSION END S1"));
+    CHECK(ValidUtf8(legacy));
+
+    const std::string body = IncidentRequestBody(*package).dump();
+    CHECK(Has(body, "PERFORMANCE INCIDENT BEGIN P1") && Has(body, "GPU device lost"));
+    CHECK(body.size() < 288 * 1024);
+}
+
+void TestReportFromLongGameplayLog() {
+    TempFolder temp;
+    const std::string capture = CaptureBlock("late-capture", 8);
+    const std::string summary = SummaryBlock("late-session", 8);
+    std::string log = kGameplaySession + Filler(2 * 1024 * 1024) + capture + Filler(20 * 1024) + summary +
+                      Filler(300 * 1024) + "GPU device lost: first detected in vkWaitSemaphores (semwait)\n" +
+                      "Error: tail\n";
+    WriteLog(temp.path, LogName(1), log, 5);
+    const auto package = BuildIncidentPackage("Two hours of play", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
+    CHECK(package.has_value());
+    if (!package) return;
+    const std::string& text = package->Value("log_text");
+    CHECK(text.size() <= kMostLogBytes && text.ends_with("Error: tail\n"));
+    CHECK(Has(text, capture) && Has(text, summary) && Has(text, "GPU device lost"));
+    CHECK(CountOf(text, kVisualDiagnosticsBegin) == 1 && CountOf(text, kVisualSummaryBegin) == 1);
+    CHECK(package->Value("log_clipped") == "yes");
+    CHECK(!package->legacy_log_text.empty() && package->legacy_log_text.size() <= kLegacyLogBytes);
+}
+
 void TestVisualDiagnosticsLimits() {
     CHECK(LastVisualDiagnostics("nothing here\n").empty());
     CHECK(LastVisualDiagnostics(std::string(kVisualDiagnosticsBegin) + "\nno end\n").empty());
@@ -2462,6 +2649,10 @@ int main() {
     TestOtherPlayers();
     TestTextIsClean();
     TestSizeLimit();
+    TestReportExactByteBoundaries();
+    TestReportUtf8Boundaries();
+    TestReportRetainsDiagnosticEvidence();
+    TestReportFromLongGameplayLog();
     TestPreviewIsTheRequest();
     TestPreviewButton();
     TestPageStackPairs();
