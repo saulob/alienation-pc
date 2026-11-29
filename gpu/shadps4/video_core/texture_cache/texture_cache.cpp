@@ -1477,21 +1477,22 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
 
 void TextureCache::GarbageCollectImages() {
     AlnStats::Timer gc_timer{AlnStats::t_gc};
+    u64 budget_now = 0;
     if (instance.CanReportMemoryUsage()) {
-        total_used_memory = instance.GetDeviceMemoryUsage();
+        const Vulkan::DeviceMemoryState state = instance.GetDeviceMemoryState();
+        total_used_memory = state.usage;
+        budget_now = state.budget;
         // aln: on integrated GPUs the usage covers system-memory heaps holding much more than
         // images (buffers backing guest memory), so it is compared with the driver's current budget
         // rather than the startup budget.
-        if (instance.IsIntegrated()) {
-            const u64 budget = instance.GetDeviceMemoryBudgetNow();
-            if (budget != 0) {
-                trigger_gc_memory = budget / 10 * 7;
-                pressure_gc_memory = budget / 100 * 85;
-                critical_gc_memory = budget / 100 * 95;
-            }
+        if (instance.IsIntegrated() && budget_now != 0) {
+            trigger_gc_memory = budget_now / 10 * 7;
+            pressure_gc_memory = budget_now / 100 * 85;
+            critical_gc_memory = budget_now / 100 * 95;
         }
     }
-    if (total_used_memory < trigger_gc_memory) {
+    const bool recovery = memory_recovery_requested.exchange(false, std::memory_order_acq_rel);
+    if (total_used_memory < trigger_gc_memory && !recovery) {
         return;
     }
     std::scoped_lock lock{mutex};
@@ -1534,6 +1535,11 @@ void TextureCache::GarbageCollectImages() {
         limits.pressure = GcPressureWithFixedUsage(
             {trigger_gc_memory, pressure_gc_memory, critical_gc_memory, pressure_gc_ceiling},
             fixed_usage);
+        limits = GcLimitsWithinBudget(limits, budget_now);
+    }
+    if (recovery) {
+        limits = GcRecoveryLimits();
+        gc_report.Recovery();
     }
     const GcRun run = CollectUnused(lru_cache, gc_tick, limits,
                                     [this] { return total_used_memory; }, classify, evict);
@@ -1542,11 +1548,12 @@ void TextureCache::GarbageCollectImages() {
     }
     const auto now = GcReport::Clock::now();
     if (gc_report.Due(now)) {
+        const BufferCache::BackingBytes backing = buffer_cache.ArenaBackingBytes();
         GcCacheSize cache{.device_image_bytes = device_image_bytes.load(),
                           .awaiting_release_bytes = pending_release_bytes.load(),
-                          .budget_bytes = instance.CanReportMemoryUsage()
-                                              ? instance.GetDeviceMemoryBudgetNow()
-                                              : 0};
+                          .budget_bytes = budget_now,
+                          .backing_device_local_bytes = backing.device_local,
+                          .backing_system_bytes = backing.system};
         for (const Image& image : slot_images) {
             ++cache.images;
             cache.image_bytes += image.HostBytes();

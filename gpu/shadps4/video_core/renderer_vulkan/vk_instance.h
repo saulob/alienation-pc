@@ -30,6 +30,11 @@ bool IsDeviceUsable(vk::PhysicalDevice physical);
 /// "device-local", "device-local, host-visible" or "system", from the heap and its memory types.
 std::string MemoryHeapKind(const vk::PhysicalDeviceMemoryProperties& props, u32 heap);
 
+struct DeviceMemoryState {
+    u64 usage;
+    u64 budget;
+};
+
 class Instance {
 public:
     explicit Instance(bool validation = false, bool crash_diagnostic = false);
@@ -489,6 +494,12 @@ public:
 
     /// Returns the amount of memory used.
     [[nodiscard]] u64 GetDeviceMemoryUsage() const;
+
+    /// aln: usage and current budget of the same heaps in one query; notes heaps over budget.
+    [[nodiscard]] DeviceMemoryState GetDeviceMemoryState() const;
+
+    /// aln: every heap's usage, budget and size, for a fatal memory report.
+    void LogMemoryHeaps() const;
 
     /// aln: the driver's current budget of the heaps GetDeviceMemoryUsage counts
     /// (VK_EXT_memory_budget: what this process can use now, other processes included).

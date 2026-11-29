@@ -5,6 +5,7 @@
 
 #include "aln_copy_pool.h"
 
+#include <atomic>
 #include <deque>
 #include <span>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "common/types.h"
 #include "video_core/buffer_cache/arena_layout.h"
 #include "video_core/buffer_cache/arena_map.h"
+#include "video_core/buffer_cache/backing_memory.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/download_batch.h"
 #include "video_core/buffer_cache/fault_manager.h"
@@ -140,6 +142,16 @@ public:
     /// command lists, where no caller holds an arena.
     void RetireMigratedArenas();
 
+    struct BackingBytes {
+        u64 device_local;
+        u64 system;
+    };
+    /// Sparse arena backing allocated so far; it is never freed.
+    [[nodiscard]] BackingBytes ArenaBackingBytes() const noexcept {
+        return {backing_device_local_bytes.load(std::memory_order_relaxed),
+                backing_system_bytes.load(std::memory_order_relaxed)};
+    }
+
 private:
     struct ArenaBinds {
         const Buffer* arena;
@@ -163,6 +175,10 @@ private:
                                   u64 first_block, u64 last_block);
 
     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
+
+    BackingPlan PlaceArenaBacking(u64 size);
+    bool ReclaimForBacking();
+    void ReportBackingFailure(const BackingPlan& plan, u64 size, size_t ranges) const;
 
     void PublishArenaBda(const Buffer* arena, std::span<const Interval> ranges);
 
@@ -237,6 +253,9 @@ private:
 
     u32 arena_memory_type_index{};
     std::vector<u32> backing_memory_types;
+    std::atomic<u64> backing_device_local_bytes{0};
+    std::atomic<u64> backing_system_bytes{0};
+    u64 last_backing_reclaim_tick{0};
     u32 block_size{};
     u32 block_shift{};
     u32 blocks_per_arena_page{};

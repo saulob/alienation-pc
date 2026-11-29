@@ -927,7 +927,7 @@ void PressureMarkAccountsForFixedUsage() {
 }
 
 struct ChurnRun {
-    size_t evictions = 0, recreated = 0, pressured_passes = 0, critical_passes = 0;
+    size_t evictions = 0, recreated = 0, pressured_passes = 0, critical_passes = 0, over_budget_passes = 0;
     u64 peak_total = 0;
 };
 
@@ -935,7 +935,8 @@ struct ChurnRun {
 // pressured and the idle minimum age), plus streamed images used for 30-600 ticks. An evicted reused image is
 // created again at its next use. `raise` applies GcPressureWithFixedUsage as GarbageCollectImages does.
 ChurnRun RunCacheBesideFixedUsage(const GcMemoryThresholds& t, u64 fixed, bool raise, size_t reused,
-                                  u64 stream_every, u64 ticks, u64 seed) {
+                                  u64 stream_every, u64 ticks, u64 seed, u64 live_budget = 0,
+                                  bool clamp = true) {
     ImageCache cache;
     std::mt19937_64 random{seed};
     struct Reuse {
@@ -977,11 +978,13 @@ ChurnRun RunCacheBesideFixedUsage(const GcMemoryThresholds& t, u64 fixed, bool r
         }
         const u64 total = fixed + cache.usage;
         const u64 pressure = raise ? GcPressureWithFixedUsage(t, total - cache.usage) : t.pressure;
-        run.pressured_passes += total >= pressure;
-        run.critical_passes += total >= t.critical;
+        const GcLimits limits = GcLimitsWithinBudget({pressure, t.critical}, clamp ? live_budget : 0);
+        run.pressured_passes += total >= limits.pressure;
+        run.critical_passes += total >= limits.critical;
         const auto offset = [&](u64 mark) { return mark > fixed ? mark - fixed : 0; };
-        run.evictions += cache.Collect(tick, {offset(pressure), offset(t.critical)}).evicted;
+        run.evictions += cache.Collect(tick, {offset(limits.pressure), offset(limits.critical)}).evicted;
         run.peak_total = std::max(run.peak_total, fixed + cache.usage);
+        run.over_budget_passes += live_budget != 0 && fixed + cache.usage > live_budget;
     }
     return run;
 }
@@ -1099,11 +1102,108 @@ void MemoryFallbackWarningsAreBounded() {
         CHECK(image.find(site) != std::string::npos);
     }
     CHECK(buffer.find("AlnLogRepeat::Next(over_budget)") != std::string::npos);
-    CHECK(cache.find("AlnLogRepeat::Next(backing_fallbacks)") != std::string::npos);
+    CHECK(cache.find("AlnLogRepeat::Next(backing_recoveries)") != std::string::npos);
     CHECK(image.find("Fallback::ImageOverBudget") != std::string::npos &&
           image.find("could not be allocated after the over-budget and system-memory") != std::string::npos);
     CHECK(buffer.find("Fallback::BufferOverBudget") != std::string::npos &&
           buffer.find("failed even over budget; the game cannot continue") != std::string::npos);
+}
+
+// ALN-LFSFCL/ALN-GJD59K: the marks follow the driver's current budget. Both logs started from a 4389 MiB budget
+// (D 3840, critical 3072) but reported "budget now 2800/2712 MiB": the critical mark sat above what the driver allowed.
+void GcLimitsFollowTheLiveBudget() {
+    const GcMemoryThresholds t = ComputeGcThresholds(3840 * s64(kMiB));
+    const GcLimits startup{t.pressure, t.critical};
+    const GcLimits unknown = GcLimitsWithinBudget(startup, 0);
+    CHECK(unknown.pressure == startup.pressure && unknown.critical == startup.critical);
+    const GcLimits roomy = GcLimitsWithinBudget(startup, 8192 * kMiB);
+    CHECK(roomy.pressure == startup.pressure && roomy.critical == startup.critical);
+
+    const GcLimits report = GcLimitsWithinBudget(startup, 2800 * kMiB);
+    CHECK(report.critical == 2800 * kMiB - 280 * kMiB && report.pressure == startup.pressure);
+    const GcLimits raised =
+        GcLimitsWithinBudget({GcPressureWithFixedUsage(t, 1753 * kMiB), t.critical}, 2712 * kMiB);
+    CHECK(raised.pressure == 2712 * kMiB - 678 * kMiB && raised.critical == 2712 * kMiB - 2712 * kMiB / 10);
+
+    for (u64 budget = 64 * kMiB; budget <= (24ull << 30); budget += 61 * kMiB) {
+        for (const GcLimits limits : {startup, GcLimits{4ull << 30, 6ull << 30}, GcLimits{0, 0}}) {
+            const GcLimits clamped = GcLimitsWithinBudget(limits, budget);
+            CHECK(clamped.pressure <= limits.pressure && clamped.critical <= limits.critical);
+            CHECK(clamped.pressure <= clamped.critical && clamped.critical < budget);
+        }
+    }
+}
+
+// The reports' machine: 1753 MiB the GC cannot free, streaming, and a budget that dropped to 2800 MiB after startup.
+// With the startup marks the cache sits over the live budget, where the driver refused; with the marks under it the
+// total only passes it briefly while a burst outruns a pass, and the peak stays well below the startup marks'.
+void LiveBudgetBelowCriticalKeepsUsageUnderIt() {
+    const GcMemoryThresholds t = ComputeGcThresholds(DiscreteGcBudget(4389 * kMiB));
+    const u64 live = 2800 * kMiB;
+    const ChurnRun startup_marks = RunCacheBesideFixedUsage(t, 1753 * kMiB, true, 300, 1, 6000, 0x1f5, live, false);
+    const ChurnRun live_marks = RunCacheBesideFixedUsage(t, 1753 * kMiB, true, 300, 1, 6000, 0x1f5, live);
+    std::printf("  ALN-LFSFCL: startup marks peak %llu MiB, %zu passes over the %llu MiB budget; live budget marks "
+                "peak %llu MiB, %zu passes over it, %zu re-created\n",
+                (unsigned long long)(startup_marks.peak_total / kMiB), startup_marks.over_budget_passes,
+                (unsigned long long)(live / kMiB), (unsigned long long)(live_marks.peak_total / kMiB),
+                live_marks.over_budget_passes, live_marks.recreated);
+    CHECK(startup_marks.peak_total > live && startup_marks.over_budget_passes > 1000);
+    CHECK(live_marks.over_budget_passes * 100 < startup_marks.over_budget_passes);
+    CHECK(live_marks.peak_total < startup_marks.peak_total && live_marks.peak_total < live + 64 * kMiB);
+}
+
+// A recovery pass after device memory was found full evicts every unpinned image a critical pass could, at once.
+void RecoveryPassEvictsEverythingOldEnough() {
+    ImageCache cache;
+    for (int i = 0; i < 30; ++i) {
+        cache.Add(10 * kMiB, i % 3 == 0, 10);
+    }
+    for (int i = 0; i < 5; ++i) {
+        cache.Add(10 * kMiB, false, 95);
+    }
+    const GcRun normal = cache.Collect(100, {1ull << 40, 1ull << 40});
+    CHECK(normal.evicted == 0);
+    const GcRun recovery = cache.Collect(100, GcRecoveryLimits());
+    CHECK(recovery.pressured && recovery.aggressive && recovery.evicted == 20);
+    CHECK(cache.Live(true) == 10 && cache.Live(false) == 5);
+}
+
+void PressureSummaryNamesBackingAndRecoveries() {
+    GcReport report;
+    report.Pass(2600 * kMiB, 3, 0);
+    report.Recovery();
+    const GcCacheSize cache{.device_image_bytes = 700 * kMiB, .images = 10, .image_bytes = 700 * kMiB,
+                            .awaiting_release_bytes = 0, .budget_bytes = 2800 * kMiB,
+                            .backing_device_local_bytes = 1500 * kMiB, .backing_system_bytes = 64 * kMiB};
+    const std::string line = report.Take(GcReport::Clock::now(), {2100 * kMiB, 2520 * kMiB}, cache,
+                                         [](u32) { return std::string{}; });
+    CHECK(line.find("; budget now 2800 MiB; sparse backing 1564 MiB (64 MiB system); 1 memory recovery passes") !=
+          std::string::npos);
+    GcReport quiet;
+    quiet.Pass(100 * kMiB, 0, 0);
+    const std::string plain = quiet.Take(GcReport::Clock::now(), {1, 2}, GcCacheSize{}, [](u32) { return std::string{}; });
+    CHECK(plain.find("sparse backing") == std::string::npos && plain.find("recovery") == std::string::npos);
+}
+
+// The production collector reads usage and budget in one query, clamps discrete GPUs' marks to it, and a requested
+// recovery runs even under the trigger; the buffer cache only requests it.
+void CollectorUsesTheLiveBudget() {
+    const std::string cache = ReadSource("gpu/shadps4/video_core/texture_cache/texture_cache.cpp");
+    const auto at = cache.find("void TextureCache::GarbageCollectImages()");
+    CHECK(at != std::string::npos);
+    const std::string gc = cache.substr(at, cache.find("void TextureCache::GarbageCollectSamplers()") - at);
+    CHECK(gc.find("instance.GetDeviceMemoryState()") != std::string::npos);
+    CHECK(gc.find("GetDeviceMemoryBudgetNow") == std::string::npos);
+    CHECK(gc.find("memory_recovery_requested.exchange(false") < gc.find("if (total_used_memory < trigger_gc_memory && !recovery)"));
+    CHECK(gc.find("limits = GcLimitsWithinBudget(limits, budget_now);") > gc.find("GcPressureWithFixedUsage("));
+    CHECK(gc.find("limits = GcRecoveryLimits();") > gc.find("GcLimitsWithinBudget("));
+    CHECK(gc.find("limits = GcRecoveryLimits();") < gc.find("CollectUnused("));
+    const std::string header = ReadSource("gpu/shadps4/video_core/texture_cache/texture_cache.h");
+    const auto request = header.find("void RequestMemoryRecovery() noexcept {");
+    CHECK(request != std::string::npos);
+    const std::string body = header.substr(request, header.find('}', request) - request);
+    CHECK(body.find("memory_recovery_requested.store(true") != std::string::npos);
+    CHECK(body.find("Collect") == std::string::npos && body.find("lock") == std::string::npos);
 }
 
 int main() {
@@ -1134,6 +1234,11 @@ int main() {
     FixedUsageNoLongerChurnsTheWorkingSet();
     RaisedMarkKeepsTheBudgetUnderStreaming();
     RestoredSrtWalkersAreFaultHandled();
+    GcLimitsFollowTheLiveBudget();
+    LiveBudgetBelowCriticalKeepsUsageUnderIt();
+    RecoveryPassEvictsEverythingOldEnough();
+    PressureSummaryNamesBackingAndRecoveries();
+    CollectorUsesTheLiveBudget();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

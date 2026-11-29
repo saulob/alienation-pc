@@ -302,17 +302,26 @@ std::string MemoryHeapKind(const vk::PhysicalDeviceMemoryProperties& props, u32 
     return "device-local";
 }
 
-void Instance::ReportDeviceFault() const {
-    if (supports_memory_budget) {
-        vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
-        vk::PhysicalDeviceMemoryProperties2 props{.pNext = &budget};
-        physical_device.getMemoryProperties2(&props);
-        for (u32 heap = 0; heap < props.memoryProperties.memoryHeapCount; ++heap) {
+void Instance::LogMemoryHeaps() const {
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+    vk::PhysicalDeviceMemoryProperties2 props{.pNext = supports_memory_budget ? &budget : nullptr};
+    physical_device.getMemoryProperties2(&props);
+    for (u32 heap = 0; heap < props.memoryProperties.memoryHeapCount; ++heap) {
+        const u64 size_mib = props.memoryProperties.memoryHeaps[heap].size >> 20;
+        if (supports_memory_budget) {
             LOG_CRITICAL(Render_Vulkan, "Heap {} ({}): {} MiB used of {} MiB budget, size {} MiB",
                          heap, MemoryHeapKind(props.memoryProperties, heap),
-                         budget.heapUsage[heap] >> 20, budget.heapBudget[heap] >> 20,
-                         props.memoryProperties.memoryHeaps[heap].size >> 20);
+                         budget.heapUsage[heap] >> 20, budget.heapBudget[heap] >> 20, size_mib);
+        } else {
+            LOG_CRITICAL(Render_Vulkan, "Heap {} ({}): size {} MiB, budget unavailable", heap,
+                         MemoryHeapKind(props.memoryProperties, heap), size_mib);
         }
+    }
+}
+
+void Instance::ReportDeviceFault() const {
+    if (supports_memory_budget) {
+        LogMemoryHeaps();
     }
     Common::DeviceLost::Global().QueryFaultOnce();
 }
@@ -1020,6 +1029,10 @@ void Instance::CollectToolingInfo() const {
 }
 
 u64 Instance::GetDeviceMemoryUsage() const {
+    return GetDeviceMemoryState().usage;
+}
+
+DeviceMemoryState Instance::GetDeviceMemoryState() const {
     vk::PhysicalDeviceMemoryBudgetPropertiesEXT memory_budget_props{};
     vk::PhysicalDeviceMemoryProperties2 props = {
         .pNext = &memory_budget_props,
@@ -1035,11 +1048,12 @@ u64 Instance::GetDeviceMemoryUsage() const {
                         memory_budget_props.heapBudget[heap] >> 20);
         }
     }
-    u64 total_usage = 0;
+    DeviceMemoryState state{};
     for (const size_t heap : valid_heaps) {
-        total_usage += memory_budget_props.heapUsage[heap];
+        state.usage += memory_budget_props.heapUsage[heap];
+        state.budget += memory_budget_props.heapBudget[heap];
     }
-    return total_usage;
+    return state;
 }
 
 u64 Instance::GetDeviceMemoryBudgetNow() const {

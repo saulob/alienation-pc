@@ -56,6 +56,24 @@ constexpr u64 GcPressureWithFixedUsage(const GcMemoryThresholds& thresholds, u64
     return std::max(thresholds.pressure, capped);
 }
 
+/// The marks under the driver's current budget (0: unknown), which other processes and the
+/// compositor shrink after startup: a critical mark above it is never reached before the driver
+/// refuses allocations. Never raises a mark.
+constexpr GcLimits GcLimitsWithinBudget(GcLimits limits, u64 budget) {
+    if (budget == 0) {
+        return limits;
+    }
+    limits.critical = std::min(limits.critical, budget - budget / 10);
+    limits.pressure = std::min({limits.pressure, budget - budget / 4, limits.critical});
+    return limits;
+}
+
+/// A collection right after an allocation found device memory full: every unpinned image old
+/// enough for a critical pass is a candidate.
+constexpr GcLimits GcRecoveryLimits() {
+    return {0, 0};
+}
+
 /// What the next use of an evicted image rebuilds it from.
 enum class EvictedContent : u8 {
     GuestMemory,    ///< never GPU-written: the same bytes are uploaded again
@@ -141,6 +159,8 @@ struct GcDroppedImage {
 struct GcCacheSize {
     u64 device_image_bytes, images, image_bytes, awaiting_release_bytes;
     u64 budget_bytes = 0; ///< the driver's budget now, 0 when unknown
+    u64 backing_device_local_bytes = 0;
+    u64 backing_system_bytes = 0;
 };
 
 /// Texture cache pressure, summarized at most once a period: a bug report keeps only the last
@@ -178,6 +198,10 @@ public:
         expanded_bytes += bytes;
     }
 
+    void Recovery() {
+        ++recoveries;
+    }
+
     /// The first pressured pass reports at once, later ones when a period has passed.
     bool Due(Clock::time_point now) const {
         return passes != 0 && (!reported || now - last_report >= Period);
@@ -209,6 +233,16 @@ public:
             std::snprintf(text, sizeof(text), "; budget now %llu MiB", MiB(cache.budget_bytes));
             line += text;
         }
+        if (cache.backing_device_local_bytes != 0 || cache.backing_system_bytes != 0) {
+            std::snprintf(text, sizeof(text), "; sparse backing %llu MiB (%llu MiB system)",
+                          MiB(cache.backing_device_local_bytes + cache.backing_system_bytes),
+                          MiB(cache.backing_system_bytes));
+            line += text;
+        }
+        if (recoveries != 0) {
+            std::snprintf(text, sizeof(text), "; %llu memory recovery passes", N(recoveries));
+            line += text;
+        }
         if (has_dropped) {
             const GcDroppedImage& image = last_dropped;
             const std::string format = format_name(image.format);
@@ -235,7 +269,7 @@ private:
     u64 passes = 0, evictions = 0, write_backs = 0, largest_pass = 0;
     u64 usage_min = 0, usage_max = 0;
     std::array<u64, NumEvictedContents> by_content{};
-    u64 recreated = 0, recreated_bytes = 0, expansions = 0, expanded_bytes = 0;
+    u64 recreated = 0, recreated_bytes = 0, expansions = 0, expanded_bytes = 0, recoveries = 0;
     GcDroppedImage last_dropped{};
     bool has_dropped = false;
     bool reported = false;

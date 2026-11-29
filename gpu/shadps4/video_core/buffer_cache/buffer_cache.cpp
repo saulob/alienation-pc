@@ -120,6 +120,12 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                 .value();
         backing_memory_types = BackingMemoryTypes(
             instance.GetMemoryProperties(), reqs.memoryTypeBits, arena_memory_type_index);
+        const bool system_fallback = std::ranges::any_of(backing_memory_types, [&](u32 type) {
+            return !IsDeviceLocalType(instance.GetMemoryProperties(), type);
+        });
+        std::printf("GPU: sparse buffer arena backing in memory types %s; system memory fallback %s\n",
+                    DescribeMemoryTypes(backing_memory_types, instance.GetMemoryProperties()).c_str(),
+                    system_fallback ? "available" : "not accepted by the driver");
     } else {
         resident_owners.assign(num_arena_pages, nullptr);
     }
@@ -588,78 +594,136 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         return;
     }
 
-    const vk::MemoryAllocateFlagsInfo alloc_flags = {
-        .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
-    };
-    vk::MemoryAllocateInfo alloc_info = {
-        .pNext = &alloc_flags,
-        .allocationSize = resident_blocks << block_shift,
-    };
-    vk::DeviceMemory device_memory{};
-    const BackingAllocation allocation = AllocateBacking(backing_memory_types, [&](u32 type) {
-        alloc_info.memoryTypeIndex = type;
-        const auto [result, memory] = instance.GetDevice().allocateMemory(alloc_info);
-        device_memory = memory;
-        return result;
-    });
-    Vulkan::Check(allocation.result);
-    if (allocation.type != arena_memory_type_index) {
-        Common::GpuTrace::Record(Common::GpuTrace::Event::AllocationFallback, alloc_info.allocationSize,
-                                 allocation.type,
-                                 u64(Common::GpuTrace::Fallback::SparseBackingInSystemMemory));
-        static std::atomic<u64> backing_fallbacks{0};
-        if (const u64 n = AlnLogRepeat::Next(backing_fallbacks); AlnLogRepeat::ShouldLog(n)) {
-            LOG_WARNING(Render_Vulkan,
-                        "Buffer arena backing of {} KiB placed in memory type {} ({}) "
-                        "instead of {}: device memory is full (event {})",
-                        alloc_info.allocationSize >> 10, allocation.type,
-                        vk::to_string(instance.GetMemoryProperties().memoryTypes[allocation.type].propertyFlags),
-                        arena_memory_type_index, n);
-        }
+    const BackingPlan plan = PlaceArenaBacking(u64(resident_blocks) << block_shift);
+    if (plan.result != vk::Result::eSuccess) {
+        ReportBackingFailure(plan, u64(resident_blocks) << block_shift, bind_ranges.Size());
     }
+    ASSERT_MSG(plan.result == vk::Result::eSuccess,
+               "Failed to allocate {} KiB of sparse buffer arena backing ({} attempts): vk::Result={}",
+               (u64(resident_blocks) << block_shift) >> 10, plan.num_attempts,
+               vk::to_string(plan.result));
+
+    ForEachPiecePart(bind_ranges, plan.pieces, block_shift,
+                     [&](u64 start, u64 end, vk::DeviceMemory memory, u64 memory_offset) {
+                         resident_ranges.Add(Backing{{start, end}, memory, memory_offset >> block_shift});
+                         // Every arena covering the range must see it, not only the one that asked.
+                         arena_map.ForEachCovering(start, end, [&](const Buffer* covering, u64 first, u64 last) {
+                             BindsForArena(covering)->binds.push_back(vk::SparseMemoryBind{
+                                 .resourceOffset = (first << block_shift) - covering->cpu_addr,
+                                 .size = (last - first) << block_shift,
+                                 .memory = memory,
+                                 .memoryOffset = memory_offset + ((first - start) << block_shift),
+                             });
+                         });
+                     });
 
     boost::container::small_vector<vk::BufferCopy, 8> copies;
     const auto staging =
         staging_pool.Request(resident_blocks * sizeof(vk::DeviceAddress), MemoryType::HostUncached);
 
-    u64 memory_offset{};
     auto* bda_addrs = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
     u64 offset = staging.offset;
     for (const auto& range : bind_ranges) {
-        Backing backing;
-        backing.start = range.start;
-        backing.end = range.end;
-        backing.memory = device_memory;
-        backing.offset = memory_offset >> block_shift;
-        resident_ranges.Add(backing);
-
-        LOG_INFO(Render, "Making range start={}, end={} resident", backing.start, backing.end);
-
-        // Every arena covering the range must see it, not only the one that asked.
-        arena_map.ForEachCovering(range.start, range.end,
-                                  [&](const Buffer* covering, u64 start, u64 end) {
-                                      BindsForArena(covering)->binds.push_back(vk::SparseMemoryBind{
-                                          .resourceOffset = (start << block_shift) - covering->cpu_addr,
-                                          .size = (end - start) << block_shift,
-                                          .memory = device_memory,
-                                          .memoryOffset =
-                                              memory_offset + ((start - range.start) << block_shift),
-                                      });
-                                  });
         const u64 range_offset = (range.start << block_shift) - arena->cpu_addr;
         const u64 range_size = (range.end - range.start) << block_shift;
-        memory_offset += range_size;
 
         for (u64 block = 0; block < range_size; block += block_size) {
             *(bda_addrs++) = arena->BufferDeviceAddress() + range_offset + block;
         }
-        const u64 copy_size = (backing.end - backing.start) * sizeof(vk::DeviceAddress);
-        copies.emplace_back(offset, backing.start * sizeof(vk::DeviceAddress), copy_size);
+        const u64 copy_size = (range.end - range.start) * sizeof(vk::DeviceAddress);
+        copies.emplace_back(offset, range.start * sizeof(vk::DeviceAddress), copy_size);
         offset += copy_size;
     }
 
     staging.Flush();
     runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+}
+
+BackingPlan BufferCache::PlaceArenaBacking(u64 size) {
+    const auto device = instance.GetDevice();
+    const auto& properties = instance.GetMemoryProperties();
+    const vk::MemoryAllocateFlagsInfo alloc_flags = {
+        .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
+    };
+    const auto allocate = [&](u32 type, u64 bytes, vk::DeviceMemory& memory) {
+        const vk::MemoryAllocateInfo alloc_info = {
+            .pNext = &alloc_flags,
+            .allocationSize = bytes,
+            .memoryTypeIndex = type,
+        };
+        const auto [result, handle] = device.allocateMemory(alloc_info);
+        memory = handle;
+        return result;
+    };
+    const auto release = [&](vk::DeviceMemory memory) { device.freeMemory(memory); };
+    const BackingPlan plan = PlaceBacking(backing_memory_types, size, block_size, allocate,
+                                          [this] { return ReclaimForBacking(); }, release);
+    if (plan.result != vk::Result::eSuccess) {
+        return plan;
+    }
+
+    bool outside_preferred = false;
+    for (const BackingPiece& piece : plan.pieces) {
+        auto& total = IsDeviceLocalType(properties, piece.type) ? backing_device_local_bytes
+                                                                : backing_system_bytes;
+        total.fetch_add(piece.size, std::memory_order_relaxed);
+        outside_preferred |= piece.type != arena_memory_type_index;
+    }
+    if (!plan.NeededRecovery()) {
+        return plan;
+    }
+    Common::GpuTrace::Record(Common::GpuTrace::Event::AllocationFallback, size,
+                             outside_preferred ? plan.pieces.back().type : arena_memory_type_index,
+                             u64(Common::GpuTrace::Fallback::SparseBackingRecovered),
+                             plan.pieces.size() | u64(plan.reclaimed) << 32);
+    static std::atomic<u64> backing_recoveries{0};
+    if (const u64 n = AlnLogRepeat::Next(backing_recoveries); AlnLogRepeat::ShouldLog(n)) {
+        LOG_WARNING(Render_Vulkan,
+                    "Buffer arena backing of {} KiB placed in {} piece(s){}{}: device memory is "
+                    "full; {} (event {})",
+                    size >> 10, plan.pieces.size(),
+                    plan.reclaimed ? " after waiting for the GPU to release memory" : "",
+                    outside_preferred ? ", partly outside the preferred device-local type" : "",
+                    DescribeBackingAttempts(plan, properties), n);
+    }
+    return plan;
+}
+
+// Only memory the GPU is done with is released; at most once per submission, since it waits.
+bool BufferCache::ReclaimForBacking() {
+    texture_cache.RequestMemoryRecovery();
+    if (last_backing_reclaim_tick == scheduler.CurrentTick()) {
+        return false;
+    }
+    scheduler.Finish();
+    scheduler.PopPendingOperations();
+    last_backing_reclaim_tick = scheduler.CurrentTick();
+    return true;
+}
+
+void BufferCache::ReportBackingFailure(const BackingPlan& plan, u64 size, size_t ranges) const {
+    const auto& properties = instance.GetMemoryProperties();
+    LOG_CRITICAL(Render_Vulkan,
+                 "GPU memory: vkAllocateMemory for sparse buffer arena backing failed in "
+                 "BufferCache::EnsureResident: {} KiB for {} range(s), {}",
+                 size >> 10, ranges, vk::to_string(plan.result));
+    LOG_CRITICAL(Render_Vulkan, "GPU memory: memory types the arena accepts: {}",
+                 DescribeMemoryTypes(backing_memory_types, properties));
+    LOG_CRITICAL(Render_Vulkan, "GPU memory: {} attempts: {}", plan.num_attempts,
+                 DescribeBackingAttempts(plan, properties));
+    LOG_CRITICAL(Render_Vulkan,
+                 "GPU memory: recovery: {}; split down to {} KiB pieces: {}",
+                 plan.reclaimed ? "waited for the GPU and released completed resources"
+                                : "no GPU wait (already done this submission)",
+                 plan.smallest_piece >> 10, plan.smallest_piece ? "no piece fit" : "not split");
+    const TextureCacheMemory images = texture_cache.MemoryUsage();
+    LOG_CRITICAL(Render_Vulkan,
+                 "GPU memory: sparse backing {} MiB device-local, {} MiB system; device images {} "
+                 "MiB, {} MiB awaiting release; draw tick {} submitted, {} completed",
+                 backing_device_local_bytes.load() >> 20, backing_system_bytes.load() >> 20,
+                 images.device_image_bytes >> 20, images.awaiting_release_bytes >> 20,
+                 scheduler.CurrentTick() - 1, scheduler.GetWorkSemaphore()->KnownGpuTick());
+    instance.LogMemoryHeaps();
 }
 
 bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size,

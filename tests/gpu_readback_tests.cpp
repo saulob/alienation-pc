@@ -445,7 +445,9 @@ void TestSources() {
     CHECK(owned.find("break;") < owned.find("DownloadRuns(runs);"));
     CHECK(Count(owned, "DownloadRuns(") == 1);
     CHECK(Has(Function(cache, "void BufferCache::DownloadRuns("), "DownloadBatch::Download<Buffer>(runs, ops).runs > 1"));
-    CHECK(Count(cache, "scheduler.Finish();") == 1);
+    // The only other wait is the out-of-memory recovery (ALN-LFSFCL), outside every readback.
+    CHECK(Count(cache, "scheduler.Finish();") == 2);
+    CHECK(Count(Function(cache, "bool BufferCache::ReclaimForBacking("), "scheduler.Finish();") == 1);
     CHECK(!Has(cache, "void BufferCache::DownloadMemory("));
 
     // Early submission at the end of every recorded draw and dispatch, after the hand-off to the recording thread.

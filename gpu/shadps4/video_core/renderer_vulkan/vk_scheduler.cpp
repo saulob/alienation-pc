@@ -465,7 +465,7 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 
     current_cmdbuf = command_pool.Commit();
     replay_rendering.Reset();
-    Check(current_cmdbuf.begin(begin_info));
+    Check<"begin a command buffer">(current_cmdbuf.begin(begin_info));
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();
@@ -525,7 +525,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         ReportRenderingMismatch(RenderingMismatch::OpenAtSubmit);
         ReplayEndRendering(current_cmdbuf);
     }
-    Check(current_cmdbuf.end());
+    Check<"end a command buffer">(current_cmdbuf.end());
 
     const vk::Semaphore timeline = work_semaphore.Handle();
     info.AddSignal(timeline, signal_value);

@@ -193,9 +193,9 @@ Presenter::~Presenter() {
     draw_scheduler.Finish();
     present_scheduler.Finish();
     flip_scheduler.Finish();
-    Check(draw_scheduler.CommandBuffer().reset());
-    Check(present_scheduler.CommandBuffer().reset());
-    Check(flip_scheduler.CommandBuffer().reset());
+    Check<"reset a command buffer">(draw_scheduler.CommandBuffer().reset());
+    Check<"reset a command buffer">(present_scheduler.CommandBuffer().reset());
+    Check<"reset a command buffer">(flip_scheduler.CommandBuffer().reset());
 
     const vk::Device device = instance.GetDevice();
     for (auto& frame : present_frames) {

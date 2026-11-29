@@ -306,6 +306,198 @@ void TestBackingFallsBackWhenDeviceMemoryIsFull() {
     CHECK(preferred.result == vk::Result::eSuccess && preferred.type == 1 && preferred.attempts == 1);
 }
 
+
+// ALN-LFSFCL/ALN-GJD59K: a sparse backing request that finds device memory full. A fake driver with `capacity`
+// bytes per memory type, whose largest single allocation may be smaller (fragmentation), and which frees
+// `reclaimable` bytes of type 1 when the cache reclaims.
+struct FakeDriver {
+    explicit FakeDriver(std::vector<u64> capacity_) : capacity(std::move(capacity_)), used(capacity.size()) {}
+
+    std::vector<u64> capacity;
+    u64 largest = ~0ull;
+    u64 reclaimable = 0;
+    vk::Result failure = vk::Result::eErrorOutOfDeviceMemory;
+    std::vector<u64> used;
+    u64 next_handle = 1;
+    u32 allocations = 0, releases = 0, reclaims = 0;
+    std::vector<std::pair<u64, u64>> live; // handle, type << 48 | size
+
+    vk::Result Allocate(u32 type, u64 size, vk::DeviceMemory& memory) {
+        if (failure != vk::Result::eErrorOutOfDeviceMemory) {
+            return failure;
+        }
+        if (size > largest || used[type] + size > capacity[type]) {
+            return vk::Result::eErrorOutOfDeviceMemory;
+        }
+        used[type] += size;
+        ++allocations;
+        memory = vk::DeviceMemory(reinterpret_cast<VkDeviceMemory>(next_handle));
+        live.push_back({next_handle++, (u64(type) << 48) | size});
+        return vk::Result::eSuccess;
+    }
+    bool Reclaim() {
+        ++reclaims;
+        capacity[1] += reclaimable;
+        const bool any = reclaimable != 0;
+        reclaimable = 0;
+        return any;
+    }
+    void Release(vk::DeviceMemory memory) {
+        ++releases;
+        const u64 handle = reinterpret_cast<u64>(static_cast<VkDeviceMemory>(memory));
+        for (auto it = live.begin(); it != live.end(); ++it) {
+            if (it->first == handle) {
+                used[u32(it->second >> 48)] -= it->second & ((1ull << 48) - 1);
+                live.erase(it);
+                return;
+            }
+        }
+        CHECK(false);
+    }
+    VideoCore::BackingPlan Place(std::span<const u32> types, u64 size, u64 granularity = 64_KB) {
+        return VideoCore::PlaceBacking(
+            types, size, granularity,
+            [this](u32 type, u64 bytes, vk::DeviceMemory& memory) { return Allocate(type, bytes, memory); },
+            [this] { return Reclaim(); }, [this](vk::DeviceMemory memory) { Release(memory); });
+    }
+};
+
+bool PiecesTile(const VideoCore::BackingPlan& plan, u64 size, u64 granularity) {
+    u64 offset = 0;
+    for (const auto& piece : plan.pieces) {
+        if (piece.offset != offset || piece.size == 0 || piece.size % granularity != 0) {
+            return false;
+        }
+        offset += piece.size;
+    }
+    return offset == size;
+}
+
+void TestBackingPlacementRecovers() {
+    using VideoCore::MinBackingPiece;
+    const std::vector<u32> device_then_system{1, 0};
+    const std::vector<u32> device_only{1};
+
+    CHECK(MinBackingPiece(1_MB, 64_KB) == 16_MB);
+    CHECK(MinBackingPiece(1_GB, 64_KB) == 16_MB);
+    CHECK(MinBackingPiece(4_GB, 64_KB) == 64_MB);
+    CHECK(MinBackingPiece(1_MB, 32_MB) == 32_MB);
+
+    // Enough memory: one allocation, nothing else.
+    FakeDriver plenty{{0, 4_GB}};
+    const auto whole = plenty.Place(device_only, 300_MB);
+    CHECK(whole.result == vk::Result::eSuccess && whole.pieces.size() == 1 && whole.num_attempts == 1);
+    CHECK(!whole.NeededRecovery() && plenty.reclaims == 0 && whole.smallest_piece == 0);
+
+    // Device memory full until the cache releases completed resources: one wait, then the same request fits.
+    FakeDriver released{{0, 100_MB}};
+    released.reclaimable = 300_MB;
+    const auto after_wait = released.Place(device_only, 256_MB);
+    CHECK(after_wait.result == vk::Result::eSuccess && after_wait.pieces.size() == 1 && after_wait.reclaimed);
+    CHECK(released.reclaims == 1 && after_wait.NeededRecovery() && after_wait.num_attempts == 2);
+
+    // Accepted system memory takes the request before any wait.
+    FakeDriver system{{4_GB, 64_MB}};
+    const auto in_system = system.Place(device_then_system, 256_MB);
+    CHECK(in_system.result == vk::Result::eSuccess && in_system.pieces.size() == 1 && in_system.pieces[0].type == 0);
+    CHECK(system.reclaims == 0 && in_system.NeededRecovery());
+
+    // Fragmented: nothing larger than 48 MiB fits, 400 MiB is free. Pieces halve to 32 MiB and tile the request.
+    FakeDriver fragmented{{0, 400_MB}};
+    fragmented.largest = 48_MB;
+    const auto split = fragmented.Place(device_only, 200_MB + 192_KB);
+    CHECK(split.result == vk::Result::eSuccess && PiecesTile(split, 200_MB + 192_KB, 64_KB));
+    CHECK(split.pieces.size() == 7 && split.smallest_piece == 32_MB && fragmented.releases == 0);
+    CHECK(split.num_attempts <= 2 + 3 + split.pieces.size());
+
+    // Device memory partly free and no system memory accepted: part placed in pieces, the rest nowhere. Every
+    // placed piece is released and the request fails with the driver's result.
+    FakeDriver exhausted{{0, 100_MB}};
+    const auto failed = exhausted.Place(device_only, 256_MB);
+    CHECK(failed.result == vk::Result::eErrorOutOfDeviceMemory && failed.pieces.empty());
+    CHECK(exhausted.allocations > 0 && exhausted.releases == exhausted.allocations && exhausted.live.empty());
+    CHECK(failed.smallest_piece == MinBackingPiece(256_MB, 64_KB));
+
+    // Exhausted everywhere: bounded attempts, nothing left allocated.
+    FakeDriver nothing{{0, 0}};
+    const auto none = nothing.Place(device_then_system, 1_GB);
+    CHECK(none.result == vk::Result::eErrorOutOfDeviceMemory && none.pieces.empty() && nothing.live.empty());
+    CHECK(none.num_attempts <= 2 * 2 + 2 * 6 && nothing.reclaims == 1);
+
+    // Nothing to release: the wait finds no memory back and the request is not tried whole again.
+    FakeDriver shrinking{{0, 200_MB}};
+    const auto shrunk = shrinking.Place(device_only, 512_MB);
+    CHECK(shrunk.result == vk::Result::eErrorOutOfDeviceMemory && !shrunk.reclaimed && shrinking.live.empty());
+
+    // Anything but a full device memory is never retried, reclaimed for or split.
+    for (const vk::Result other : {vk::Result::eErrorOutOfHostMemory, vk::Result::eErrorDeviceLost,
+                                   vk::Result::eErrorInitializationFailed}) {
+        FakeDriver broken{{4_GB, 4_GB}};
+        broken.failure = other;
+        const auto plan = broken.Place(device_then_system, 256_MB);
+        CHECK(plan.result == other && plan.num_attempts == 1 && plan.pieces.empty() && broken.reclaims == 0);
+    }
+
+    // A loss during the split stops it and releases what was placed.
+    FakeDriver lost_midway{{0, 100_MB}};
+    lost_midway.largest = 64_MB;
+    u32 calls = 0;
+    const auto midway = VideoCore::PlaceBacking(
+        std::span<const u32>{device_only}, 256_MB, 64_KB,
+        [&](u32 type, u64 bytes, vk::DeviceMemory& memory) {
+            return ++calls == 5 ? vk::Result::eErrorDeviceLost : lost_midway.Allocate(type, bytes, memory);
+        },
+        [&] { return lost_midway.Reclaim(); }, [&](vk::DeviceMemory memory) { lost_midway.Release(memory); });
+    CHECK(midway.result == vk::Result::eErrorDeviceLost && midway.pieces.empty() && lost_midway.live.empty());
+    CHECK(lost_midway.allocations > 0);
+}
+
+void TestPiecePartsCoverRanges() {
+    using VideoCore::BackingPiece;
+    constexpr u32 shift = 16;
+    const auto mem = [](u64 h) { return vk::DeviceMemory(reinterpret_cast<VkDeviceMemory>(h)); };
+    // Ranges of 3 and 5 blocks back to back over pieces of 2, 4 and 2 blocks.
+    struct Range {
+        u64 start, end;
+    };
+    const std::vector<Range> ranges{{0, 3}, {10, 15}};
+    const std::vector<BackingPiece> pieces{{mem(1), 1, 0, 2ull << shift},
+                                           {mem(2), 1, 2ull << shift, 4ull << shift},
+                                           {mem(3), 0, 6ull << shift, 2ull << shift}};
+    struct Part {
+        u64 start, end, handle, offset;
+        bool operator==(const Part&) const = default;
+    };
+    std::vector<Part> parts;
+    const auto collect = [&](u64 start, u64 end, vk::DeviceMemory memory, u64 offset) {
+        parts.push_back({start, end, reinterpret_cast<u64>(static_cast<VkDeviceMemory>(memory)), offset});
+    };
+    VideoCore::ForEachPiecePart(ranges, std::span<const BackingPiece>{pieces}, shift, collect);
+    const std::vector<Part> expected{{0, 2, 1, 0}, {2, 3, 2, 0}, {10, 13, 2, 1ull << shift}, {13, 15, 3, 0}};
+    CHECK(parts == expected);
+
+    // One piece: every range in it, at its running offset (the unsplit case).
+    parts.clear();
+    const std::vector<BackingPiece> one{{mem(9), 1, 0, 8ull << shift}};
+    VideoCore::ForEachPiecePart(ranges, std::span<const BackingPiece>{one}, shift, collect);
+    CHECK((parts == std::vector<Part>{{0, 3, 9, 0}, {10, 15, 9, 3ull << shift}}));
+}
+
+void TestBackingFailureIsDescribed() {
+    const auto props = NvidiaLikeMemory();
+    FakeDriver nothing{{0, 0, 0, 0, 0}};
+    const std::vector<u32> types = VideoCore::BackingMemoryTypes(props, 0b10011, 1);
+    const auto plan = nothing.Place(types, 3_GB);
+    CHECK(plan.num_attempts > VideoCore::BackingPlan::RecordedAttempts);
+    const std::string text = VideoCore::DescribeBackingAttempts(plan, props);
+    CHECK(text.find("type 1 (device-local, heap 0) 3145728 KiB: ErrorOutOfDeviceMemory") != std::string::npos);
+    CHECK(text.find("type 0 (system, heap 1)") != std::string::npos);
+    CHECK(text.find(std::to_string(plan.num_attempts - VideoCore::BackingPlan::RecordedAttempts) + " more") !=
+          std::string::npos);
+    CHECK(VideoCore::DescribeMemoryTypes(types, props) ==
+          "1 (device-local, heap 0), 4 (device-local, heap 0), 0 (system, heap 1)");
+}
+
 // The report's AMD driver read the draw timeline as UINT64_MAX after the reset.
 void TestPayloadPastSubmissionsIsDeviceLoss() {
     using Vulkan::IsPayloadNeverSignalled;
@@ -955,16 +1147,37 @@ void TestBufferCacheSources() {
     const std::string non_sparse = Block(ensure, "if (!sparse_arenas) {");
     CHECK(Has(non_sparse, "resident_ranges.Add(") && Has(non_sparse, "PublishArenaBda(arena,"));
     CHECK(Has(non_sparse, "return;"));
-    CHECK(Ordered(ensure, "if (!sparse_arenas) {", "AllocateBacking("));
+    CHECK(Ordered(ensure, "if (!sparse_arenas) {", "PlaceArenaBacking("));
     CHECK(Ordered(ensure, "if (!sparse_arenas) {", "BindsForArena("));
     CHECK(!Has(non_sparse, "allocateMemory") && !Has(non_sparse, "BindsForArena"));
     CHECK(Has(header, "ASSERT(sparse_arenas);"));
-    // Sparse residency unchanged: backing with the Issue #9 fallback, binds into every covering arena.
-    CHECK(Has(ensure, "AllocateBacking(backing_memory_types,"));
-    CHECK(Has(ensure, "arena_map.ForEachCovering("));
-    CHECK(Has(ensure, "Fallback::SparseBackingInSystemMemory"));
-    CHECK(Ordered(ensure, "Vulkan::Check(allocation.result);", "instead of {}: device memory is full"));
-    CHECK(Has(ensure, "arena_memory_type_index, n);") && Has(ensure, "AlnLogRepeat::ShouldLog(n)"));
+    // Sparse residency: backing placed with the Issue #9 fallback and ALN-LFSFCL recovery, reported and refused by a
+    // labelled assertion before anything is bound, then bound per piece into every covering arena.
+    CHECK(!Has(ensure, "Vulkan::Check(") && !Has(ensure, "allocateMemory"));
+    CHECK(Ordered(ensure, "PlaceArenaBacking(", "ReportBackingFailure(plan,"));
+    CHECK(Ordered(ensure, "ReportBackingFailure(plan,", "ASSERT_MSG(plan.result == vk::Result::eSuccess,"));
+    CHECK(Ordered(ensure, "ASSERT_MSG(plan.result == vk::Result::eSuccess,", "ForEachPiecePart(bind_ranges, plan.pieces"));
+    CHECK(Ordered(ensure, "ForEachPiecePart(", "arena_map.ForEachCovering("));
+    CHECK(Ordered(ensure, "arena_map.ForEachCovering(", "staging_pool.Request("));
+    CHECK(Has(ensure, "sparse buffer arena backing"));
+    const std::string place = Body(cache, "BackingPlan BufferCache::PlaceArenaBacking(");
+    CHECK(Has(place, "PlaceBacking(backing_memory_types, size, block_size,"));
+    CHECK(Has(place, "device.freeMemory(memory)"));
+    CHECK(Ordered(place, "if (plan.result != vk::Result::eSuccess) {\n        return plan;", "fetch_add(piece.size"));
+    CHECK(Has(place, "Fallback::SparseBackingRecovered") && Has(place, "AlnLogRepeat::ShouldLog(n)"));
+    const std::string reclaim = Body(cache, "bool BufferCache::ReclaimForBacking(");
+    CHECK(Ordered(reclaim, "texture_cache.RequestMemoryRecovery();", "scheduler.Finish();"));
+    CHECK(Ordered(reclaim, "if (last_backing_reclaim_tick == scheduler.CurrentTick()) {\n        return false;",
+                  "scheduler.Finish();"));
+    CHECK(Ordered(reclaim, "scheduler.Finish();", "scheduler.PopPendingOperations();"));
+    CHECK(!Has(reclaim, "RetireMigratedArenas") && !Has(reclaim, "RunGarbageCollector") && !Has(reclaim, "WaitIdle"));
+    const std::string failure = Body(cache, "void BufferCache::ReportBackingFailure(");
+    for (const char* part : {"DescribeMemoryTypes(backing_memory_types", "DescribeBackingAttempts(plan",
+                             "texture_cache.MemoryUsage()", "backing_device_local_bytes", "KnownGpuTick()",
+                             "instance.LogMemoryHeaps();"}) {
+        CHECK(Has(failure, part));
+    }
+    CHECK(Has(Block(ctor, "if (sparse_arenas) {"), "system memory fallback %s"));
     const std::string submit = Body(cache, "void BufferCache::SubmitPendingArenaBinds(");
     CHECK(Ordered(submit, "if (pending_binds.empty()) {\n        return;", "bindSparse("));
 
@@ -1545,6 +1758,9 @@ int main() {
     TestAliasingArenasShareBarrierTracking();
     TestPayloadPastSubmissionsIsDeviceLoss();
     TestBackingFallsBackWhenDeviceMemoryIsFull();
+    TestBackingPlacementRecovers();
+    TestPiecePartsCoverRanges();
+    TestBackingFailureIsDescribed();
     TestSparseLayoutUnchanged();
     TestResidentLayoutRespectsDriverLimits();
     TestImpossibleResidentLimitsAreRefused();

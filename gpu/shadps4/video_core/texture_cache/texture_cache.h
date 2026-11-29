@@ -43,6 +43,11 @@ class Runtime;
 
 namespace VideoCore {
 
+struct TextureCacheMemory {
+    u64 device_image_bytes;
+    u64 awaiting_release_bytes;
+};
+
 class BufferCache;
 class PageManager;
 
@@ -304,6 +309,17 @@ public:
     /// Runs the garbage collector.
     void RunGarbageCollector();
 
+    /// aln: device memory was found full; the next collection, at the next submission, runs
+    /// with GcRecoveryLimits. Never evicts here: callers may be inside a texture cache lock.
+    void RequestMemoryRecovery() noexcept {
+        memory_recovery_requested.store(true, std::memory_order_release);
+    }
+
+    [[nodiscard]] TextureCacheMemory MemoryUsage() const noexcept {
+        return {device_image_bytes.load(std::memory_order_relaxed),
+                pending_release_bytes.load(std::memory_order_relaxed)};
+    }
+
     template <typename Func>
     void ForEachImageInRegion(VAddr cpu_addr, size_t size, Func&& func) {
         using FuncReturn = typename std::invoke_result<Func, ImageId, Image&>::type;
@@ -442,6 +458,7 @@ private:
     /// Device bytes of deleted images whose destruction is still deferred; the driver's usage
     /// figure still contains them.
     std::atomic<u64> pending_release_bytes{0};
+    std::atomic<bool> memory_recovery_requested{false};
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;

@@ -403,6 +403,15 @@ void PrintEntry(u64 seq, const char* when, Event event, u32 thread, const u64 (&
                           (unsigned long long)seq, when, thread, tag, (unsigned long long)(a[0] >> 20));
             break;
         }
+        if (a[2] == u64(Fallback::SparseBackingRecovered)) {
+            aln_log_linef(stderr,
+                          "  #%llu%s tid %u buffer arena backing of %llu KiB placed after device memory "
+                          "was full: %llu piece(s), memory type %llu%s",
+                          (unsigned long long)seq, when, thread, (unsigned long long)(a[0] >> 10),
+                          (unsigned long long)(a[3] & 0xFFFFFFFF), (unsigned long long)a[1],
+                          (a[3] >> 32) ? ", after waiting for the GPU" : "");
+            break;
+        }
         if (a[2] == u64(Fallback::SparseBackingInSystemMemory)) {
             aln_log_linef(stderr, "  #%llu%s tid %u buffer arena backing of %llu KiB in memory type %llu",
                           (unsigned long long)seq, when, thread, (unsigned long long)(a[0] >> 10),

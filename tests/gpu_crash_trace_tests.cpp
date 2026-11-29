@@ -140,6 +140,7 @@ void TraceIsBoundedAndPrintedOnce(const char* path) {
     Record(Event::NonUniformSubgroupOp, 0x1234, Tag("Ballot"));
     Record(Event::AllocationFallback, 1920, 1080, u64(Fallback::ImageInSystemMemory));
     Record(Event::AllocationFallback, 128ull << 20, Tag("Stream"), u64(Fallback::BufferOverBudget));
+    Record(Event::AllocationFallback, 96ull << 20, 0, u64(Fallback::SparseBackingRecovered), 3 | (1ull << 32));
     Record(Event::ForeignRecording, CurrentThreadId(), 7, reinterpret_cast<u64>("vk_rasterizer.cpp"),
            99);
     // ALN-2RDFRU: Heap 2 (214 MiB) at 162 MiB used of a 51 MiB budget.
@@ -223,6 +224,7 @@ void TraceIsBoundedAndPrintedOnce(const char* path) {
     CHECK(text.find("shader 0x0000000000001234: Ballot in non-uniform control flow") != std::string::npos);
     CHECK(text.find("image 1920x1080 allocated in system memory") != std::string::npos);
     CHECK(text.find("Stream buffer of 128 MiB allocated over the memory budget") != std::string::npos);
+    CHECK(text.find("buffer arena backing of 98304 KiB placed after device memory was full: 3 piece(s), memory type 0, after waiting for the GPU") != std::string::npos);
     CHECK(text.find("image 134217728x") == std::string::npos);
     CHECK(Count(text, "heap 2 went over its budget: 162 MiB used of 51 MiB budget") == 2);
     CHECK(Count(text, "heap 2 is back within its budget: 40 MiB used of 51 MiB budget") == 1);
@@ -261,13 +263,13 @@ void TraceIsBoundedAndPrintedOnce(const char* path) {
           std::string::npos);
     CHECK(text.find("detected on thread " + std::to_string(CurrentThreadId()) + " (") !=
           std::string::npos);
-    // ALN-PJ28VW: of the 500 draw submits in the ring, the newest 48 events are printed in full.
-    CHECK(Count(text, " submit tick ") == 38);
+    // ALN-PJ28VW: of the 500 draw submits in the ring, the newest 48 events are printed in full (11 are not submits).
+    CHECK(Count(text, " submit tick ") == 37);
     CHECK(text.find("464 older submits and waits summarized") != std::string::npos);
-    CHECK(text.find("GPU trace:   tid " + std::to_string(CurrentThreadId()) + " submit x464, draw ticks 1501..1964\n") !=
+    CHECK(text.find("GPU trace:   tid " + std::to_string(CurrentThreadId()) + " submit x464, draw ticks 1502..1965\n") !=
           std::string::npos);
-    CHECK(text.find("submit tick 1964,") == std::string::npos);
-    CHECK(text.find("submit tick 1965,") != std::string::npos);
+    CHECK(text.find("submit tick 1965,") == std::string::npos);
+    CHECK(text.find("submit tick 1966,") != std::string::npos);
     CHECK(text.find("submit tick 2000,") != std::string::npos);
     CHECK(text.find("compile gs") == std::string::npos);
 }

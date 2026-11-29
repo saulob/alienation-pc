@@ -908,7 +908,9 @@ void TestSources() {
     CHECK(download.find("stats.download_bytes.fetch_add(bytes") < finish);
     CHECK(finish < download.find("AlnWriteThroughStats::AddWait(") &&
           download.find("AlnWriteThroughStats::AddWait(") < download.find("staging.buffer->Invalidate(staging.offset, bytes);"));
-    CHECK(cache.find("scheduler.Finish();") == cache.rfind("scheduler.Finish();"));
+    const auto reclaim = cache.find("bool BufferCache::ReclaimForBacking(");
+    CHECK(reclaim != std::string::npos && cache.find("scheduler.Finish();") < reclaim);
+    CHECK(cache.find("scheduler.Finish();", reclaim) == cache.rfind("scheduler.Finish();"));
     const std::string pages = ReadSource("gpu/shadps4/video_core/page_manager.cpp");
     const auto fault_call = pages.find("const bool handled = rasterizer->OnWriteFault(addr, is_gpu_thread);");
     CHECK(fault_call != std::string::npos &&

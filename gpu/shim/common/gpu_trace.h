@@ -34,6 +34,7 @@ enum class Fallback : u64 {
     ImageInSystemMemory = 2,
     BufferOverBudget = 3,
     SparseBackingInSystemMemory = 4,
+    SparseBackingRecovered = 5, ///< b: last piece's memory type; d: pieces | reclaimed << 32
 };
 
 void Record(Event event, u64 a = 0, u64 b = 0, u64 c = 0, u64 d = 0) noexcept;
