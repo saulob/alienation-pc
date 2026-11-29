@@ -10,6 +10,7 @@
 #include "video_core/texture_cache/image_gc.h"
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view.h"
+#include "video_core/texture_cache/uploaded_content.h"
 
 #include <atomic>
 #include <deque>
@@ -239,13 +240,18 @@ public:
     u64 host_bytes = 0; ///< sum of the backings' allocation sizes; read without the recording lock
     boost::container::static_vector<u64, 16> mip_hashes{};
     u64 lru_id{};
-    u64 hash{};
+    UploadedContent uploaded_content{};
     /// Hashes of the head/tail bytes left unprotected by a write next to the image (bits 1/2).
     u64 head_hash{}, tail_hash{};
     u8 unprotected_parts{};
     /// Small images the guest CPU rewrote repeatedly (parameter tables): verified by content.
     u8 cpu_invalidations{};
     bool cpu_rewritten{}, rewrite_hash_valid{};
+    /// Uploads from guest memory, and the count the last rewritten-table check saw.
+    u32 upload_count{}, checked_uploads{};
+    /// Guest bytes of the last upload; only kept for small images while Visual Diagnostics runs.
+    u64 uploaded_hash{};
+    bool uploaded_hash_valid{};
     u64 rewrite_hash{}, rewrite_tick{};
 
 private:

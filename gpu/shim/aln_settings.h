@@ -11,6 +11,7 @@
 
 #include <SDL3/SDL_scancode.h>
 
+#include "aln_visual_diag_key.h"
 #include "aln_options_shortcut.h"
 
 namespace AlnSettings {
@@ -56,6 +57,8 @@ struct Values {
     // The window mode switch and the Cheats menu as SDL scancodes (aln_keys.h).
     std::atomic<int> window_mode_key{SDL_SCANCODE_F11};
     std::atomic<int> cheat_menu_key{SDL_SCANCODE_F10};
+    // Read once at start: the key that turns Visual Diagnostics On and Off (aln_visual_diag_key.h); 0 when Off.
+    std::atomic<int> visual_diag_key{SDL_SCANCODE_F3};
     // Read once at start: the Options menu's controller shortcut (aln_options_shortcut.h).
     std::atomic<int> options_shortcut{ALN_OPTIONS_SHORTCUT_DEFAULT};
     // Read once at start: Issue #13 GPU Write-Through (guest_write_through.h); anything but a true value is off.

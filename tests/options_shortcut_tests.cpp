@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -18,6 +19,7 @@
 #include "aln_options_shortcut.h"
 #include "aln_options_ui.h"
 #include "imgui.h"
+#include "options.h"
 #include "settings.h"
 #include "test_root_guard.h"
 #include "utf8.h"
@@ -192,6 +194,167 @@ void TestPersistence() {
 
     const std::string summary = aln::SettingsSummary(aln::LauncherSettings(aln::PathFromUtf8(path)), nullptr, nullptr);
     CHECK(Contains(summary, "Options menu shortcut off"));
+}
+
+// ALN-GNXP8B: the Visual Diagnostics Shortcut, chosen on the launcher's Graphics page.
+int VideoCoreKey(const std::string& path) {
+    AlnSettings::Values values;
+    AlnSettings::Read(path, values);
+    return values.visual_diag_key.load();
+}
+
+std::string LauncherKey(const std::string& path) {
+    return aln::LauncherSettings(aln::PathFromUtf8(path)).Get(aln::kVisualDiagKeyKey, ALN_VISUAL_DIAG_KEY_DEFAULT);
+}
+
+bool Offered(const std::vector<aln::VisualDiagKeyChoice>& choices, const std::string& value) {
+    return std::any_of(choices.begin(), choices.end(), [&](const auto& c) { return c.value == value; });
+}
+
+void TestVisualDiagKey() {
+    const AlnSettings::Values defaults;
+    CHECK(defaults.visual_diag_key == SDL_SCANCODE_F3);
+    const auto managed = aln::ManagedSettings();
+    const auto it = std::find_if(managed.begin(), managed.end(),
+                                 [](const aln::ManagedSetting& s) { return s.key == aln::kVisualDiagKeyKey; });
+    CHECK(it != managed.end() && it->default_value == "f3");
+    CHECK(std::string(aln::kVisualDiagKeyKey) == "visual_diagnostics_key");
+
+    // The dropdown's choices, in order.
+    const char* const labels[] = {"F3 (Default)", "F4", "F5", "F6", "F7", "F8", "F9", "F12", "Insert", "Home", "End",
+                                  "Page Up", "Page Down", "Off"};
+    static_assert(std::size(labels) == ALN_VISUAL_DIAG_KEY_COUNT);
+    for (int i = 0; i < ALN_VISUAL_DIAG_KEY_COUNT; ++i) CHECK(std::string(aln_visual_diag_keys()[i].label) == labels[i]);
+
+    // Older files, a missing file and every invalid value give F3; F1, F2, F10 and F11 are not choices.
+    CHECK(VideoCoreKey(RootPath() + "/missing-key.ini") == SDL_SCANCODE_F3);
+    const std::string old = WriteSettings("old-key.ini", "# 0.2.1 file\ncontroller_options_menu = r1+dpad_up\n");
+    CHECK(VideoCoreKey(old) == SDL_SCANCODE_F3 && LauncherKey(old) == "f3");
+    for (const char* bad : {"banana", "f13", "", "escape", "space", "f1", "f2", "f10", "f11", "f1+f2"}) {
+        CHECK(!aln::IsValidSetting(aln::kVisualDiagKeyKey, bad));
+        CHECK(VideoCoreKey(WriteSettings("bad-key.ini", std::string("visual_diagnostics_key = ") + bad + "\n")) ==
+              SDL_SCANCODE_F3);
+    }
+    CHECK(VideoCoreKey(WriteSettings("upper-key.ini", "visual_diagnostics_key = PgUp\r\n")) == SDL_SCANCODE_PAGEUP);
+
+    // Every choice saved and read back alike; customized values kept.
+    const std::string path = WriteSettings("key.ini", "# notes\ncontroller_options_menu = l1+dpad_up\nskip_intro = 1\n");
+    const int expected[] = {SDL_SCANCODE_F3,  SDL_SCANCODE_F4,     SDL_SCANCODE_F5,   SDL_SCANCODE_F6,
+                            SDL_SCANCODE_F7,  SDL_SCANCODE_F8,     SDL_SCANCODE_F9,   SDL_SCANCODE_F12,
+                            SDL_SCANCODE_INSERT, SDL_SCANCODE_HOME, SDL_SCANCODE_END, SDL_SCANCODE_PAGEUP,
+                            SDL_SCANCODE_PAGEDOWN, 0};
+    static_assert(std::size(expected) == ALN_VISUAL_DIAG_KEY_COUNT);
+    for (int i = 0; i < ALN_VISUAL_DIAG_KEY_COUNT; ++i) {
+        const std::string key = aln_visual_diag_keys()[i].key;
+        CHECK(aln::IsValidSetting(aln::kVisualDiagKeyKey, key));
+        aln::LauncherSettings settings(aln::PathFromUtf8(path));
+        settings.Set(aln::kVisualDiagKeyKey, key);
+        CHECK(settings.Save());
+        CHECK(LauncherKey(path) == key && VideoCoreKey(path) == expected[i]);
+        CHECK(VideoCore(path) == ALN_OPTIONS_SHORTCUT_L1_DPAD_UP && Launcher(path) == "l1+dpad_up");
+        CHECK(Contains(ReadText(path), "visual_diagnostics_key = " + key + "\n"));
+        CHECK(Contains(ReadText(path), "skip_intro = 1\n") && Contains(ReadText(path), "# notes\n"));
+    }
+    CHECK(VideoCoreKey(path) == 0);
+
+    aln::LauncherSettings reset(aln::PathFromUtf8(path));
+    reset.ResetToDefaults();
+    CHECK(reset.Get(aln::kVisualDiagKeyKey, "") == "f3" && reset.Get(aln::kControllerOptionsMenuKey, "") == "l3+r3");
+    CHECK(reset.Save() && VideoCoreKey(path) == SDL_SCANCODE_F3);
+    CHECK(Contains(aln::SettingsSummary(aln::LauncherSettings(aln::PathFromUtf8(path)), nullptr, nullptr),
+                   "Options menu shortcut l3+r3, Visual Diagnostics key f3"));
+
+    // Keys in use are left out: default bindings take none of the choices.
+    aln::LauncherSettings defaults_file(aln::PathFromUtf8(WriteSettings("free.ini", "")));
+    const auto free_keys = aln::VisualDiagKeyChoices(defaults_file);
+    CHECK(free_keys.size() == size_t(ALN_VISUAL_DIAG_KEY_COUNT));
+    CHECK(free_keys.front().value == "f3" && free_keys.front().label == "F3 (Default)");
+    CHECK(free_keys.back().value == "off" && free_keys.back().label == "Off");
+    // Rebound controls and hotkeys take their keys out of the list.
+    aln::LauncherSettings rebound(aln::PathFromUtf8(
+        WriteSettings("rebound.ini", "key_cross = home\nhotkey_cheats_menu = f12\nhotkey_window_mode = f9\n")));
+    const auto rebound_keys = aln::VisualDiagKeyChoices(rebound);
+    CHECK(!Offered(rebound_keys, "home") && !Offered(rebound_keys, "f12") && !Offered(rebound_keys, "f9"));
+    CHECK(Offered(rebound_keys, "f3") && Offered(rebound_keys, "end") && rebound_keys.size() == size_t(ALN_VISUAL_DIAG_KEY_COUNT) - 3);
+    CHECK(aln::VisualDiagKeyConflict(rebound, SDL_SCANCODE_HOME) == "Cross (A)");
+    CHECK(aln::VisualDiagKeyConflict(rebound, SDL_SCANCODE_F12) == "Cheats menu");
+    CHECK(aln::VisualDiagKeyConflict(rebound, SDL_SCANCODE_F1) == "Options menu");
+    CHECK(aln::VisualDiagKeyConflict(rebound, SDL_SCANCODE_F2) == "Frame counter");
+    // F9 is the developer's pad recording key only while ALN_PAD_RECORD is set.
+    CHECK(aln::PadRecordingActive() == (std::getenv("ALN_PAD_RECORD") && *std::getenv("ALN_PAD_RECORD")));
+    CHECK(aln::VisualDiagKeyConflict(defaults_file, SDL_SCANCODE_F9) ==
+          (aln::PadRecordingActive() ? std::string("Pad recording (developer)") : std::string()));
+
+    // The help names the key, or says the shortcut is disabled.
+    aln::LauncherSettings help(aln::PathFromUtf8(WriteSettings("help.ini", "")));
+    CHECK(aln::VisualDiagnosticsHelp(help) ==
+          "Press F3 during gameplay to enable or disable Visual Diagnostics. While it is On, additional rendering "
+          "information is recorded continuously until you turn it Off or close the game, to help investigate graphical "
+          "artifacts, flickering and missing effects. You can submit it through Bug Report; nothing is sent "
+          "automatically.");
+    help.Set(aln::kVisualDiagKeyKey, "pgdown");
+    CHECK(aln::VisualDiagnosticsHelp(help).starts_with("Press PageDown during gameplay"));
+    help.Set(aln::kVisualDiagKeyKey, "off");
+    CHECK(aln::VisualDiagnosticsHelp(help).starts_with("The Visual Diagnostics keyboard shortcut is disabled."));
+    CHECK(Contains(aln::VisualDiagnosticsHelp(help), "in-game Options menu (F1)"));
+
+    // In game: F1 opens the menu with any modifiers, as before; the diagnostics key alone toggles; never F1 or F2.
+    for (unsigned mods : {unsigned(SDL_KMOD_NONE), unsigned(SDL_KMOD_LSHIFT), unsigned(SDL_KMOD_LCTRL)}) {
+        CHECK(AlnOptions::IsMenuKey(SDL_SCANCODE_F1, mods));
+    }
+    CHECK(!AlnOptions::IsMenuKey(SDL_SCANCODE_F3, SDL_KMOD_NONE));
+    CHECK(AlnOptions::IsVisualDiagKey(SDL_SCANCODE_F3, SDL_KMOD_NONE, SDL_SCANCODE_F3, false));
+    CHECK(AlnOptions::IsVisualDiagKey(SDL_SCANCODE_HOME, SDL_KMOD_NUM, SDL_SCANCODE_HOME, false));
+    CHECK(!AlnOptions::IsVisualDiagKey(SDL_SCANCODE_F3, SDL_KMOD_LSHIFT, SDL_SCANCODE_F3, false));
+    CHECK(!AlnOptions::IsVisualDiagKey(SDL_SCANCODE_F4, SDL_KMOD_LALT, SDL_SCANCODE_F4, false));
+    CHECK(!AlnOptions::IsVisualDiagKey(SDL_SCANCODE_F3, SDL_KMOD_NONE, 0, false));
+    CHECK(!AlnOptions::IsVisualDiagKey(SDL_SCANCODE_F3, SDL_KMOD_NONE, SDL_SCANCODE_F5, false));
+    CHECK(!AlnOptions::IsVisualDiagKey(SDL_SCANCODE_F1, SDL_KMOD_NONE, SDL_SCANCODE_F1, false));
+    CHECK(!AlnOptions::IsVisualDiagKey(SDL_SCANCODE_F2, SDL_KMOD_NONE, SDL_SCANCODE_F2, false));
+    // F9: a toggle in normal play; while ALN_PAD_RECORD is set it is only pad recording's (the saved key stays F9).
+    CHECK(AlnOptions::IsVisualDiagKey(SDL_SCANCODE_F9, SDL_KMOD_NONE, SDL_SCANCODE_F9, false));
+    CHECK(!AlnOptions::IsVisualDiagKey(SDL_SCANCODE_F9, SDL_KMOD_NONE, SDL_SCANCODE_F9, true));
+    CHECK(AlnOptions::VisualDiagKeyBlocked(SDL_SCANCODE_F9, true) && !AlnOptions::VisualDiagKeyBlocked(SDL_SCANCODE_F9, false));
+    CHECK(AlnOptions::IsVisualDiagKey(SDL_SCANCODE_F3, SDL_KMOD_NONE, SDL_SCANCODE_F3, true));
+    CHECK(aln_visual_diag_key_scancode("f9") == SDL_SCANCODE_F9);
+    CHECK(aln::PadRecordingActive() == (aln_pad_record_active() != 0));
+    const std::string pad = ReadSource("src/runtime_pad.c");
+    CHECK(Contains(pad, "path=getenv(\"ALN_PAD_RECORD\")") && Contains(pad, "if (!path || !*path || !sdl_ready) return;"));
+
+    // The overlay: F1 first, then the diagnostics key, toggled once per press (no repeats), no menu opened.
+    const std::string overlay = ReadSource("gpu/shim/aln_overlay.cpp");
+    const size_t menu = overlay.find("if (AlnOptions::IsMenuKey(event.key.scancode, event.key.mod)) {");
+    const size_t diag = overlay.find(
+        "if (AlnOptions::IsVisualDiagKey(event.key.scancode, event.key.mod, AlnSettings::Get().visual_diag_key,\n"
+        "                                        pad_recording)) {\n"
+        "            if (down && !event.key.repeat) {\n                ToggleVisualDiagnostics();\n            }\n"
+        "            return true;");
+    CHECK(menu != std::string::npos && diag != std::string::npos && menu < diag);
+    const size_t toggle = overlay.find("void ToggleVisualDiagnostics() {");
+    const std::string toggle_body = overlay.substr(toggle, overlay.find("\n}\n", toggle) - toggle);
+    CHECK(Contains(toggle_body, "AlnVisualDiag::session.Stop(now, false)") &&
+          Contains(toggle_body, "AlnVisualDiag::session.Start(now)") && !Contains(toggle_body, "options_open"));
+    // The shortcut and the Options menu row drive the one session.
+    const std::string options_menu = ReadSource("gpu/shim/aln_options_menu.cpp");
+    CHECK(Contains(options_menu, "LogLines(AlnVisualDiag::session.Active() ? AlnVisualDiag::session.Stop(now, false)"));
+    CHECK(Contains(overlay, "static const bool pad_recording = aln_pad_record_active() != 0;"));
+    // The menu row does not depend on the keyboard shortcut: it is there whatever the key, Off or blocked.
+    const size_t rows_at = options_menu.find("std::vector<RowRef> RowsOf(Page page) {");
+    const std::string rows = options_menu.substr(rows_at, options_menu.find("\n}\n", rows_at) - rows_at);
+    CHECK(Contains(rows, "rows.push_back({Kind::VisualDiagnostics, 0});") && !Contains(rows, "visual_diag_key"));
+
+    // The launcher: the shortcut row with the port hotkeys on Controls, the explanation on Graphics.
+    const std::string launcher = ReadSource("launcher/launcher.cpp");
+    const std::string controls = launcher.substr(launcher.find("void PageControls(trg::Ui& ui) {"));
+    const size_t hotkeys = controls.find("ui.Section(\"Port hotkeys\", true)");
+    const size_t row = controls.find("VisualDiagKeyRow(ui);");
+    CHECK(hotkeys != std::string::npos && hotkeys < row && row < controls.find("ui.Section(\"Controller shortcuts\", true)"));
+    const std::string graphics = launcher.substr(launcher.find("void PageGraphics(trg::Ui& ui) {"),
+                                                 launcher.find("void VisualDiagKeyRow(") - launcher.find("void PageGraphics(trg::Ui& ui) {"));
+    CHECK(!Contains(graphics, "VisualDiagKeyRow(ui);") && Contains(graphics, "ui.Help(VisualDiagnosticsHelp(settings_).c_str());"));
+    CHECK(Contains(launcher, "ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(FLT_MAX, room));"));
+    CHECK(Contains(launcher, "F1 always works") && !Contains(launcher, "Shift+F1"));
+    CHECK(!Contains(launcher, "OptionsMenuKeyRow") && !Contains(launcher, "options_menu_key"));
 }
 
 // 4, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16: the overlay's recognition, one controller at a time.
@@ -651,16 +814,17 @@ void TestHelpText() {
     CHECK(AlnOptions::MenuShortcutsText("F1", ALN_OPTIONS_SHORTCUT_R1_DPAD_UP) == "F1  /  R1 + D-pad Up");
     CHECK(AlnOptions::MenuShortcutsText("F1", ALN_OPTIONS_SHORTCUT_OFF) == "F1  (Controller shortcut Off)");
     CHECK(AlnOptions::MenuShortcutsText("F1", 99) == "F1  /  L3 + R3");
+    CHECK(AlnOptions::MenuShortcutsText(AlnOptions::kMenuKeyName, ALN_OPTIONS_SHORTCUT_L3_R3) == "F1  /  L3 + R3");
     CHECK(Contains(AlnOptions::PageNote(AlnOptions::Page::Controls), "controller shortcuts"));
     const std::string menu = ReadSource("gpu/shim/aln_options_menu.cpp");
-    CHECK(Contains(menu, "AlnOptions::MenuShortcutsText(KeyName(AlnOptions::kKey), settings.options_shortcut)"));
+    CHECK(Contains(menu, "AlnOptions::MenuShortcutsText(AlnOptions::kMenuKeyName, settings.options_shortcut)"));
     CHECK(!Contains(menu, "\"  /  L3 + R3\""));
 }
 
 // 5, 7, 8, 14, 17: the overlay and the pad layer use the one setting and keep F1 and F10 apart from it.
 void TestWiring() {
-    CHECK(AlnOptions::kKey == SDL_SCANCODE_F1);
     const AlnSettings::Values defaults;
+    CHECK(defaults.visual_diag_key == SDL_SCANCODE_F3);
     CHECK(defaults.cheat_menu_key == SDL_SCANCODE_F10);
     CHECK(aln::menu::TogglePress(false, false, false) == aln::menu::ToggleAction::Open);
     CHECK(aln::menu::TogglePress(false, true, false) == aln::menu::ToggleAction::Close);
@@ -668,7 +832,8 @@ void TestWiring() {
 
     const std::string overlay = ReadSource("gpu/shim/aln_overlay.cpp");
     // F1 is its own path: it never asks the controller setting.
-    const size_t f1 = overlay.find("if (event.key.scancode == AlnOptions::kKey) {");
+    const size_t f1 =
+        overlay.find("if (AlnOptions::IsMenuKey(event.key.scancode, event.key.mod)) {");
     CHECK(f1 != std::string::npos);
     const std::string f1_block = overlay.substr(f1, overlay.find("return true;", f1) - f1);
     CHECK(Contains(f1_block, "PressOptionsMenuKey(event.key.repeat);") && !Contains(f1_block, "shortcut"));
@@ -744,6 +909,7 @@ int main(int argc, char** argv) {
     TestWiring();
     if (!g_failures) {
         TestPersistence();
+        TestVisualDiagKey();
         std::error_code error;
         fs::remove_all(RootPath(), error);
     }

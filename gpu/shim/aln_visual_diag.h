@@ -1,0 +1,2445 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// ALN-GNXP8B: visual-effects counters for a line a minute, a bounded event history in guest frames, the Visual
+// Diagnostics session with its captures and final summary. Free of Vulkan and of guest memory: only identifiers,
+// sizes and outcomes are kept.
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <map>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <system_error>
+#include <vector>
+
+#include "aln_visual_timeline.h"
+
+namespace AlnVisualDiag {
+
+enum class Count : unsigned {
+    GdsDispatches,
+    GdsIndirectDispatches,
+    GdsFills,
+    GdsCopiesIn,
+    GdsCopiesOut,
+    GdsStoreReads,
+    IndirectDraws,
+    IndirectDrawsGpuArgs,
+    IndirectDispatches,
+    FeedbackLoopPasses,
+    FeedbackLoopGeneral,
+    PartialPageChecks,
+    OnePageChecks,
+    RewrittenChecks,
+    // Texture recheck outcomes (Discrepancy).
+    MissedInvalidations,
+    StaleNoUpload,
+    ChangedAfterUpload,
+    ChangeAlreadyUploaded,
+    ChangeAmbiguous,
+    PendingGpuUpdates,
+    UnchangedReuploads,
+    SessionPasses,
+    SessionClearPasses,
+    SessionFeedbackPasses,
+    SessionGeneralPasses,
+    CapturesRequested,
+    GuestFrames,
+    Submissions,
+    DroppedEvents,
+    Num
+};
+
+using Counters = std::array<std::atomic<std::uint64_t>, std::size_t(Count::Num)>;
+using Snapshot = std::array<std::uint64_t, std::size_t(Count::Num)>;
+
+inline Counters counters{};
+
+inline void Add(Count count, std::uint64_t n = 1, Counters& c = counters) {
+    c[std::size_t(count)].fetch_add(n, std::memory_order_relaxed);
+}
+
+inline Snapshot Take(const Counters& c = counters) {
+    Snapshot s{};
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        s[i] = c[i].load(std::memory_order_relaxed);
+    }
+    return s;
+}
+
+inline Snapshot Since(const Snapshot& now, const Snapshot& before) {
+    Snapshot s{};
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        s[i] = now[i] - before[i];
+    }
+    return s;
+}
+
+inline std::uint64_t Get(const Snapshot& s, Count count) {
+    return s[std::size_t(count)];
+}
+
+inline unsigned long long U(std::uint64_t v) {
+    return static_cast<unsigned long long>(v);
+}
+
+// Compute shaders that bind the GDS buffer, by use. Keys are kept for the session; a full table counts the rest apart.
+class ShaderTally {
+public:
+    static constexpr std::size_t Slots = 256;
+    static constexpr std::size_t Probes = 16;
+
+    void Note(std::uint64_t hash) noexcept {
+        if (hash == 0) {
+            hash = ~0ull;
+        }
+        for (std::size_t i = 0; i < Probes; ++i) {
+            Slot& slot = slots_[(hash + i) % Slots];
+            std::uint64_t key = slot.key.load(std::memory_order_acquire);
+            if (key == 0 && slot.key.compare_exchange_strong(key, hash, std::memory_order_acq_rel)) {
+                key = hash;
+            }
+            if (key == hash) {
+                slot.uses.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+        untracked_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    struct Entry {
+        std::uint64_t hash;
+        std::uint64_t uses;
+    };
+
+    // Uses since `previous` (indexed like the slots, updated), most used first.
+    std::vector<Entry> TopSince(std::array<std::uint64_t, Slots>& previous, std::size_t most) const {
+        std::vector<Entry> out;
+        for (std::size_t i = 0; i < Slots; ++i) {
+            const std::uint64_t key = slots_[i].key.load(std::memory_order_acquire);
+            const std::uint64_t uses = slots_[i].uses.load(std::memory_order_relaxed);
+            if (key != 0 && uses > previous[i]) {
+                out.push_back({key, uses - previous[i]});
+            }
+            previous[i] = uses;
+        }
+        std::sort(out.begin(), out.end(), [](const Entry& a, const Entry& b) {
+            return a.uses != b.uses ? a.uses > b.uses : a.hash < b.hash;
+        });
+        if (out.size() > most) {
+            out.resize(most);
+        }
+        return out;
+    }
+
+    std::uint64_t Keys() const noexcept {
+        std::uint64_t n = 0;
+        for (const Slot& slot : slots_) n += slot.key.load(std::memory_order_relaxed) != 0;
+        return n;
+    }
+
+    std::uint64_t Untracked() const noexcept {
+        return untracked_.load(std::memory_order_relaxed);
+    }
+
+private:
+    struct Slot {
+        std::atomic<std::uint64_t> key{0};
+        std::atomic<std::uint64_t> uses{0};
+    };
+    std::array<Slot, Slots> slots_{};
+    std::atomic<std::uint64_t> untracked_{0};
+};
+
+inline ShaderTally gds_shaders;
+
+enum class Kind : std::uint8_t {
+    GdsDispatch,      ///< a: cs hash, b: groups (0 for indirect), c: indirect args address
+    GdsFill,          ///< a: GDS byte offset, b: bytes, c: value
+    GdsCopyIn,        ///< a: GDS byte offset, b: bytes, c: source address
+    GdsCopyOut,       ///< a: GDS byte offset, b: bytes, c: destination address
+    GdsStoreRead,     ///< a: GDS dword index, c: destination address
+    IndirectDraw,     ///< a: vs hash, b: ps hash, c: args address; detail bit 0: GPU-written args, bit 1: count buffer
+    IndirectDispatch, ///< a: cs hash, c: args address; detail bit 0: GPU-written args
+    TextureCheck,     ///< a: image address, b: bytes | image uid << 32, c: PackImage; detail: CheckDetail
+    Pass,             ///< a: color 0 address, b: PackImage of color 0, c: depth address; detail: PassFlags
+    BufferWrite,      ///< a: shader hash, b: address, c: size; a buffer bound for writing (session only)
+    FrameEnd,         ///< a: the guest frame that ended; detail 1: a blank flip
+};
+inline constexpr int KindCount = 11;
+
+enum class Check : std::uint8_t { PartialPage, OnePage, Rewritten };
+enum PassFlags : std::uint8_t { PassFeedbackLoop = 1, PassGeneralLayout = 2, PassClear = 4, PassColors = 0xF0 };
+
+// What a texture recheck found. Only StaleNoUpload and ChangedAfterUpload show that the GPU held older bytes than the
+// guest at a use; MissedInvalidation is a write next to the image caught before its use.
+enum class Discrepancy : std::uint8_t {
+    Unchanged,
+    MissedInvalidation,
+    StaleNoUpload,
+    ChangedAfterUpload,
+    ChangeAlreadyUploaded,
+    ChangeAmbiguous,
+    PendingGpuUpdate,
+    UnchangedReupload,
+    Count
+};
+
+inline const char* DiscrepancyName(Discrepancy d) {
+    switch (d) {
+    case Discrepancy::Unchanged: return "unchanged";
+    case Discrepancy::MissedInvalidation: return "missed invalidation caught before use";
+    case Discrepancy::StaleNoUpload: return "stale: changed with no upload since the last check";
+    case Discrepancy::ChangedAfterUpload: return "stale: changed after its last upload";
+    case Discrepancy::ChangeAlreadyUploaded: return "normal change, already uploaded";
+    case Discrepancy::ChangeAmbiguous: return "changed, uploaded in between (content not compared)";
+    case Discrepancy::PendingGpuUpdate: return "pending GPU-side update";
+    case Discrepancy::UnchangedReupload: return "upload of unchanged content";
+    case Discrepancy::Count: break;
+    }
+    return "?";
+}
+
+inline bool IsStale(Discrepancy d) {
+    return d == Discrepancy::StaleNoUpload || d == Discrepancy::ChangedAfterUpload;
+}
+
+// The rewritten-table check: the bytes changed since the last check with nothing pending. `uploaded_hash_known` is
+// only true while a session hashes small uploads.
+inline Discrepancy ClassifyRewrite(bool changed, bool gpu_dirty, bool uploaded_since, bool uploaded_hash_known,
+                                   bool equals_uploaded) {
+    if (gpu_dirty) return Discrepancy::PendingGpuUpdate;
+    if (!changed) return Discrepancy::Unchanged;
+    if (!uploaded_since) return Discrepancy::StaleNoUpload;
+    if (!uploaded_hash_known) return Discrepancy::ChangeAmbiguous;
+    return equals_uploaded ? Discrepancy::ChangeAlreadyUploaded : Discrepancy::ChangedAfterUpload;
+}
+
+inline constexpr Count DiscrepancyCount(Discrepancy d) {
+    switch (d) {
+    case Discrepancy::MissedInvalidation: return Count::MissedInvalidations;
+    case Discrepancy::StaleNoUpload: return Count::StaleNoUpload;
+    case Discrepancy::ChangedAfterUpload: return Count::ChangedAfterUpload;
+    case Discrepancy::ChangeAlreadyUploaded: return Count::ChangeAlreadyUploaded;
+    case Discrepancy::ChangeAmbiguous: return Count::ChangeAmbiguous;
+    case Discrepancy::PendingGpuUpdate: return Count::PendingGpuUpdates;
+    case Discrepancy::UnchangedReupload: return Count::UnchangedReuploads;
+    default: return Count::Num;
+    }
+}
+
+inline constexpr std::uint64_t PackImage(std::uint32_t format, std::uint32_t width, std::uint32_t height) {
+    return std::uint64_t(format & 0xFFFF) | std::uint64_t(std::min(width, 0xFFFFu)) << 16 |
+           std::uint64_t(std::min(height, 0xFFFFu)) << 32;
+}
+
+inline constexpr std::uint8_t CheckDetail(Check check, Discrepancy d) {
+    return std::uint8_t(std::uint8_t(check) << 4 | std::uint8_t(d));
+}
+
+struct Event {
+    std::uint64_t seq = 0; ///< position in the history, from 1
+    std::uint64_t submit = 0;
+    std::uint64_t frame = 0; ///< the guest frame in progress when it was recorded
+    std::uint64_t a = 0, b = 0, c = 0;
+    Kind kind{};
+    std::uint8_t detail = 0;
+};
+
+// Kept whatever the detailed ring holds: texture findings, feedback loops in the general layout and frame ends.
+inline bool Important(Kind kind, std::uint8_t detail) {
+    if (kind == Kind::TextureCheck) return Discrepancy(detail & 0x0F) != Discrepancy::Unchanged;
+    if (kind == Kind::Pass) return (detail & PassGeneralLayout) != 0;
+    return kind == Kind::FrameEnd;
+}
+
+// What one guest frame did, counted as its events are recorded: it survives the detailed history being overwritten.
+struct FrameSummary {
+    enum class Detail : std::uint8_t { Full, Partial, SummaryOnly, Incomplete, Unavailable };
+    std::uint64_t frame = 0, first_submit = 0, last_submit = 0, submits = 0;
+    std::uint64_t first_seq = 0, last_seq = 0;
+    std::array<std::uint64_t, KindCount> kinds{};
+    std::array<std::uint64_t, KindCount> budget_dropped{};
+    std::array<std::uint64_t, std::size_t(Discrepancy::Count)> findings{};
+    std::uint64_t clears = 0, feedback = 0, general = 0;
+    bool ended = false, blank = false;
+    Detail detail = Detail::Unavailable;
+
+    std::uint64_t BudgetDropped() const {
+        std::uint64_t n = 0;
+        for (std::uint64_t v : budget_dropped) n += v;
+        return n;
+    }
+};
+
+inline const char* DetailName(FrameSummary::Detail d) {
+    switch (d) {
+    case FrameSummary::Detail::Full: return "full";
+    case FrameSummary::Detail::Partial: return "partial";
+    case FrameSummary::Detail::SummaryOnly: return "summary";
+    case FrameSummary::Detail::Incomplete: return "incomplete";
+    case FrameSummary::Detail::Unavailable: return "unavailable";
+    }
+    return "?";
+}
+
+// Lock-free event rings. A writer claims its slot with a compare-and-swap, so two writers never fill one slot together;
+// a writer that finds its slot still being written, or already reused, drops its event (counted). While a session runs
+// the detailed ring is a larger allocation, freed once no writer uses it any more; each frame may only take a share of
+// it, so one busy frame cannot evict the frames before it.
+class History {
+public:
+    static constexpr std::size_t Capacity = 8192;        ///< always present
+    static constexpr std::size_t SessionCapacity = 131072; ///< while a session runs
+    static constexpr std::size_t ImportantCapacity = 16384;
+    static constexpr std::size_t SummaryFrames = 128;
+    static constexpr std::size_t FrameShareDivisor = 40;  ///< a frame takes at most capacity / 40 ordinary events
+    static constexpr std::uint64_t Busy = 1ull << 63;
+
+    struct Slot {
+        std::atomic<std::uint64_t> seq{0}, frame_submit{0}, a{0}, b{0}, c{0};
+        std::atomic<std::uint32_t> kind_detail{0};
+    };
+
+    History() : base_(Capacity) {}
+    ~History() {
+        Shrink();
+    }
+    History(const History&) = delete;
+    History& operator=(const History&) = delete;
+
+    void Record(Kind kind, std::uint8_t detail, std::uint64_t a, std::uint64_t b = 0, std::uint64_t c = 0) noexcept {
+        const std::uint64_t frame = frame_.load(std::memory_order_relaxed);
+        const std::uint64_t submit = submit_.load(std::memory_order_relaxed);
+        FrameSlot& summary = frames_[frame % SummaryFrames];
+        const bool important = Important(kind, detail);
+        Storage* storage = Acquire(current_);
+        if (!storage) return;
+        // An event over its frame's share takes no sequence number, so it cannot push older frames out of the ring.
+        if (!important && summary.detailed.fetch_add(1, std::memory_order_relaxed) >= storage->capacity / FrameShareDivisor) {
+            Release(storage);
+            Count(summary, kind, detail, 0);
+            summary.budget_dropped[std::size_t(kind)].fetch_add(1, std::memory_order_relaxed);
+            budget_dropped_[std::size_t(kind)].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        const std::uint64_t seq = head_.fetch_add(1, std::memory_order_relaxed) + 1;
+        Count(summary, kind, detail, seq);
+        if (important) Publish(important_, seq, frame, submit, kind, detail, a, b, c);
+        Write(*storage, seq, frame, submit, kind, detail, a, b, c);
+        Release(storage);
+    }
+
+    std::uint64_t Head() const noexcept {
+        return head_.load(std::memory_order_acquire);
+    }
+    std::uint64_t Submit() const noexcept {
+        return submit_.load(std::memory_order_relaxed);
+    }
+    std::uint64_t Frame() const noexcept {
+        return frame_.load(std::memory_order_acquire);
+    }
+    std::uint64_t Dropped() const noexcept {
+        return dropped_.load(std::memory_order_relaxed);
+    }
+    std::array<std::uint64_t, KindCount> BudgetDropped() const noexcept {
+        std::array<std::uint64_t, KindCount> out{};
+        for (std::size_t i = 0; i < out.size(); ++i) out[i] = budget_dropped_[i].load(std::memory_order_relaxed);
+        return out;
+    }
+    std::size_t DetailCapacity() const noexcept {
+        Storage* s = current_.load(std::memory_order_acquire);
+        return s ? s->capacity : 0;
+    }
+    /// Bytes the rings hold now.
+    std::size_t Bytes() const noexcept {
+        std::size_t bytes = sizeof(*this) + base_.capacity * sizeof(Slot);
+        std::lock_guard lock{grow_mutex_};
+        if (large_) bytes += sizeof(Storage) + large_->capacity * sizeof(Slot);
+        if (important_store_) bytes += sizeof(Storage) + important_store_->capacity * sizeof(Slot);
+        return bytes;
+    }
+
+    /// Ends the current guest submission: returns its index, which its events carry.
+    std::uint64_t NextSubmit() noexcept {
+        const std::uint64_t submit = submit_.fetch_add(1, std::memory_order_relaxed);
+        FrameSlot& slot = frames_[frame_.load(std::memory_order_relaxed) % SummaryFrames];
+        if (slot.submits.fetch_add(1, std::memory_order_relaxed) == 0) slot.first_submit.store(submit, std::memory_order_relaxed);
+        slot.last_submit.store(submit, std::memory_order_relaxed);
+        return submit;
+    }
+
+    /// GPU command thread, at a guest flip: ends the guest frame in progress and returns its index.
+    std::uint64_t EndFrame(bool blank) noexcept {
+        const std::uint64_t frame = frame_.load(std::memory_order_relaxed);
+        Record(Kind::FrameEnd, blank ? 1 : 0, frame);
+        FrameSlot& slot = frames_[frame % SummaryFrames];
+        slot.blank.store(blank, std::memory_order_relaxed);
+        slot.ended.store(true, std::memory_order_release);
+        Begin(frames_[(frame + 1) % SummaryFrames], frame + 1);
+        return frame_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    /// While a session runs: the larger detailed ring and the ring of important events. Writers in flight finish in
+    /// whichever ring they took; what the old ring held is carried over.
+    void Grow() {
+        std::lock_guard lock{grow_mutex_};
+        if (large_) return;
+        large_ = std::make_unique<Storage>(SessionCapacity);
+        important_store_ = std::make_unique<Storage>(ImportantCapacity);
+        for (const Event& e : ReadStorage(base_, 0)) {
+            Write(*large_, e.seq, e.frame, e.submit, e.kind, e.detail, e.a, e.b, e.c);
+        }
+        important_.store(important_store_.get(), std::memory_order_release);
+        current_.store(large_.get(), std::memory_order_release);
+    }
+
+    /// Back to the permanent ring; the session rings are freed once no writer or reader uses them.
+    void Shrink() {
+        std::unique_ptr<Storage> large, important;
+        {
+            std::lock_guard lock{grow_mutex_};
+            if (!large_) return;
+            current_.store(&base_, std::memory_order_release);
+            important_.store(nullptr, std::memory_order_release);
+            large = std::move(large_);
+            important = std::move(important_store_);
+        }
+        for (Storage* s : {large.get(), important.get()}) {
+            while (s->users.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+        }
+    }
+
+    // Events still held whose frame is at least `first_frame`, in order, important ones included.
+    std::vector<Event> Read(std::uint64_t first_frame) const {
+        std::vector<Event> out;
+        if (Storage* s = Acquire(current_)) {
+            out = ReadStorage(*s, first_frame);
+            Release(s);
+        }
+        if (Storage* s = Acquire(important_)) {
+            for (const Event& e : ReadStorage(*s, first_frame)) out.push_back(e);
+            Release(s);
+            std::sort(out.begin(), out.end(), [](const Event& x, const Event& y) { return x.seq < y.seq; });
+            out.erase(std::unique(out.begin(), out.end(), [](const Event& x, const Event& y) { return x.seq == y.seq; }),
+                      out.end());
+        }
+        return out;
+    }
+
+    /// The oldest sequence number the detailed ring can still hold.
+    std::uint64_t OldestDetailed() const noexcept {
+        const std::uint64_t head = Head();
+        const std::size_t capacity = DetailCapacity();
+        return head > capacity ? head - capacity + 1 : 1;
+    }
+
+    // Frame summaries of [from, to); a frame whose slot was reused since is Unavailable.
+    std::vector<FrameSummary> Summaries(std::uint64_t from, std::uint64_t to) const {
+        std::vector<FrameSummary> out;
+        const std::uint64_t current = Frame();
+        if (to > current + 1) to = current + 1;
+        if (to > from && to - from > SummaryFrames) from = to - SummaryFrames;
+        const std::uint64_t oldest = OldestDetailed();
+        for (std::uint64_t f = from; f < to; ++f) {
+            const FrameSlot& slot = frames_[f % SummaryFrames];
+            FrameSummary s;
+            s.frame = f;
+            if (slot.frame.load(std::memory_order_acquire) != f) {
+                out.push_back(s);
+                continue;
+            }
+            s.ended = slot.ended.load(std::memory_order_acquire);
+            s.blank = slot.blank.load(std::memory_order_relaxed);
+            s.submits = slot.submits.load(std::memory_order_relaxed);
+            s.first_submit = slot.first_submit.load(std::memory_order_relaxed);
+            s.last_submit = slot.last_submit.load(std::memory_order_relaxed);
+            s.first_seq = slot.first_seq.load(std::memory_order_relaxed);
+            s.last_seq = slot.last_seq.load(std::memory_order_relaxed);
+            for (std::size_t i = 0; i < KindCount; ++i) {
+                s.kinds[i] = slot.kinds[i].load(std::memory_order_relaxed);
+                s.budget_dropped[i] = slot.budget_dropped[i].load(std::memory_order_relaxed);
+            }
+            for (std::size_t i = 0; i < s.findings.size(); ++i) s.findings[i] = slot.findings[i].load(std::memory_order_relaxed);
+            s.clears = slot.clears.load(std::memory_order_relaxed);
+            s.feedback = slot.feedback.load(std::memory_order_relaxed);
+            s.general = slot.general.load(std::memory_order_relaxed);
+            if (!s.ended) {
+                s.detail = FrameSummary::Detail::Incomplete;
+            } else if (s.last_seq == 0 || s.last_seq < oldest) {
+                s.detail = FrameSummary::Detail::SummaryOnly;
+            } else if (s.first_seq < oldest || s.BudgetDropped() != 0) {
+                s.detail = FrameSummary::Detail::Partial;
+            } else {
+                s.detail = FrameSummary::Detail::Full;
+            }
+            out.push_back(s);
+        }
+        return out;
+    }
+
+private:
+    struct Storage {
+        explicit Storage(std::size_t n) : capacity(n), slots(new Slot[n]) {}
+        std::size_t capacity;
+        std::unique_ptr<Slot[]> slots;
+        std::atomic<int> users{0};
+    };
+
+    struct FrameSlot {
+        std::atomic<std::uint64_t> frame{0}, first_submit{0}, last_submit{0}, submits{0}, first_seq{0}, last_seq{0};
+        std::atomic<std::uint64_t> detailed{0}, clears{0}, feedback{0}, general{0};
+        std::array<std::atomic<std::uint64_t>, KindCount> kinds{}, budget_dropped{};
+        std::array<std::atomic<std::uint64_t>, std::size_t(Discrepancy::Count)> findings{};
+        std::atomic<bool> ended{false}, blank{false};
+    };
+
+    static void Begin(FrameSlot& slot, std::uint64_t frame) noexcept {
+        slot.ended.store(false, std::memory_order_relaxed);
+        slot.blank.store(false, std::memory_order_relaxed);
+        for (auto* v : {&slot.first_submit, &slot.last_submit, &slot.submits, &slot.first_seq, &slot.last_seq,
+                        &slot.detailed, &slot.clears, &slot.feedback, &slot.general}) {
+            v->store(0, std::memory_order_relaxed);
+        }
+        for (auto& v : slot.kinds) v.store(0, std::memory_order_relaxed);
+        for (auto& v : slot.budget_dropped) v.store(0, std::memory_order_relaxed);
+        for (auto& v : slot.findings) v.store(0, std::memory_order_relaxed);
+        slot.frame.store(frame, std::memory_order_release);
+    }
+
+    static void Count(FrameSlot& slot, Kind kind, std::uint8_t detail, std::uint64_t seq) noexcept {
+        slot.kinds[std::size_t(kind)].fetch_add(1, std::memory_order_relaxed);
+        std::uint64_t first = 0;
+        slot.first_seq.compare_exchange_strong(first, seq, std::memory_order_relaxed);
+        std::uint64_t last = slot.last_seq.load(std::memory_order_relaxed);
+        while (last < seq && !slot.last_seq.compare_exchange_weak(last, seq, std::memory_order_relaxed)) {
+        }
+        if (kind == Kind::Pass) {
+            if (detail & PassClear) slot.clears.fetch_add(1, std::memory_order_relaxed);
+            if (detail & PassFeedbackLoop) slot.feedback.fetch_add(1, std::memory_order_relaxed);
+            if (detail & PassGeneralLayout) slot.general.fetch_add(1, std::memory_order_relaxed);
+        } else if (kind == Kind::TextureCheck) {
+            slot.findings[std::size_t(detail & 0x0F) % slot.findings.size()].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    static Storage* Acquire(const std::atomic<Storage*>& which) noexcept {
+        for (;;) {
+            Storage* s = which.load(std::memory_order_acquire);
+            if (!s) return nullptr;
+            s->users.fetch_add(1, std::memory_order_acq_rel);
+            if (which.load(std::memory_order_acquire) == s) return s;
+            s->users.fetch_sub(1, std::memory_order_release);
+        }
+    }
+    static void Release(Storage* s) noexcept {
+        s->users.fetch_sub(1, std::memory_order_release);
+    }
+
+    void Publish(const std::atomic<Storage*>& which, std::uint64_t seq, std::uint64_t frame, std::uint64_t submit, Kind kind,
+                 std::uint8_t detail, std::uint64_t a, std::uint64_t b, std::uint64_t c) noexcept {
+        if (Storage* s = Acquire(which)) {
+            Write(*s, seq, frame, submit, kind, detail, a, b, c);
+            Release(s);
+        }
+    }
+
+    void Write(Storage& storage, std::uint64_t seq, std::uint64_t frame, std::uint64_t submit, Kind kind,
+               std::uint8_t detail, std::uint64_t a, std::uint64_t b, std::uint64_t c) noexcept {
+        Slot& slot = storage.slots[seq % storage.capacity];
+        std::uint64_t held = slot.seq.load(std::memory_order_acquire);
+        if ((held & Busy) || held >= seq || !slot.seq.compare_exchange_strong(held, seq | Busy, std::memory_order_acq_rel)) {
+            dropped_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        slot.frame_submit.store((frame & 0xFFFFFFFFull) << 32 | (submit & 0xFFFFFFFFull), std::memory_order_relaxed);
+        slot.a.store(a, std::memory_order_relaxed);
+        slot.b.store(b, std::memory_order_relaxed);
+        slot.c.store(c, std::memory_order_relaxed);
+        slot.kind_detail.store(std::uint32_t(kind) | std::uint32_t(detail) << 8, std::memory_order_relaxed);
+        slot.seq.store(seq, std::memory_order_release);
+    }
+
+    std::vector<Event> ReadStorage(const Storage& storage, std::uint64_t first_frame) const {
+        const std::uint64_t head = Head();
+        const std::uint64_t first = head > storage.capacity ? head - storage.capacity + 1 : 1;
+        const std::uint32_t frame_high = std::uint32_t(Frame() >> 32);
+        std::vector<Event> out;
+        for (std::uint64_t seq = first; seq <= head; ++seq) {
+            const Slot& slot = storage.slots[seq % storage.capacity];
+            if (slot.seq.load(std::memory_order_acquire) != seq) continue;
+            Event e;
+            e.seq = seq;
+            const std::uint64_t fs = slot.frame_submit.load(std::memory_order_relaxed);
+            e.frame = std::uint64_t(frame_high) << 32 | (fs >> 32);
+            e.submit = fs & 0xFFFFFFFFull;
+            e.a = slot.a.load(std::memory_order_relaxed);
+            e.b = slot.b.load(std::memory_order_relaxed);
+            e.c = slot.c.load(std::memory_order_relaxed);
+            const std::uint32_t kd = slot.kind_detail.load(std::memory_order_relaxed);
+            e.kind = Kind(kd & 0xFF);
+            e.detail = std::uint8_t(kd >> 8);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.seq.load(std::memory_order_relaxed) == seq && e.frame >= first_frame) out.push_back(e);
+        }
+        return out;
+    }
+
+    Storage base_;
+    std::atomic<Storage*> current_{&base_};
+    std::atomic<Storage*> important_{nullptr};
+    std::unique_ptr<Storage> large_, important_store_;
+    mutable std::mutex grow_mutex_;
+    std::array<FrameSlot, SummaryFrames> frames_{};
+    std::array<std::atomic<std::uint64_t>, KindCount> budget_dropped_{};
+    std::atomic<std::uint64_t> head_{0};
+    std::atomic<std::uint64_t> submit_{0};
+    std::atomic<std::uint64_t> frame_{0};
+    std::atomic<std::uint64_t> dropped_{0};
+};
+
+inline History history;
+
+// ---------------------------------------------------------------------------------------------------------------
+// The session timeline (aln_visual_timeline.h): a checkpoint every 10 s and anomalies as they are found, written by
+// its own thread beside the run's log. Producers only fill a bounded queue; nothing here waits on the GPU.
+
+namespace Timeline = AlnVisualTimeline;
+
+class Disk {
+public:
+    virtual ~Disk() = default;
+
+    virtual std::string Read(const std::string& path, std::size_t most) {
+        std::string out;
+        if (FILE* f = std::fopen(path.c_str(), "rb")) {
+            out.resize(most);
+            out.resize(std::fread(out.data(), 1, most, f));
+            std::fclose(f);
+        }
+        return out;
+    }
+
+    // Opened and closed per write, so a reader (the launcher) or a crash never finds it held.
+    virtual bool Append(const std::string& path, std::string_view text) {
+        FILE* f = std::fopen(path.c_str(), "ab");
+        if (!f) return false;
+        const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+        return std::fclose(f) == 0 && ok;
+    }
+
+    virtual bool Replace(const std::string& path, std::string_view text) {
+        const std::string temp = path + ".tmp";
+        if (FILE* f = std::fopen(temp.c_str(), "wb")) {
+            const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+            if (std::fclose(f) == 0 && ok) {
+                std::error_code ec;
+                std::filesystem::rename(std::filesystem::path(temp), std::filesystem::path(path), ec);
+                if (!ec) return true;
+            }
+            std::remove(temp.c_str());
+        }
+        // A reader holding the file can refuse the rename; the file is then rewritten in place.
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) return false;
+        const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+        return std::fclose(f) == 0 && ok;
+    }
+};
+
+enum class AnomalyKind : std::uint8_t {
+    StaleNoUpload,
+    StaleAfterUpload,
+    MissedInvalidation,
+    FeedbackGeneral,
+    HistoryDropped,
+    QueueFull,
+    CaptureIncomplete,
+    GpuError,
+};
+
+inline const char* AnomalyName(AnomalyKind k) {
+    switch (k) {
+    case AnomalyKind::StaleNoUpload: return "stale-texture";
+    case AnomalyKind::StaleAfterUpload: return "texture-changed-after-upload";
+    case AnomalyKind::MissedInvalidation: return "missed-invalidation";
+    case AnomalyKind::FeedbackGeneral: return "feedback-loop-general";
+    case AnomalyKind::HistoryDropped: return "history-dropped";
+    case AnomalyKind::QueueFull: return "timeline-queue-full";
+    case AnomalyKind::CaptureIncomplete: return "capture-incomplete";
+    case AnomalyKind::GpuError: return "gpu-error";
+    }
+    return "?";
+}
+
+inline Timeline::Confidence AnomalyConfidence(AnomalyKind k) {
+    switch (k) {
+    case AnomalyKind::StaleNoUpload:
+    case AnomalyKind::StaleAfterUpload: return Timeline::Confidence::Confirmed;
+    case AnomalyKind::MissedInvalidation: return Timeline::Confidence::Recovered;
+    case AnomalyKind::HistoryDropped:
+    case AnomalyKind::QueueFull: return Timeline::Confidence::Omission;
+    case AnomalyKind::GpuError: return Timeline::Confidence::Error;
+    default: return Timeline::Confidence::Unusual;
+    }
+}
+
+class Recorder {
+public:
+    using Clock = std::chrono::steady_clock;
+    using LogFn = void (*)(const char* line);
+    static constexpr std::size_t QueueItems = 1024;
+    // A recovered finding (a missed invalidation caught before use) is a line of its own from its third time.
+    static constexpr std::uint64_t RecoveredRepeats = 3;
+    static constexpr std::size_t UpdatesPerCheckpoint = 32;
+
+    struct Options {
+        std::size_t budget = Timeline::RunBudgetBytes;
+        std::chrono::milliseconds checkpoint{Timeline::CheckpointSeconds * 1000};
+        std::chrono::milliseconds flush{500};
+    };
+
+    Recorder() = default;
+    Recorder(Disk* disk, Options options) : disk_(disk ? disk : &default_disk_), options_(options) {}
+    Recorder(const Recorder&) = delete;
+    Recorder& operator=(const Recorder&) = delete;
+    ~Recorder() { Shutdown(std::chrono::seconds(2)); }
+
+    // The run's log, alienation_NNN.log; the timeline is alienation_NNN_visual.txt beside it. Empty: no file.
+    void SetLogPath(std::string_view log_path) {
+        std::lock_guard lock{queue_mutex_};
+        if (log_path.empty()) {
+            path_.clear();
+            return;
+        }
+        const std::size_t dot = log_path.rfind('.');
+        const std::size_t slash = log_path.find_last_of("/\\");
+        const std::string_view stem = dot != std::string_view::npos && (slash == std::string_view::npos || dot > slash)
+                                          ? log_path.substr(0, dot)
+                                          : log_path;
+        path_ = std::string(stem) + Timeline::FileSuffix;
+        log_name_ = std::string(log_path.substr(slash == std::string_view::npos ? 0 : slash + 1));
+    }
+    void SetLog(LogFn log) { log_ = log; }
+
+    std::string Path() const {
+        std::lock_guard lock{queue_mutex_};
+        return path_;
+    }
+    bool Active() const noexcept { return on_.load(std::memory_order_acquire); }
+
+    void Start(std::uint64_t session, std::uint64_t frame, std::uint64_t submit, Clock::time_point now,
+               const Snapshot& snapshot, std::uint64_t shaders_seen, std::uint64_t textures_seen,
+               std::uint64_t history_dropped, std::uint64_t over_share) {
+        {
+            std::lock_guard state{state_mutex_};
+            session_ = session;
+            session_id_.store(session, std::memory_order_relaxed);
+            start_ns_.store(Ns(now), std::memory_order_relaxed);
+            seen_ns_.store(Ns(now), std::memory_order_relaxed);
+            next_due_ns_.store(Ns(now) + Ms(options_.checkpoint) * 1000000ll, std::memory_order_relaxed);
+            last_ns_ = Ns(now);
+            last_ = snapshot;
+            last_frame_ = frame;
+            last_shaders_ = shaders_seen;
+            last_textures_ = textures_seen;
+            last_dropped_ = history_dropped;
+            last_over_ = over_share;
+            last_waits_ = Timeline::Unknown;
+            last_wait_ns_ = 0;
+        }
+        Item item{};
+        item.type = Item::Start;
+        item.session = session;
+        item.frame = frame;
+        item.submit = submit;
+        item.a = std::uint64_t(std::chrono::duration_cast<std::chrono::seconds>(
+                                   std::chrono::system_clock::now().time_since_epoch())
+                                   .count());
+        std::unique_lock lock{queue_mutex_};
+        if (queue_.capacity() < QueueItems) queue_.reserve(QueueItems);
+        queue_.push_back(item);
+        ++pushed_;
+        stopping_ = false;
+        on_.store(true, std::memory_order_release);
+        if (!running_) {
+            if (thread_.joinable()) thread_.join();
+            running_ = true;
+            thread_ = std::thread([this] { Run(); });
+        }
+        wake_.notify_one();
+    }
+
+    // Present thread, once a frame: a checkpoint when one is due.
+    void Tick(Clock::time_point now, const Counters& c, std::uint64_t frame, std::uint64_t shaders_seen,
+              std::uint64_t textures_seen, std::uint64_t history_dropped, std::uint64_t over_share,
+              std::uint64_t waits = Timeline::Unknown, std::uint64_t wait_ns = 0) {
+        if (!on_.load(std::memory_order_acquire)) return;
+        const long long ns = Ns(now);
+        seen_ns_.store(ns, std::memory_order_relaxed);
+        if (ns < next_due_ns_.load(std::memory_order_relaxed)) return;
+        std::unique_lock state{state_mutex_, std::try_to_lock};
+        if (!state || !on_.load(std::memory_order_acquire)) return;
+        const long long due = next_due_ns_.load(std::memory_order_relaxed);
+        if (ns < due) return;
+        const long long step = Ms(options_.checkpoint) * 1000000ll;
+        next_due_ns_.store(ns - due > step ? ns + step : due + step, std::memory_order_relaxed);
+        PushCheckpoint(ns, c, frame, shaders_seen, textures_seen, history_dropped, over_share, waits, wait_ns);
+    }
+
+    // The last, shorter interval and the end record; the writer finishes on its own.
+    void Stop(Clock::time_point now, bool game_closed, std::uint64_t captures, const Counters& c, std::uint64_t frame,
+              std::uint64_t shaders_seen, std::uint64_t textures_seen, std::uint64_t history_dropped,
+              std::uint64_t over_share) {
+        std::lock_guard state{state_mutex_};
+        if (!on_.load(std::memory_order_acquire)) return;
+        const long long ns = Ns(now);
+        if (ns > last_ns_) {
+            PushCheckpoint(ns, c, frame, shaders_seen, textures_seen, history_dropped, over_share, Timeline::Unknown, 0);
+        }
+        Item item{};
+        item.type = Item::End;
+        item.session = session_;
+        item.ms = Elapsed(ns);
+        item.frame = frame;
+        item.a = game_closed;
+        item.b = captures;
+        std::lock_guard lock{queue_mutex_};
+        on_.store(false, std::memory_order_release);
+        PushLocked(item, true);
+        wake_.notify_one();
+    }
+
+    void Texture(Discrepancy d, Check check, std::uint64_t address, std::uint64_t bytes, std::uint64_t uid,
+                 std::uint64_t image, std::uint64_t frame, std::uint64_t submit,
+                 const std::array<std::uint64_t, 3>& shaders) {
+        if (!on_.load(std::memory_order_acquire)) return;
+        AnomalyKind kind;
+        switch (d) {
+        case Discrepancy::StaleNoUpload: kind = AnomalyKind::StaleNoUpload; break;
+        case Discrepancy::ChangedAfterUpload: kind = AnomalyKind::StaleAfterUpload; break;
+        case Discrepancy::MissedInvalidation: kind = AnomalyKind::MissedInvalidation; break;
+        default: return;
+        }
+        Item item{};
+        item.type = Item::Anomaly;
+        item.kind = kind;
+        item.check = std::uint8_t(check);
+        item.a = address;
+        item.b = uid;
+        item.c = image;
+        item.d = bytes;
+        item.frame = frame;
+        item.submit = submit;
+        item.shaders = shaders;
+        Push(item);
+    }
+
+    void Feedback(std::uint64_t color, std::uint64_t image, std::uint64_t frame, std::uint64_t submit) {
+        if (!on_.load(std::memory_order_acquire)) return;
+        Item item{};
+        item.type = Item::Anomaly;
+        item.kind = AnomalyKind::FeedbackGeneral;
+        item.a = color;
+        item.c = image;
+        item.frame = frame;
+        item.submit = submit;
+        Push(item);
+    }
+
+    void Note(AnomalyKind kind, std::string_view what, std::uint64_t frame, std::uint64_t submit) {
+        if (!on_.load(std::memory_order_acquire)) return;
+        Item item{};
+        item.type = Item::Anomaly;
+        item.kind = kind;
+        item.frame = frame;
+        item.submit = submit;
+        const std::size_t n = std::min(what.size(), sizeof(item.text) - 1);
+        std::copy_n(what.data(), n, item.text);
+        Push(item);
+    }
+
+    // Waits up to `most` for what was queued to reach the file (game close, device loss).
+    bool Flush(std::chrono::milliseconds most) {
+        std::unique_lock lock{queue_mutex_};
+        const std::uint64_t target = pushed_;
+        wake_.notify_one();
+        return done_.wait_for(lock, most, [&] { return written_ >= target || !running_; });
+    }
+
+    // Game close: lets the writer finish, never longer than `most`.
+    void Shutdown(std::chrono::milliseconds most) {
+        std::unique_lock lock{queue_mutex_};
+        on_.store(false, std::memory_order_release);
+        stopping_ = true;
+        wake_.notify_one();
+        done_.wait_for(lock, most, [&] { return !running_; });
+        if (!thread_.joinable()) return;
+        if (running_) {
+            thread_.detach();
+            return;
+        }
+        lock.unlock();
+        thread_.join();
+    }
+
+    static constexpr std::size_t ItemBytes();
+
+    struct Stats {
+        std::uint64_t items = 0, lost = 0, lines = 0, bytes_written = 0, compactions = 0, failures = 0;
+        std::size_t file_bytes = 0;
+    };
+    Stats GetStats() const {
+        std::lock_guard lock{queue_mutex_};
+        return stats_;
+    }
+    bool Running() const {
+        std::lock_guard lock{queue_mutex_};
+        return running_;
+    }
+    std::size_t QueueCapacity() const {
+        std::lock_guard lock{queue_mutex_};
+        return queue_.capacity();
+    }
+
+private:
+    struct Item {
+        enum Type : std::uint8_t { Start, Checkpoint, Anomaly, End } type;
+        AnomalyKind kind;
+        std::uint8_t check;
+        std::uint64_t session, ms, frame, submit, a, b, c, d, count;
+        std::array<std::uint64_t, 3> shaders;
+        Timeline::Checkpoint cp;
+        char text[96];
+    };
+
+    static long long Ns(Clock::time_point t) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+    }
+    static long long Ms(std::chrono::milliseconds m) { return m.count(); }
+    std::uint64_t Elapsed(long long ns) const {
+        const long long start = start_ns_.load(std::memory_order_relaxed);
+        return ns > start ? std::uint64_t((ns - start) / 1000000) : 0;
+    }
+
+    void Push(Item item) {
+        std::lock_guard lock{queue_mutex_};
+        PushLocked(item, false);
+    }
+
+    // The end record always goes in; anything else past the bound is counted and reported with the next one.
+    void PushLocked(Item& item, bool always) {
+        if (item.type == Item::Anomaly) {
+            item.session = session_id_.load(std::memory_order_relaxed);
+            // The present thread's last frame time: no clock read on the threads that find anomalies.
+            item.ms = Elapsed(seen_ns_.load(std::memory_order_relaxed));
+            item.count = item.count ? item.count : 1;
+        }
+        if (!always && queue_.size() >= QueueItems) {
+            ++lost_;
+            ++stats_.lost;
+            return;
+        }
+        queue_.push_back(item);
+        ++pushed_;
+    }
+
+    void PushCheckpoint(long long ns, const Counters& counters, std::uint64_t frame, std::uint64_t shaders_seen,
+                        std::uint64_t textures_seen, std::uint64_t history_dropped, std::uint64_t over_share,
+                        std::uint64_t waits, std::uint64_t wait_ns) {
+        const Snapshot now = Take(counters);
+        const Snapshot d = Since(now, last_);
+        Item item{};
+        item.type = Item::Checkpoint;
+        item.session = session_;
+        Timeline::Checkpoint& cp = item.cp;
+        cp[Timeline::T0] = Elapsed(last_ns_);
+        cp[Timeline::T1] = Elapsed(ns);
+        cp[Timeline::F0] = last_frame_;
+        cp[Timeline::F1] = frame > last_frame_ ? frame - 1 : last_frame_;
+        cp[Timeline::Done] = Get(d, Count::GuestFrames);
+        cp[Timeline::Submissions] = Get(d, Count::Submissions);
+        cp[Timeline::Passes] = Get(d, Count::SessionPasses);
+        cp[Timeline::Clears] = Get(d, Count::SessionClearPasses);
+        cp[Timeline::Feedback] = Get(d, Count::FeedbackLoopPasses);
+        cp[Timeline::FeedbackGeneral] = Get(d, Count::FeedbackLoopGeneral);
+        cp[Timeline::GdsDispatches] = Get(d, Count::GdsDispatches);
+        cp[Timeline::GdsIndirect] = Get(d, Count::GdsIndirectDispatches);
+        cp[Timeline::Fills] = Get(d, Count::GdsFills);
+        cp[Timeline::CopiesIn] = Get(d, Count::GdsCopiesIn);
+        cp[Timeline::CopiesOut] = Get(d, Count::GdsCopiesOut);
+        cp[Timeline::IndirectDraws] = Get(d, Count::IndirectDraws);
+        cp[Timeline::GpuArgs] = Get(d, Count::IndirectDrawsGpuArgs);
+        cp[Timeline::IndirectDispatches] = Get(d, Count::IndirectDispatches);
+        cp[Timeline::Checks] = Get(d, Count::PartialPageChecks) + Get(d, Count::OnePageChecks) + Get(d, Count::RewrittenChecks);
+        cp[Timeline::Missed] = Get(d, Count::MissedInvalidations);
+        cp[Timeline::Stale] = Get(d, Count::StaleNoUpload);
+        cp[Timeline::ChangedAfterUpload] = Get(d, Count::ChangedAfterUpload);
+        cp[Timeline::Uploaded] = Get(d, Count::ChangeAlreadyUploaded);
+        cp[Timeline::NotCompared] = Get(d, Count::ChangeAmbiguous);
+        cp[Timeline::Pending] = Get(d, Count::PendingGpuUpdates);
+        cp[Timeline::Reuploads] = Get(d, Count::UnchangedReuploads);
+        cp[Timeline::NewShaders] = shaders_seen - std::min(shaders_seen, last_shaders_);
+        cp[Timeline::NewTextures] = textures_seen - std::min(textures_seen, last_textures_);
+        if (waits == Timeline::Unknown || last_waits_ == Timeline::Unknown) {
+            cp[Timeline::Waits] = Timeline::Unknown;
+            cp[Timeline::WaitMs] = Timeline::Unknown;
+        } else {
+            cp[Timeline::Waits] = waits - std::min(waits, last_waits_);
+            cp[Timeline::WaitMs] = (wait_ns - std::min(wait_ns, last_wait_ns_)) / 1000000;
+        }
+        cp[Timeline::OverShare] = over_share - std::min(over_share, last_over_);
+        cp[Timeline::Dropped] = history_dropped - std::min(history_dropped, last_dropped_);
+        cp[Timeline::Merged] = 1;
+        last_ = now;
+        last_ns_ = ns;
+        last_frame_ = std::max(frame, last_frame_);
+        last_shaders_ = shaders_seen;
+        last_textures_ = textures_seen;
+        last_dropped_ = history_dropped;
+        last_over_ = over_share;
+        last_waits_ = waits;
+        last_wait_ns_ = wait_ns;
+        std::lock_guard lock{queue_mutex_};
+        session_id_.store(session_, std::memory_order_relaxed);
+        PushLocked(item, true);
+        if (cp[Timeline::Dropped] != 0) {
+            Item dropped{};
+            dropped.type = Item::Anomaly;
+            dropped.kind = AnomalyKind::HistoryDropped;
+            dropped.frame = frame;
+            dropped.count = cp[Timeline::Dropped];
+            PushLocked(dropped, true);
+        }
+        if (lost_ != 0) {
+            Item lost{};
+            lost.type = Item::Anomaly;
+            lost.kind = AnomalyKind::QueueFull;
+            lost.frame = frame;
+            lost.count = lost_;
+            lost_ = 0;
+            PushLocked(lost, true);
+        }
+        wake_.notify_one();
+    }
+
+    // --- Writer thread ------------------------------------------------------------------------------------------
+
+    void Run() {
+        std::vector<Item> batch;
+        batch.reserve(QueueItems);
+        for (;;) {
+            std::string path;
+            {
+                std::unique_lock lock{queue_mutex_};
+                wake_.wait_for(lock, options_.flush, [&] { return !queue_.empty() || stopping_; });
+                batch.swap(queue_);
+                path = path_;
+                if (batch.empty() && (!on_.load(std::memory_order_acquire) || stopping_)) {
+                    running_ = false;
+                    ReleaseModel();
+                    done_.notify_all();
+                    return;
+                }
+            }
+            for (const Item& item : batch) Apply(item, path);
+            WriteOut(path);
+            {
+                std::lock_guard lock{queue_mutex_};
+                written_ += batch.size();
+                if (queue_.capacity() == 0 && on_.load(std::memory_order_acquire)) queue_.reserve(QueueItems);
+            }
+            done_.notify_all();
+            batch.clear();
+        }
+    }
+
+    void ReleaseModel() {
+        model_ = {};
+        written_counts_ = {};
+        pending_.clear();
+        pending_.shrink_to_fit();
+        std::vector<Item>().swap(queue_);
+    }
+
+    void Log(const std::string& line) {
+        if (log_) {
+            log_(line.c_str());
+            return;
+        }
+        const std::string text = line + "\n";
+        std::fwrite(text.data(), 1, text.size(), stdout);
+        std::fflush(stdout);
+    }
+
+    Timeline::SessionModel& Current(std::uint64_t id) { return model_.Session(id); }
+
+    void Apply(const Item& item, const std::string& path) {
+        switch (item.type) {
+        case Item::Start: StartModel(item, path); break;
+        case Item::Checkpoint: {
+            Current(item.session).checkpoints.push_back(item.cp);
+            pending_ += Timeline::CheckpointLine(item.session, item.cp) + "\n";
+            QueueUpdates(item.session, UpdatesPerCheckpoint);
+            break;
+        }
+        case Item::Anomaly: AddAnomaly(item); break;
+        case Item::End: {
+            Timeline::SessionModel& s = Current(item.session);
+            QueueUpdates(item.session, ~std::size_t(0));
+            s.end = "t=" + Timeline::Seconds(item.ms) + " f=" + std::to_string(item.frame) +
+                    " reason=" + (item.a ? "closed" : "off") + " captures=" + std::to_string(item.b);
+            pending_ += "S" + std::to_string(item.session) + " end " + s.end + "\n";
+            break;
+        }
+        }
+    }
+
+    void StartModel(const Item& item, const std::string& path) {
+        failed_ = false;
+        if (model_.header.empty() && model_.sessions.empty()) {
+            const std::string existing = path.empty() ? std::string() : disk_->Read(path, options_.budget * 2);
+            model_ = Timeline::Parse(existing);
+            file_bytes_ = existing.size();
+            // A record cut off by a crash would merge with the next line: the next write starts on a line of its own.
+            if (!existing.empty() && !existing.ends_with('\n')) pending_ += "\n";
+            if (model_.header.empty()) {
+                model_.header = Timeline::Header(log_name_);
+                pending_ += model_.header + "\n";
+            }
+            written_counts_.clear();
+            for (const auto& s : model_.sessions)
+                for (const auto& a : s.anomalies) written_counts_[Key(s.id, a)] = a.count;
+        }
+        Timeline::SessionModel& s = Current(item.session);
+        char wall[40] = "unknown";
+        const std::time_t t = std::time_t(item.a);
+        if (const std::tm* utc = std::gmtime(&t)) std::strftime(wall, sizeof(wall), "%Y-%m-%dT%H:%M:%SZ", utc);
+        s.start = std::string("t=0.0 wall=") + wall + " f=" + std::to_string(item.frame) +
+                  " sub=" + std::to_string(item.submit) + " every=" + std::to_string(options_.checkpoint.count() / 1000) +
+                  "s budget=" + std::to_string(options_.budget);
+        s.has_start = true;
+        pending_ += "S" + std::to_string(item.session) + " start " + s.start + "\n";
+    }
+
+    static std::string Key(std::uint64_t session, const Timeline::Anomaly& a) {
+        return std::to_string(session) + " " + a.kind + " " + a.key;
+    }
+
+    static std::string HexText(std::uint64_t v) {
+        char text[24];
+        std::snprintf(text, sizeof(text), "%#llx", static_cast<unsigned long long>(v));
+        return text;
+    }
+
+    std::string Detail(const Item& item, const Timeline::SessionModel& s) const {
+        char text[Timeline::MostDetailBytes];
+        switch (item.kind) {
+        case AnomalyKind::StaleNoUpload:
+        case AnomalyKind::StaleAfterUpload:
+        case AnomalyKind::MissedInvalidation: {
+            static constexpr const char* checks[] = {"partial-page", "one-page", "rewritten-table"};
+            int n = std::snprintf(text, sizeof(text), "uid=%llu fmt=%u size=%ux%u bytes=%llu check=%s",
+                                  static_cast<unsigned long long>(item.b), unsigned(item.c & 0xFFFF),
+                                  unsigned((item.c >> 16) & 0xFFFF), unsigned((item.c >> 32) & 0xFFFF),
+                                  static_cast<unsigned long long>(item.d & 0xFFFFFFFFull), checks[item.check % 3]);
+            std::string out(text, std::size_t(std::clamp(n, 0, int(sizeof(text)) - 1)));
+            std::string shaders;
+            for (std::uint64_t sh : item.shaders)
+                if (sh) shaders += (shaders.empty() ? "" : ",") + HexText(sh);
+            if (!shaders.empty()) out += " shaders=" + shaders + " (bound when found)";
+            // The same address under another image identity: the guest recreated or reused the memory.
+            const std::string prefix = HexText(item.a) + "/";
+            for (const auto& other : s.anomalies) {
+                if (other.key.starts_with(prefix) && other.key != prefix + std::to_string(item.b)) {
+                    out += " address-also-uid=" + other.key.substr(prefix.size());
+                    break;
+                }
+            }
+            return out;
+        }
+        case AnomalyKind::FeedbackGeneral:
+            std::snprintf(text, sizeof(text), "fmt=%u size=%ux%u", unsigned(item.c & 0xFFFF),
+                          unsigned((item.c >> 16) & 0xFFFF), unsigned((item.c >> 32) & 0xFFFF));
+            return text;
+        case AnomalyKind::HistoryDropped: return "events dropped while their history slot was written";
+        case AnomalyKind::QueueFull: return "timeline records dropped: the writer fell behind";
+        default: return std::string(item.text);
+        }
+    }
+
+    void AddAnomaly(const Item& item) {
+        Timeline::SessionModel& s = Current(item.session);
+        std::string kind = AnomalyName(item.kind), key;
+        switch (item.kind) {
+        case AnomalyKind::StaleNoUpload:
+        case AnomalyKind::StaleAfterUpload:
+        case AnomalyKind::MissedInvalidation: key = HexText(item.a) + "/" + std::to_string(item.b); break;
+        case AnomalyKind::FeedbackGeneral: key = HexText(item.a); break;
+        case AnomalyKind::GpuError:
+        case AnomalyKind::CaptureIncomplete: key = item.text[0] ? std::string(item.text, std::strcspn(item.text, " ")) : "-"; break;
+        default: key = "-"; break;
+        }
+        Timeline::Anomaly* a = s.Find(kind, key);
+        if (!a && s.anomalies.size() >= Timeline::MostAnomalyKeys) {
+            key = "other";
+            a = s.Find(kind, key);
+        }
+        if (!a) {
+            Timeline::Anomaly fresh;
+            fresh.kind = kind;
+            fresh.key = key;
+            fresh.confidence = AnomalyConfidence(item.kind);
+            fresh.first_ms = fresh.last_ms = item.ms;
+            fresh.f0 = fresh.f1 = item.frame;
+            fresh.submit = item.submit;
+            fresh.detail = key == "other" ? "more keys than the timeline keeps" : Detail(item, s);
+            if (fresh.detail.size() > Timeline::MostDetailBytes) fresh.detail.resize(Timeline::MostDetailBytes);
+            s.anomalies.push_back(std::move(fresh));
+            a = &s.anomalies.back();
+            a->count = 0;
+        }
+        a->count += item.count;
+        a->last_ms = std::max(a->last_ms, item.ms);
+        a->f0 = std::min(a->f0, item.frame);
+        a->f1 = std::max(a->f1, item.frame);
+        const std::string k = Key(item.session, *a);
+        const auto written = written_counts_.find(k);
+        const bool recovered = a->confidence == Timeline::Confidence::Recovered;
+        // First occurrence at once; repeats wait for the next checkpoint so an anomaly of every frame is one line
+        // every 10 s.
+        if (written == written_counts_.end() && (!recovered || a->count >= RecoveredRepeats)) {
+            pending_ += Timeline::AnomalyLine(item.session, *a) + "\n";
+            written_counts_[k] = a->count;
+        }
+    }
+
+    void QueueUpdates(std::uint64_t session, std::size_t most) {
+        Timeline::SessionModel& s = Current(session);
+        std::size_t n = 0;
+        for (const Timeline::Anomaly& a : s.anomalies) {
+            if (n >= most) break;
+            const std::string k = Key(session, a);
+            const auto written = written_counts_.find(k);
+            if (written == written_counts_.end()) {
+                if (a.confidence == Timeline::Confidence::Recovered && a.count < RecoveredRepeats) continue;
+            } else if (written->second == a.count) {
+                continue;
+            }
+            pending_ += Timeline::AnomalyLine(session, a) + "\n";
+            written_counts_[k] = a.count;
+            ++n;
+        }
+    }
+
+    void WriteOut(const std::string& path) {
+        if (pending_.empty()) return;
+        std::string text;
+        text.swap(pending_);
+        if (path.empty() || failed_) return;
+        std::size_t lines = std::size_t(std::count(text.begin(), text.end(), '\n'));
+        bool ok = true;
+        if (file_bytes_ + text.size() > options_.budget) {
+            Timeline::Compact(model_, options_.budget / 4 * 3);
+            const std::string whole = Timeline::Render(model_);
+            ok = disk_->Replace(path, whole);
+            if (ok) {
+                file_bytes_ = whole.size();
+                lines = std::size_t(std::count(whole.begin(), whole.end(), '\n'));
+                written_counts_.clear();
+                for (const auto& s : model_.sessions)
+                    for (const auto& a : s.anomalies) written_counts_[Key(s.id, a)] = a.count;
+                std::lock_guard lock{queue_mutex_};
+                ++stats_.compactions;
+                stats_.bytes_written += whole.size();
+            }
+        } else {
+            ok = disk_->Append(path, text);
+            if (ok) {
+                file_bytes_ += text.size();
+                std::lock_guard lock{queue_mutex_};
+                stats_.bytes_written += text.size();
+            }
+        }
+        std::lock_guard lock{queue_mutex_};
+        if (ok) {
+            stats_.lines += lines;
+            stats_.file_bytes = file_bytes_;
+            return;
+        }
+        ++stats_.failures;
+        failed_ = true;
+        Log("Visual diagnostics: the session timeline could not be written to " + path +
+            " (disk full, no permission or the folder is gone); diagnostics go on without it until the next session");
+    }
+
+    Disk default_disk_;
+    Disk* disk_ = &default_disk_;
+    Options options_;
+    LogFn log_ = nullptr;
+
+    // Producer side.
+    std::mutex state_mutex_;
+    std::uint64_t session_ = 0, last_frame_ = 0, last_shaders_ = 0, last_textures_ = 0, last_dropped_ = 0,
+                  last_over_ = 0, last_waits_ = Timeline::Unknown, last_wait_ns_ = 0;
+    std::atomic<long long> start_ns_{0}, seen_ns_{0};
+    long long last_ns_ = 0;
+    std::atomic<long long> next_due_ns_{0};
+    Snapshot last_{};
+    std::atomic<bool> on_{false};
+    std::atomic<std::uint64_t> session_id_{0};
+
+    // Queue, shared with the writer.
+    mutable std::mutex queue_mutex_;
+    std::condition_variable wake_, done_;
+    std::vector<Item> queue_;
+    std::uint64_t pushed_ = 0, written_ = 0, lost_ = 0;
+    bool running_ = false, stopping_ = false;
+    std::thread thread_;
+    std::string path_, log_name_;
+    Stats stats_;
+
+    // Writer side.
+    Timeline::Model model_;
+    std::map<std::string, std::uint64_t> written_counts_;
+    std::string pending_;
+    std::size_t file_bytes_ = 0;
+    bool failed_ = false;
+};
+
+constexpr std::size_t Recorder::ItemBytes() {
+    return sizeof(Item);
+}
+
+inline Recorder recorder;
+
+inline std::uint64_t HistoryOverShare(const History& h) {
+    std::uint64_t n = 0;
+    for (std::uint64_t v : h.BudgetDropped()) n += v;
+    return n;
+}
+
+inline void Record(Kind kind, std::uint8_t detail, std::uint64_t a, std::uint64_t b = 0, std::uint64_t c = 0) noexcept {
+    history.Record(kind, detail, a, b, c);
+    if (kind == Kind::Pass && (detail & PassGeneralLayout)) recorder.Feedback(a, b, history.Frame(), history.Submit());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Recurring texture discrepancies: a bounded table, filled only while a session runs.
+
+enum Access : std::uint8_t { AccessSampled = 1, AccessStorage = 2, AccessAttachment = 4 };
+
+class TextureTracker {
+public:
+    static constexpr std::size_t Slots = 64;
+    static constexpr std::size_t ShadersPerEntry = 4;
+
+    struct Entry {
+        std::uint64_t address = 0, uid = 0, image = 0, bytes = 0;
+        std::array<std::uint32_t, std::size_t(Discrepancy::Count)> counts{};
+        std::uint32_t checks = 0, uploads = 0, recovered = 0;
+        std::uint64_t first_frame = 0, last_frame = 0, frames = 0, run = 0, longest_run = 0;
+        std::uint8_t reasons = 0;          ///< bit per Check
+        std::uint8_t access = 0;           ///< Access bits seen in bindings
+        std::uint32_t cpu_writes = 0;      ///< write faults that invalidated it
+        std::array<std::uint64_t, ShadersPerEntry> readers{}, writers{};
+        bool used = false;
+
+        std::uint32_t Discrepancies() const {
+            std::uint32_t n = 0;
+            for (std::size_t i = 1; i < counts.size(); ++i) n += counts[i];
+            return n;
+        }
+        std::uint32_t Stale() const {
+            return counts[std::size_t(Discrepancy::StaleNoUpload)] + counts[std::size_t(Discrepancy::ChangedAfterUpload)];
+        }
+    };
+
+    void Reset() {
+        std::lock_guard lock{mutex_};
+        entries_ = {};
+        size_.store(0, std::memory_order_relaxed);
+        evicted_ = 0;
+    }
+
+    void NoteCheck(std::uint64_t address, std::uint64_t uid, std::uint64_t image, std::uint64_t bytes, Check check,
+                   Discrepancy d, std::uint64_t frame) {
+        if (d == Discrepancy::Unchanged) return;
+        std::lock_guard lock{mutex_};
+        Entry* e = FindOrAdd(address, uid);
+        if (!e) return;
+        e->image = image;
+        e->bytes = bytes;
+        ++e->counts[std::size_t(d)];
+        ++e->checks;
+        e->reasons |= std::uint8_t(1u << std::uint8_t(check));
+        if (IsStale(d)) ++e->recovered;  // every stale finding forces an upload from guest memory
+        if (e->frames == 0 || frame != e->last_frame) {
+            e->run = e->frames != 0 && frame == e->last_frame + 1 ? e->run + 1 : 1;
+            e->longest_run = std::max(e->longest_run, e->run);
+            if (e->frames == 0) e->first_frame = frame;
+            ++e->frames;
+            e->last_frame = frame;
+        }
+    }
+
+    void NoteUpload(std::uint64_t address, std::uint64_t uid, bool unchanged) {
+        if (size_.load(std::memory_order_relaxed) == 0) return;
+        std::lock_guard lock{mutex_};
+        if (Entry* e = Find(address, uid)) {
+            ++e->uploads;
+            if (unchanged) ++e->counts[std::size_t(Discrepancy::UnchangedReupload)];
+        }
+    }
+
+    void NoteCpuWrite(std::uint64_t address, std::uint64_t uid) {
+        if (size_.load(std::memory_order_relaxed) == 0) return;
+        std::lock_guard lock{mutex_};
+        if (Entry* e = Find(address, uid)) ++e->cpu_writes;
+    }
+
+    // A binding seen at the end of a draw or dispatch: evidence of who read or wrote the texture.
+    void NoteUse(std::uint64_t address, std::uint64_t uid, std::uint8_t access, const std::uint64_t* shaders,
+                 std::size_t count) {
+        if (size_.load(std::memory_order_relaxed) == 0) return;
+        std::lock_guard lock{mutex_};
+        Entry* e = Find(address, uid);
+        if (!e) return;
+        e->access |= access;
+        auto& list = access & (AccessStorage | AccessAttachment) ? e->writers : e->readers;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!shaders[i]) continue;
+            auto it = std::find(list.begin(), list.end(), shaders[i]);
+            if (it != list.end()) continue;
+            auto free = std::find(list.begin(), list.end(), 0ull);
+            if (free != list.end()) *free = shaders[i];
+        }
+    }
+
+    // Most recurring first: stale findings, then affected frames, then all discrepancies.
+    std::vector<Entry> Ranked(std::size_t most) const {
+        std::vector<Entry> out;
+        {
+            std::lock_guard lock{mutex_};
+            for (const Entry& e : entries_) {
+                if (e.used && e.Discrepancies() > 0) out.push_back(e);
+            }
+        }
+        std::sort(out.begin(), out.end(), [](const Entry& a, const Entry& b) {
+            if (a.Stale() != b.Stale()) return a.Stale() > b.Stale();
+            if (a.frames != b.frames) return a.frames > b.frames;
+            return a.Discrepancies() > b.Discrepancies();
+        });
+        if (out.size() > most) out.resize(most);
+        return out;
+    }
+
+    std::uint64_t Evicted() const {
+        std::lock_guard lock{mutex_};
+        return evicted_;
+    }
+
+    // Distinct textures noted since the last Reset, evicted ones included.
+    std::uint64_t Seen() const { return size_.load(std::memory_order_relaxed) + Evicted(); }
+
+private:
+    Entry* Find(std::uint64_t address, std::uint64_t uid) {
+        for (Entry& e : entries_) {
+            if (e.used && e.address == address && e.uid == uid) return &e;
+        }
+        return nullptr;
+    }
+
+    // A recreated image (new uid at a reused address) is a new entry; a full table gives way to its least recurring.
+    Entry* FindOrAdd(std::uint64_t address, std::uint64_t uid) {
+        if (Entry* e = Find(address, uid)) return e;
+        Entry* slot = nullptr;
+        for (Entry& e : entries_) {
+            if (!e.used) {
+                slot = &e;
+                break;
+            }
+        }
+        if (!slot) {
+            slot = &*std::min_element(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) {
+                return a.Stale() + a.frames < b.Stale() + b.frames;
+            });
+            ++evicted_;
+        } else {
+            size_.fetch_add(1, std::memory_order_relaxed);
+        }
+        *slot = {};
+        slot->used = true;
+        slot->address = address;
+        slot->uid = uid;
+        return slot;
+    }
+
+    mutable std::mutex mutex_;
+    std::array<Entry, Slots> entries_{};
+    std::atomic<std::size_t> size_{0};
+    std::uint64_t evicted_ = 0;
+};
+
+inline TextureTracker textures;
+
+// ---------------------------------------------------------------------------------------------------------------
+// The session (the shortcut or the Options menu's Visual Diagnostics). Declared before the hooks that consult it.
+
+enum class Phase : int { Idle, Requested, Capturing, Done };
+
+inline constexpr std::uint64_t CapturedFrames = 4;
+inline constexpr std::uint64_t HistoryFrames = 30;
+inline constexpr std::chrono::seconds CaptureTimeLimit{10};
+
+class Capture {
+public:
+    /// UI thread: false while one is already pending or running.
+    bool Request() noexcept {
+        int expected = int(Phase::Idle);
+        if (phase_.compare_exchange_strong(expected, int(Phase::Requested)) ||
+            (expected == int(Phase::Done) && phase_.compare_exchange_strong(expected, int(Phase::Requested)))) {
+            requests_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+
+    Phase State() const noexcept {
+        return Phase(phase_.load(std::memory_order_acquire));
+    }
+    std::uint64_t Requests() const noexcept {
+        return requests_.load(std::memory_order_relaxed);
+    }
+    bool Recording() const noexcept {
+        return phase_.load(std::memory_order_relaxed) == int(Phase::Capturing);
+    }
+
+    enum class Step { None, Began, Sample, Finish, Expired };
+
+    // GPU thread, at the end of each guest submission. `frame` is the guest frame in progress (History::Frame).
+    // Frames [first, first + CapturedFrames) are captured; one GDS sample at the first submission after each ends.
+    Step OnSubmit(std::uint64_t frame, std::chrono::steady_clock::time_point now) noexcept {
+        const Phase phase = State();
+        if (phase == Phase::Requested) {
+            first_frame_ = frame + 1;
+            sampled_frame_ = first_frame_;
+            began_ = now;
+            phase_.store(int(Phase::Capturing), std::memory_order_release);
+            return Step::Began;
+        }
+        if (phase != Phase::Capturing) return Step::None;
+        if (frame > sampled_frame_) {
+            sampled_frame_ = frame;
+            return frame >= first_frame_ + CapturedFrames ? Step::Finish : Step::Sample;
+        }
+        return now - began_ > CaptureTimeLimit ? Step::Expired : Step::None;
+    }
+
+    std::uint64_t FirstFrame() const noexcept {
+        return first_frame_;
+    }
+    void Finished() noexcept {
+        phase_.store(int(Phase::Done), std::memory_order_release);
+    }
+
+private:
+    std::atomic<int> phase_{int(Phase::Idle)};
+    std::atomic<std::uint64_t> requests_{0};
+    std::uint64_t first_frame_ = 0, sampled_frame_ = 0;
+    std::chrono::steady_clock::time_point began_{};
+};
+
+inline Capture capture;
+
+struct SessionStart {
+    std::uint64_t id = 0, frame = 0, submit = 0, dropped = 0;
+    Snapshot counters{};
+    long long ns = 0;
+};
+
+// Snapshot of what a session needs at its end, kept apart from the process-wide counters.
+inline std::atomic<bool> session_active{false};
+
+inline bool SessionActive() noexcept {
+    return session_active.load(std::memory_order_acquire);
+}
+
+/// Render passes and written buffer bindings go to the history while a session or a capture runs.
+inline bool RecordingPasses() noexcept {
+    return SessionActive() || capture.Recording();
+}
+
+// The shaders of the draw or dispatch being recorded on this thread, for the texture uses noted at its end.
+inline thread_local std::array<std::uint64_t, 3> current_shaders{};
+
+inline void SetCurrentShaders(std::uint64_t a, std::uint64_t b = 0, std::uint64_t c = 0) noexcept {
+    current_shaders = {a, b, c};
+}
+
+inline void NoteTextureCheck(Check check, Discrepancy d, std::uint64_t address, std::uint64_t bytes, std::uint64_t uid,
+                             std::uint64_t image) noexcept {
+    static constexpr Count checks[] = {Count::PartialPageChecks, Count::OnePageChecks, Count::RewrittenChecks};
+    Add(checks[std::size_t(check)]);
+    if (const Count c = DiscrepancyCount(d); c != Count::Num) Add(c);
+    // Unchanged rewritten tables are verified every GC tick: counted, not kept.
+    if (d != Discrepancy::Unchanged || check != Check::Rewritten) {
+        Record(Kind::TextureCheck, CheckDetail(check, d), address, (bytes & 0xFFFFFFFFull) | uid << 32, image);
+    }
+    if (SessionActive()) {
+        textures.NoteCheck(address, uid, image, bytes, check, d, history.Frame());
+        recorder.Texture(d, check, address, bytes, uid, image, history.Frame(), history.Submit(), current_shaders);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The minute line.
+
+inline constexpr int ReportSeconds = 60;
+inline constexpr std::size_t TopShaders = 6;
+
+inline std::string Format(const char* format, auto... args) {
+    char text[1024];
+    const int n = std::snprintf(text, sizeof(text), format, args...);
+    return std::string(text, std::size_t(std::clamp(n, 0, int(sizeof(text)) - 1)));
+}
+
+inline std::string DiscrepancyText(const Snapshot& s) {
+    return Format("texture rechecks %llu partial-page, %llu one-page, %llu rewritten-table checks: %llu missed "
+                  "invalidations caught before use, %llu stale (no upload since the last check), %llu stale (changed "
+                  "after upload), %llu normal changes already uploaded, %llu changes not compared, %llu pending GPU "
+                  "updates, %llu unchanged re-uploads",
+                  U(Get(s, Count::PartialPageChecks)), U(Get(s, Count::OnePageChecks)),
+                  U(Get(s, Count::RewrittenChecks)), U(Get(s, Count::MissedInvalidations)),
+                  U(Get(s, Count::StaleNoUpload)), U(Get(s, Count::ChangedAfterUpload)),
+                  U(Get(s, Count::ChangeAlreadyUploaded)), U(Get(s, Count::ChangeAmbiguous)),
+                  U(Get(s, Count::PendingGpuUpdates)), U(Get(s, Count::UnchangedReuploads)));
+}
+
+inline std::string MinuteLine(bool window_closed, int seconds, const Snapshot& w, const Snapshot& s,
+                              const std::vector<ShaderTally::Entry>& top) {
+    std::string line = Format(
+        "Visual effects, %slast %d s: %llu GDS dispatches (%llu indirect), GDS writes %llu fills, %llu copies in; "
+        "GDS reads %llu copies out, %llu end-of-shader stores; %llu indirect draws (%llu with GPU-written arguments), "
+        "%llu indirect dispatches; %llu feedback-loop passes (%llu in the general layout); ",
+        window_closed ? "window closed, " : "", seconds, U(Get(w, Count::GdsDispatches)),
+        U(Get(w, Count::GdsIndirectDispatches)), U(Get(w, Count::GdsFills)), U(Get(w, Count::GdsCopiesIn)),
+        U(Get(w, Count::GdsCopiesOut)), U(Get(w, Count::GdsStoreReads)), U(Get(w, Count::IndirectDraws)),
+        U(Get(w, Count::IndirectDrawsGpuArgs)), U(Get(w, Count::IndirectDispatches)),
+        U(Get(w, Count::FeedbackLoopPasses)), U(Get(w, Count::FeedbackLoopGeneral)));
+    line += DiscrepancyText(w);
+    if (!top.empty()) {
+        line += "; top GDS shaders";
+        for (const auto& entry : top) line += Format(" %#010llx %llu", U(entry.hash), U(entry.uses));
+    }
+    line += Format("; game session: %llu GDS dispatches, %llu stale texture findings, %llu guest frames",
+                   U(Get(s, Count::GdsDispatches)), U(Get(s, Count::StaleNoUpload) + Get(s, Count::ChangedAfterUpload)),
+                   U(Get(s, Count::GuestFrames)));
+    return line;
+}
+
+inline std::string SessionLine(bool window_closed, int seconds, const Snapshot& w) {
+    return Format("Visual diagnostics session, %slast %d s: %llu render passes recorded (%llu with a clear, %llu "
+                  "feedback loops, %llu in the general layout), %llu captures requested",
+                  window_closed ? "window closed, " : "", seconds, U(Get(w, Count::SessionPasses)),
+                  U(Get(w, Count::SessionClearPasses)), U(Get(w, Count::SessionFeedbackPasses)),
+                  U(Get(w, Count::SessionGeneralPasses)), U(Get(w, Count::CapturesRequested)));
+}
+
+/// One line per ReportSeconds while something was counted; Final reports what the last minute left.
+class Reporter {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    std::vector<std::string> Poll(Clock::time_point now, const Counters& source = counters,
+                                  const ShaderTally& tally = gds_shaders) {
+        if (!started_) {
+            started_ = true;
+            window_start_ = now;
+            last_ = Take(source);
+            std::array<std::uint64_t, ShaderTally::Slots> discard{};
+            tally.TopSince(discard, 0);
+            previous_uses_ = discard;
+            return {};
+        }
+        if (now - window_start_ < std::chrono::seconds(ReportSeconds)) {
+            return {};
+        }
+        return Report(now, false, source, tally);
+    }
+
+    std::vector<std::string> Final(Clock::time_point now, const Counters& source = counters,
+                                   const ShaderTally& tally = gds_shaders) {
+        if (!started_) {
+            return {};
+        }
+        return Report(now, true, source, tally);
+    }
+
+private:
+    std::vector<std::string> Report(Clock::time_point now, bool window_closed, const Counters& source,
+                                    const ShaderTally& tally) {
+        const int seconds = int(std::chrono::duration_cast<std::chrono::seconds>(now - window_start_).count());
+        const Snapshot session = Take(source);
+        Snapshot window = Since(session, last_);
+        const auto top = tally.TopSince(previous_uses_, TopShaders);
+        window_start_ = now;
+        last_ = session;
+        // Frames and submissions alone are not activity worth a line.
+        Snapshot activity = window;
+        activity[std::size_t(Count::GuestFrames)] = activity[std::size_t(Count::Submissions)] = 0;
+        if (std::all_of(activity.begin(), activity.end(), [](std::uint64_t v) { return v == 0; })) {
+            return {};
+        }
+        std::vector<std::string> lines{MinuteLine(window_closed, seconds, window, session, top)};
+        if (Get(window, Count::SessionPasses) != 0 || Get(window, Count::CapturesRequested) != 0) {
+            lines.push_back(SessionLine(window_closed, seconds, window));
+        }
+        return lines;
+    }
+
+    bool started_ = false;
+    Clock::time_point window_start_{};
+    Snapshot last_{};
+    std::array<std::uint64_t, ShaderTally::Slots> previous_uses_{};
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Blocks: a capture (4 complete guest frames) and a session's final summary, each under MaxBlockBytes, written in
+// priority order with a budget per section and what was left out counted by category.
+
+inline constexpr char BlockBegin[] = "VISUAL DIAGNOSTICS BEGIN";
+inline constexpr char BlockEnd[] = "VISUAL DIAGNOSTICS END";
+inline constexpr char SummaryBegin[] = "VISUAL DIAGNOSTICS SUMMARY BEGIN";
+inline constexpr char SummaryEnd[] = "VISUAL DIAGNOSTICS SUMMARY END";
+inline constexpr std::size_t MaxBlockBytes = 24 * 1024;
+inline constexpr std::size_t MaxLineBytes = 1000;
+inline constexpr std::size_t MaxGdsValues = 64;
+inline constexpr std::size_t GdsDwordsRead = 1024;
+inline constexpr std::size_t RankedTextures = 12;
+inline constexpr char LinePrefix[] = "Visual diagnostics: ";
+
+class BlockWriter {
+public:
+    enum Section { Meta, Frames, Textures, Gds, Dependencies, Sync, Unusual, Ordinary, SectionCount };
+
+    explicit BlockWriter(std::size_t limit = MaxBlockBytes) : limit_(limit) {}
+
+    // Budgets are shares of what the block holds after the reserved end; a section may use what an earlier one left.
+    bool Add(Section section, std::string line) {
+        if (line.size() > MaxLineBytes) line.resize(MaxLineBytes);
+        const std::size_t size = sizeof(LinePrefix) + line.size();
+        if (used_[section] + size > Budget(section) || bytes_ + size > limit_ - Reserved) {
+            ++omitted_[section];
+            return false;
+        }
+        used_[section] += size;
+        bytes_ += size;
+        lines_.push_back(LinePrefix + std::move(line));
+        return true;
+    }
+
+    std::size_t Omitted(Section section) const {
+        return omitted_[section];
+    }
+
+    std::vector<std::string> Finish(const char* begin, const char* end) {
+        static constexpr const char* names[] = {"metadata",     "frame summaries", "texture summaries", "GDS samples",
+                                                "dependencies", "synchronization", "unusual events",    "ordinary events"};
+        std::string omitted;
+        for (int i = 0; i < SectionCount; ++i) {
+            if (omitted_[i]) omitted += Format("%s%llu %s", omitted.empty() ? "" : ", ", U(omitted_[i]), names[i]);
+        }
+        std::vector<std::string> out;
+        out.reserve(lines_.size() + 3);
+        out.emplace_back(begin);
+        for (auto& line : lines_) out.push_back(std::move(line));
+        out.push_back(LinePrefix + (omitted.empty() ? std::string("nothing omitted") : "omitted lines: " + omitted));
+        out.emplace_back(end);
+        return out;
+    }
+
+    std::size_t Bytes() const {
+        return bytes_;
+    }
+
+    // What the section can still take, and events it leaves out without trying each one.
+    std::size_t Remaining(Section section) const {
+        const std::size_t budget = Budget(section), total = limit_ - Reserved;
+        return std::min(budget > used_[section] ? budget - used_[section] : 0, total > bytes_ ? total - bytes_ : 0);
+    }
+    void Skip(Section section, std::size_t n) {
+        omitted_[section] += n;
+    }
+
+private:
+    static constexpr std::size_t Reserved = 1024;
+    std::size_t Budget(Section section) const {
+        static constexpr std::size_t share[] = {11, 30, 16, 5, 16, 3, 6, 13};
+        std::size_t sum = 0;
+        for (int i = 0; i <= section; ++i) sum += share[i];
+        std::size_t before = 0;
+        for (int i = 0; i < section; ++i) before += used_[i];
+        // A section may also use what earlier sections left unused.
+        return (limit_ - Reserved) * sum / 100 - before;
+    }
+
+    std::size_t limit_;
+    std::size_t bytes_ = 0;
+    std::array<std::size_t, SectionCount> used_{}, omitted_{};
+    std::vector<std::string> lines_;
+};
+
+inline std::string Hex(std::uint64_t value) {
+    return Format("%#llx", U(value));
+}
+
+inline std::string ImageText(std::uint64_t packed) {
+    return Format("fmt %u %ux%u", unsigned(packed & 0xFFFF), unsigned((packed >> 16) & 0xFFFF),
+                  unsigned((packed >> 32) & 0xFFFF));
+}
+
+inline const char* CheckName(Check check) {
+    switch (check) {
+    case Check::PartialPage: return "partial-page";
+    case Check::OnePage: return "one-page";
+    case Check::Rewritten: return "rewritten table";
+    }
+    return "?";
+}
+
+inline std::string ShaderList(const std::array<std::uint64_t, TextureTracker::ShadersPerEntry>& list) {
+    std::string out;
+    for (std::uint64_t h : list) {
+        if (h) out += Format("%s%#010llx", out.empty() ? "" : " ", U(h));
+    }
+    return out.empty() ? std::string("none seen") : out;
+}
+
+inline void AddTextureSummaries(BlockWriter& w, const std::vector<TextureTracker::Entry>& ranked,
+                                std::uint64_t evicted) {
+    if (ranked.empty()) {
+        w.Add(BlockWriter::Textures, "recurring textures: none with discrepancies this session");
+        return;
+    }
+    w.Add(BlockWriter::Textures,
+          Format("recurring textures (most stale first, %zu shown, %llu table entries replaced); readers and writers "
+                 "are shaders seen with the texture bound at a draw or dispatch, not inferred:",
+                 ranked.size(), U(evicted)));
+    for (const auto& e : ranked) {
+        std::string reasons;
+        for (int c = 0; c < 3; ++c) {
+            if (e.reasons & (1u << c)) reasons += Format("%s%s", reasons.empty() ? "" : "+", CheckName(Check(c)));
+        }
+        std::string kinds;
+        for (std::size_t d = 1; d < e.counts.size(); ++d) {
+            if (e.counts[d]) {
+                kinds += Format("%s%u %s", kinds.empty() ? "" : ", ", e.counts[d], DiscrepancyName(Discrepancy(d)));
+            }
+        }
+        std::string access;
+        if (e.access & AccessSampled) access += "sampled ";
+        if (e.access & AccessStorage) access += "storage ";
+        if (e.access & AccessAttachment) access += "attachment ";
+        w.Add(BlockWriter::Textures,
+              Format("texture %s uid %llu %s %llu bytes (%s): %s; frames %llu-%llu, %llu affected, %llu in a row; %u "
+                     "uploads, %u forced from guest memory, %u CPU write faults; %sreaders %s; writers %s",
+                     Hex(e.address).c_str(), U(e.uid), ImageText(e.image).c_str(), U(e.bytes), reasons.c_str(),
+                     kinds.c_str(), U(e.first_frame), U(e.last_frame), U(e.frames), U(e.longest_run), e.uploads,
+                     e.recovered, e.cpu_writes, access.c_str(), ShaderList(e.readers).c_str(),
+                     ShaderList(e.writers).c_str()));
+    }
+}
+
+// Producer of GPU-written indirect arguments: a GDS copy-out to that address is a verified write; a compute buffer
+// bound for writing over it is a verified binding, which may or may not write those bytes; nothing else is claimed.
+struct Dependency {
+    std::uint64_t consumer_vs = 0, consumer_ps = 0, args = 0, producer = 0;
+    std::uint64_t first_frame = 0, last_frame = 0, times = 0;
+    enum Relation : std::uint8_t { GdsCopy, WriterBinding, Unknown } relation = Unknown;
+    bool dispatch = false;
+};
+
+inline std::vector<Dependency> FindDependencies(const std::vector<Event>& events, std::uint64_t first_frame,
+                                               std::uint64_t end_frame) {
+    std::vector<Dependency> out;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        const Event& e = events[i];
+        const bool draw = e.kind == Kind::IndirectDraw, dispatch = e.kind == Kind::IndirectDispatch;
+        if ((!draw && !dispatch) || !(e.detail & 1) || e.frame < first_frame || e.frame >= end_frame) continue;
+        Dependency d;
+        d.consumer_vs = e.a;
+        d.consumer_ps = draw ? e.b : 0;
+        d.args = e.c;
+        d.dispatch = dispatch;
+        for (std::size_t j = i; j-- > 0 && events[j].frame + 1 >= e.frame;) {
+            const Event& p = events[j];
+            if (p.kind == Kind::GdsCopyOut && p.c == e.c) {
+                d.relation = Dependency::GdsCopy;
+                d.producer = p.a;
+                break;
+            }
+            if (p.kind == Kind::BufferWrite && p.b <= e.c && e.c < p.b + p.c) {
+                d.relation = Dependency::WriterBinding;
+                d.producer = p.a;
+                break;
+            }
+        }
+        auto it = std::find_if(out.begin(), out.end(), [&](const Dependency& o) {
+            return o.consumer_vs == d.consumer_vs && o.consumer_ps == d.consumer_ps && o.args == d.args &&
+                   o.producer == d.producer && o.relation == d.relation && o.dispatch == d.dispatch;
+        });
+        if (it != out.end()) {
+            ++it->times;
+            it->last_frame = e.frame;
+        } else {
+            d.first_frame = d.last_frame = e.frame;
+            d.times = 1;
+            out.push_back(d);
+        }
+    }
+    std::stable_sort(out.begin(), out.end(), [](const Dependency& a, const Dependency& b) {
+        return a.relation != b.relation ? a.relation < b.relation : a.times > b.times;
+    });
+    return out;
+}
+
+inline std::string FrameRange(std::uint64_t first, std::uint64_t last) {
+    return first == last ? Format("f%llu", U(first)) : Format("f%llu-%llu", U(first), U(last));
+}
+
+inline void AddDependencies(BlockWriter& w, const std::vector<Event>& events, std::uint64_t first_frame,
+                            std::uint64_t end_frame) {
+    const auto deps = FindDependencies(events, first_frame, end_frame);
+    std::size_t verified = 0, binding = 0, unknown = 0;
+    for (const auto& d : deps) {
+        verified += d.relation == Dependency::GdsCopy;
+        binding += d.relation == Dependency::WriterBinding;
+        unknown += d.relation == Dependency::Unknown;
+    }
+    w.Add(BlockWriter::Dependencies,
+          Format("indirect arguments written on the GPU: %zu distinct relations: %zu GDS copy-out (verified write), %zu "
+                 "compute buffer bound for writing (binding verified, write not proven), %zu producer unknown; "
+                 "columns: frames, consumer, args, producer, uses",
+                 deps.size(), verified, binding, unknown));
+    for (const auto& d : deps) {
+        const std::string consumer = d.dispatch ? Format("dispatch cs %#010llx", U(d.consumer_vs))
+                                                : Format("draw vs %#010llx ps %#010llx", U(d.consumer_vs), U(d.consumer_ps));
+        const std::string producer = d.relation == Dependency::GdsCopy        ? Format("GDS copy-out offset %llu", U(d.producer))
+                                     : d.relation == Dependency::WriterBinding ? Format("writer binding cs %#010llx", U(d.producer))
+                                                                               : std::string("unknown");
+        w.Add(BlockWriter::Dependencies, Format("%s %s args %s <- %s x%llu", FrameRange(d.first_frame, d.last_frame).c_str(),
+                                                consumer.c_str(), Hex(d.args).c_str(), producer.c_str(), U(d.times)));
+    }
+}
+
+inline constexpr char FrameLegend[] =
+    "frames: id status/detail, submissions first-last (count) | passes, clears, feedback loops/general layout | GDS "
+    "dispatches d, fills f, copies in i, out o | indirect draws/dispatches | written buffer bindings | texture checks, "
+    "missed invalidations, stale | ordinary events over the frame's share of the history";
+
+inline std::string FrameRow(const FrameSummary& s) {
+    using D = Discrepancy;
+    if (s.detail == FrameSummary::Detail::Unavailable) return Format("f%llu unavailable (summary slot reused)", U(s.frame));
+    const auto k = [&](Kind kind) { return U(s.kinds[std::size_t(kind)]); };
+    const char* status = !s.ended ? "open" : s.blank ? "blank" : "done";
+    const std::string submits = s.submits ? Format("s%llu-%llu (%llu)", U(s.first_submit), U(s.last_submit), U(s.submits))
+                                          : std::string("no submissions");
+    return Format("f%llu %s/%s %s | pass %llu clr %llu fb %llu/%llu | gds d%llu f%llu i%llu o%llu | ind %llu/%llu | bw %llu "
+                  "| tex %llu miss %llu stale %llu | over %llu",
+                  U(s.frame), status, DetailName(s.detail), submits.c_str(), k(Kind::Pass), U(s.clears), U(s.feedback),
+                  U(s.general), k(Kind::GdsDispatch), k(Kind::GdsFill), k(Kind::GdsCopyIn), k(Kind::GdsCopyOut),
+                  k(Kind::IndirectDraw), k(Kind::IndirectDispatch), k(Kind::BufferWrite), k(Kind::TextureCheck),
+                  U(s.findings[std::size_t(D::MissedInvalidation)]),
+                  U(s.findings[std::size_t(D::StaleNoUpload)] + s.findings[std::size_t(D::ChangedAfterUpload)]),
+                  U(s.BudgetDropped()));
+}
+
+inline const char* KindName(Kind kind) {
+    switch (kind) {
+    case Kind::GdsDispatch: return "GDS dispatches";
+    case Kind::GdsFill: return "GDS fills";
+    case Kind::GdsCopyIn: return "GDS copies in";
+    case Kind::GdsCopyOut: return "GDS copies out";
+    case Kind::GdsStoreRead: return "GDS stores";
+    case Kind::IndirectDraw: return "indirect draws";
+    case Kind::IndirectDispatch: return "indirect dispatches";
+    case Kind::TextureCheck: return "texture checks";
+    case Kind::Pass: return "passes";
+    case Kind::BufferWrite: return "written buffer bindings";
+    case Kind::FrameEnd: return "frame ends";
+    }
+    return "?";
+}
+
+// Which frames still have their events, and what was left out of the history.
+inline std::string RetentionLine(const std::vector<FrameSummary>& frames, std::size_t capacity, std::uint64_t dropped,
+                                 const std::array<std::uint64_t, KindCount>& over_share) {
+    std::size_t full = 0, partial = 0, summary = 0, other = 0;
+    std::uint64_t oldest_detailed = ~0ull, newest_detailed = 0;
+    for (const auto& s : frames) {
+        switch (s.detail) {
+        case FrameSummary::Detail::Full: ++full; break;
+        case FrameSummary::Detail::Partial: ++partial; break;
+        case FrameSummary::Detail::SummaryOnly: ++summary; break;
+        default: ++other; break;
+        }
+        if (s.detail == FrameSummary::Detail::Full || s.detail == FrameSummary::Detail::Partial) {
+            oldest_detailed = std::min(oldest_detailed, s.frame);
+            newest_detailed = std::max(newest_detailed, s.frame);
+        }
+    }
+    std::string kinds;
+    for (int i = 0; i < KindCount; ++i) {
+        if (over_share[i]) kinds += Format("%s%llu %s", kinds.empty() ? "" : ", ", U(over_share[i]), KindName(Kind(i)));
+    }
+    const std::string range = oldest_detailed == ~0ull ? std::string("none")
+                                                        : Format("%llu-%llu", U(oldest_detailed), U(newest_detailed));
+    return Format("detailed history (%zu events): frames with events %s: %zu full, %zu partial, %zu summary only, %zu "
+                  "open or unavailable; events left out over a frame's share: %s; dropped while their slot was written: %llu",
+                  capacity, range.c_str(), full, partial, summary, other, kinds.empty() ? "none" : kinds.c_str(), U(dropped));
+}
+
+inline void AddFrames(BlockWriter& w, const std::vector<FrameSummary>& frames) {
+    w.Add(BlockWriter::Frames, FrameLegend);
+    for (const auto& s : frames) w.Add(BlockWriter::Frames, FrameRow(s));
+}
+
+// Stale findings and feedback loops in the general layout: rare and decisive, aggregated per texture or target.
+inline void AddUnusual(BlockWriter& w, const std::vector<Event>& events, std::uint64_t from, std::uint64_t to) {
+    struct Seen {
+        const Event* e;
+        std::uint64_t first, last, times;
+    };
+    std::vector<Seen> seen;
+    for (const Event& e : events) {
+        if (e.frame < from || e.frame >= to) continue;
+        const bool texture = e.kind == Kind::TextureCheck &&
+                             (IsStale(Discrepancy(e.detail & 0x0F)) || Discrepancy(e.detail & 0x0F) == Discrepancy::ChangeAmbiguous);
+        const bool general = e.kind == Kind::Pass && (e.detail & PassGeneralLayout);
+        if (!texture && !general) continue;
+        auto it = std::find_if(seen.begin(), seen.end(), [&](const Seen& s) {
+            return s.e->kind == e.kind && s.e->a == e.a && s.e->detail == e.detail;
+        });
+        if (it != seen.end()) {
+            ++it->times;
+            it->last = e.frame;
+        } else {
+            seen.push_back({&e, e.frame, e.frame, 1});
+        }
+    }
+    for (const Seen& s : seen) {
+        const Event& e = *s.e;
+        if (e.kind == Kind::TextureCheck) {
+            w.Add(BlockWriter::Unusual, Format("%s texture %s uid %llu %s: %s (%s) x%llu", FrameRange(s.first, s.last).c_str(),
+                                               Hex(e.a).c_str(), U(e.b >> 32), ImageText(e.c).c_str(),
+                                               DiscrepancyName(Discrepancy(e.detail & 0x0F)), CheckName(Check(e.detail >> 4)),
+                                               U(s.times)));
+        } else {
+            w.Add(BlockWriter::Sync, Format("%s feedback loop in the general layout: color %s %s x%llu",
+                                            FrameRange(s.first, s.last).c_str(), Hex(e.a).c_str(), ImageText(e.b).c_str(),
+                                            U(s.times)));
+        }
+    }
+}
+
+// Ordinary events of the captured frames, identical ones counted once with their frames; indirect work with GPU-written
+// arguments and written buffer bindings are already in the dependencies.
+inline void AddOrdinary(BlockWriter& w, const std::vector<Event>& events, std::uint64_t from, std::uint64_t to) {
+    struct Distinct {
+        Event e;
+        std::uint64_t first, last, times;
+    };
+    std::vector<Distinct> distinct;
+    for (const Event& e : events) {
+        if (e.frame < from || e.frame >= to || e.kind == Kind::TextureCheck || e.kind == Kind::FrameEnd ||
+            e.kind == Kind::BufferWrite) {
+            continue;
+        }
+        if ((e.kind == Kind::IndirectDraw || e.kind == Kind::IndirectDispatch) && (e.detail & 1)) continue;
+        auto it = std::find_if(distinct.begin(), distinct.end(), [&](const Distinct& d) {
+            return d.e.kind == e.kind && d.e.a == e.a && d.e.b == e.b && d.e.c == e.c && d.e.detail == e.detail;
+        });
+        if (it != distinct.end()) {
+            ++it->times;
+            it->last = e.frame;
+        } else {
+            distinct.push_back({e, e.frame, e.frame, 1});
+        }
+    }
+    // GDS fills and copies repeat with the same arguments every frame: least interesting first to go.
+    std::stable_sort(distinct.begin(), distinct.end(), [](const Distinct& a, const Distinct& b) {
+        const auto rank = [](Kind k) {
+            return k == Kind::IndirectDraw || k == Kind::IndirectDispatch ? 0 : k == Kind::GdsDispatch ? 1 : k == Kind::Pass ? 2 : 3;
+        };
+        return rank(a.e.kind) < rank(b.e.kind);
+    });
+    std::size_t skipped = 0;
+    for (const Distinct& d : distinct) {
+        const Event& e = d.e;
+        const std::string frames = FrameRange(d.first, d.last);
+        std::string line;
+        switch (e.kind) {
+        case Kind::GdsDispatch:
+            line = e.b ? Format("%s dispatch cs %#010llx groups %llux%llux%llu", frames.c_str(), U(e.a), U(e.b & 0x1FFFFF),
+                                U((e.b >> 21) & 0x1FFFFF), U((e.b >> 42) & 0x1FFFFF))
+                       : Format("%s dispatch cs %#010llx indirect args %s", frames.c_str(), U(e.a), Hex(e.c).c_str());
+            break;
+        case Kind::GdsFill: line = Format("%s GDS fill offset %llu, %llu bytes, value %#llx", frames.c_str(), U(e.a), U(e.b), U(e.c)); break;
+        case Kind::GdsCopyIn: line = Format("%s GDS copy in offset %llu, %llu bytes, from %s", frames.c_str(), U(e.a), U(e.b), Hex(e.c).c_str()); break;
+        case Kind::GdsCopyOut: line = Format("%s GDS copy out offset %llu, %llu bytes, to %s", frames.c_str(), U(e.a), U(e.b), Hex(e.c).c_str()); break;
+        case Kind::GdsStoreRead: line = Format("%s GDS end-of-shader store dword %llu to %s", frames.c_str(), U(e.a), Hex(e.c).c_str()); break;
+        case Kind::IndirectDraw:
+            line = Format("%s indirect draw vs %#010llx ps %#010llx args %s (CPU-written%s)", frames.c_str(), U(e.a), U(e.b),
+                          Hex(e.c).c_str(), (e.detail & 2) ? ", count buffer" : "");
+            break;
+        case Kind::IndirectDispatch:
+            line = Format("%s indirect dispatch cs %#010llx args %s (CPU-written)", frames.c_str(), U(e.a), Hex(e.c).c_str());
+            break;
+        case Kind::Pass:
+            line = Format("%s pass color %s %s (+%u more), depth %s%s%s", frames.c_str(), Hex(e.a).c_str(), ImageText(e.b).c_str(),
+                          unsigned((e.detail & PassColors) >> 4), Hex(e.c).c_str(), (e.detail & PassClear) ? ", clear" : "",
+                          (e.detail & PassFeedbackLoop) ? ", feedback loop" : "");
+            break;
+        default: continue;
+        }
+        if (d.times > 1) line += " x" + std::to_string(d.times);
+        if (!w.Add(BlockWriter::Ordinary, line)) ++skipped;
+    }
+    (void)skipped;
+}
+
+struct GdsSample {
+    std::uint64_t frame = 0;  ///< the guest frame that ended before the sample
+    std::uint64_t submit = 0;
+    double wait_ms = 0.0;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> values; ///< (dword index, value), nonzero only
+};
+
+// The nonzero dwords of the first GdsDwordsRead, at most MaxGdsValues.
+inline std::vector<std::pair<std::uint32_t, std::uint32_t>> NonzeroDwords(const std::uint32_t* dwords,
+                                                                          std::size_t count) {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> out;
+    for (std::size_t i = 0; i < std::min(count, GdsDwordsRead) && out.size() < MaxGdsValues; ++i) {
+        if (dwords[i] != 0) {
+            out.emplace_back(std::uint32_t(i), dwords[i]);
+        }
+    }
+    return out;
+}
+
+struct Retention {
+    std::size_t capacity = 0;
+    std::uint64_t dropped = 0;
+    std::array<std::uint64_t, KindCount> over_share{};
+};
+
+struct CaptureReport {
+    std::vector<std::string> header;
+    std::uint64_t session_id = 0, capture_index = 0;
+    std::uint64_t first_frame = 0, last_frame = 0; ///< captured [first, last]
+    bool complete = true;
+    std::string incomplete_reason;
+    std::vector<Event> events; ///< from first_frame - HistoryFrames on
+    std::vector<FrameSummary> frames; ///< history and captured frames
+    std::vector<GdsSample> gds;
+    std::vector<TextureTracker::Entry> textures;
+    std::uint64_t textures_evicted = 0;
+    Retention retention;
+    Snapshot game{}, session{};
+    double capture_wait_ms = 0.0;
+};
+
+inline std::string StatsLine(const char* what, const Snapshot& s) {
+    return Format("%s: %llu guest frames, %llu submissions, %llu GDS dispatches (%llu indirect), %llu GDS fills, "
+                  "%llu copies in, %llu copies out, %llu indirect draws (%llu GPU-written args), %llu indirect "
+                  "dispatches, %llu passes recorded, %llu feedback-loop passes (%llu general layout), %llu captures",
+                  what, U(Get(s, Count::GuestFrames)), U(Get(s, Count::Submissions)), U(Get(s, Count::GdsDispatches)),
+                  U(Get(s, Count::GdsIndirectDispatches)), U(Get(s, Count::GdsFills)), U(Get(s, Count::GdsCopiesIn)),
+                  U(Get(s, Count::GdsCopiesOut)), U(Get(s, Count::IndirectDraws)), U(Get(s, Count::IndirectDrawsGpuArgs)),
+                  U(Get(s, Count::IndirectDispatches)), U(Get(s, Count::SessionPasses)),
+                  U(Get(s, Count::FeedbackLoopPasses)), U(Get(s, Count::FeedbackLoopGeneral)),
+                  U(Get(s, Count::CapturesRequested)));
+}
+
+inline std::vector<std::string> CaptureLines(const CaptureReport& r) {
+    BlockWriter w;
+    const std::uint64_t history_from = r.first_frame > HistoryFrames ? r.first_frame - HistoryFrames : 0;
+    w.Add(BlockWriter::Meta,
+          Format("capture %llu of session %llu: guest frames %llu-%llu (%llu complete frames requested), %s; history "
+                 "frames %llu-%llu; capture GPU waits %.2f ms in %zu samples (at most one per captured frame, for the GDS "
+                 "values); rendering unchanged",
+                 U(r.capture_index), U(r.session_id), U(r.first_frame), U(r.last_frame), U(CapturedFrames),
+                 r.complete ? "complete" : ("INCOMPLETE: " + r.incomplete_reason).c_str(), U(history_from),
+                 U(r.first_frame ? r.first_frame - 1 : 0), r.capture_wait_ms, r.gds.size()));
+    for (const auto& line : r.header) w.Add(BlockWriter::Meta, line);
+    w.Add(BlockWriter::Meta, StatsLine("this session", r.session));
+    w.Add(BlockWriter::Meta, StatsLine("whole game", r.game));
+    w.Add(BlockWriter::Meta, "this session: " + DiscrepancyText(r.session));
+    w.Add(BlockWriter::Meta,
+          RetentionLine(r.frames, r.retention.capacity, r.retention.dropped, r.retention.over_share));
+    AddFrames(w, r.frames);
+    AddTextureSummaries(w, r.textures, r.textures_evicted);
+    for (const GdsSample& s : r.gds) {
+        std::string line = Format("GDS after frame %llu (submission %llu, waited %.2f ms):", U(s.frame), U(s.submit), s.wait_ms);
+        if (s.values.empty()) line += " all zero";
+        for (const auto& [index, value] : s.values) line += Format(" [%u]=%u", index, value);
+        w.Add(BlockWriter::Gds, line);
+    }
+    AddDependencies(w, r.events, r.first_frame, r.last_frame + 1);
+    AddUnusual(w, r.events, r.first_frame, r.last_frame + 1);
+    AddOrdinary(w, r.events, r.first_frame, r.last_frame + 1);
+    return w.Finish(BlockBegin, BlockEnd);
+}
+
+struct SummaryReport {
+    std::uint64_t session_id = 0, first_frame = 0, last_frame = 0;
+    long long seconds = 0;
+    bool game_closed = false, capture_cut = false;
+    std::vector<Event> events; ///< the last HistoryFrames complete frames
+    std::vector<FrameSummary> frames;
+    std::vector<TextureTracker::Entry> textures;
+    std::uint64_t textures_evicted = 0;
+    Retention retention;
+    Snapshot session{};
+};
+
+inline std::vector<std::string> SummaryLines(const SummaryReport& r) {
+    BlockWriter w;
+    const std::uint64_t from = r.last_frame + 1 > HistoryFrames ? r.last_frame + 1 - HistoryFrames : 0;
+    const std::uint64_t first = std::max(from, r.first_frame);
+    w.Add(BlockWriter::Meta,
+          Format("session %llu summary: %lld s, guest frames %llu-%llu; last %llu frames: %llu-%llu%s%s; no GPU wait",
+                 U(r.session_id), r.seconds, U(r.first_frame), U(r.last_frame), U(r.last_frame + 1 - first), U(first),
+                 U(r.last_frame), r.game_closed ? "; the game closed" : "",
+                 r.capture_cut ? "; a capture was still running and did not complete" : ""));
+    w.Add(BlockWriter::Meta, StatsLine("this session", r.session));
+    w.Add(BlockWriter::Meta, "this session: " + DiscrepancyText(r.session));
+    w.Add(BlockWriter::Meta,
+          RetentionLine(r.frames, r.retention.capacity, r.retention.dropped, r.retention.over_share));
+    AddFrames(w, r.frames);
+    AddTextureSummaries(w, r.textures, r.textures_evicted);
+    AddDependencies(w, r.events, first, r.last_frame + 1);
+    AddUnusual(w, r.events, first, r.last_frame + 1);
+    return w.Finish(SummaryBegin, SummaryEnd);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// GPU thread, once per guest submission. `sample_gds(GdsSample&)` waits for the GPU and fills the values; `header()`
+// gives the header lines. Returns the capture block's lines when it finishes, otherwise nothing.
+
+// The Visual Diagnostics session: session only, never saved. Each call returns the log lines it owes.
+class Session {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    bool Active() const noexcept {
+        return active_->load(std::memory_order_acquire);
+    }
+
+    explicit Session(std::atomic<bool>* active = &session_active, Recorder* timeline = nullptr)
+        : active_(active), timeline_(timeline) {}
+
+    std::vector<std::string> Start(Clock::time_point now, Capture& cap = capture, Counters& c = counters,
+                                   History& h = history, TextureTracker& tracker = textures) {
+        if (active_->load(std::memory_order_acquire)) return {};
+        tracker.Reset();
+        h.Grow();
+        {
+            std::lock_guard lock{mutex_};
+            start_ = {next_id_++, h.Frame(), h.Submit(), h.Dropped(), Take(c), Ns(now)};
+            captures_ = 0;
+        }
+        active_->store(true, std::memory_order_release);
+        if (timeline_) {
+            timeline_->Start(start_.id, start_.frame, start_.submit, now, start_.counters, gds_shaders.Keys(),
+                             tracker.Seen(), h.Dropped(), HistoryOverShare(h));
+        }
+        std::vector<std::string> lines{Format(
+            "Visual diagnostics: session %llu started at guest frame %llu; render passes are recorded until it is turned "
+            "off, captures cover the next %llu complete guest frames each",
+            U(Id()), U(start_.frame), U(CapturedFrames))};
+        for (auto& line : RequestCapture(cap, c)) lines.push_back(std::move(line));
+        return lines;
+    }
+
+    std::vector<std::string> RequestCapture(Capture& cap = capture, Counters& c = counters) {
+        if (!Active()) return {};
+        if (!cap.Request()) return {"Visual diagnostics: a capture is already running"};
+        Add(Count::CapturesRequested, 1, c);
+        std::lock_guard lock{mutex_};
+        ++captures_;
+        return {Format("Visual diagnostics: capture %llu of session %llu requested", U(captures_), U(start_.id))};
+    }
+
+    // Ends the session and writes its summary from the history: no GPU wait, safe from any thread.
+    std::vector<std::string> Stop(Clock::time_point now, bool game_closed, const Capture& cap = capture,
+                                  Counters& c = counters, History& h = history, TextureTracker& tracker = textures) {
+        if (!active_->exchange(false, std::memory_order_acq_rel)) return {};
+        SessionStart start;
+        std::uint64_t captures = 0;
+        {
+            std::lock_guard lock{mutex_};
+            start = start_;
+            captures = captures_;
+        }
+        if (timeline_) {
+            timeline_->Stop(now, game_closed, captures, c, h.Frame(), gds_shaders.Keys(), tracker.Seen(), h.Dropped(),
+                            HistoryOverShare(h));
+        }
+        const long long seconds = std::max((Ns(now) - start.ns) / 1000000000ll, 0ll);
+        const Phase phase = cap.State();
+        const bool running = phase == Phase::Requested || phase == Phase::Capturing;
+        std::string line = Format("Visual diagnostics: session %llu stopped after %lld s, %llu captures", U(start.id),
+                                  seconds, U(captures));
+        if (running) {
+            line += game_closed ? "; the game closed during a capture, the last complete one stays in the log"
+                                : "; the running capture finishes on its own";
+        } else if (game_closed) {
+            line += "; the game closed";
+        }
+        SummaryReport r;
+        r.session_id = start.id;
+        r.first_frame = start.frame;
+        const std::uint64_t frame = h.Frame();
+        r.last_frame = frame > start.frame ? frame - 1 : start.frame;
+        r.seconds = seconds;
+        r.game_closed = game_closed;
+        r.capture_cut = running && game_closed;
+        const std::uint64_t from = std::max(r.last_frame + 1 > HistoryFrames ? r.last_frame + 1 - HistoryFrames : 0,
+                                            start.frame);
+        r.events = h.Read(from);
+        r.frames = h.Summaries(from, r.last_frame + 1);
+        r.textures = tracker.Ranked(RankedTextures);
+        r.textures_evicted = tracker.Evicted();
+        r.retention = {h.DetailCapacity(), h.Dropped() - start.dropped, h.BudgetDropped()};
+        r.session = Since(Take(c), start.counters);
+        std::vector<std::string> lines{line};
+        for (auto& l : SummaryLines(r)) lines.push_back(std::move(l));
+        if (!running) h.Shrink();
+        return lines;
+    }
+
+    std::uint64_t Id() const {
+        std::lock_guard lock{mutex_};
+        return start_.id;
+    }
+    std::uint64_t Captures() const {
+        std::lock_guard lock{mutex_};
+        return captures_;
+    }
+    Recorder* Timeline() const { return timeline_; }
+    Snapshot StartCounters() const {
+        std::lock_guard lock{mutex_};
+        return start_.counters;
+    }
+
+private:
+    static long long Ns(Clock::time_point t) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+    }
+
+    std::atomic<bool>* active_;
+    Recorder* timeline_;
+    mutable std::mutex mutex_;
+    SessionStart start_;
+    std::uint64_t next_id_ = 1, captures_ = 0;
+};
+
+inline Session session{&session_active, &recorder};
+
+// Present thread, once a frame: the timeline's checkpoint when one is due.
+inline void TickTimeline(std::chrono::steady_clock::time_point now, std::uint64_t waits, std::uint64_t wait_ns) {
+    if (!recorder.Active()) return;
+    recorder.Tick(now, counters, history.Frame(), gds_shaders.Keys(), textures.Seen(), history.Dropped(),
+                  HistoryOverShare(history), waits, wait_ns);
+}
+
+class Collector {
+public:
+    template <typename SampleGds, typename Header>
+    std::vector<std::string> OnSubmit(SampleGds&& sample_gds, Header&& header, const Session& owner = session,
+                                      Capture& cap = capture, History& events = history, Counters& source = counters,
+                                      TextureTracker& tracker = textures,
+                                      std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
+        const std::uint64_t submit = events.NextSubmit();
+        Add(Count::Submissions, 1, source);
+        const std::uint64_t frame = events.Frame();
+        const Capture::Step step = cap.OnSubmit(frame, now);
+        if (step == Capture::Step::None) return {};
+        if (step == Capture::Step::Began) {
+            report_ = {};
+            report_.first_frame = cap.FirstFrame();
+            return {};
+        }
+        if (step != Capture::Step::Expired) {
+            GdsSample sample;
+            sample.frame = frame - 1;
+            sample.submit = submit;
+            sample_gds(sample);
+            report_.capture_wait_ms += sample.wait_ms;
+            report_.gds.push_back(std::move(sample));
+            if (step == Capture::Step::Sample) return {};
+        }
+        report_.complete = step == Capture::Step::Finish;
+        if (!report_.complete) {
+            report_.incomplete_reason = "no complete guest frame within 10 s (loading or paused?)";
+            if (owner.Timeline()) {
+                owner.Timeline()->Note(AnomalyKind::CaptureIncomplete, "capture no complete guest frame within 10 s",
+                                       frame, submit);
+            }
+        }
+        report_.last_frame = report_.complete ? report_.first_frame + CapturedFrames - 1 : std::max(frame, report_.first_frame);
+        report_.session_id = owner.Id();
+        report_.capture_index = owner.Captures();
+        report_.header = header();
+        const std::uint64_t history_from = report_.first_frame > HistoryFrames ? report_.first_frame - HistoryFrames : 0;
+        report_.events = events.Read(history_from);
+        report_.frames = events.Summaries(history_from, report_.last_frame + 1);
+        report_.retention = {events.DetailCapacity(), events.Dropped(), events.BudgetDropped()};
+        report_.game = Take(source);
+        report_.session = Since(report_.game, owner.StartCounters());
+        report_.textures = tracker.Ranked(RankedTextures);
+        report_.textures_evicted = tracker.Evicted();
+        std::vector<std::string> lines = CaptureLines(report_);
+        report_ = {};
+        cap.Finished();
+        if (!owner.Active()) events.Shrink();
+        return lines;
+    }
+
+private:
+    CaptureReport report_;
+};
+
+inline std::string StartupLine(std::string_view subgroups, bool wave64_lowered, bool feedback_loop_extension,
+                               bool clip_distance_emulation, unsigned spawn_loop_revision,
+                               std::string_view shortcut = "F3", bool shortcut_blocked = false) {
+    std::string line = "Visual effects: compute subgroups ";
+    line += subgroups;
+    line += wave64_lowered ? ", 64-lane ballots emulated" : ", native";
+    line += feedback_loop_extension ? "; feedback loops use VK_EXT_attachment_feedback_loop_layout"
+                                    : "; feedback loops use the general layout "
+                                      "(VK_EXT_attachment_feedback_loop_layout and _dynamic_state not both available)";
+    line += clip_distance_emulation ? "; clip distances emulated" : "";
+    line += "; GDS compute shader cache revision r" + std::to_string(spawn_loop_revision);
+    line += "; Visual Diagnostics: ";
+    line += shortcut.empty()   ? std::string("no keyboard shortcut")
+            : shortcut_blocked ? std::string(shortcut) + " is pad recording's while ALN_PAD_RECORD is set, not a toggle"
+                               : std::string(shortcut) + " toggles it";
+    line += ", also in the Options menu (F1), Graphics";
+    return line;
+}
+
+} // namespace AlnVisualDiag

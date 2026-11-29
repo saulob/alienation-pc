@@ -9,6 +9,7 @@
 #include <system_error>
 #include <thread>
 
+#include "aln_visual_timeline.h"
 #include "build_diagnostics.h"
 #include "game_profile.h"
 #include "localization/ui_text.h"
@@ -482,6 +483,165 @@ std::string LastBytes(std::string_view text, size_t most) {
     return std::string(tail);
 }
 
+std::string_view LastBlock(std::string_view text, std::string_view begin, std::string_view end) {
+    const size_t end_at = text.rfind(end);
+    if (end_at == std::string_view::npos) return {};
+    const size_t begin_at = text.rfind(begin, end_at);
+    if (begin_at == std::string_view::npos) return {};
+    const size_t line_begin = text.rfind('\n', begin_at);
+    const size_t start = line_begin == std::string_view::npos ? 0 : line_begin + 1;
+    const size_t line_end = text.find('\n', end_at);
+    const size_t stop = line_end == std::string_view::npos ? text.size() : line_end + 1;
+    if (stop - start > kMostVisualDiagnosticsBytes) return {};
+    return text.substr(start, stop - start);
+}
+
+std::string_view LastVisualDiagnostics(std::string_view text) {
+    return LastBlock(text, kVisualDiagnosticsBegin, kVisualDiagnosticsEnd);
+}
+
+std::string_view LastVisualSummary(std::string_view text) {
+    return LastBlock(text, kVisualSummaryBegin, kVisualSummaryEnd);
+}
+
+std::string LastBlockOf(const std::filesystem::path& file, std::string_view begin, std::string_view end) {
+    constexpr size_t kChunk = 1024 * 1024;
+    constexpr uintmax_t kMostScanned = 256ull * 1024 * 1024;
+    std::error_code ec;
+    const uintmax_t size = fs::file_size(file, ec);
+    if (ec) return {};
+    std::string found;
+    // Chunks overlap by a whole block, so a block crossing a chunk boundary is whole in the next chunk.
+    for (uintmax_t offset = 0; offset < size && offset < kMostScanned;) {
+        const std::string chunk = ReadPart(file, offset, kChunk);
+        if (chunk.empty()) break;
+        if (const std::string_view block = LastBlock(chunk, begin, end); !block.empty()) found = block;
+        if (offset + chunk.size() >= size) break;
+        offset += chunk.size() > kMostVisualDiagnosticsBytes ? chunk.size() - kMostVisualDiagnosticsBytes : chunk.size();
+    }
+    return found;
+}
+
+std::string LastVisualDiagnosticsOf(const std::filesystem::path& file) {
+    return LastBlockOf(file, kVisualDiagnosticsBegin, kVisualDiagnosticsEnd);
+}
+
+std::string WithVisualDiagnostics(std::string_view scrubbed, std::span<const std::string_view> blocks, size_t most) {
+    const std::string tail = LastBytes(scrubbed, most);
+    std::string front;
+    for (const std::string_view block : blocks) {
+        if (block.empty() || tail.find(block) != std::string::npos) continue;
+        // Room is kept for the end of the log itself.
+        if (front.size() + block.size() + 1 > most / 5 * 4) continue;
+        front += block;
+        if (!front.ends_with('\n')) front += '\n';
+    }
+    if (front.empty()) return tail;
+    return front + LastBytes(scrubbed, most - front.size());
+}
+
+std::string WithVisualDiagnostics(std::string_view scrubbed, std::string_view block, size_t most) {
+    const std::string_view blocks[] = {block};
+    return WithVisualDiagnostics(scrubbed, blocks, most);
+}
+
+fs::path TimelinePathOf(const fs::path& log) {
+    fs::path path = log;
+    path.replace_filename(log.stem().string() + AlnVisualTimeline::FileSuffix);
+    return path;
+}
+
+std::string TimelineReportOf(const fs::path& log) {
+    std::error_code ec;
+    const fs::path path = TimelinePathOf(log);
+    if (!fs::is_regular_file(path, ec)) return {};
+    // The game keeps it under RunBudgetBytes; a bigger one is read only that far.
+    const std::string text = ReadPart(path, 0, 2 * AlnVisualTimeline::RunBudgetBytes);
+    return AlnVisualTimeline::ReportBlock(text);
+}
+
+namespace {
+
+// What the game logs when a session starts (gpu/shim/aln_visual_diag.h), so a missing timeline is said.
+constexpr std::string_view kTimelineSessionStarted = "Visual diagnostics: session ";
+
+constexpr std::string_view kLogStartEnd = "--- end of the log's start; the lines up to the log's end below are left out ---\n";
+
+// Whole lines of `text` from its start, at most `most` bytes.
+std::string_view FirstLines(std::string_view text, size_t most) {
+    if (text.size() <= most) return text;
+    const size_t line = text.rfind('\n', most - 1);
+    return line == std::string_view::npos ? std::string_view() : text.substr(0, line + 1);
+}
+
+// The session line a minute repeats what the timeline's checkpoints hold.
+std::string WithoutSessionMinuteLines(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    while (!text.empty()) {
+        const size_t nl = text.find('\n');
+        const std::string_view line = text.substr(0, nl == std::string_view::npos ? text.size() : nl + 1);
+        if (line.find("Visual diagnostics session, ") == std::string_view::npos) out += line;
+        text.remove_prefix(line.size());
+    }
+    return out;
+}
+
+} // namespace
+
+std::string ComposeReportLog(std::string_view scrubbed, std::string_view log_start, std::string_view timeline,
+                             std::span<const std::string_view> blocks, size_t most) {
+    const std::string body = timeline.empty() ? std::string(scrubbed) : WithoutSessionMinuteLines(scrubbed);
+    // At least a fifth stays for the log's end, where errors and crashes are.
+    const size_t front_most = most - most / 5;
+    struct Section {
+        std::string_view text, name;
+        bool kept = false;
+    };
+    std::vector<Section> sections;
+    sections.push_back({timeline, "Visual Diagnostics timeline"});
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        sections.push_back({blocks[i], i == 0 ? "last Visual Diagnostics capture" : "last Visual Diagnostics summary"});
+    }
+    std::string_view start = FirstLines(log_start, kLogStartBytes);
+    // Startup lines only: a capture block there would be an old one.
+    if (const size_t marker = start.find("VISUAL DIAGNOSTICS"); marker != std::string_view::npos) {
+        const size_t line = start.rfind('\n', marker);
+        start = line == std::string_view::npos ? std::string_view() : start.substr(0, line + 1);
+    }
+    sections.push_back({start, "log start"});
+    std::string omitted;
+    size_t used = 0;
+    // A section is kept in priority order (timeline, blocks, log start) while it fits and is not in the end anyway.
+    for (Section& s : sections) {
+        if (s.text.empty()) continue;
+        const std::string_view first_line = s.text.substr(0, s.text.find('\n'));
+        if (LastBytes(body, most - used).find(first_line) != std::string::npos && body.find(s.text) != std::string::npos) continue;
+        const size_t extra = s.text.size() + 1 + (s.name == "log start" ? kLogStartEnd.size() : 0);
+        if (used + extra + 160 > front_most) {
+            omitted += (omitted.empty() ? "" : ", ") + std::string(s.name);
+            continue;
+        }
+        s.kept = true;
+        used += extra;
+    }
+    std::string front;
+    auto append = [&](std::string_view text) {
+        front += text;
+        if (!front.ends_with('\n')) front += '\n';
+    };
+    if (sections.back().kept) {
+        append(start);
+        front += kLogStartEnd;
+    }
+    for (size_t i = 0; i + 1 < sections.size(); ++i) {
+        if (sections[i].kept) append(sections[i].text);
+    }
+    if (!omitted.empty()) front += "Bug Report: left out to stay within " + std::to_string(most / 1024) + " KiB: " + omitted + "\n";
+    if (front.empty()) return LastBytes(body, most);
+    return front + LastBytes(body, most - front.size());
+}
+
 const GameBuild* SessionBuild(std::string_view log_head) {
     std::string_view game_label, launcher_label;
     const auto label_after = [](std::string_view line, std::string_view prefix, std::string_view end) {
@@ -531,9 +691,20 @@ std::optional<IncidentPackage> BuildIncidentPackage(std::string_view description
         if (line != std::string::npos) raw.erase(0, line + 1);
     }
     const std::string scrubbed = ScrubText(raw, private_facts);
-    std::string text = LastBytes(scrubbed, kMostLogBytes);
+    const std::string capture = ScrubText(LastVisualDiagnosticsOf(log.path), private_facts);
+    const std::string session_summary =
+        ScrubText(LastBlockOf(log.path, kVisualSummaryBegin, kVisualSummaryEnd), private_facts);
+    const std::string_view blocks[] = {LastVisualDiagnostics(capture), LastVisualSummary(session_summary)};
+    const std::string log_start = ScrubText(ReadPart(log.path, 0, kLogStartBytes), private_facts);
+    std::string timeline = ScrubText(TimelineReportOf(log.path), private_facts);
+    if (timeline.empty() && scrubbed.find(kTimelineSessionStarted) != std::string::npos) {
+        timeline = std::string(AlnVisualTimeline::ReportBegin) + "\ntimeline: unavailable: no " + TimelinePathOf(log.path).filename().string() +
+                   " beside the log (it could not be written, or it was removed)\n" + AlnVisualTimeline::ReportEnd + "\n";
+    }
+    std::string text = ComposeReportLog(scrubbed, log_start, timeline, blocks, kMostLogBytes);
+    std::string legacy = text.size() > kLegacyLogBytes ? WithVisualDiagnostics(scrubbed, blocks, kLegacyLogBytes) : std::string();
     if (text.find_first_not_of(" \t\n") == std::string::npos) return std::nullopt;
-    const bool clipped = offset > 0 || text.size() < scrubbed.size();
+    const bool clipped = offset > 0 || text.size() < scrubbed.size() || !scrubbed.ends_with(text);
 
     std::string summary = ScrubText(TrimmedDescription(description), private_facts);
     summary.resize(BytesOfCharacters(summary, kMostDescriptionCharacters));
@@ -545,6 +716,7 @@ std::optional<IncidentPackage> BuildIncidentPackage(std::string_view description
     IncidentPackage package;
     for (size_t i = 0; i < std::size(kFieldNames); ++i) package.fields.push_back({kFieldNames[i].key, kFieldNames[i].label, std::move(values[i])});
     package.crash_dump_requested = attach_crash_dump;
+    package.legacy_log_text = std::move(legacy);
     if (attach_crash_dump && log.crash && CheckCrashDump(log, log.crash->path) == DumpProblem::kNone &&
         RecheckCrashDump(*log.crash) == DumpProblem::kNone) {
         package.crash_dump = CrashDump{log.crash->path, DumpNameOf(log.name), log.crash->bytes, log.crash->written};
@@ -739,7 +911,17 @@ IncidentReceipt FileIncident(const net::OnlineConfig& config, const fs::path& us
     // A dump that changed after the player chose it is not announced; the report goes without it.
     const bool dump_ready = package.crash_dump && RecheckCrashDump(*package.crash_dump) == DumpProblem::kNone;
     std::string code;
-    const std::optional<net::Json> answer = session.call(kIncidentOperation, RequestBodyOf(package, dump_ready), &code);
+    std::optional<net::Json> answer = session.call(kIncidentOperation, RequestBodyOf(package, dump_ready), &code);
+    if (!answer && code == "too_large" && !package.legacy_log_text.empty()) {
+        std::printf("Bug report: the report service takes a shorter log; sending the last %zu KiB\n", kLegacyLogBytes / 1024);
+        IncidentPackage shorter = package;
+        for (IncidentField& field : shorter.fields) {
+            if (field.key == kLogTextKey) field.value = package.legacy_log_text;
+            if (field.key == "log_clipped") field.value = "yes";
+        }
+        code.clear();
+        answer = session.call(kIncidentOperation, RequestBodyOf(shorter, dump_ready), &code);
+    }
     if (!answer) {
         session.close();
         std::printf("Bug report: not accepted (%s)\n", code.c_str());

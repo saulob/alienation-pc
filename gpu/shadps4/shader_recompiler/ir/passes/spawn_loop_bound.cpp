@@ -320,7 +320,7 @@ u32 SpawnLoopBoundRevision(const Info& info) {
     const bool uses_gds = std::ranges::any_of(info.buffers, [](const BufferResource& buffer) {
         return buffer.buffer_type == BufferType::GdsBuffer;
     });
-    return info.hw_stage == HwStage::Compute && uses_gds ? 2u : 0u;
+    return info.hw_stage == HwStage::Compute && uses_gds ? SpawnLoopShaderRevision : 0u;
 }
 
 u32 BoundSpawnAppendLoops(IR::Program& program) {

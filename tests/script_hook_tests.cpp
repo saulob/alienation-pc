@@ -18,6 +18,7 @@
 #include <zlib.h>
 
 #include "aln_cheats.h"
+#include "aln_move_speed.h"
 #include "aln_noclip.h"
 #include "exit_game_script.h"
 #include "guest_hook.h"
@@ -2926,11 +2927,22 @@ bool Block(float x, float* top) {
   return false;
 }
 
+// The production Movement Speed function tail (getf; sub; clamp01; mul; pick 3; return), after the free-movement code.
+const std::vector<uint8_t> kLegsCode = {0x11, 0x21, 0x9a, 0x0f, 0x52, 0x2a, 0x1f, 0x0e, 0x00,
+                                        0x28, 0x0b, 0x03, 0x0c, 0x03, 0x02, 0x1e, 0x00, 0x01};
+std::vector<uint8_t> NoClipWithLegs() {
+  std::vector<uint8_t> code = kNoClipCode;
+  code.insert(code.end(), kLegsCode.begin(), kLegsCode.end());
+  return code;
+}
+const uint32_t kLegsSite = uint32_t(kNoClipCode.size()) + 10;
+
 struct NoClipGame {
-  Fixture bytecode = MakeBytecode(kNoClipCode);
+  Fixture bytecode = MakeBytecode(NoClipWithLegs());
   std::string moving = Hex(kNoClipCode, 0, 15), idle = Hex(kNoClipCode, 15, 30), place = Hex(kNoClipCode, 30, 42),
-              ground = Hex(kNoClipCode, 42, 54), entry = Hex(kNoClipCode, 54, 68), fall_window = Hex(kNoClipCode, 68, 88);
-  std::array<ScriptSite, 10> rows{};
+              ground = Hex(kNoClipCode, 42, 54), entry = Hex(kNoClipCode, 54, 68), fall_window = Hex(kNoClipCode, 68, 88),
+              legs = Hex(kLegsCode, 0, kLegsCode.size());
+  std::array<ScriptSite, 11> rows{};
   ScriptBuild build{};
   Table self, result;
   std::array<uint8_t, 0x100> machine{};
@@ -2946,6 +2958,10 @@ struct NoClipGame {
   bool entry_passes = true, stops_before_store = false;  ///< the free-movement block's own test, and an abort in it
   bool reaches_resume = true, reaches_test = true;        ///< execution goes on after the toggle branch, to the test
   int stops_before_step = 0;                              ///< 1-3: execution ends before getv, true or eq
+  // Normal walking through the game's locomotion: the Movement Speed site runs every step with `game_factor` (the armor
+  // multiplier and boosts) and the body moves by what it leaves, as beh_vel does.
+  bool locomotion = false;
+  float game_factor = 1.0f;
   float walk_scale = 1.0f, wall_hi = kWallHi;  ///< walking against the marker's speed; how far the thick wall reaches
   int motion_requests = 0;
   std::array<float, 20> view_object{};
@@ -2983,7 +2999,8 @@ struct NoClipGame {
              {SCRIPT_ACTION_NOCLIP_STEP, kGetvSite, 0x17, 2, entry.c_str()},
              {SCRIPT_ACTION_NOCLIP_STEP, kTrueSite, 0x04, 7, entry.c_str()},
              {SCRIPT_ACTION_NOCLIP_STEP, kEqSite, 0x2c, 8, entry.c_str()},
-             {SCRIPT_ACTION_NOCLIP_FALL, kFallSite, 0x1d, 15, fall_window.c_str()}}};
+             {SCRIPT_ACTION_NOCLIP_FALL, kFallSite, 0x1d, 15, fall_window.c_str()},
+             {SCRIPT_ACTION_MOVE_SPEED, kLegsSite, 0x0b, 10, legs.c_str()}}};
     build = {"TEST", 0, 0, 0, bytecode.code_base, bytecode.code_size, 1, rows.data(), rows.size(), 0, 0, 0, 0, 0};
     constants[1] = S(kPlayerHash);
     const int32_t slot = 0;
@@ -2996,7 +3013,7 @@ struct NoClipGame {
     std::memcpy(frame.data() + frame.size() - 0x3c8, &block, 8);
     regs.rbp = reinterpret_cast<uint64_t>(frame.data() + frame.size());
     regs.r10 = reinterpret_cast<uint64_t>(machine.data());
-    if (apply) CHECK(script_sites_apply(bytecode.data.data(), bytecode.data.size(), &build, kNoClip) == kNoClip);
+    if (apply) CHECK(script_sites_apply(bytecode.data.data(), bytecode.data.size(), &build, kNoClip | kMove) == (kNoClip | kMove));
   }
 
   uint64_t Vec(const Vec3& v) {
@@ -3220,6 +3237,14 @@ struct NoClipGame {
         teleport = stack[0] == kTrue;
         drops += teleport;
       }
+    }
+    if (locomotion && !wallhack) {
+      stack[0] = F(game_factor);
+      Run(kLegsSite, 1);
+      CHECK(last_opcode == 0x0b);
+      const float applied = AsFloat(stack[0]);
+      dx *= applied;
+      dz *= applied;
     }
     PhysicsStep(dx, dz);
     if (teleport) {
@@ -3661,6 +3686,204 @@ void TestNoClipMovementSpeed() {
   }
 }
 
+// alienation_262: Movement Speed Off had to give the game's own speed back at once, in any order with No Clip.
+void TestMoveSpeedSequences() {
+  StartOnly(Cheat::MovementSpeed, 1);
+  const std::vector<std::vector<int>> sequences = {{1, 2, 1}, {1, 4, 1}, {2, 4, 2, 1}, {4, 2, 4, 1, 2, 4, 4, 1}};
+  for (const auto& sequence : sequences) {
+    for (const float factor : {1.0f, 0.8f, 1.6f}) {
+      Vm vm;
+      for (const int multiplier : sequence) {
+        SetMoveSpeed(multiplier);
+        // Many steps at each setting, a change in the middle of continuous movement: never compounded.
+        for (int step = 0; step < 30; ++step) {
+          vm.Push({F(factor)});
+          CHECK(vm.Run(kMoveSite) == 0x0b);
+          CHECK(AsFloat(vm.stack[0]) == factor * float(multiplier));
+        }
+      }
+    }
+  }
+  SetMoveSpeed(1);
+  // Respawn or a new mission: a new machine reads its own factor and gets it unscaled at Off.
+  Vm fresh;
+  fresh.Push({F(1.25f)});
+  fresh.Run(kMoveSite);
+  CHECK(AsFloat(fresh.stack[0]) == 1.25f);
+}
+
+void TestMoveSpeedPlayersAndOnline() {
+  StartOnly(Cheat::MovementSpeed, 4);
+  const float factors[4] = {1.0f, 0.75f, 1.5f, 1.2f};
+  for (int slot = 0; slot < 4; ++slot) {
+    Vm local;
+    ApplySeat(local.self, LocalSeat(slot));
+    local.Push({F(factors[slot])});
+    local.Run(kMoveSite);
+    CHECK(AsFloat(local.stack[0]) == factors[slot] * 4.0f);
+    Vm remote;
+    ApplySeat(remote.self, NonLocalSeat(slot));
+    remote.Push({F(factors[slot])});
+    remote.Run(kMoveSite);
+    CHECK(AsFloat(remote.stack[0]) == factors[slot]);
+  }
+  runtime_cheats_set_online(1);
+  for (int slot = 0; slot < 4; ++slot) {
+    Vm local;
+    ApplySeat(local.self, LocalSeat(slot));
+    local.Push({F(factors[slot])});
+    local.Run(kMoveSite);
+    CHECK(AsFloat(local.stack[0]) == factors[slot]);
+  }
+  runtime_cheats_set_online(0);
+  StartOnly(Cheat::MovementSpeed, 1);
+}
+
+void TestMoveSpeedTransitionLines() {
+  namespace ms = aln::move_speed;
+  ms::Seen seen;
+  CHECK(ms::Observe(seen, 0, 1, 1.0f, false).empty());
+  CHECK(ms::Observe(seen, 0, 1, 1.0f, false).empty());
+  std::string line = ms::Observe(seen, 0, 2, 1.0f, false);
+  CHECK(line == "Cheats: Movement Speed Off -> 2x for Player 1: game speed factor 1.000, applied 2.000; No Clip off");
+  CHECK(ms::Observe(seen, 0, 2, 1.0f, false).empty());
+  line = ms::Observe(seen, 0, 4, 1.0f, true);
+  CHECK(line == "Cheats: Movement Speed 2x -> 4x for Player 1: game speed factor 1.000, applied 4.000; No Clip on");
+  line = ms::Observe(seen, 0, 1, 1.0f, true);
+  CHECK(line == "Cheats: Movement Speed 4x -> Off for Player 1: game speed factor 1.000, applied 1.000 (the game's own "
+                "speed restored); No Clip on");
+  // A first step already above Off is a change; another slot keeps its own state.
+  ms::Seen guest;
+  CHECK(ms::Observe(guest, 2, 4, 0.75f, false) ==
+        "Cheats: Movement Speed Off -> 4x for Player 3: game speed factor 0.750, applied 3.000; No Clip off");
+  // The game's factor equal to the previous applied speed is named, never corrected.
+  ms::Seen kept{4, 1.0f};
+  CHECK(ms::Observe(kept, 0, 1, 4.0f, false).find("a modified baseline") != std::string::npos);
+  ms::Seen buff{4, 1.0f};
+  CHECK(ms::Observe(buff, 0, 1, 1.6f, false).find("a modified baseline") == std::string::npos);
+}
+
+void TestMoveSpeedSiteAllBuilds() {
+  for (const char* name : {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"}) {
+    const ScriptBuild* build = script_hook_build(name);
+    CHECK(build != nullptr);
+    if (!build) continue;
+    int sites = 0;
+    for (size_t i = 0; i < build->site_count; ++i) {
+      const ScriptSite& site = build->sites[i];
+      if (site.action != SCRIPT_ACTION_MOVE_SPEED) continue;
+      ++sites;
+      // getf current_move_speed_reduce; sub; clamp01; mul; [pick 3]; return: the trap scales the value the function
+      // returns, computed afresh at each call.
+      CHECK(std::string(site.window) == "11219a0f522a1f0e00280b030c03021e0001" && site.before == 10 &&
+            site.opcode == 0x0b);
+    }
+    CHECK(sites == 1);
+  }
+}
+
+// alienation_262: with Movement Speed at 2x through all the normal walking, No Clip never measured the walking speed and
+// moved at the free-movement base (10 per unit of stick), far above walking, also at Off.
+float FreeSpeed(NoClipGame& game, float step, int frames) {
+  const float start = game.pos.x;
+  game.Walk(step, frames);
+  return (game.pos.x - start) / (float(frames) * game.dt);
+}
+
+void TestNoClipBaselineFromAnyMultiplier() {
+  const float step = 0.1f, walking = step / (1.0f / 60.0f);  // the model's walking at factor 1, per second
+  for (const int learned_at : {1, 2, 4}) {
+    StartNoClip();
+    SetMoveSpeed(learned_at);
+    NoClipGame game;
+    game.locomotion = true;
+    game.pos = {-300.0f, 0.0f, 0.0f};
+    const float before = game.pos.x;
+    game.Walk(step, 60);
+    // Normal walking follows the multiplier.
+    CHECK(std::fabs((game.pos.x - before) - walking * float(learned_at)) < 0.02f * walking * float(learned_at));
+    SetNoClip(true);
+    game.Frame();
+    for (const int multiplier : {learned_at, 1, 2, 4, 1}) {
+      SetMoveSpeed(multiplier);
+      game.Walk(step, 2);
+      const float speed = FreeSpeed(game, step, 60);
+      CHECK(std::fabs(speed - walking * float(multiplier)) < 0.04f * walking * float(multiplier));
+    }
+    // No Clip off with 4x on, then Movement Speed off: normal walking at 4x, then at the game's own speed.
+    SetMoveSpeed(4);
+    SetNoClip(false);
+    game.Frame();
+    game.Walk(0.0f, 30);
+    float start = game.pos.x;
+    game.Walk(step, 60);
+    CHECK(std::fabs((game.pos.x - start) - walking * 4.0f) < 0.02f * walking * 4.0f);
+    SetMoveSpeed(1);
+    start = game.pos.x;
+    game.Walk(step, 60);
+    CHECK(std::fabs((game.pos.x - start) - walking) < 0.02f * walking);
+  }
+}
+
+void TestNoClipAndMoveSpeedOffInEitherOrder() {
+  const float step = 0.1f, walking = step * 60.0f;
+  for (const bool noclip_first : {true, false}) {
+    StartNoClip();
+    SetMoveSpeed(1);
+    NoClipGame game;
+    game.locomotion = true;
+    game.pos = {-300.0f, 0.0f, 0.0f};
+    game.Walk(step, 60);
+    SetMoveSpeed(4);
+    SetNoClip(true);
+    game.Frame();
+    game.Walk(step, 30);
+    if (noclip_first) {
+      SetNoClip(false);
+      game.Frame();
+      SetMoveSpeed(1);
+    } else {
+      SetMoveSpeed(1);
+      CHECK(std::fabs(FreeSpeed(game, step, 60) - walking) < 0.04f * walking);
+      SetNoClip(false);
+      game.Frame();
+    }
+    game.Walk(0.0f, 30);
+    const float start = game.pos.x;
+    game.Walk(step, 60);
+    CHECK(std::fabs((game.pos.x - start) - walking) < 0.02f * walking);
+  }
+}
+
+// A boost measured while walking does not stay in No Clip's base after it ends; armor that slows the character is kept.
+void TestNoClipBaselineFollowsGameFactor() {
+  const float step = 0.1f, walking = step * 60.0f;
+  StartNoClip();
+  SetMoveSpeed(1);
+  NoClipGame game;
+  game.locomotion = true;
+  game.pos = {-300.0f, 0.0f, 0.0f};
+  game.game_factor = 1.6f;
+  game.Walk(step, 60);
+  game.game_factor = 1.0f;
+  game.Walk(step, 60);
+  SetNoClip(true);
+  game.Frame();
+  CHECK(std::fabs(FreeSpeed(game, step, 60) - walking) < 0.04f * walking);
+  SetNoClip(false);
+  game.Frame();
+  game.game_factor = 0.75f;
+  game.Walk(step, 30);
+  SetNoClip(true);
+  game.Frame();
+  SetMoveSpeed(2);
+  game.Walk(step, 2);
+  CHECK(std::fabs(FreeSpeed(game, step, 60) - walking * 0.75f * 2.0f) < 0.04f * walking * 1.5f);
+  SetNoClip(false);
+  game.Frame();
+  SetMoveSpeed(1);
+}
+
 // alienation_235: crossing with nothing under the body, the body moved 0.50 to 0.58 down in each physics step after the
 // placement, read that far under the held height frame after frame for seconds while the crossing went on. No Clip took
 // 500 ms of it for a fall and threw the character back to the last safe ground, again and again. A steady distance is
@@ -4006,11 +4229,11 @@ void TestNoClipTables() {
   CHECK((script_owner_cheats() & kNoClip) != 0);
   CHECK(aln::cheats::SupportedCheats("CUSA99999-9.99") == 0 && script_hook_build("CUSA99999-9.99") == nullptr);
   {
-    Fixture f = MakeBytecode(kNoClipCode);
+    Fixture f = MakeBytecode(NoClipWithLegs());
     NoClipGame game;
     CHECK(script_sites_verify(f.data.data(), f.data.size(), &game.build, kNoClip, &why_sink()) == kNoClip);
     for (const size_t at : {size_t(7), size_t(45)}) {
-      std::vector<uint8_t> changed = kNoClipCode;
+      std::vector<uint8_t> changed = NoClipWithLegs();
       changed[at] ^= 0xff;
       Fixture g = MakeBytecode(changed);
       CHECK(script_sites_verify(g.data.data(), g.data.size(), &game.build, kNoClip, &why_sink()) == 0);
@@ -4725,6 +4948,13 @@ void RunNoClip() {
   TestNoClipHandlerReturns234();
   TestNoClipHandlerSteadyOffset235();
   TestNoClipMovementSpeed();
+  TestMoveSpeedSequences();
+  TestMoveSpeedPlayersAndOnline();
+  TestMoveSpeedTransitionLines();
+  TestMoveSpeedSiteAllBuilds();
+  TestNoClipBaselineFromAnyMultiplier();
+  TestNoClipAndMoveSpeedOffInEitherOrder();
+  TestNoClipBaselineFollowsGameFactor();
   TestNoClipHandlerRecovery();
   TestNoClipHandlerAlienation223();
   TestNoClipHandlerBelowGround();

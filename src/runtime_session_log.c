@@ -1,6 +1,7 @@
 #include "runtime_log.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static char session_log_path[4200];
 static int detailed_logging = 1;
@@ -48,6 +49,12 @@ void runtime_log_finalize(void) {
     runtime_log_flush();
     runtime_log_release();
     remove(session_log_path);
+    /* The Visual Diagnostics timeline (alienation_NNN_visual.txt) follows its log. */
+    char timeline[sizeof(session_log_path) + 16];
+    const char *dot = strrchr(session_log_path, '.');
+    const size_t stem = dot ? (size_t)(dot - session_log_path) : strlen(session_log_path);
+    if (snprintf(timeline, sizeof(timeline), "%.*s_visual.txt", (int)stem, session_log_path) < (int)sizeof(timeline))
+        remove(timeline);
 }
 
 void runtime_log_install_cleanup(void) {

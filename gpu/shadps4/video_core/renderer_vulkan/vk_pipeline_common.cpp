@@ -6,6 +6,7 @@
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 
+#include "aln_visual_diag.h"
 #include "common/gpu_trace.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -35,6 +36,9 @@ void Pipeline::TraceUse(u64 groups) const {
     if (is_compute) {
         const u64 cs = hash(Shader::SwStage::Compute);
         SetLastDispatch(cs, groups);
+        if (AlnVisualDiag::SessionActive()) {
+            AlnVisualDiag::SetCurrentShaders(cs);
+        }
         if (note) {
             NoteShaders(PipelineKind::Compute, cs);
             if (const auto* info = stages[u32(Shader::SwStage::Compute)]; info && info->uses_dma) {
@@ -50,6 +54,9 @@ void Pipeline::TraceUse(u64 groups) const {
     const u64 gs = hash(Shader::SwStage::Geometry);
     const u64 ps = hash(Shader::SwStage::Fragment);
     SetLastGraphics(vs, gs, ps);
+    if (AlnVisualDiag::SessionActive()) {
+        AlnVisualDiag::SetCurrentShaders(vs, gs, ps);
+    }
     if (note) {
         NoteShaders(PipelineKind::Graphics, vs, gs, ps);
         for (const auto* info : stages) {

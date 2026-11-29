@@ -12,6 +12,7 @@
 #include "common/scope_exit.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
+#include "aln_visual_diag.h"
 #include "log_line.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
@@ -30,6 +31,31 @@ namespace VideoCore {
 
 static constexpr u64 PageShift = 12;
 static constexpr u64 NumFramesBeforeRemoval = 32;
+
+static u64 DiagImage(const ImageInfo& info) {
+    return AlnVisualDiag::PackImage(u32(info.pixel_format), info.size.width, info.size.height);
+}
+
+// A write next to the image, caught by a recheck before its use.
+static AlnVisualDiag::Discrepancy RecheckFinding(const Image& image, bool unchanged) {
+    if (True(image.flags & ImageFlagBits::GpuDirty)) return AlnVisualDiag::Discrepancy::PendingGpuUpdate;
+    return unchanged ? AlnVisualDiag::Discrepancy::Unchanged : AlnVisualDiag::Discrepancy::MissedInvalidation;
+}
+
+// Fingerprints of small uploads, only while Visual Diagnostics runs: they tell normal changes from stale ones.
+static void NoteUpload(Image& image) {
+    ++image.upload_count;
+    if (!AlnVisualDiag::SessionActive() || image.info.guest_size > 16 * 1024) {
+        image.uploaded_hash_valid = false;
+        return;
+    }
+    const u64 hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address), image.info.guest_size);
+    const bool unchanged = image.uploaded_hash_valid && hash == image.uploaded_hash;
+    image.uploaded_hash = hash;
+    image.uploaded_hash_valid = true;
+    if (unchanged) AlnVisualDiag::Add(AlnVisualDiag::Count::UnchangedReuploads);
+    AlnVisualDiag::textures.NoteUpload(image.info.guest_address, image.image_uid, unchanged);
+}
 
 TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                            Vulkan::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
@@ -471,6 +497,12 @@ void TextureCache::VerifyCpuRewritten(ImageId image_id, Image& image) {
     const bool lost = image.rewrite_hash_valid && hash != image.rewrite_hash && False(image.flags & ImageFlagBits::Dirty);
     image.rewrite_hash = hash;
     image.rewrite_hash_valid = true;
+    const auto finding = AlnVisualDiag::ClassifyRewrite(lost, True(image.flags & ImageFlagBits::GpuDirty),
+                                                        image.upload_count != image.checked_uploads,
+                                                        image.uploaded_hash_valid, hash == image.uploaded_hash);
+    image.checked_uploads = image.upload_count;
+    AlnVisualDiag::NoteTextureCheck(AlnVisualDiag::Check::Rewritten, finding, image.info.guest_address,
+                                    image.info.guest_size, image.image_uid, DiagImage(image.info));
     if (lost) {
         image.flags |= ImageFlagBits::CpuDirty;
         UntrackImage(image_id);
@@ -514,11 +546,8 @@ bool TextureCache::UnprotectedPartsUnchanged(const Image& image) const {
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
-    if (image.hash == 0) {
-        // Initialize hash
-        const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-        image.hash = XXH3_64bits(addr, image.info.guest_size);
-    }
+    image.uploaded_content.BeforeFirstWrite(std::bit_cast<const u8*>(image.info.guest_address),
+                                            image.info.guest_size);
     image.flags |= ImageFlagBits::MaybeCpuDirty;
     UntrackImage(image_id);
 }
@@ -544,6 +573,9 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
             }
             image.flags |= ImageFlagBits::CpuDirty;
             UntrackImage(image_id);
+            if (AlnVisualDiag::SessionActive()) {
+                AlnVisualDiag::textures.NoteCpuWrite(image.info.guest_address, image.image_uid);
+            }
         } else if (pages_end < image_end) {
             // This page access may or may not modify the image.
             // We should not mark it as dirty now. If it really was modified
@@ -1201,30 +1233,27 @@ void TextureCache::RefreshImage(Image& image) {
         False(image.flags & ImageFlagBits::CpuDirty) && image.unprotected_parts != 0) {
         const bool unchanged = UnprotectedPartsUnchanged(image);
         image.unprotected_parts = 0;
+        AlnVisualDiag::NoteTextureCheck(AlnVisualDiag::Check::PartialPage, RecheckFinding(image, unchanged),
+                                        image.info.guest_address, image.info.guest_size, image.image_uid,
+                                        DiagImage(image.info));
         if (unchanged && False(image.flags & ImageFlagBits::GpuDirty)) {
             image.flags &= ~ImageFlagBits::MaybeCpuDirty;
             return;
         }
     } else if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
                False(image.flags & ImageFlagBits::CpuDirty)) {
-        // The image size should be less than page size to be considered MaybeCpuDirty
-        // So this calculation should be very uncommon and reasonably fast
-        // For now we'll just check up to 64 first pixels
-        const auto addr = std::bit_cast<u8*>(image.info.guest_address);
-        const u32 w = std::min(image.info.size.width, u32(8));
-        const u32 h = std::min(image.info.size.height, u32(8));
-
-        const u32 s_w = image.info.props.is_block ? Common::DivCeil(w, 4u) : w;
-        const u32 s_h = image.info.props.is_block ? Common::DivCeil(h, 4u) : h;
-        const u32 size = s_w * s_h * (image.info.num_bits / 8);
-        const u64 hash = XXH3_64bits(addr, size);
-        if (image.hash == hash) {
+        const bool unchanged = image.uploaded_content.Unchanged(
+            std::bit_cast<const u8*>(image.info.guest_address), image.info.guest_size);
+        AlnVisualDiag::NoteTextureCheck(AlnVisualDiag::Check::OnePage, RecheckFinding(image, unchanged),
+                                        image.info.guest_address, image.info.guest_size, image.image_uid,
+                                        DiagImage(image.info));
+        if (unchanged && False(image.flags & ImageFlagBits::GpuDirty)) {
             image.flags &= ~ImageFlagBits::MaybeCpuDirty;
             return;
         }
-        image.hash = hash;
     }
     image.unprotected_parts = 0;
+    image.uploaded_content.Uploaded();
 
     const u32 num_layers = image.info.resources.layers;
     const u32 num_mips = image.info.resources.levels;
@@ -1282,6 +1311,7 @@ void TextureCache::RefreshImage(Image& image) {
         copy.bufferOffset += offset;
     }
 
+    NoteUpload(image);
     runtime.UploadImage(&image, buffer, image_copies);
 }
 

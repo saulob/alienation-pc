@@ -4,6 +4,7 @@
 #pragma once
 
 #include "aln_early_submit.h"
+#include "aln_visual_diag.h"
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -157,6 +158,10 @@ private:
     bool OverwriteGpuPages(VAddr dst, const void* src, int value, u64 size);
     /// End of a recorded draw or dispatch: hands it to the recording thread, submits early while readbacks wait.
     void EndRecordedCommand();
+    void SampleGds(AlnVisualDiag::GdsSample& sample);
+    void RecordPass(const RenderState& state, bool general_feedback_loop);
+    void NoteImageUses();
+    std::vector<std::string> VisualDiagHeader() const;
 
     void PrepareRenderState(const GraphicsPipeline* pipeline);
     RenderState BeginRendering(const GraphicsPipeline* pipeline);
@@ -512,6 +517,7 @@ private:
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
     std::unique_ptr<DrawPipe> draw_pipe;
     AlnEarlySubmit::Policy early_submit;
+    AlnVisualDiag::Collector visual_diag;
 };
 
 } // namespace Vulkan

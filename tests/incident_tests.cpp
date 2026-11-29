@@ -2,6 +2,7 @@
 // and the request are the same report. Synthetic logs in a temporary folder; no window, no network.
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "game_profile.h"
+#include "aln_visual_timeline.h"
 #include "incident_report.h"
 #include "legacy_report_history/legacy_report_history.h"
 #include "net/crypto.h"
@@ -60,8 +62,16 @@ struct TempFolder {
         fs::create_directories(path);
     }
     ~TempFolder() {
+        // Only the folder this helper made: directly in the system temp folder, under its own prefix.
         std::error_code ec;
-        fs::remove_all(path, ec);
+        const fs::path temp = fs::weakly_canonical(fs::temp_directory_path(), ec);
+        const fs::path own = fs::weakly_canonical(path, ec);
+        if (ec || !own.is_absolute() || own.parent_path() != temp ||
+            !own.filename().string().starts_with("aln-incident-tests-")) {
+            std::printf("TempFolder: not removing %s\n", path.string().c_str());
+            return;
+        }
+        fs::remove_all(own, ec);
     }
 };
 
@@ -431,7 +441,10 @@ void TestSizeLimit() {
     if (!package) return;
     const std::string& text = package->Value("log_text");
     CHECK(text.size() <= kMostLogBytes && text.size() > kMostLogBytes - 256);
-    CHECK(text.starts_with("Runtime: line ") && text.ends_with("Error: the last line\n"));
+    // The log's start (hardware, driver, settings) stays in front of its end.
+    CHECK(text.starts_with(std::string(kGameSession).substr(0, 40)) && text.ends_with("Error: the last line\n"));
+    CHECK(Has(text, "--- end of the log's start;") && Has(text, "\nRuntime: line "));
+    CHECK(package->legacy_log_text.size() <= kLegacyLogBytes && package->legacy_log_text.ends_with("Error: the last line\n"));
     CHECK(package->Value("log_clipped") == "yes");
 
     WriteLog(temp.path, LogName(2), kGameSession, 1);
@@ -447,13 +460,249 @@ void TestSizeLimit() {
         if (field.key == "log_text") field.value.assign(kMostLogBytes, '\n');
         if (field.key == "description") field.value.assign(kMostDescriptionCharacters, '"');
     }
-    CHECK(IncidentRequestBody(worst).dump().size() < 160 * 1024 - 64);
+    CHECK(IncidentRequestBody(worst).dump().size() < 288 * 1024 - 64);
+    // UTF-8 text is sent as it is: 128 KiB of three-byte characters is 128 KiB, not more.
+    for (IncidentField& field : worst.fields) {
+        if (field.key == "log_text") {
+            field.value.clear();
+            while (field.value.size() + 3 <= kMostLogBytes) field.value += "\xE2\x82\xAC";
+        }
+    }
+    CHECK(IncidentRequestBody(worst).dump().size() < kMostLogBytes + 8 * 1024);
 }
 
 size_t CountOf(const std::string& text, std::string_view part) {
     size_t count = 0;
     for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + part.size())) ++count;
     return count;
+}
+
+std::string CaptureBlock(const std::string& tag, size_t lines = 40) {
+    std::string block = std::string(kVisualDiagnosticsBegin) + "\n";
+    for (size_t i = 0; i < lines; ++i) block += "Visual diagnostics: " + tag + " line " + std::to_string(i) + "\n";
+    return block + kVisualDiagnosticsEnd + "\n";
+}
+
+std::string Filler(size_t bytes, const std::string& word = "Runtime") {
+    std::string text;
+    for (int i = 0; text.size() < bytes; ++i) text += word + ": line " + std::to_string(i) + " at 0x10000\n";
+    return text;
+}
+
+// ALN-GNXP8B: the capture the player took from the F1 menu reaches the report even when the log's end no longer holds it.
+void TestVisualDiagnosticsKeptInClippedReport() {
+    TempFolder temp;
+    const std::string block = CaptureBlock("second");
+    std::string log = kGameplaySession + CaptureBlock("first") + Filler(40 * 1024) + block + Filler(512 * 1024) +
+                      std::string(kVisualDiagnosticsBegin) + "\nVisual diagnostics: unfinished\n" +
+                      "Error: the last line\n";
+    WriteLog(temp.path, LogName(1), log, 5);
+    const auto package = BuildIncidentPackage("Flashing leftovers", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
+    CHECK(package.has_value());
+    if (!package) return;
+    const std::string& text = package->Value("log_text");
+    CHECK(text.starts_with(kGameplaySession) && Has(text, block) && text.find(block) < text.find("Error: the last line"));
+    CHECK(text.ends_with("Error: the last line\n"));
+    CHECK(text.size() <= kMostLogBytes && text.size() > kMostLogBytes - 256);
+    CHECK(CountOf(text, kVisualDiagnosticsEnd) == 1 && !Has(text, "first line"));
+    CHECK(package->Value("log_clipped") == "yes");
+
+    // A capture still in the end of the log is sent once, where it is.
+    TempFolder recent;
+    const std::string short_log = kGameplaySession + Filler(8 * 1024) + block + "Error: the last line\n";
+    WriteLog(recent.path, LogName(1), short_log, 5);
+    const auto whole = BuildIncidentPackage("Flashing leftovers", FindGameLogs(recent.path, {})[0], SampleFacts(), {});
+    CHECK(whole && whole->Value("log_text") == short_log && whole->Value("log_clipped") == "no");
+}
+
+void TestVisualDiagnosticsAcrossChunksAndScrubbed() {
+    TempFolder temp;
+    // The block starts just before the scan's 1 MiB chunk boundary and names the player's folder.
+    std::string log = kGameplaySession + Filler(1024 * 1024 - 800);
+    const std::string block = std::string(kVisualDiagnosticsBegin) +
+                              "\nVisual diagnostics: settings C:\\Users\\Zefa Tester\\alienation.ini\n" +
+                              CaptureBlock("crossing").substr(sizeof(kVisualDiagnosticsBegin));
+    log += block + Filler(300 * 1024) + "Error: the last line\n";
+    const fs::path file = WriteLog(temp.path, LogName(1), log, 5);
+    CHECK(LastVisualDiagnosticsOf(file) == block);
+    PrivateFacts facts;
+    facts.user_names = {"Zefa Tester"};
+    const auto package = BuildIncidentPackage("Flashing leftovers", FindGameLogs(temp.path, {})[0], SampleFacts(), facts);
+    CHECK(package.has_value());
+    if (!package) return;
+    const std::string& text = package->Value("log_text");
+    CHECK(Has(text, block.substr(0, sizeof(kVisualDiagnosticsBegin))) && Has(text, "crossing line 39"));
+    CHECK(!Has(text, "Zefa Tester"));
+}
+
+std::string SummaryBlock(const std::string& tag, size_t lines = 40) {
+    std::string block = std::string(kVisualSummaryBegin) + "\n";
+    for (size_t i = 0; i < lines; ++i) block += "Visual diagnostics: " + tag + " summary line " + std::to_string(i) + "\n";
+    return block + kVisualSummaryEnd + "\n";
+}
+
+// ALN-E4B791: the last capture and the last session summary both reach a clipped report, once each, the newest of each.
+void TestVisualCaptureAndSummaryKept() {
+    TempFolder temp;
+    const std::string capture = CaptureBlock("session-2-capture", 300);
+    const std::string summary = SummaryBlock("session-2", 300);
+    std::string log = kGameplaySession + CaptureBlock("session-1-capture") + SummaryBlock("session-1") + Filler(20 * 1024) +
+                      capture + Filler(10 * 1024) + summary + Filler(400 * 1024) + "Error: the last line\n";
+    WriteLog(temp.path, LogName(1), log, 5);
+    const auto package = BuildIncidentPackage("Flashing leftovers", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
+    CHECK(package.has_value());
+    if (!package) return;
+    const std::string& text = package->Value("log_text");
+    CHECK(Has(text, capture + summary));
+    CHECK(text.ends_with("Error: the last line\n") && text.size() <= kMostLogBytes);
+    CHECK(CountOf(text, kVisualDiagnosticsBegin) == 1 && CountOf(text, kVisualSummaryBegin) == 1);
+    CHECK(!Has(text, "session-1"));
+    CHECK(LastVisualSummary(summary) == summary && LastVisualDiagnostics(summary).empty());
+    CHECK(LastVisualDiagnostics(capture) == capture && LastVisualSummary(capture).empty());
+
+    // A summary still in the log's end is not repeated; the capture before it is put in front.
+    TempFolder recent;
+    const std::string short_log = kGameplaySession + capture + Filler(150 * 1024) + summary + "Error: the last line\n";
+    WriteLog(recent.path, LogName(1), short_log, 5);
+    const auto kept = BuildIncidentPackage("Flashing leftovers", FindGameLogs(recent.path, {})[0], SampleFacts(), {});
+    CHECK(kept && Has(kept->Value("log_text"), capture) &&
+          kept->Value("log_text").find(capture) < kept->Value("log_text").find(kVisualSummaryBegin));
+    CHECK(kept && CountOf(kept->Value("log_text"), kVisualSummaryBegin) == 1 &&
+          kept->Value("log_text").ends_with(summary + "Error: the last line\n"));
+}
+
+// ALN-E6B429: a timeline of hours of Visual Diagnostics (two sessions, the first anomaly halfway through) and the log's start
+// reach a 128 KiB report beside the newest capture, summary and log end; scrubbed, nothing repeated, whole lines only.
+std::string TwoHourTimeline(bool ended) {
+    namespace TL = AlnVisualTimeline;
+    TL::Model m;
+    m.header = TL::Header("alienation_001.log");
+    for (std::uint64_t id = 1; id <= 2; ++id) {
+        TL::SessionModel& s = m.Session(id);
+        s.has_start = true;
+        s.start = "t=0.0 wall=2026-11-29T10:00:00Z f=100 sub=300 every=10s budget=1048576";
+        for (std::uint64_t i = 0; i < 720; ++i) {
+            TL::Checkpoint cp;
+            cp[TL::T0] = i * 10000;
+            cp[TL::T1] = (i + 1) * 10000;
+            cp[TL::F0] = 100 + i * 600;
+            cp[TL::F1] = 699 + i * 600;
+            cp[TL::Done] = 600;
+            cp[TL::Submissions] = 1800;
+            cp[TL::Passes] = 121800;
+            cp[TL::GdsDispatches] = 79200;
+            cp[TL::Missed] = 120;
+            cp[TL::Merged] = 1;
+            cp[TL::Waits] = cp[TL::WaitMs] = TL::Unknown;
+            s.checkpoints.push_back(cp);
+        }
+        TL::Anomaly a;
+        a.kind = "stale-texture";
+        a.key = "0x110a5e1400/41";
+        a.confidence = TL::Confidence::Confirmed;
+        a.first_ms = a.last_ms = 3600000;
+        a.f0 = a.f1 = 216100;
+        a.count = 1;
+        a.detail = "uid=41 fmt=109 size=8x16 bytes=2048 check=rewritten-table shaders=0xeac28fcc (bound when found) "
+                   "C:\\Users\\Zefa Tester\\x";
+        s.anomalies.push_back(a);
+        if (ended || id == 1) s.end = "t=7200.0 f=432100 reason=off captures=1";
+    }
+    return TL::Render(m);
+}
+
+void TestTimelineInReport() {
+    TempFolder temp;
+    const std::string capture = CaptureBlock("session-2-capture", 300);
+    const std::string summary = SummaryBlock("session-2", 300);
+    const std::string start = "[run] 2026-11-29T10:00:00\n[run] log C:\\Users\\Zefa Tester\\logs\\alienation_001.log\n"
+                              "Vulkan: NVIDIA GeForce RTX 4070, driver 566.36\n";
+    std::string log = start + kGameplaySession + "Visual diagnostics: session 1 started at guest frame 100\n" +
+                      Filler(300 * 1024) + capture + Filler(20 * 1024) + summary +
+                      "Visual diagnostics session, last 60 s: 12 render passes recorded\n" + Filler(200 * 1024) +
+                      "Error: the last line\n";
+    const fs::path file = WriteLog(temp.path, LogName(1), log, 5);
+    CHECK(TimelinePathOf(file) == temp.path / "alienation_001_visual.txt");
+    std::ofstream(TimelinePathOf(file), std::ios::binary) << TwoHourTimeline(false) << "S2 cp t=7200.0-72";
+    PrivateFacts facts;
+    facts.user_names = {"Zefa Tester"};
+    const auto package = BuildIncidentPackage("Corruption mid-session", FindGameLogs(temp.path, {})[0], SampleFacts(), facts);
+    CHECK(package.has_value());
+    if (!package) return;
+    const std::string& text = package->Value("log_text");
+    CHECK(text.size() <= kMostLogBytes && text.size() > kMostLogBytes - 1024);
+    CHECK(text.starts_with("[run] 2026-11-29T10:00:00\n") && Has(text, "Vulkan: NVIDIA GeForce RTX 4070"));
+    CHECK(CountOf(text, AlnVisualTimeline::ReportBegin) == 1 && CountOf(text, AlnVisualTimeline::ReportEnd) == 1);
+    CHECK(Has(text, "kind=stale-texture key=0x110a5e1400/41 conf=confirmed n=1") && Has(text, "S1 an t=3600.0"));
+    CHECK(Has(text, "timeline: session 1 completed (turned off)") && Has(text, "timeline: session 2 interrupted") &&
+          Has(text, "the last record was cut off"));
+    CHECK(Has(text, capture + summary) && CountOf(text, kVisualDiagnosticsBegin) == 1);
+    CHECK(text.ends_with("Error: the last line\n") && !Has(text, "Zefa Tester"));
+    CHECK(!Has(text, "Visual diagnostics session, last 60 s"));
+    // Every line whole: each one of the timeline is a record the parser reads back.
+    const size_t b = text.find(AlnVisualTimeline::ReportBegin), e = text.find(AlnVisualTimeline::ReportEnd);
+    CHECK(b != std::string::npos && e != std::string::npos && b < e);
+    if (b != std::string::npos && e != std::string::npos) {
+        const std::string inner = text.substr(text.find('\n', b) + 1, e - text.find('\n', b) - 1);
+        const AlnVisualTimeline::Model m = AlnVisualTimeline::Parse(inner);
+        CHECK(m.sessions.size() == 2 && m.partial_lines == 0);
+        size_t timeline_lines = 0;
+        for (size_t at = 0; at < inner.size(); at = inner.find('\n', at) + 1) ++timeline_lines;
+        CHECK(timeline_lines > 50);
+        std::printf("report with a 2 h timeline: %zu bytes, timeline block %zu bytes (%zu lines)\n", text.size(),
+                    e - b + std::strlen(AlnVisualTimeline::ReportEnd) + 1, timeline_lines);
+    }
+    // A lobby from before 0.2.2 gets the old 64 KiB text.
+    CHECK(!package->legacy_log_text.empty() && package->legacy_log_text.size() <= kLegacyLogBytes &&
+          package->legacy_log_text.ends_with("Error: the last line\n"));
+}
+
+void TestTimelineMissingAndAbsent() {
+    {
+        // A session started, the file is gone: the report says so.
+        TempFolder temp;
+        WriteLog(temp.path, LogName(3), kGameplaySession + "Visual diagnostics: session 1 started at guest frame 9\nError: x\n", 5);
+        const auto package = BuildIncidentPackage("Missing timeline", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
+        CHECK(package && Has(package->Value("log_text"), "timeline: unavailable: no alienation_003_visual.txt"));
+        CHECK(package && package->legacy_log_text.empty());
+    }
+    {
+        // No Visual Diagnostics: the whole small log as before, nothing added.
+        TempFolder temp;
+        WriteLog(temp.path, LogName(4), kGameSession, 5);
+        const auto package = BuildIncidentPackage("Plain", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
+        CHECK(package && package->Value("log_text") == kGameSession && package->Value("log_clipped") == "no");
+    }
+    {
+        // A timeline that fits the report goes whole, ahead of a log that fits as well.
+        TempFolder temp;
+        const fs::path file = WriteLog(temp.path, LogName(5), kGameplaySession + "Error: y\n", 5);
+        const std::string timeline = std::string(AlnVisualTimeline::Magic) + " 1 log=alienation_005.log\nS1 start t=0.0 f=1\n"
+                                     "S1 cp t=0.0-10.0 f=1-600 done=600 sub=1800 pass=0 n=1\nS1 end t=10.0 f=601 reason=closed captures=0\n";
+        std::ofstream(TimelinePathOf(file), std::ios::binary) << timeline;
+        const auto package = BuildIncidentPackage("Short", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
+        CHECK(package && package->Value("log_text").starts_with(AlnVisualTimeline::ReportBegin) &&
+              Has(package->Value("log_text"), "session 1 the game closed while diagnostics were on") &&
+              package->Value("log_text").ends_with(kGameplaySession + "Error: y\n"));
+    }
+}
+
+void TestVisualDiagnosticsLimits() {
+    CHECK(LastVisualDiagnostics("nothing here\n").empty());
+    CHECK(LastVisualDiagnostics(std::string(kVisualDiagnosticsBegin) + "\nno end\n").empty());
+    // Text between markers larger than a capture can be is not a capture.
+    const std::string oversized = std::string(kVisualDiagnosticsBegin) + "\n" +
+                                  std::string(kMostVisualDiagnosticsBytes, 'x') + "\n" + kVisualDiagnosticsEnd + "\n";
+    CHECK(LastVisualDiagnostics(oversized).empty());
+    const std::string block = CaptureBlock("only", 3);
+    CHECK(LastVisualDiagnostics("before\n" + block + "after\n") == block);
+    // Nothing to add, or a block that would not leave room for the log's end, leaves the tail as it was.
+    const std::string scrubbed = Filler(100 * 1024);
+    CHECK(WithVisualDiagnostics(scrubbed, "", kMostLogBytes) == LastBytes(scrubbed, kMostLogBytes));
+    CHECK(WithVisualDiagnostics(scrubbed, std::string(kMostLogBytes, 'b'), kMostLogBytes) ==
+          LastBytes(scrubbed, kMostLogBytes));
+    const std::string with = WithVisualDiagnostics(scrubbed, block, kMostLogBytes);
+    CHECK(with.starts_with(block) && with.size() <= kMostLogBytes && scrubbed.ends_with(with.substr(block.size())));
 }
 
 void TestPreviewIsTheRequest() {
@@ -1443,7 +1692,9 @@ void TestRetryNeverFilesAgain() {
     CHECK(!Has(upload, "kIncidentOperation") && !Has(upload, "IncidentRequestBody") && !Has(upload, "hello_body"));
     CHECK(Has(upload, "kIncidentDumpOperation") && Has(upload, "kIncidentDumpEndOperation") && Has(upload, "ReceiptClaim(ticket, receipt)"));
     // One filing per Send: the dump is sent after the report was accepted, on its answer, and never refiles the report.
-    CHECK(CountOf(report, "session.call(kIncidentOperation") == 1);
+    // The one exception: a lobby from before 0.2.2 refused the longer log, so nothing was filed; the shorter goes once.
+    CHECK(CountOf(report, "session.call(kIncidentOperation") == 2);
+    CHECK(Has(report, "if (!answer && code == \"too_large\" && !package.legacy_log_text.empty()) {"));
     const std::string page = ReadAll(kSource / "launcher" / "incident_page.cpp");
     CHECK(CountOf(page, "FileIncident(") == 1 && CountOf(page, "UploadCrashDump(") == 1);
     CHECK(Has(report, "(*answer)[\"dump\"].as_string() != \"expected\""));
@@ -1468,7 +1719,8 @@ void TestLobbyAgrees() {
     CHECK(Has(desk, "descriptionChars: " + std::to_string(kMostDescriptionCharacters) + ","));
     CHECK(Has(desk, "logBytes: " + std::to_string(kMostLogBytes / 1024) + " * 1024,"));
     CHECK(Has(desk, "alienation_[0-9]{3,10}"));
-    CHECK(Has(desk, "frameChars: 160 * 1024,"));
+    CHECK(Has(desk, "frameChars: 288 * 1024,"));
+    CHECK(kLegacyLogBytes == 64 * 1024 && kMostLogBytes == 2 * kLegacyLogBytes);
     // A report is stored as received or refused: the Worker has no second filter that could change what the player saw.
     CHECK(!Has(desk, ".replace(") && Has(desk, "value !== value.trim()"));
 }
@@ -2123,6 +2375,12 @@ void TestDamagedHistoryIsKeptByBothLaunchers() {
 }
 
 int main() {
+    TestVisualDiagnosticsKeptInClippedReport();
+    TestVisualDiagnosticsAcrossChunksAndScrubbed();
+    TestVisualDiagnosticsLimits();
+    TestVisualCaptureAndSummaryKept();
+    TestTimelineInReport();
+    TestTimelineMissingAndAbsent();
     TestReportNamesTheSessionBuild();
     TestNewestFiveFirst();
     TestBuildSectionBeforeTheSession();

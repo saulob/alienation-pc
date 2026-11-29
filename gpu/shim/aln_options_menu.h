@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 
+#include <SDL3/SDL_keycode.h>
 #include <SDL3/SDL_scancode.h>
 
 #include "aln_frame_pacing.h"
@@ -20,11 +21,29 @@
 #include "aln_menu_input.h"
 #include "aln_options_shortcut.h"
 #include "aln_settings.h"
+#include "aln_visual_diag.h"
 
 namespace AlnOptions {
 
-inline constexpr int kKey = SDL_SCANCODE_F1;
-inline constexpr int kFrameCounterKey = SDL_SCANCODE_F2;
+inline constexpr int kFrameCounterKey = ALN_FRAME_COUNTER_SCANCODE;
+inline constexpr char kMenuKeyName[] = "F1";
+
+// F1 opens and closes the menu, as it always did.
+constexpr bool IsMenuKey(int scancode, unsigned) {
+    return scancode == ALN_OPTIONS_MENU_SCANCODE;
+}
+
+// The configured key cannot toggle Visual Diagnostics: F1 and F2 are the game's, F9 belongs to pad recording while it is on.
+constexpr bool VisualDiagKeyBlocked(int configured, bool pad_recording) {
+    return configured == ALN_OPTIONS_MENU_SCANCODE || configured == ALN_FRAME_COUNTER_SCANCODE ||
+           (pad_recording && configured == ALN_PAD_RECORD_SCANCODE);
+}
+
+// The Visual Diagnostics key alone (0: Off). With Ctrl, Alt or the system key held it stays the system's.
+constexpr bool IsVisualDiagKey(int scancode, unsigned modifiers, int configured, bool pad_recording) {
+    return configured != 0 && !VisualDiagKeyBlocked(configured, pad_recording) && scancode == configured &&
+           (modifiers & (SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0;
+}
 inline constexpr char kTitle[] = "OPTIONS";
 
 // The Controls page's "Options menu" value: the key, and the controller shortcut the launcher chose.
@@ -213,6 +232,27 @@ constexpr bool SettingsInOrder() {
     return true;
 }
 static_assert(SettingsInOrder());
+
+inline constexpr char kVisualDiagnosticsLabel[] = "Visual Diagnostics";
+inline constexpr char kVisualDiagnosticsHelp[] =
+    "Records additional graphics telemetry in the game log to help investigate flickering, leftover effects and other "
+    "visual artifacts. Turn it On when they appear, then send the log with Bug Report in the launcher. Off at every "
+    "game start.";
+inline constexpr char kIndicatorTitle[] = "VISUAL DIAGNOSTICS ON";
+inline constexpr char kIndicatorDetail[] = "Recording diagnostic telemetry";
+inline constexpr char kVisualCaptureLabel[] = "Capture now";
+inline constexpr char kVisualCaptureHelp[] =
+    "Records the next frames in detail into the log. Use it while the artifact is on screen.";
+
+constexpr const char* VisualCaptureState(AlnVisualDiag::Phase phase) {
+    switch (phase) {
+    case AlnVisualDiag::Phase::Idle: return "Capture";
+    case AlnVisualDiag::Phase::Requested:
+    case AlnVisualDiag::Phase::Capturing: return "Capturing...";
+    case AlnVisualDiag::Phase::Done: return "Saved in the log";
+    }
+    return "";
+}
 
 inline int ChoiceIndex(const Setting& setting, std::string_view value) {
     for (size_t i = 0; i < setting.choices.size(); ++i) {

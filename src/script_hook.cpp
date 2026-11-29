@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "aln_cheats.h"
+#include "aln_move_speed.h"
 #include "aln_noclip.h"
 #include "runtime_cheats.h"
 
@@ -786,17 +787,45 @@ extern "C" int script_classify_player(uint64_t self_table, uint64_t player_name,
 
 namespace {
 
-// The multiplier the player's locomotion states scale their horizontal walking velocity by; vertical velocity, rush,
-// knockback and network correction are applied elsewhere.
+constexpr int kMoveSpeedSlots = 4;
+std::mutex g_move_speed_mutex;
+std::array<aln::move_speed::Seen, kMoveSpeedSlots> g_move_speed_seen{};
+// The game's own speed factor of each local slot at its last locomotion step; 0 before the first.
+std::array<std::atomic<float>, kMoveSpeedSlots> g_game_speed_factor{};
+
+float GameSpeedFactor(int slot) {
+    const float factor = slot >= 0 && slot < kMoveSpeedSlots ? g_game_speed_factor[size_t(slot)].load() : 0.0f;
+    return factor > 0.0f ? factor : 1.0f;
+}
+
+void ObserveMoveSpeed(int slot, int multiplier, float factor) {
+    if (slot < 0 || slot >= kMoveSpeedSlots) return;
+    g_game_speed_factor[size_t(slot)].store(factor);
+    const bool noclip = slot == aln::noclip::kSlot && runtime_cheat_value(int(Cheat::NoClip)) != 0;
+    std::string line;
+    {
+        std::lock_guard<std::mutex> lock(g_move_speed_mutex);
+        line = aln::move_speed::Observe(g_move_speed_seen[size_t(slot)], slot, multiplier, factor, noclip);
+    }
+    if (!line.empty()) std::printf("%s\n", line.c_str());
+}
+
+// The factor the player's locomotion scales its horizontal walking velocity by, computed afresh every step from the
+// armor's multiplier and the current boosts; the game keeps no scaled copy, so Off is the game's own value at once.
 Outcome MoveSpeedScale(const VmContext &vm) {
-    const int multiplier = runtime_cheat_value(int(Cheat::MovementSpeed));
-    if (multiplier <= 1) return Outcome::CheatOff;
-    if (vm.top < vm.base + 8) return Outcome::Stack;
-    if (const Outcome refused = RequireLocalHuman(vm); refused != Outcome::Applied) return refused;
+    const int multiplier = std::max(runtime_cheat_value(int(Cheat::MovementSpeed)), 1);
+    if (vm.top < vm.base + 8) return multiplier > 1 ? Outcome::Stack : Outcome::CheatOff;
+    const Seat seat = SelfSeat(vm);
+    const bool local = seat.kind != aln::cheats::UnitKind::Other && runtime_cheat_unit_applies(int(seat.kind));
     const uint64_t speed = Load<uint64_t>(vm.top - 8);
+    const double value = IsNumber(speed) ? NumberOf(speed) : 0.0;
+    const bool usable = IsNumber(speed) && std::isfinite(value) && value > 0.0;
+    if (local && usable) ObserveMoveSpeed(seat.slot, multiplier, float(value));
+    if (multiplier <= 1) return Outcome::CheatOff;
+    if (seat.kind == aln::cheats::UnitKind::Other) return Outcome::NotPlayer;
+    if (!local) return Outcome::NotLocalHuman;
     if (!IsNumber(speed)) return Outcome::NotNumber;
-    const double value = NumberOf(speed);
-    if (!std::isfinite(value) || value <= 0.0) return Outcome::Unchanged;
+    if (!usable) return Outcome::Unchanged;
     Store<uint64_t>(vm.top - 8, NumberLike(speed, value * multiplier));
     return Outcome::Applied;
 }
@@ -1179,10 +1208,17 @@ int MovementSpeedMultiplier() {
     return std::max(runtime_cheat_value(int(Cheat::MovementSpeed)), 1);
 }
 
-// Measured at 1x only: Movement Speed's own speed must not become the base it multiplies.
+// Measured per unit of the speed factor the body moved at (the game's own times Movement Speed's), so neither the
+// multiplier nor a boost that has since ended becomes the base.
 void LearnWalk(const aln::noclip::Frame &f) {
-    const bool normal = f.has_pos && !f.scripted && !f.free_mode && !f.rushing && MovementSpeedMultiplier() == 1;
-    g_noclip.walk.Observe(f.now_ms, normal, f.pos, f.move_speed);
+    const bool normal = f.has_pos && !f.scripted && !f.free_mode && !f.rushing;
+    const float factor = GameSpeedFactor(aln::noclip::kSlot) * float(MovementSpeedMultiplier());
+    g_noclip.walk.Observe(f.now_ms, normal, f.pos, f.move_speed, factor);
+}
+
+// The walking speed per unit of stick now: the measured base at the game's current factor, 0 when not measured.
+float WalkRateNow() {
+    return g_noclip.walk.rate() * GameSpeedFactor(aln::noclip::kSlot);
 }
 
 bool PlayerOne(const VmContext &vm) {
@@ -1218,7 +1254,7 @@ Outcome NoClipToggle(const VmContext &vm) {
     {
         std::lock_guard<std::mutex> lock(g_noclip.mutex);
         LearnWalk(frame);
-        frame.walk_rate = g_noclip.walk.rate();
+        frame.walk_rate = WalkRateNow();
         decision = g_noclip.control.Step(frame);
         rate = g_noclip.control.rate();
         measured = g_noclip.control.measured();

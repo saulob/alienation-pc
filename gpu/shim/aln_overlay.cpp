@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include <SDL3/SDL.h>
@@ -22,6 +23,7 @@
 #include "aln_options_ui.h"
 #include "aln_settings.h"
 #include "aln_overlay_box.h"
+#include "log_line.h"
 #include "imgui.h"
 #include "imgui_internal.h" // RegisterUserTexture (save pictures)
 #include "imgui_impl_opengl3.h"
@@ -184,6 +186,35 @@ bool MenuOpen() {
     return options_open || cheat_open;
 }
 
+struct Indicator {
+    OverlayPanel panel;
+    float detail_size, dot, gap, title_height;
+};
+
+// Shown while the Options menu's Visual Diagnostics is On; no window, so it takes no input or focus.
+std::optional<Indicator> VisualDiagnosticsIndicator() {
+    if (!AlnVisualDiag::session.Active()) {
+        return std::nullopt;
+    }
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float size = ImGui::GetFontSize() * AlnSettings::Get().overlay_scale / 100.0f;
+    const float detail_size = size * 0.8f;
+    const ImVec2 title = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, aln::Tr(AlnOptions::kIndicatorTitle));
+    const ImVec2 detail =
+        ImGui::GetFont()->CalcTextSizeA(detail_size, FLT_MAX, 0.0f, aln::Tr(AlnOptions::kIndicatorDetail));
+    const float dot = size * 0.55f, gap = size * 0.45f;
+    const AlnOverlayBox::Rect work{viewport->WorkPos.x, viewport->WorkPos.y, viewport->WorkPos.x + viewport->WorkSize.x,
+                                   viewport->WorkPos.y + viewport->WorkSize.y};
+    std::optional<AlnOverlayBox::Box> counter;
+    if (FpsCounterShown() && AlnSettings::Get().overlay_corner == 1) {
+        counter = FpsCounterBox(counter_text.c_str()).box;
+    }
+    const AlnOverlayBox::Box box = AlnOverlayBox::IndicatorBox(dot + gap + std::max(title.x, detail.x),
+                                                               title.y + detail.y, size, work,
+                                                               counter ? &*counter : nullptr);
+    return Indicator{{box, size}, detail_size, dot, gap, title.y};
+}
+
 std::string KeyName(int scancode) {
     const char* name = SDL_GetScancodeName(SDL_Scancode(scancode));
     return name && *name ? name : "F10";
@@ -315,6 +346,9 @@ void CheatMenu() {
     if (FpsCounterShown() && AlnSettings::Get().overlay_corner == 1) {
         top = FpsCounterBox(counter_text.c_str()).box.rect.y1 + margin * 0.5f;
     }
+    if (const auto indicator = VisualDiagnosticsIndicator()) {
+        top = std::max(top, indicator->panel.box.rect.y1 + margin * 0.5f);
+    }
     const ImGuiStyle& style = ImGui::GetStyle();
     const float spacing = style.ItemSpacing.y * scale;
     const float separator = std::max(style.SeparatorSize, 1.0f);
@@ -411,6 +445,15 @@ void PressCheatMenuKey(bool repeat) {
     case aln::cheats::MenuKeyAction::Close: menu_close.Request(); break;
     case aln::cheats::MenuKeyAction::OnlineHint: SetNotice(aln::Tr(aln::cheats::kOnlineLockoutText)); break;
     case aln::cheats::MenuKeyAction::None: break;
+    }
+}
+
+void ToggleVisualDiagnostics() {
+    const auto now = std::chrono::steady_clock::now();
+    const auto lines = AlnVisualDiag::session.Active() ? AlnVisualDiag::session.Stop(now, false)
+                                                       : AlnVisualDiag::session.Start(now);
+    for (const auto& line : lines) {
+        aln_log_line(stdout, line.c_str());
     }
 }
 
@@ -580,9 +623,33 @@ bool NoticeShown() {
     return std::chrono::steady_clock::now().time_since_epoch().count() < notice_until.load();
 }
 
+void DrawVisualDiagnosticsIndicator(const Indicator& indicator) {
+    constexpr ImU32 panel_color = IM_COL32(7, 10, 22, 170);
+    constexpr ImU32 border_color = IM_COL32(52, 168, 83, 160);
+    constexpr ImU32 dot_color = IM_COL32(64, 214, 110, 255);
+    constexpr ImU32 title_color = IM_COL32(255, 255, 255, 255);
+    constexpr ImU32 detail_color = IM_COL32(200, 205, 215, 255);
+    const AlnOverlayBox::Box& box = indicator.panel.box;
+    const AlnOverlayBox::Rect& r = box.rect;
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    draw->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), panel_color, box.rounding);
+    draw->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), border_color, box.rounding, 0,
+                  AlnOverlayBox::kBorderThickness);
+    const float x = r.x0 + box.pad_x, y = r.y0 + box.pad_y;
+    draw->AddCircleFilled(ImVec2(x + indicator.dot * 0.5f, y + indicator.title_height * 0.5f), indicator.dot * 0.5f,
+                          dot_color);
+    const float text_x = x + indicator.dot + indicator.gap;
+    draw->AddText(ImGui::GetFont(), indicator.panel.size, ImVec2(text_x, y), title_color,
+                  aln::Tr(AlnOptions::kIndicatorTitle));
+    draw->AddText(ImGui::GetFont(), indicator.detail_size, ImVec2(text_x, y + indicator.title_height), detail_color,
+                  aln::Tr(AlnOptions::kIndicatorDetail));
+}
+
 void Notice() {
     const int corner = AlnOverlayBox::NoticeCorner(AlnSettings::Get().overlay_corner);
-    DrawOverlayPanel(PlaceOverlayPanel(notice_text.c_str(), corner), notice_text.c_str());
+    const std::optional<Indicator> indicator = corner == 1 ? VisualDiagnosticsIndicator() : std::nullopt;
+    DrawOverlayPanel(PlaceOverlayPanel(notice_text.c_str(), corner, indicator ? &indicator->panel : nullptr),
+                     notice_text.c_str());
 }
 
 } // namespace
@@ -815,9 +882,17 @@ bool HandleEvent(const SDL_Event& event) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
         const bool down = event.type == SDL_EVENT_KEY_DOWN;
-        if (event.key.scancode == AlnOptions::kKey) {
+        if (AlnOptions::IsMenuKey(event.key.scancode, event.key.mod)) {
             if (down) {
                 PressOptionsMenuKey(event.key.repeat);
+            }
+            return true;
+        }
+        static const bool pad_recording = aln_pad_record_active() != 0;
+        if (AlnOptions::IsVisualDiagKey(event.key.scancode, event.key.mod, AlnSettings::Get().visual_diag_key,
+                                        pad_recording)) {
+            if (down && !event.key.repeat) {
+                ToggleVisualDiagnostics();
             }
             return true;
         }
@@ -922,7 +997,7 @@ void ShowNotice(const std::string& text) {
 bool Visible() {
     const auto& s = AlnSettings::Get();
     return initialized && (loading || background_total || options_open || cheat_open || text_entry_active || choice_active ||
-                           choice_retiring || s.show_fps || NoticeShown());
+                           choice_retiring || s.show_fps || NoticeShown() || AlnVisualDiag::session.Active());
 }
 
 void SetDisplayScale(float scale) {
@@ -1042,6 +1117,9 @@ void BuildFrame(u32 width, u32 height, void (*new_frame)()) {
     }
     if (AlnSettings::Get().show_fps) {
         FpsCounter();
+    }
+    if (const auto indicator = VisualDiagnosticsIndicator()) {
+        DrawVisualDiagnosticsIndicator(*indicator);
     }
     if (background_total && !loading) {
         BackgroundLoading();

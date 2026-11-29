@@ -4,9 +4,11 @@
 import { digestsMatch, sha256Hex } from './sha256.js';
 
 export const INCIDENT = {
-  frameChars: 160 * 1024,
+  // logBytes with every byte escaped (\n, \", \\ take two characters; the launcher sends other text as UTF-8), plus the
+  // description and the other fields. Only incident.file may use a frame this large (lobby.js).
+  frameChars: 288 * 1024,
   descriptionChars: 500,
-  logBytes: 64 * 1024,
+  logBytes: 128 * 1024,
   metadataChars: 64,
   previewChars: 140,
   perAccountPerHour: 2,

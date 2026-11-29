@@ -78,6 +78,10 @@ The launcher's Bug Report page sends a report only when the player presses Send 
 session with `presence: false`, so Online play does not have to be on). The Worker stores it as received and answers a
 `ticket` (`ALN-XXXXXX`) and a **receipt**: 256 random bits, a capability for that one report. The launcher keeps the
 receipt in its own report history file, never in `alienation.ini` or a log; the Worker stores only a salted SHA-256 of it.
+The log text is at most 128 KiB of UTF-8 (`logBytes`); its frame may be up to 288 Ki characters (`frameChars`), room for
+every byte escaped plus the other fields, and only `incident.file` may use a frame that large. A lobby from before 0.2.2
+takes 64 KiB: the 0.2.2 launcher sends the 64 KiB text once more when such a lobby answers `too_large`, so deploy the
+Worker before releasing the launcher.
 
 A session that crashed leaves `alienation_NNN.dmp` beside `alienation_NNN.log`. The Bug Report page marks such a log
 "Crash detected" and, for the selected one, offers **Attach crash report** (on by default). Only the log's own dump is ever

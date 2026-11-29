@@ -9,6 +9,7 @@
 #include <thread>
 #include "common/device_lost.h"
 #include "common/gpu_address_map.h"
+#include "aln_visual_diag.h"
 #include "log_line.h"
 
 namespace Common::DeviceLost {
@@ -42,6 +43,14 @@ void PrintToStderr(const char* line) {
 
 void CaptureGpuTrace(const RootCause& root) {
     GpuTrace::VulkanFailure(root.site, root.result, root.tick, root.timeline);
+    if (AlnVisualDiag::recorder.Active()) {
+        char what[96];
+        std::snprintf(what, sizeof(what), "%s result %d at GPU tick %llu (device lost)", root.site, int(root.result),
+                      static_cast<unsigned long long>(root.tick));
+        AlnVisualDiag::recorder.Note(AlnVisualDiag::AnomalyKind::GpuError, what, AlnVisualDiag::history.Frame(),
+                                     AlnVisualDiag::history.Submit());
+        AlnVisualDiag::recorder.Flush(std::chrono::milliseconds(500));
+    }
 }
 
 void StopWithCrashReport(const char* summary, int status) {

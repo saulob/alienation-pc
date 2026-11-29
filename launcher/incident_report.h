@@ -8,6 +8,7 @@
 #include <ctime>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,9 +25,13 @@ struct GameBuild;
 inline constexpr size_t kMostGameLogs = 5;
 inline constexpr size_t kFewestDescriptionCharacters = 10;
 inline constexpr size_t kMostDescriptionCharacters = 500;
-// Twice the largest log of 79 real sessions (33 KB). A log with 64 KiB of line breaks still fits the lobby's frame once
-// JSON has escaped them (server/lobby/src/incidents.js).
-inline constexpr size_t kMostLogBytes = 64 * 1024;
+// UTF-8 bytes of log text a report sends; server/lobby/src/incidents.js takes as much (logBytes) and a frame that holds it
+// with every byte escaped. A lobby from before 0.2.2 takes kLegacyLogBytes: a report it refuses as too large is sent
+// once more with the shorter text.
+inline constexpr size_t kMostLogBytes = 128 * 1024;
+inline constexpr size_t kLegacyLogBytes = 64 * 1024;
+// The start of a long log (hardware, Vulkan driver, settings, modules), kept in front of its end.
+inline constexpr size_t kLogStartBytes = 12 * 1024;
 // The largest crash dump this project wrote in 79 sessions is 2.9 MB (thread stacks and module lists, no heap); this leaves
 // room for more threads. server/lobby/src/incidents.js refuses more.
 inline constexpr size_t kMostDumpBytes = 8 * 1024 * 1024;
@@ -153,11 +158,47 @@ struct IncidentPackage {
     // Announced in the request and sent as a file after it, when the player asked for it and it still passed the check.
     std::optional<CrashDump> crash_dump;
     bool crash_dump_requested = false;
+    // The log text as a lobby from before 0.2.2 takes it; empty when the full text already fits.
+    std::string legacy_log_text;
     const std::string& Value(std::string_view key) const;
 };
 
 // The end of `text`, at most `most` bytes, starting on a whole line.
 std::string LastBytes(std::string_view text, size_t most);
+
+// The game writes these around a capture the player asked for in the F1 menu (Capture Visual Diagnostics).
+inline constexpr char kVisualDiagnosticsBegin[] = "VISUAL DIAGNOSTICS BEGIN";
+inline constexpr char kVisualDiagnosticsEnd[] = "VISUAL DIAGNOSTICS END";
+inline constexpr char kVisualSummaryBegin[] = "VISUAL DIAGNOSTICS SUMMARY BEGIN";
+inline constexpr char kVisualSummaryEnd[] = "VISUAL DIAGNOSTICS SUMMARY END";
+inline constexpr size_t kMostVisualDiagnosticsBytes = 32 * 1024;
+
+// The last whole block between `begin` and `end` lines of `text` (marker lines included), or empty.
+std::string_view LastBlock(std::string_view text, std::string_view begin, std::string_view end);
+// The last whole capture block of `text`, or empty.
+std::string_view LastVisualDiagnostics(std::string_view text);
+// The last whole session summary of `text`, or empty.
+std::string_view LastVisualSummary(std::string_view text);
+
+// The last whole block of the log file, read in bounded chunks from its start; empty when there is none.
+std::string LastBlockOf(const std::filesystem::path& file, std::string_view begin, std::string_view end);
+std::string LastVisualDiagnosticsOf(const std::filesystem::path& file);
+
+// The log text a report sends: the end of `scrubbed`, at most `most` bytes, with each of `blocks` the end lost in front,
+// in order, while they fit.
+std::string WithVisualDiagnostics(std::string_view scrubbed, std::span<const std::string_view> blocks, size_t most);
+std::string WithVisualDiagnostics(std::string_view scrubbed, std::string_view block, size_t most);
+
+// The Visual Diagnostics timeline the game writes beside a log (alienation_NNN_visual.txt).
+std::filesystem::path TimelinePathOf(const std::filesystem::path& log);
+// Its report block (src/aln_visual_timeline.h), compacted to fit; empty when there is no timeline.
+std::string TimelineReportOf(const std::filesystem::path& log);
+
+// The log text a report sends, at most `most` bytes of whole lines: the log's start when its end does not reach it, the
+// timeline, the capture and summary blocks, then as much of the log's end as is left. Sections that do not fit are
+// named in a line of their own.
+std::string ComposeReportLog(std::string_view scrubbed, std::string_view log_start, std::string_view timeline,
+                             std::span<const std::string_view> blocks, size_t most);
 
 // Scrubs the log's text and bounds it. nullopt when the log cannot be read or holds nothing. With `attach_crash_dump` the log's
 // own dump goes along when it can; the dump is read from the file again when it is sent, never kept in memory.

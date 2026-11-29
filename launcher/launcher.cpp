@@ -167,6 +167,9 @@ constexpr char kAsianMenuButtonsHelp[] =
 constexpr char kOptionsMenuShortcutHelp[] =
     "The controller buttons that open and close the in-game Options menu. F1 always works. Off: no controller "
     "combination opens it, and L3 and R3 stay normal game buttons. Applies at the next game start.";
+constexpr char kVisualDiagKeyHelp[] =
+    "The key that turns Visual Diagnostics On and Off during gameplay. Keys the game already uses are not offered. "
+    "Applies at the next game start.";
 constexpr char kAllowOverlayProgramsHelp[] =
     "For programs that draw over games (recording, chat, store and performance overlays). On, PLAY starts the game as a "
     "separate program from this launcher, so they can attach to it cleanly. Off starts the game the usual way.";
@@ -1538,7 +1541,44 @@ private:
                  {{"0", "Game"}, {"2", "2x"}, {"4", "4x"}, {"8", "8x"}, {"16", "16x"}});
         ui.Toggle("GPU Performance (Experimental)", kGpuPerformanceHelp, kGpuWriteThroughKey, false, "Off (Default)",
                   "On");
+        ui.Spacer(4);
+        ui.Help(VisualDiagnosticsHelp(settings_).c_str());
         ui.EndRows();
+    }
+
+    // Only free keys are listed; the list opens up or down where it fits and scrolls inside the window at any scale.
+    void VisualDiagKeyRow(trg::Ui& ui) {
+        ui.Row("Visual Diagnostics Shortcut", kVisualDiagKeyHelp);
+        const std::string saved = settings_.Get(kVisualDiagKeyKey, ALN_VISUAL_DIAG_KEY_DEFAULT);
+        const std::vector<VisualDiagKeyChoice> choices = VisualDiagKeyChoices(settings_);
+        std::string preview = saved;
+        for (const VisualDiagKeyChoice& choice : choices) {
+            if (choice.value == saved) preview = choice.label;
+        }
+        const ImGuiViewport* viewport = ImGui::GetMainViewport();
+        const float top = ImGui::GetCursorScreenPos().y;
+        const float below = viewport->WorkPos.y + viewport->WorkSize.y - (top + ImGui::GetFrameHeight());
+        const float above = top - viewport->WorkPos.y;
+        const float room = std::max(std::max(below, above) - ImGui::GetStyle().WindowPadding.y * 2.0f,
+                                    ImGui::GetFrameHeight() * 3.0f);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(FLT_MAX, room));
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::BeginCombo("##visual_diagnostics_key", preview.c_str(), ImGuiComboFlags_HeightLarge)) {
+            for (const VisualDiagKeyChoice& choice : choices) {
+                const bool on = choice.value == saved;
+                if (ImGui::Selectable(choice.label.c_str(), on) && !on) {
+                    settings_.Set(kVisualDiagKeyKey, choice.value);
+                }
+                if (on) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        const int key = SavedVisualDiagKey(settings_);
+        if (const std::string used = VisualDiagKeyConflict(settings_, key); !used.empty()) {
+            ui.Help((KeyDisplayName(key) + Tr(" is also the ") + used + Tr(" key. Choose another key.")).c_str());
+        }
     }
 
     // An older pair no choice stores is shown as Custom and kept until the player picks a choice.
@@ -1627,6 +1667,7 @@ private:
             for (int action = ALN_KEY_FIRST_HOTKEY; action < ALN_KEY_COUNT; ++action) {
                 KeyRow(ui, static_cast<AlnKeyAction>(action));
             }
+            VisualDiagKeyRow(ui);
         }
         if (ui.Section("Controller shortcuts", true)) {
             std::vector<trg::Option> shortcuts;
@@ -1664,6 +1705,10 @@ private:
         }
         if (const int scancode = ScancodeOf(*key)) {
             SetKey(settings_, action, scancode);
+            if (scancode == SavedVisualDiagKey(settings_)) {
+                ui.SetStatus(KeyDisplayName(scancode) + Tr(" is also the Visual Diagnostics Shortcut (Controls page): "
+                                                           "in the game it turns Visual Diagnostics On and Off."));
+            }
         } else {
             ui.SetStatus("That key cannot be used.");
         }

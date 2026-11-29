@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "aln_frame_rate_choice.h"
+#include "aln_visual_diag_key.h"
 #include "aln_options_shortcut.h"
 #include "controller_prompts.h"
 #include "game_profile.h"
@@ -63,6 +64,8 @@ inline constexpr char kSkipIntroKey[] = "skip_intro";
 inline constexpr char kAsianMenuButtonsKey[] = "asian_menu_buttons";
 // The controller shortcut of the in-game Options menu (src/aln_options_shortcut.h). Read when the game starts.
 inline constexpr char kControllerOptionsMenuKey[] = ALN_OPTIONS_SHORTCUT_KEY;
+// The key that turns Visual Diagnostics On and Off in game (src/aln_visual_diag_key.h). Read when the game starts.
+inline constexpr char kVisualDiagKeyKey[] = ALN_VISUAL_DIAG_KEY_KEY;
 // Keeps the run log of normal sessions; crash logs are kept whatever it says.
 inline constexpr char kDetailedLoggingKey[] = "detailed_logging";
 // Windows, on: Play starts the game as a separate process that overlay programs can attach to (game_process.h).

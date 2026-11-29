@@ -34,6 +34,12 @@ constexpr Box StackAfter(const Box& first, int corner, float text_width, float t
     return box;
 }
 
+// The Visual Diagnostics indicator: the top right corner, below the frame counter when the counter is there too.
+constexpr Box IndicatorBox(float text_width, float text_height, float size, Rect work, const Box* top_right_counter) {
+    return top_right_counter ? StackAfter(*top_right_counter, 1, text_width, text_height, size, work)
+                             : Place(1, text_width, text_height, size, work);
+}
+
 // A notice takes the top corner the frame counter leaves free.
 constexpr int NoticeCorner(int fps_corner) {
     return fps_corner == 0 ? 1 : 0;

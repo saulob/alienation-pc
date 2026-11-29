@@ -2,6 +2,7 @@
 #include "aln_options_ui.h"
 
 #include <algorithm>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -9,8 +10,10 @@
 #include "aln_accent.h"
 #include "aln_cheat_menu.h"
 #include "aln_options_menu.h"
+#include "aln_visual_diag.h"
 #include "localization/ui_text.h"
 #include "imgui.h"
+#include "log_line.h"
 #include "runtime_cheats.h"
 
 namespace AlnOptionsUi {
@@ -64,7 +67,7 @@ void ReleaseGamepadKeys() {
     }
 }
 
-enum class Kind { Setting, Info, Cheat };
+enum class Kind { Setting, Info, Cheat, VisualDiagnostics, VisualCapture };
 
 struct RowRef {
     Kind kind;
@@ -97,7 +100,9 @@ std::string KeyName(int scancode) {
 
 std::vector<Info> Hotkeys() {
     const auto& settings = AlnSettings::Get();
-    return {{aln::Tr("Options menu"), AlnOptions::MenuShortcutsText(KeyName(AlnOptions::kKey), settings.options_shortcut)},
+    const int diag_key = settings.visual_diag_key;
+    return {{aln::Tr("Options menu"), AlnOptions::MenuShortcutsText(AlnOptions::kMenuKeyName, settings.options_shortcut)},
+            {aln::Tr("Visual Diagnostics"), diag_key ? KeyName(diag_key) : std::string(aln::Tr("Off"))},
             {aln::Tr("Cheats menu"), KeyName(settings.cheat_menu_key)},
             {aln::Tr("Display mode"), KeyName(settings.window_mode_key)},
             {aln::Tr("Frame counter"), KeyName(AlnOptions::kFrameCounterKey)}};
@@ -129,6 +134,12 @@ std::vector<RowRef> RowsOf(Page page) {
                 rows.push_back({Kind::Setting, size_t(setting.id)});
             }
         }
+        if (page == Page::Graphics) {
+            rows.push_back({Kind::VisualDiagnostics, 0});
+            if (AlnVisualDiag::session.Active()) {
+                rows.push_back({Kind::VisualCapture, 0});
+            }
+        }
     }
     return rows;
 }
@@ -138,6 +149,8 @@ std::string Label(const RowRef& row) {
     case Kind::Setting: return aln::Tr(AlnOptions::kSettings[row.index].label);
     case Kind::Info: return Hotkeys()[row.index].label;
     case Kind::Cheat: return aln::Tr(aln::cheats::kMenuRows[row.index].label);
+    case Kind::VisualDiagnostics: return aln::Tr(AlnOptions::kVisualDiagnosticsLabel);
+    case Kind::VisualCapture: return aln::Tr(AlnOptions::kVisualCaptureLabel);
     }
     return {};
 }
@@ -166,6 +179,8 @@ std::string Help(const RowRef& row) {
         return cheat_row.kind == aln::cheats::RowKind::Action ? std::string()
                                                                : aln::Tr(aln::cheats::Info(cheat_row.cheat).help);
     }
+    case Kind::VisualDiagnostics: return aln::Tr(AlnOptions::kVisualDiagnosticsHelp);
+    case Kind::VisualCapture: return aln::Tr(AlnOptions::kVisualCaptureHelp);
     }
     return {};
 }
@@ -183,6 +198,12 @@ float RowHeight(float em) {
 
 float WrappedHeight(const std::string& text, float wrap_width) {
     return text.empty() ? 0.0f : ImGui::CalcTextSize(text.c_str(), nullptr, false, wrap_width).y;
+}
+
+void LogLines(const std::vector<std::string>& lines) {
+    for (const auto& line : lines) {
+        aln_log_line(stdout, line.c_str());
+    }
 }
 
 void Change(const RowRef& row, int direction) {
@@ -203,6 +224,17 @@ void Change(const RowRef& row, int direction) {
         }
         break;
     }
+    case Kind::VisualDiagnostics: {
+        const auto now = std::chrono::steady_clock::now();
+        LogLines(AlnVisualDiag::session.Active() ? AlnVisualDiag::session.Stop(now, false)
+                                                 : AlnVisualDiag::session.Start(now));
+        break;
+    }
+    case Kind::VisualCapture:
+        if (direction == 0) {
+            LogLines(AlnVisualDiag::session.RequestCapture());
+        }
+        break;
     }
 }
 
@@ -326,6 +358,14 @@ void DrawRows(const std::vector<RowRef>& rows, int visible, const ImVec4& accent
             lit = view.lit;
             break;
         }
+        case Kind::VisualDiagnostics:
+            value = std::string(kArrowLeft) + "  " + aln::Tr(AlnVisualDiag::session.Active() ? "On" : "Off") + "  " +
+                    kArrowRight;
+            steppable = true;
+            break;
+        case Kind::VisualCapture:
+            value = aln::Tr(AlnOptions::VisualCaptureState(AlnVisualDiag::capture.State()));
+            break;
         }
         const float value_w = ImGui::CalcTextSize(value.c_str()).x;
         draw->AddText(ImVec2(max.x - pad - value_w, y), ImGui::GetColorU32(lit ? accent : kDim),

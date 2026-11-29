@@ -53,6 +53,7 @@ constexpr ManagedSetting kBaseSettings[] = {
     {kSkipIntroKey, "0"},
     {kAsianMenuButtonsKey, "0"},
     {kControllerOptionsMenuKey, "l3+r3"},
+    {kVisualDiagKeyKey, ALN_VISUAL_DIAG_KEY_DEFAULT},
     {kDetailedLoggingKey, "1"},
     {kAllowOverlayProgramsKey, "0"},
     {kOnlineEnabledKey, "0"},
@@ -147,6 +148,9 @@ bool IsValidSetting(std::string_view key, std::string_view value) {
     }
     if (key == kControllerOptionsMenuKey) {
         return aln_options_shortcut_from_key(std::string(value).c_str()) >= 0;
+    }
+    if (key == kVisualDiagKeyKey) {
+        return aln_visual_diag_key_find(std::string(value).c_str()) != nullptr;
     }
     if (key == kPresentationKey) {
         return std::any_of(std::begin(kPresentationChoices), std::end(kPresentationChoices),
@@ -476,7 +480,8 @@ std::string SettingsSummary(const LauncherSettings& settings, const GameBuild* b
          (kSeparateGameProcessAvailable ? OnOff(settings.GetBool(kAllowOverlayProgramsKey, false)) : "unsupported"));
     line(std::string("Skip Intro ") + OnOff(settings.GetBool(kSkipIntroKey, false)) + ", Asian Menu Buttons " +
          OnOff(settings.GetBool(kAsianMenuButtonsKey, false)) + ", Options menu shortcut " +
-         settings.Get(kControllerOptionsMenuKey, aln_options_shortcut(ALN_OPTIONS_SHORTCUT_DEFAULT)->key));
+         settings.Get(kControllerOptionsMenuKey, aln_options_shortcut(ALN_OPTIONS_SHORTCUT_DEFAULT)->key) +
+         ", Visual Diagnostics key " + settings.Get(kVisualDiagKeyKey, ALN_VISUAL_DIAG_KEY_DEFAULT));
     return out;
 }
 

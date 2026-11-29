@@ -152,6 +152,32 @@ test('the largest log the client can send, all newlines, fits the frame limit', 
   assert.ok(frame.length <= INCIDENT.frameChars, String(frame.length));
 });
 
+test('0.2.1 reports (64 KiB) and 0.2.2 reports (128 KiB, escaped and UTF-8) are stored and downloaded whole', async () => {
+  assert.equal(INCIDENT.logBytes, 128 * 1024);
+  const env = makeLobby();
+  const client = greeted(env);
+  const line = 'Visual diagnostics: "q" \\ café \u{1F409}\ttab\n';
+  const fill = (bytes) => {
+    let text = '';
+    while (Buffer.byteLength(text + line) <= bytes) text += line;
+    return text;
+  };
+  for (const [version, logText] of [['0.2.1', fill(64 * 1024)], ['0.2.2', fill(INCIDENT.logBytes)]]) {
+    env.advance(3600 * 1000);
+    const answer = file(client, { launcher_version: version, log_text: logText });
+    assert.equal(answer.code, 'ok', version);
+    const body = Buffer.from(await (await adminGet(env, `/admin/api/incidents/${answer.ticket}/log`)).arrayBuffer());
+    assert.deepEqual(body, Buffer.from(logText, 'utf8'), version);
+    assert.equal((await (await adminGet(env, `/admin/api/incidents/${answer.ticket}`)).json()).log_text, logText);
+  }
+  // One byte over in UTF-8 is refused, though it is fewer JavaScript characters than bytes.
+  env.advance(3600 * 1000);
+  assert.equal(file(client, { log_text: fill(INCIDENT.logBytes) + 'é'.repeat(64) }).code, 'too_large');
+  env.advance(3600 * 1000);
+  assert.equal(client.raw('{"op":"incident.file","seq":3,' + 'x'.repeat(INCIDENT.frameChars)).code, 'too_large');
+  assert.equal(client.raw('{"op":"incident.file","seq":4,"log_text":').code, 'bad_request');
+});
+
 test('the account policy is two reports an hour and ten a day', () => {
   assert.equal(INCIDENT.perAccountPerHour, 2);
   assert.equal(INCIDENT.perAccountPerDay, 10);

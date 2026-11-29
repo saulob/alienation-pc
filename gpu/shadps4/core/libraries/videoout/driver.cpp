@@ -26,6 +26,7 @@
 #include "aln_settings.h"
 #include "aln_stall_probe.h"
 #include "aln_toggles.h"
+#include "aln_visual_diag.h"
 #include "aln_write_through_stats.h"
 #include "boot_diagnostic.h"
 #include "log_line.h"
@@ -779,6 +780,11 @@ public:
         for (const auto& line : write_through_report_.Poll(now, write_through)) {
             aln_log_line(stdout, line.c_str());
         }
+        for (const auto& line : visual_report_.Poll(now)) {
+            aln_log_line(stdout, line.c_str());
+        }
+        AlnVisualDiag::TickTimeline(now, AlnStats::present_frame_waits.load(std::memory_order_relaxed),
+                                    AlnStats::present_frame_wait_ns.load(std::memory_order_relaxed));
         auto& final_summary = AlnFrameReport::WindowCloseSummary();
         const auto report = AlnFrameReport::ReportDue(clock_, now, final_summary.Pending());
         if (report == AlnFrameReport::Report::None) {
@@ -800,6 +806,13 @@ public:
             for (const auto& line : write_through_report_.Final(now, write_through)) {
                 aln_log_line(stdout, line.c_str());
             }
+            for (const auto& line : visual_report_.Final(now)) {
+                aln_log_line(stdout, line.c_str());
+            }
+            for (const auto& line : AlnVisualDiag::session.Stop(now, true)) {
+                aln_log_line(stdout, line.c_str());
+            }
+            AlnVisualDiag::recorder.Shutdown(std::chrono::seconds(2));
             final_summary.Done();
         }
     }
@@ -850,6 +863,7 @@ private:
 
     AlnFrameReport::SummaryClock clock_;
     AlnWriteThroughStats::Reporter write_through_report_;
+    AlnVisualDiag::Reporter visual_report_;
     AlnFrameReport::Counters counters_{};
     u64 cpu_ns_ = 0, idle_ns_ = 0, tick_wait_ns_ = 0, recorder_ns_ = 0, copies_ns_ = 0, draws_ = 0;
     u64 frame_waits_ = 0, frame_wait_ns_ = 0;
@@ -885,6 +899,9 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
     const auto submitted = std::chrono::steady_clock::now();
+    // The GPU command thread, after the frame's commands: the guest frame boundary of the visual diagnostics.
+    AlnVisualDiag::history.EndFrame(index == -1);
+    AlnVisualDiag::Add(AlnVisualDiag::Count::GuestFrames);
     VideoCore::PresentFrame* frame;
     if (index == -1) {
         frame = presenter->PrepareBlankFrame(false);
@@ -1037,3 +1054,14 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 }
 
 } // namespace Libraries::VideoOut
+
+namespace {
+void LogTimelineLine(const char* line) {
+    aln_log_line(stdout, line);
+}
+} // namespace
+
+extern "C" void aln_visual_diag_set_log_path(const char* path) {
+    AlnVisualDiag::recorder.SetLog(LogTimelineLine);
+    AlnVisualDiag::recorder.SetLogPath(path ? path : "");
+}

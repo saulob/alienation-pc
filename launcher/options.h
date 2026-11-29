@@ -6,6 +6,7 @@
 
 #include "aln_displays.h"
 #include "aln_keys.h"
+#include "aln_visual_diag_key.h"
 #include "aln_resolution.h"
 #include "trg/settings.h"
 
@@ -51,5 +52,21 @@ int SavedKey(const trg::SettingsStore& settings, AlnKeyAction action);
 void SetKey(trg::SettingsStore& settings, AlnKeyAction action, int scancode);
 // Puts every keyboard control and port hotkey back to its default and nothing else.
 void ResetKeys(trg::SettingsStore& settings);
+
+// The Graphics page's Visual Diagnostics Shortcut (aln_visual_diag_key.h): the saved key, 0 when Off.
+int SavedVisualDiagKey(const trg::SettingsStore& settings);
+// The developer's pad recording (ALN_PAD_RECORD) is on, which makes F9 its start/stop key.
+bool PadRecordingActive();
+// What the game already does with `scancode` (the Options menu, the frame counter, a keyboard control, a port hotkey, an
+// active developer shortcut); empty if nothing.
+std::string VisualDiagKeyConflict(const trg::SettingsStore& settings, int scancode);
+struct VisualDiagKeyChoice {
+    std::string value;
+    std::string label;
+};
+// The keys the game leaves free, and Off.
+std::vector<VisualDiagKeyChoice> VisualDiagKeyChoices(const trg::SettingsStore& settings);
+// The help under the shortcut, naming the saved key.
+std::string VisualDiagnosticsHelp(const trg::SettingsStore& settings);
 
 } // namespace aln

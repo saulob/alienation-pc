@@ -157,15 +157,18 @@ struct GroundDecision {
 // no script value holds it). The fastest steady window counts, never more than the free-movement base.
 class WalkRate {
 public:
-    // `normal`: alive, under the player's control, not rushing and not in free movement.
-    void Observe(int64_t now_ms, bool normal, const Vec3& pos, float move_speed) {
-        if (!normal || move_speed < kStickHeld || !Usable(pos)) {
+    // `normal`: alive, under the player's control, not rushing and not in free movement. `factor`: the speed factor
+    // the body moves at; the rate is kept per unit of it, from windows that held one factor throughout.
+    void Observe(int64_t now_ms, bool normal, const Vec3& pos, float move_speed, float factor = 1.0f) {
+        if (!normal || move_speed < kStickHeld || !Usable(pos) || !(factor > 0.0f) || !std::isfinite(factor)) {
             active_ = false;
             return;
         }
         const int64_t gap = now_ms - last_ms_;
-        if (!active_ || gap <= 0 || gap > kWalkHitchMs || Horizontal(pos, last_) > kEjectStep) {
+        if (!active_ || gap <= 0 || gap > kWalkHitchMs || Horizontal(pos, last_) > kEjectStep ||
+            std::fabs(factor - factor_) > kFactorTolerance * factor_) {
             Start(now_ms, pos);
+            factor_ = factor;
             return;
         }
         distance_ += Horizontal(pos, last_);
@@ -173,7 +176,7 @@ public:
         last_ = pos;
         last_ms_ = now_ms;
         if (now_ms - start_ms_ < kWalkWindowMs) return;
-        const float rate = distance_ / stick_seconds_;
+        const float rate = distance_ / stick_seconds_ / factor_;
         if (rate > rate_ && rate <= kFreeMoveBaseRate) rate_ = rate;
         Start(now_ms, pos);
     }
@@ -188,10 +191,13 @@ private:
         distance_ = stick_seconds_ = 0.0f;
     }
 
+    static constexpr float kFactorTolerance = 0.01f;
+
     bool active_ = false;
     int64_t start_ms_ = 0, last_ms_ = 0;
     Vec3 last_;
     float distance_ = 0.0f, stick_seconds_ = 0.0f;
+    float factor_ = 1.0f;
     float rate_ = 0.0f;
 };
 

@@ -5,13 +5,16 @@
 #include <xxhash.h>
 #include "aln_toggles.h"
 #include "aln_write_through_stats.h"
+#include "log_line.h"
 #include "startup_phase.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
+#include "common/elf_info.h"
 #include "common/gpu_trace.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
+#include "shader_recompiler/ir/passes/spawn_loop_bound.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
@@ -24,6 +27,8 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+#include <SDL3/SDL_keyboard.h>
+#include "aln_options_menu.h"
 #include "aln_settings.h"
 #include "aln_threads.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -49,6 +54,18 @@ namespace {
 vk::AccessFlags2 ShaderAccess(bool is_written) {
     return vk::AccessFlagBits2::eShaderRead |
            (is_written ? vk::AccessFlagBits2::eShaderWrite : vk::AccessFlagBits2::eNone);
+}
+
+std::string VisualDiagShortcutName() {
+    const int key = AlnSettings::Get().visual_diag_key;
+    const char* name = key ? SDL_GetScancodeName(SDL_Scancode(key)) : "";
+    return name ? name : "";
+}
+
+bool UsesGds(const Shader::Info& info) {
+    return std::ranges::any_of(info.buffers, [](const Shader::BufferResource& buffer) {
+        return buffer.buffer_type == Shader::BufferType::GdsBuffer;
+    });
 }
 
 // Stencil writes can be enabled while depth writes are off.
@@ -88,6 +105,17 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });
+    char subgroups[160];
+    Common::GpuTrace::SubgroupSummary(subgroups, sizeof(subgroups));
+    const auto& profile = pipeline_cache.GetProfile();
+    aln_log_line(stdout, AlnVisualDiag::StartupLine(subgroups, profile.subgroup_size != 64,
+                                                    instance.IsAttachmentFeedbackLoopLayoutSupported(),
+                                                    profile.needs_clip_distance_emulation,
+                                                    Shader::Optimization::SpawnLoopShaderRevision,
+                                                    VisualDiagShortcutName(),
+                                                    AlnOptions::VisualDiagKeyBlocked(AlnSettings::Get().visual_diag_key,
+                                                                                     aln_pad_record_active() != 0))
+                             .c_str());
 }
 
 Rasterizer::~Rasterizer() = default;
@@ -1084,6 +1112,19 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
 
     const u32 args_size = stride * max_count;
+    const bool gpu_args = buffer_cache.IsRegionGpuModified(indirect.args, args_size);
+    AlnVisualDiag::Add(AlnVisualDiag::Count::IndirectDraws);
+    if (gpu_args) {
+        AlnVisualDiag::Add(AlnVisualDiag::Count::IndirectDrawsGpuArgs);
+    }
+    const auto stage_hash = [&](Shader::SwStage stage) -> u64 {
+        const auto stages = pipeline->GetStages();
+        const auto* info = stages[u32(stage)];
+        return info ? info->pgm_hash : 0;
+    };
+    AlnVisualDiag::Record(AlnVisualDiag::Kind::IndirectDraw, u8(gpu_args) | u8(count_address != 0) << 1,
+                          stage_hash(Shader::SwStage::Vertex), stage_hash(Shader::SwStage::Fragment),
+                          indirect.args);
     auto [buffer, base] = buffer_cache.ObtainBuffer(indirect.args, args_size, false);
     needs_barrier |= runtime.IsBufferAccessed(buffer, base, args_size);
     bound_buffers.emplace_back(buffer, base, args_size, vk::AccessFlagBits2::eIndirectCommandRead);
@@ -1213,6 +1254,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         FrameCapture::Dispatch(cs.pgm_hash, dim_x, dim_y, dim_z);
     }
     pipeline->TraceUse(Common::GpuTrace::PackGroups(dim_x, dim_y, dim_z));
+    if (UsesGds(cs)) {
+        AlnVisualDiag::Add(AlnVisualDiag::Count::GdsDispatches);
+        AlnVisualDiag::gds_shaders.Note(cs.pgm_hash);
+        AlnVisualDiag::Record(AlnVisualDiag::Kind::GdsDispatch, 0, cs.pgm_hash,
+                              Common::GpuTrace::PackGroups(dim_x, dim_y, dim_z));
+    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
         cmdbuf.dispatch(dim_x, dim_y, dim_z);
@@ -1251,6 +1298,16 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
         return;
     }
 
+    const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+    const bool gpu_args = buffer_cache.IsRegionGpuModified(address + offset, size);
+    AlnVisualDiag::Add(AlnVisualDiag::Count::IndirectDispatches);
+    AlnVisualDiag::Record(AlnVisualDiag::Kind::IndirectDispatch, u8(gpu_args), cs.pgm_hash, 0, address + offset);
+    if (UsesGds(cs)) {
+        AlnVisualDiag::Add(AlnVisualDiag::Count::GdsDispatches);
+        AlnVisualDiag::Add(AlnVisualDiag::Count::GdsIndirectDispatches);
+        AlnVisualDiag::gds_shaders.Note(cs.pgm_hash);
+        AlnVisualDiag::Record(AlnVisualDiag::Kind::GdsDispatch, 0, cs.pgm_hash, 0, address + offset);
+    }
     auto [buffer, base] = buffer_cache.ObtainBuffer(address + offset, size, false);
     needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
     bound_buffers.emplace_back(buffer, base, size, vk::AccessFlagBits2::eIndirectCommandRead);
@@ -1317,6 +1374,44 @@ void Rasterizer::OnSubmit() {
     texture_cache.RunGarbageCollector();
     runtime.TickFrame();
     buffer_cache.RetireMigratedArenas();
+    for (const auto& line : visual_diag.OnSubmit([this](auto& sample) { SampleGds(sample); },
+                                                 [this] { return VisualDiagHeader(); })) {
+        aln_log_line(stdout, line.c_str());
+    }
+}
+
+// Only for an explicit capture: the GDS buffer holds the counters the game's effect shaders append to.
+void Rasterizer::SampleGds(AlnVisualDiag::GdsSample& sample) {
+    const auto start = std::chrono::steady_clock::now();
+    scheduler.Finish();
+    sample.wait_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const auto* gds = buffer_cache.GetGdsBuffer();
+    std::array<u32, AlnVisualDiag::GdsDwordsRead> dwords{};
+    const size_t bytes = std::min(gds->mapped_data.size(), sizeof(dwords));
+    std::memcpy(dwords.data(), gds->mapped_data.data(), bytes);
+    sample.values = AlnVisualDiag::NonzeroDwords(dwords.data(), bytes / sizeof(u32));
+}
+
+std::vector<std::string> Rasterizer::VisualDiagHeader() const {
+    const auto& settings = AlnSettings::Get();
+    const auto& elf = Common::ElfInfo::Instance();
+    char subgroups[160];
+    Common::GpuTrace::SubgroupSummary(subgroups, sizeof(subgroups));
+    char cache[256];
+    Common::GpuTrace::CacheLine(cache, sizeof(cache));
+    return {
+        fmt::format("game {} {}; render resolution {}, aspect ratio {}, frame rate {} (gameplay {}), "
+                    "anti-aliasing {}, texture filtering {}, VSync {}, GPU Write-Through {}",
+                    elf.GameSerial(), elf.AppVer(), settings.render_resolution, settings.aspect_ratio,
+                    settings.frame_rate.load(), settings.gameplay_frame_rate.load(),
+                    settings.smaa ? "SMAA" : "off", settings.anisotropy.load(), settings.vsync ? "on" : "off",
+                    settings.gpu_write_through ? "on" : "off"),
+        fmt::format("GPU {}; vendor {:#06x}; compute subgroups {}; feedback loops {}",
+                    Common::GpuTrace::DeviceIdentity(), instance.GetVendorID(), subgroups,
+                    instance.IsAttachmentFeedbackLoopLayoutSupported() ? "extension" : "general layout"),
+        cache,
+    };
 }
 
 const PreparedStage* Rasterizer::FindPreparedStage(const Shader::Info& stage) const {
@@ -1782,6 +1877,9 @@ void Rasterizer::RefreshArenaBindings() {
 }
 
 void Rasterizer::ResetBindings(bool is_compute) {
+    if (AlnVisualDiag::SessionActive()) {
+        NoteImageUses();
+    }
     for (auto& image_id : bound_images) {
         texture_cache.GetImage(image_id).binding = {};
     }
@@ -1796,6 +1894,21 @@ void Rasterizer::ResetBindings(bool is_compute) {
     bound_images.clear();
     bound_buffers.clear();
     needs_barrier = false;
+}
+
+// Who read or wrote a texture, from its binding at the end of the draw or dispatch.
+void Rasterizer::NoteImageUses() {
+    const auto& shaders = AlnVisualDiag::current_shaders;
+    for (const auto image_id : bound_images) {
+        const auto& image = texture_cache.GetImage(image_id);
+        const u8 access = u8((image.binding.is_target ? AlnVisualDiag::AccessAttachment : 0) |
+                             (image.binding.force_general ? AlnVisualDiag::AccessStorage : 0) |
+                             (image.binding.is_bound && !image.binding.force_general ? AlnVisualDiag::AccessSampled : 0));
+        if (access) {
+            AlnVisualDiag::textures.NoteUse(image.info.guest_address, image.image_uid, access, shaders.data(),
+                                            shaders.size());
+        }
+    }
 }
 
 bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
@@ -2048,6 +2161,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 if (desc.is_written) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
+                    if (AlnVisualDiag::RecordingPasses()) {
+                        AlnVisualDiag::Record(AlnVisualDiag::Kind::BufferWrite, 0, stage.pgm_hash,
+                                              vsharp.base_address, size);
+                    }
                 }
                 needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
             }
@@ -2804,7 +2921,47 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             db_desc.first ? &texture_cache.GetImage(db_desc.first).info : nullptr;
         FrameCapture::BeginPass(colors.data(), state.num_color_attachments, depth);
     }
+    const bool general_feedback_loop =
+        attachment_feedback_loop && !instance.IsAttachmentFeedbackLoopLayoutSupported();
+    if (attachment_feedback_loop) {
+        AlnVisualDiag::Add(AlnVisualDiag::Count::FeedbackLoopPasses);
+        if (general_feedback_loop) {
+            AlnVisualDiag::Add(AlnVisualDiag::Count::FeedbackLoopGeneral);
+        }
+    }
+    if (AlnVisualDiag::RecordingPasses()) {
+        RecordPass(state, general_feedback_loop);
+    }
     return state;
+}
+
+void Rasterizer::RecordPass(const RenderState& state, bool general_feedback_loop) {
+    u32 colors = 0;
+    VAddr color_address = 0;
+    u64 color_image = 0;
+    bool clears = state.depth_stencil_attachment.depth_clear || state.depth_stencil_attachment.stencil_clear;
+    for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
+        clears |= state.color_attachments[cb].is_clear != 0;
+        if (const auto id = cb_descs[cb].first) {
+            if (colors++ == 0) {
+                const auto& info = texture_cache.GetImage(id).info;
+                color_address = info.guest_address;
+                color_image = AlnVisualDiag::PackImage(u32(info.pixel_format), info.size.width, info.size.height);
+            }
+        }
+    }
+    const VAddr depth_address = db_desc.first ? texture_cache.GetImage(db_desc.first).info.guest_address : 0;
+    const u8 flags = u8((attachment_feedback_loop ? AlnVisualDiag::PassFeedbackLoop : 0) |
+                        (general_feedback_loop ? AlnVisualDiag::PassGeneralLayout : 0) |
+                        (clears ? AlnVisualDiag::PassClear : 0) | (std::min(colors ? colors - 1 : 0, 15u) << 4));
+    AlnVisualDiag::Record(AlnVisualDiag::Kind::Pass, flags, color_address, color_image, depth_address);
+    if (AlnVisualDiag::session.Active()) {
+        using AlnVisualDiag::Count;
+        AlnVisualDiag::Add(Count::SessionPasses);
+        AlnVisualDiag::Add(Count::SessionClearPasses, clears ? 1 : 0);
+        AlnVisualDiag::Add(Count::SessionFeedbackPasses, attachment_feedback_loop ? 1 : 0);
+        AlnVisualDiag::Add(Count::SessionGeneralPasses, general_feedback_loop ? 1 : 0);
+    }
 }
 
 void Rasterizer::Resolve() {
@@ -2862,6 +3019,10 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
             return;
         }
     }
+    if (is_gds) {
+        AlnVisualDiag::Add(AlnVisualDiag::Count::GdsFills);
+        AlnVisualDiag::Record(AlnVisualDiag::Kind::GdsFill, 0, address, num_bytes, value);
+    }
     const auto [buffer, offset] = [&] -> std::pair<const VideoCore::Buffer*, u64> {
         if (is_gds) {
             return {buffer_cache.GetGdsBuffer(), address};
@@ -2880,6 +3041,13 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
             std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
             return;
         }
+    }
+    if (dst_gds) {
+        AlnVisualDiag::Add(AlnVisualDiag::Count::GdsCopiesIn);
+        AlnVisualDiag::Record(AlnVisualDiag::Kind::GdsCopyIn, 0, dst, num_bytes, src_gds ? 0 : src);
+    } else if (src_gds) {
+        AlnVisualDiag::Add(AlnVisualDiag::Count::GdsCopiesOut);
+        AlnVisualDiag::Record(AlnVisualDiag::Kind::GdsCopyOut, 0, src, num_bytes, dst);
     }
     texture_cache.InvalidateMemoryFromGPU(dst, num_bytes);
     const auto* gds_buffer = buffer_cache.GetGdsBuffer();
@@ -2906,6 +3074,8 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
 
 u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
     DrainDrawPipe();
+    AlnVisualDiag::Add(AlnVisualDiag::Count::GdsStoreReads);
+    AlnVisualDiag::Record(AlnVisualDiag::Kind::GdsStoreRead, 0, gds_offset);
     auto* gds_buf = buffer_cache.GetGdsBuffer();
     u32 value;
     std::memcpy(&value, gds_buf->mapped_data.data() + gds_offset, sizeof(u32));

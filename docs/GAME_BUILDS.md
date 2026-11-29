@@ -330,7 +330,7 @@ updater) are listed as such, not as missing.
 
 Open **Bug Report** in the same launcher: the session that refused the build is selected by default when it is newer
 than the last gameplay session, and stays in the list after the launcher is restarted. The preview shows exactly what
-goes out: the end of that log (at most 64 KiB), after the privacy filter. No game file, executable or package is sent.
+goes out: the start and the end of that log (at most 128 KiB in all), after the privacy filter. No game file, executable or package is sent.
 With **Detailed logging** off, a launcher session that closes normally deletes its log: send the report before closing.
 
 ### From a report to a supported build

@@ -25,6 +25,8 @@ u32 BoundSpawnAppendLoops(IR::Program& program);
 /// The line a normal log carries for each shader translation that bounded a loop.
 std::string SpawnLoopBoundNotice(u64 pgm_hash, u32 loops);
 
+inline constexpr u32 SpawnLoopShaderRevision = 2;
+
 /// Nonzero for shaders the pass may change (compute shaders that use GDS): SPIR-V they cached
 /// before the pass must not be reused.
 u32 SpawnLoopBoundRevision(const Info& info);

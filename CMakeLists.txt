@@ -415,6 +415,15 @@ target_compile_definitions(aln-gpu-readback-tests PRIVATE ALN_SOURCE_DIR="${CMAK
 target_compile_options(aln-gpu-readback-tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aln-gpu-readback-tests PRIVATE Threads::Threads)
 
+# ALN-GNXP8B visual-effects diagnostics and the texture cache's uploaded-content check (tools/test.ps1); not part of the
+# default build.
+add_executable(aln-visual-diag-tests EXCLUDE_FROM_ALL tests/visual_diag_tests.cpp)
+set_target_properties(aln-visual-diag-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-visual-diag-tests PRIVATE gpu/shadps4 gpu/shim src)
+target_compile_definitions(aln-visual-diag-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" XXH_INLINE_ALL)
+target_compile_options(aln-visual-diag-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-visual-diag-tests PRIVATE Threads::Threads)
+
 # Focused tests of the persistent pipeline cache rules: seal, corrupt-data recovery, atomic writes, IO queue, identity,
 # warm-up mode, failure policy (tools/test.ps1); not part of the default build.
 add_executable(aln-pipeline-cache-tests EXCLUDE_FROM_ALL tests/pipeline_cache_tests.cpp)
