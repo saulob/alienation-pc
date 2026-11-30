@@ -1054,6 +1054,15 @@ void TestBinaryCacheFallbacksAreUntouched() {
     CHECK(Count(cache, "CreateGamePipeline(\"compute\"") == 1);
     CHECK(Count(cache, "std::make_unique<GraphicsPipeline>") == 2);
     CHECK(Count(cache, "std::make_unique<ComputePipeline>") == 1);
+
+    // A changed Wave64 lowering changes the SPIR-V name before binary lookup, so the old blob
+    // (and the pipeline binary keyed from it) is not eligible.
+    CHECK(Count(serialization, "Wave64BinaryRevision(info)") == 1);
+    CHECK(Pos(serialization, "Wave64BinaryRevision(info)") < Pos(serialization, "ShaderBinaryName"));
+    const auto wave64 =
+        ReadSource("gpu/shadps4/shader_recompiler/ir/passes/lower_wave64_pass.cpp");
+    CHECK(Count(wave64, "shared_memory_scratch_size") >= 1);
+    CHECK(ShaderBinaryName(0x1234, 0, 0) != ShaderBinaryName(0x1234, 0, 100));
 }
 
 void TestEveryCacheReaderRecoversFromCorruptData() {
@@ -1345,6 +1354,16 @@ void TestStartupOrderPriorityAndFallback() {
     std::vector<std::string> decoded;
     CHECK(DecodeStartupOrder(*bytes, store, decoded) == IndexLoadStatus::Loaded);
     CHECK((decoded == std::vector<std::string>{"g_0x01", "c_0x02", "g_0x03"}));
+
+    // A snapshot taken before the game used the rest of its pipelines must not stop later ones
+    // from being saved: the next run needs them first.
+    CHECK(recorder.Record("c_0x04"));
+    CHECK(recorder.Full() && recorder.Dirty());
+    const auto later = recorder.TakeSnapshot(store);
+    CHECK(later.has_value() && !recorder.Dirty());
+    std::vector<std::string> later_decoded;
+    CHECK(DecodeStartupOrder(*later, store, later_decoded) == IndexLoadStatus::Loaded);
+    CHECK((later_decoded == std::vector<std::string>{"g_0x01", "c_0x02", "g_0x03", "c_0x04"}));
 
     // Next launch with unchanged baseline stays clean; different order becomes dirty.
     StartupOrderRecorder next_run(4);

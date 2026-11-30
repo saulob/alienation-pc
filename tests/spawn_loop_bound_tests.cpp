@@ -23,6 +23,7 @@
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/passes/spawn_loop_bound.h"
+#include "shader_recompiler/ir/passes/wave64_revision.h"
 #include "shader_recompiler/ir/program.h"
 #include "video_core/pipeline_cache_policy.h"
 
@@ -796,6 +797,8 @@ void TestStaleCacheBypassed() {
     }
     CHECK(ShaderBinaryName(Spawner106, 0, 0) == "0x00000000e114750a_0");
     CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r2");
+    CHECK(ShaderBinaryName(Spawner106, 0, gds + Optimization::Wave64LoweringRevision) ==
+          "0x00000000e114750a_0_r102");
     CHECK(ShaderBinaryName(0x03813bb4ULL, 2, Optimization::SpawnLoopBoundRevision(ComputeInfo(false))) ==
           "0x0000000003813bb4_2");
 
@@ -814,10 +817,11 @@ void TestStaleCacheBypassed() {
             CHECK(call.find("SpirvBlobName(") != std::string::npos);
         }
     }
-    CHECK(serialization.find("std::string SpirvBlobName(const Shader::Info& info, size_t perm_idx) {\n"
-                             "    return PipelineCachePolicy::ShaderBinaryName(info.pgm_hash, perm_idx,\n"
-                             "                                                 "
-                             "Shader::Optimization::SpawnLoopBoundRevision(info));") != std::string::npos);
+    CHECK(serialization.find("const u32 spawn = Shader::Optimization::SpawnLoopBoundRevision(info);") !=
+          std::string::npos);
+    CHECK(serialization.find("const u32 wave64 = Shader::Optimization::Wave64BinaryRevision(info);") !=
+          std::string::npos);
+    CHECK(serialization.find("const u32 revision = wave64 ? spawn + wave64 : spawn;") != std::string::npos);
     CHECK(serialization.find("SpirvBlobName(info, perm_idx)") != std::string::npos);
     CHECK(serialization.find("SpirvBlobName(program->info, perm_idx)") != std::string::npos);
     CHECK(serialization.find("SpirvBlobName(candidate->info, loaded_idx)") != std::string::npos);

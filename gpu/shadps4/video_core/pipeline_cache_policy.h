@@ -909,6 +909,7 @@ public:
             return false;
         }
         recorded.push_back(std::move(copy));
+        saved = false;
         return true;
     }
 

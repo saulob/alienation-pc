@@ -43,6 +43,14 @@ bool Has(const std::string& text, const std::string& part) {
     return text.find(part) != std::string::npos;
 }
 
+size_t Count(const std::string& text, const std::string& part) {
+    size_t n = 0;
+    for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) {
+        ++n;
+    }
+    return n;
+}
+
 std::string ReadSource(const char* relative) {
     std::ifstream in(std::string(ALN_SOURCE_DIR) + "/" + relative, std::ios::binary);
     std::ostringstream text;
@@ -142,6 +150,17 @@ void TestRecheckRanges() {
     CHECK(!HeadRecheckRange(0x1E00, 0x2000, 0x2000).Empty());
 }
 
+void TestFingerprintFollowsUploadedSnapshot() {
+    // Guest memory is at A when the upload starts, changes to B before the snapshot, and returns
+    // to A later. The fingerprint is B: A must be uploaded, not skipped as the earlier bytes.
+    std::vector<u8> a(2048, 0x51), b = a;
+    b[1000] = 0x52;
+    VideoCore::UploadedContent content;
+    content.Uploaded(VideoCore::UploadedContent::Hash(b.data(), b.size()));
+    CHECK(!content.Unchanged(a.data(), a.size()));
+    CHECK(content.Unchanged(b.data(), b.size()));
+}
+
 void TestUploadedContentIdentity() {
     VideoCore::UploadedContent content;
     std::vector<u8> a(64, 0x10), b = a;
@@ -160,6 +179,25 @@ void TestUploadedContentIdentity() {
 }
 
 // --- Counters, tally and history ---------------------------------------------------------------------------------
+
+void TestSnapshotCarriesOneGeneration() {
+    using VideoCore::UploadedContent;
+    // The draw uploads one captured copy. A later guest write must not change what an earlier
+    // draw already captured, and the fingerprint is of the captured bytes only.
+    std::vector<u8> generation_a(2048, 0x11);
+    std::vector<u8> generation_b = generation_a;
+    generation_b[1024] = 0x22;
+    const std::vector<u8> snapshot_a = generation_a;
+    UploadedContent content;
+    content.Uploaded(UploadedContent::Hash(snapshot_a.data(), snapshot_a.size()));
+    CHECK(content.Valid());
+    CHECK(content.Unchanged(snapshot_a.data(), snapshot_a.size()));
+    content.Uploaded(UploadedContent::Hash(generation_b.data(), generation_b.size()));
+    CHECK(!content.Unchanged(snapshot_a.data(), snapshot_a.size()));
+    CHECK(content.Unchanged(generation_b.data(), generation_b.size()));
+    CHECK(UploadedContent::Hash(snapshot_a.data(), snapshot_a.size()) !=
+          UploadedContent::Hash(generation_b.data(), generation_b.size()));
+}
 
 void TestShaderTally() {
     Diag::ShaderTally tally;
@@ -1130,13 +1168,21 @@ void TestSources() {
     CHECK(!refresh.empty());
     CHECK(!Has(refresh, "std::min(image.info.size.width, u32(8))"));
     CHECK(Has(refresh, "image.uploaded_content.Unchanged(guest_bytes"));
-    CHECK(Has(refresh, "upload_hash = UploadedContent::Hash(guest_bytes"));
+    CHECK(Has(refresh, "UploadedContent::Hash(in_buffer->mapped_data.data() + in_offset"));
+    CHECK(Has(refresh, "NoteUpload(image, upload_hash, have_upload_hash);"));
+    // One snapshot per draw: no second read that would move the draw to another generation.
+    CHECK(Count(refresh, "ObtainBufferForImage(") == 1);
+    CHECK(refresh.find("ObtainBufferForImage(") <
+          refresh.find("UploadedContent::Hash(in_buffer->mapped_data"));
+    CHECK(refresh.find("UploadedContent::Hash(in_buffer->mapped_data") <
+          refresh.find("runtime.UploadImage("));
     CHECK(Has(refresh, "image.uploaded_content.Uploaded(upload_hash);"));
     CHECK(refresh.find("image.uploaded_content.Uploaded(upload_hash);") > refresh.find("runtime.UploadImage("));
     CHECK(Has(refresh, "unchanged && False(image.flags & ImageFlagBits::GpuDirty)"));
     CHECK(!Has(Function(texture, "void TextureCache::MarkAsMaybeDirty("), "BeforeFirstWrite"));
     CHECK(Has(Function(texture, "void TextureCache::SnapshotUnprotected("), "HeadRecheckRange("));
     CHECK(Has(Function(texture, "bool TextureCache::UnprotectedPartsUnchanged("), "TailRecheckRange("));
+    CHECK(Has(refresh, "!AlnToggle::Disabled(AlnToggle::SmallImageSnapshot)"));
     const std::string runtime = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp");
     for (const char* fn : {"void Runtime::CopyImage(", "void Runtime::CopyAliasImage(",
                            "void Runtime::CopyImageWithBuffer(", "void Runtime::CopyMip(",
@@ -1181,6 +1227,7 @@ void TestSources() {
     CHECK(!Has(readback, "&requests") && Has(readback, "item.size") &&
           Has(readback, "AlnDiag::CopyBytes(") && Has(readback, "gpu_written"));
     CHECK(Has(readback, "NotGpuWritten") && Has(readback, "InvalidMapping"));
+    CHECK(Has(readback, "ObtainBufferForDiagnostics(") && !Has(readback, "ObtainBuffer("));
     const std::string diagnostic_buffer =
         Function(gpu_cache, "std::pair<const Buffer*, u64> BufferCache::ObtainBufferForDiagnostics(");
     CHECK(Has(diagnostic_buffer, "FindArena(") && Has(diagnostic_buffer, "RangeResident(") &&
@@ -1238,7 +1285,8 @@ void TestSources() {
     CHECK(Has(common, "AlnVisualDiag::SetCurrentComputeShader(cs);") && Has(common, "AlnVisualDiag::SetCurrentShaders(vs, gs, ps);"));
     CHECK(Has(raster, "if (AlnVisualDiag::RecordingPasses()) {\n                        "
                       "AlnVisualDiag::Record(AlnVisualDiag::Kind::BufferWrite"));
-    CHECK(refresh.find("NoteUpload(image);") < refresh.find("runtime.UploadImage("));
+    CHECK(refresh.find("NoteUpload(image, upload_hash, have_upload_hash);") <
+          refresh.find("runtime.UploadImage("));
     // The rewritten-table check classifies and still forces the upload exactly as before.
     const std::string verify = Function(texture, "void TextureCache::VerifyCpuRewritten(");
     CHECK(Has(verify, "AlnVisualDiag::ClassifyRewrite(lost,") &&
@@ -1702,7 +1750,9 @@ int main() {
     TestContentBackToAnOlderGenerationUploads();
     TestUnchangedBytesSkipUpload();
     TestRecheckRanges();
+    TestFingerprintFollowsUploadedSnapshot();
     TestUploadedContentIdentity();
+    TestSnapshotCarriesOneGeneration();
     TestShaderTally();
     TestHistoryFramesAndWrap();
     TestHistoryConcurrentPublication();

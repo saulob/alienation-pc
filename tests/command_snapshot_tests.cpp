@@ -334,6 +334,63 @@ size_t Count(const std::string& text, const std::string& needle) {
     return n;
 }
 
+// A guest-visible fence or label is written only after everything recorded before it, including
+// the palette copies its draws took, so the guest cannot reuse that memory early.
+void GuestCompletionFollowsRecordedDraws() {
+    const std::string liverpool = ReadText("gpu/shadps4/video_core/amdgpu/liverpool.cpp");
+    CHECK(!liverpool.empty());
+
+    const std::string eop_task = Between(liverpool, "void RunEventWriteEop(VideoCore::RasterizerBackend& rasterizer",
+                                        "void RunDmaData(VideoCore::RasterizerBackend& rasterizer");
+    CHECK(eop_task.find("DrawPipe::OnStageB()") != std::string::npos);
+    CHECK(eop_task.find("rasterizer.SignalAfterHostCopies([eop] { SignalEop(eop); });") != std::string::npos);
+    CHECK(eop_task.find("rasterizer.WaitHostCopies();") < eop_task.find("rasterizer.WaitDeferredSignals();"));
+    CHECK(eop_task.find("rasterizer.WaitDeferredSignals();") < eop_task.rfind("SignalEop(eop);"));
+
+    const std::string graphics = Between(liverpool, "Liverpool::Task Liverpool::ProcessGraphics",
+                                        "template <bool is_indirect>");
+    const std::string eop_case = Between(graphics, "case PM4ItOpcode::EventWriteEop: {",
+                                        "case PM4ItOpcode::DmaData: {");
+    CHECK(eop_case.find("RunInOrder(&RunEventWriteEop") < eop_case.find("NotePendingFences("));
+    CHECK(eop_case.find("NotePendingFences(") != std::string::npos);
+    CHECK(eop_case.find("NotePendingFences(") < eop_case.find("SignalEop(*event_eop);"));
+
+    const std::string write_data = Between(liverpool, "void RunWriteData(VideoCore::RasterizerBackend& rasterizer",
+                                          "void RunEventWriteEos(");
+    CHECK(write_data.find("rasterizer.WaitHostCopies();") < write_data.find("rasterizer.WaitDeferredSignals();"));
+    CHECK(write_data.find("rasterizer.WaitDeferredSignals();") < write_data.find("std::memcpy("));
+
+    const std::string write_eos = Between(liverpool, "void RunEventWriteEos(VideoCore::RasterizerBackend& rasterizer",
+                                         "void Liverpool::NotePendingFences(");
+    CHECK(write_eos.find("rasterizer.WaitHostCopies();") < write_eos.find("rasterizer.WaitDeferredSignals();"));
+    CHECK(write_eos.find("rasterizer.WaitDeferredSignals();") < write_eos.find("event_eos.SignalFence("));
+
+    const std::string process = Between(liverpool, "void Liverpool::Process(std::stop_token stoken)", "namespace {");
+    CHECK(process.find("DrainDrawPipe(Vulkan::DrawPipe::ReasonSubmissionEnd)") <
+          process.find("rasterizer->WaitDeferredSignals();"));
+    CHECK(process.find("rasterizer->WaitDeferredSignals();") <
+          process.find("Signal(Platform::InterruptId::GpuIdle)"));
+
+    const std::string wait = Between(graphics, "case PM4ItOpcode::WaitRegMem: {",
+                                     "case PM4ItOpcode::IndirectBuffer: {");
+    CHECK(wait.find("DrainDrawPipe(static_cast<u32>(opcode));") <
+          wait.find("wait_reg_mem->Test(regs.reg_array)"));
+
+    // Fence values deferred to the recording thread are written after the copies queued before them.
+    const std::string scheduler = ReadText("gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp");
+    const std::string signal = Between(scheduler, "void Scheduler::SignalAfterHostCopies(",
+                                       "void Scheduler::WaitDeferredSignals(");
+    CHECK(signal.find("AlnCopyPool::AfterCopies(") != std::string::npos);
+    CHECK(signal.find("AlnCopyPool::FlushBatch();") < signal.find("AlnCopyPool::AfterCopies("));
+
+    // Zero preparation workers: no helper copies or reads a submission ahead of the GPU thread.
+    const std::string prep = ReadText("gpu/shadps4/video_core/renderer_vulkan/vk_draw_prep.cpp");
+    CHECK(prep.find("constexpr u32 WorkerCount = 0;") != std::string::npos);
+    const std::string build = Between(prep, "std::shared_ptr<DrawPreparation::Submission> DrawPreparation::Build(",
+                                      "void DrawPreparation::Enqueue(");
+    CHECK(build.find("if (!Enabled()) {") < build.find("submission->commands.assign("));
+}
+
 void LiverpoolReadsCommandMemoryInPlace() {
     const std::string liverpool = ReadText("gpu/shadps4/video_core/amdgpu/liverpool.cpp");
     const std::string header = ReadText("gpu/shadps4/video_core/amdgpu/liverpool.h");
@@ -386,6 +443,7 @@ int main() {
     PartialWritesFindTheFirstChangedWord();
     WritesAreAttributedToTheOverlappedStreamOnly();
     IndirectBufferRangesAreValidated();
+    GuestCompletionFollowsRecordedDraws();
     LiverpoolReadsCommandMemoryInPlace();
     std::printf("command memory tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

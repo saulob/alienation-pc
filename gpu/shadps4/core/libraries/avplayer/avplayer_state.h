@@ -61,7 +61,7 @@ private:
     std::optional<bool> OnBufferingCheckEvent(u32 num_frames);
 
     void EmitEvent(AvPlayerEvents event_id, void* event_data = nullptr);
-    bool SetState(AvState state);
+    bool SetState(AvState state, std::optional<AvState> expected = std::nullopt);
 
     void AvControllerThread(std::stop_token stop);
 

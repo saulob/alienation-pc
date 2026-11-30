@@ -584,6 +584,7 @@ target_link_libraries(aln-command-snapshot-tests PRIVATE Threads::Threads)
 add_executable(aln-avplayer-thread-tests EXCLUDE_FROM_ALL tests/avplayer_thread_tests.cpp)
 set_target_properties(aln-avplayer-thread-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(aln-avplayer-thread-tests PRIVATE gpu/shadps4)
+target_compile_definitions(aln-avplayer-thread-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_options(aln-avplayer-thread-tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aln-avplayer-thread-tests PRIVATE Threads::Threads)
 

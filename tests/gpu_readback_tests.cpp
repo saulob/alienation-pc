@@ -172,6 +172,30 @@ void TestAdjacentGpuRangesShareOneCopy() {
     CHECK(result.bytes == Batch::STAGING_ALIGNMENT);
     CHECK(std::count(world.events.begin(), world.events.end(), std::string("copy")) == 1);
     CHECK(GuestMatchesArena(world, arena, 0x18'1000, 0x18'1020));
+
+    World aligned;
+    const auto other = MakeArena(0x19'0000, 0x2'0000, 9);
+    aligned.gpu_ranges = {{0x19'0000, 0x19'0040}, {0x19'0040, 0x19'0080}, {0x19'0080, 0x19'00c0}};
+    const Batch::Run<FakeArena> aligned_run{&other, 0x19'0000, 0x2'0000};
+    const auto aligned_result = Batch::Download<FakeArena>({&aligned_run, 1}, aligned);
+    CHECK(aligned_result.bytes == 3 * Batch::STAGING_ALIGNMENT);
+    CHECK(std::count(aligned.events.begin(), aligned.events.end(), std::string("copy")) == 1);
+    CHECK(GuestMatchesArena(aligned, other, 0x19'0000, 0x19'00c0));
+}
+
+// Runs read different arenas: the same in-arena offsets must never join one copy across a run.
+void TestAdjacentRangesInDifferentRunsDoNotMerge() {
+    World world;
+    const auto a = MakeArena(0x40'0000, 0x1'0000, 10);
+    const auto b = MakeArena(0x41'0000, 0x1'0000, 11);
+    world.gpu_ranges = {{0x40'1000, 0x40'1010}, {0x41'1010, 0x41'1020}};
+    const std::vector<Batch::Run<FakeArena>> runs = {
+        {&a, 0x40'0000, 0x1'0000}, {&b, 0x41'0000, 0x1'0000}};
+    const auto result = Batch::Download<FakeArena>(runs, world);
+    CHECK(result.runs == 2);
+    CHECK(std::count(world.events.begin(), world.events.end(), std::string("copy")) == 2);
+    CHECK(GuestMatchesArena(world, a, 0x40'1000, 0x40'1010));
+    CHECK(GuestMatchesArena(world, b, 0x41'1010, 0x41'1020));
 }
 
 // Repeated and overlapping requests: data already brought back is not downloaded again, no wait without GPU data,
@@ -573,6 +597,7 @@ void TestSources() {
 int main() {
     TestOneRunOneWait();
     TestAdjacentGpuRangesShareOneCopy();
+    TestAdjacentRangesInDifferentRunsDoNotMerge();
     TestRepeatedAndOverlappingRequests();
     TestSeveralArenasOneWait();
     TestMigrationDuringWait();

@@ -421,9 +421,12 @@ void AvPlayerState::OnPlaybackStateChanged(AvState state) {
 }
 
 // Called inside CONTROLLER and GAME threads
-bool AvPlayerState::SetState(AvState state) {
+bool AvPlayerState::SetState(AvState state, std::optional<AvState> expected) {
     std::lock_guard guard(m_state_machine_mutex);
 
+    if (expected && m_current_state.load() != *expected) {
+        return false;
+    }
     if (!IsStateTransitionValid(state)) {
         LOG_ERROR(Lib_AvPlayer, "Invalid state transition: {} -> {}",
                   magic_enum::enum_name(m_current_state.load()), magic_enum::enum_name(state));
@@ -511,8 +514,8 @@ void AvPlayerState::UpdateBufferingState() {
         if (has_frames.value()) {
             const auto state =
                 m_previous_state >= AvState::C0x0B ? m_previous_state.load() : AvState::Play;
-            // aln: the game thread may stop the player between the state check and here.
-            if (SetState(state)) {
+            // The game thread may stop the player between the state check and here.
+            if (SetState(state, AvState::Buffering)) {
                 OnPlaybackStateChanged(state);
             }
         }
@@ -521,7 +524,7 @@ void AvPlayerState::UpdateBufferingState() {
         if (!has_frames.has_value()) {
             return;
         }
-        if (!has_frames.value() && SetState(AvState::Buffering)) {
+        if (!has_frames.value() && SetState(AvState::Buffering, AvState::Play)) {
             OnPlaybackStateChanged(AvState::Buffering);
         }
     }

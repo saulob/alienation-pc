@@ -4,7 +4,10 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <mutex>
+#include <sstream>
+#include <string>
 #include <thread>
 
 #include "core/libraries/avplayer/avplayer_thread.h"
@@ -21,6 +24,26 @@ static void check(bool ok, const char* what) {
         std::printf("FAIL: %s\n", what);
         ++failures;
     }
+}
+
+static std::string Source(const char* relative) {
+    std::ifstream stream(std::string(ALN_SOURCE_DIR) + "/" + relative);
+    std::ostringstream text;
+    text << stream.rdbuf();
+    return text.str();
+}
+
+// The controller may see Play just before the game stops the player. Its Buffering transition is
+// then expected to lose the race silently, not to log Stop -> Buffering and not to run callbacks.
+static void BufferingTransitionsAreGuarded() {
+    const std::string state = Source("gpu/shadps4/core/libraries/avplayer/avplayer_state.cpp");
+    check(!state.empty(), "avplayer_state.cpp not readable");
+    check(state.find("if (expected && m_current_state.load() != *expected)") != std::string::npos,
+          "SetState does not check the expected state under its lock");
+    check(state.find("SetState(AvState::Buffering, AvState::Play)") != std::string::npos,
+          "Play -> Buffering is not guarded");
+    check(state.find("SetState(state, AvState::Buffering)") != std::string::npos,
+          "Buffering -> Play is not guarded");
 }
 
 template <class F>
@@ -118,6 +141,8 @@ int main() {
         }
         worker.Stop();
     });
+
+    BufferingTransitionsAreGuarded();
 
     std::printf(failures ? "%d failure(s)\n" : "all AvPlayer thread tests passed\n", failures);
     return failures ? 1 : 0;

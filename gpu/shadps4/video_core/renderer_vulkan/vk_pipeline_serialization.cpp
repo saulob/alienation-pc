@@ -27,6 +27,7 @@
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/passes/spawn_loop_bound.h"
+#include "shader_recompiler/ir/passes/wave64_revision.h"
 #include "video_core/cache_files.h"
 #include "video_core/cache_storage.h"
 #include "video_core/pipeline_cache_policy.h"
@@ -172,8 +173,10 @@ u64 ElapsedNs(std::chrono::steady_clock::time_point started) {
                    std::chrono::steady_clock::now() - started).count());
 }
 std::string SpirvBlobName(const Shader::Info& info, size_t perm_idx) {
-    return PipelineCachePolicy::ShaderBinaryName(info.pgm_hash, perm_idx,
-                                                 Shader::Optimization::SpawnLoopBoundRevision(info));
+    const u32 spawn = Shader::Optimization::SpawnLoopBoundRevision(info);
+    const u32 wave64 = Shader::Optimization::Wave64BinaryRevision(info);
+    const u32 revision = wave64 ? spawn + wave64 : spawn;
+    return PipelineCachePolicy::ShaderBinaryName(info.pgm_hash, perm_idx, revision);
 }
 PipelineBinaryCache::Key BinaryKey(const vk::PipelineBinaryKeyKHR& key) {
     if (!key.keySize || key.keySize > VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR) {

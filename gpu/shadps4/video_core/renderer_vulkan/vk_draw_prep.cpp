@@ -200,8 +200,8 @@ DrawPreparation::DrawPreparation(PipelineCache& pipeline_cache_)
     for (u32 i = 0; i < worker_count; ++i) {
         workers.emplace_back([this, i](std::stop_token stop) { WorkerLoop(stop, i); });
     }
-    std::printf("GPU: draw preparation workers: %u (+1 scanner, %u hardware threads)\n",
-                worker_count, AlnThreads::Available());
+    std::printf("GPU: draw preparation workers: %u (%s, %u hardware threads)\n", worker_count,
+                worker_count ? "+1 scanner" : "no scanner", AlnThreads::Available());
 }
 
 DrawPreparation::~DrawPreparation() {

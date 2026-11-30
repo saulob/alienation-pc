@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <tuple>
 #include <xxhash.h>
 #include "video_core/amdgpu/liverpool.h"
 
@@ -45,13 +46,12 @@ static AlnVisualDiag::Discrepancy RecheckFinding(const Image& image, bool unchan
 }
 
 // Fingerprints of small uploads, only while Visual Diagnostics runs: they tell normal changes from stale ones.
-static void NoteUpload(Image& image) {
+static void NoteUpload(Image& image, u64 hash, bool known) {
     ++image.upload_count;
-    if (!AlnVisualDiag::SessionActive() || image.info.guest_size > 16 * 1024) {
+    if (!known || !AlnVisualDiag::SessionActive() || image.info.guest_size > 16 * 1024) {
         image.uploaded_hash_valid = false;
         return;
     }
-    const u64 hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address), image.info.guest_size);
     const bool unchanged = image.uploaded_hash_valid && hash == image.uploaded_hash;
     image.uploaded_hash = hash;
     image.uploaded_hash_valid = true;
@@ -1361,11 +1361,8 @@ void TextureCache::RefreshImage(Image& image) {
 
     const u32 num_layers = image.info.resources.layers;
     const u32 num_mips = image.info.resources.levels;
-    u64 upload_hash = 0;
-    const bool keep_upload_hash = !gpu_source && small_image;
-    if (keep_upload_hash) {
-        upload_hash = UploadedContent::Hash(guest_bytes, image.info.guest_size);
-    }
+    const bool keep_upload_hash =
+        !gpu_source && small_image && !AlnToggle::Disabled(AlnToggle::SmallImageSnapshot);
 
     AlnStats::image_upload_bytes.fetch_add(image.info.guest_size, std::memory_order_relaxed);
     boost::container::small_vector<vk::BufferImageCopy, 14> image_copies;
@@ -1413,17 +1410,35 @@ void TextureCache::RefreshImage(Image& image) {
 
     scheduler.EndRendering();
 
-    const auto [in_buffer, in_offset] =
+    const Buffer* in_buffer{};
+    u64 in_offset{};
+    u64 upload_hash = 0;
+    bool have_upload_hash = false;
+    std::tie(in_buffer, in_offset) =
         buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
+    if (!in_buffer) {
+        NoteUpload(image, 0, false);
+        image.uploaded_content.Invalidate();
+        return;
+    }
+    // One snapshot per draw, taken where the command is recorded: the guest may not write this
+    // range again until a fence this recording precedes. A second read would only move the draw
+    // to a later generation, and the previous upload is a different one.
+    if (keep_upload_hash &&
+        in_offset + image.info.guest_size <= in_buffer->mapped_data.size()) {
+        upload_hash =
+            UploadedContent::Hash(in_buffer->mapped_data.data() + in_offset, image.info.guest_size);
+        have_upload_hash = true;
+    }
     const auto [buffer, offset] =
         tile_manager.DetileImage(buffer_cache, in_buffer, in_offset, image.info);
     for (auto& copy : image_copies) {
         copy.bufferOffset += offset;
     }
 
-    NoteUpload(image);
+    NoteUpload(image, upload_hash, have_upload_hash);
     runtime.UploadImage(&image, buffer, image_copies);
-    if (keep_upload_hash) {
+    if (have_upload_hash) {
         image.uploaded_content.Uploaded(upload_hash);
     } else {
         image.uploaded_content.Invalidate();

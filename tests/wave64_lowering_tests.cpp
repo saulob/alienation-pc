@@ -12,6 +12,7 @@
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/passes/gds_lane_offset.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
+#include "shader_recompiler/ir/passes/wave64_revision.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
@@ -150,12 +151,74 @@ void StaysSubgroupWide(const char* name, const Condition& cond) {
     CHECK(ok);
 }
 
+bool UsesPairWord(const IR::Value& value) {
+    if (value.IsImmediate()) {
+        return false;
+    }
+    return IR::BreadthFirstSearch(value.Inst(), [](const IR::Inst* inst) -> std::optional<bool> {
+               if (inst->GetOpcode() != IR::Opcode::BitwiseAnd32) {
+                   return std::nullopt;
+               }
+               for (size_t i = 0; i < inst->NumArgs(); ++i) {
+                   if (inst->Arg(i).IsImmediate() && inst->Arg(i).Type() == IR::Type::U32 &&
+                       inst->Arg(i).U32() == ~u32{1}) {
+                       return true;
+                   }
+               }
+               return std::nullopt;
+           }).value_or(false);
+}
+
 void UniformBallotIsLowered() {
     ComputeShader shader;
     IR::Block* entry = shader.Block();
     ComputeShader::Ballot(entry);
     shader.Lower();
     CHECK(Barriers(entry) == 2);
+
+    // Both 32-lane halves of a wave64 read the pair's word; the odd half cannot read its own
+    // slot (the next pair) or past the scratch.
+    const IR::Inst* load = nullptr;
+    for (const IR::Inst& inst : *entry) {
+        if (inst.GetOpcode() == IR::Opcode::LoadSharedU64) {
+            load = &inst;
+            break;
+        }
+    }
+    CHECK(load != nullptr);
+    CHECK(load && UsesPairWord(load->Arg(0)));
+}
+
+void LoweredShadersGetANewBinaryRevision() {
+    ComputeShader lowered;
+    IR::Block* entry = lowered.Block();
+    ComputeShader::Ballot(entry);
+    CHECK(Optimization::Wave64BinaryRevision(lowered.info) == 0);
+    lowered.Lower();
+    CHECK(Optimization::Wave64BinaryRevision(lowered.info) == Optimization::Wave64LoweringRevision);
+
+    ComputeShader plain;
+    plain.Block();
+    plain.Lower();
+    CHECK(Optimization::Wave64BinaryRevision(plain.info) == 0);
+}
+
+void MultipleWavePairsAndPartialWorkgroups() {
+    for (u32 threads : {33u, 64u, 96u, 128u}) {
+        ComputeShader shader;
+        shader.runtime.hw.cs.workgroup_size = {threads, 1, 1};
+        IR::Block* entry = shader.Block();
+        ComputeShader::Ballot(entry);
+        ComputeShader::Ballot(entry);
+        shader.Lower();
+        CHECK(Barriers(entry) == 4);
+        u32 loads = 0;
+        for (const IR::Inst& inst : *entry) {
+            loads += inst.GetOpcode() == IR::Opcode::LoadSharedU64;
+        }
+        CHECK(loads == 2);
+        CHECK(shader.info.shared_memory_scratch_size >= ((threads + 63) / 64) * 8);
+    }
 }
 
 void UniformConditionsStillLower() {
@@ -305,6 +368,8 @@ void ReportAppendIdiomStaysSafe() {
 
 int main() {
     UniformBallotIsLowered();
+    LoweredShadersGetANewBinaryRevision();
+    MultipleWavePairsAndPartialWorkgroups();
     UniformConditionsStillLower();
     DivergentConditionsKeepBarriersOut();
     NestedDivergence();

@@ -9,10 +9,17 @@
 #include "shader_recompiler/ir/breadth_first_search.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/passes/resource_pass.h"
+#include "shader_recompiler/ir/passes/wave64_revision.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
 
 namespace Shader::Optimization {
+
+u32 Wave64BinaryRevision(const Info& info) {
+    return info.hw_stage == HwStage::Compute && info.shared_memory_scratch_size != 0
+               ? Wave64LoweringRevision
+               : 0u;
+}
 
 static bool IsWrittenBinding(const IR::Inst& inst, auto&& resources) {
     if (!inst.Arg(0).IsImmediate() || inst.Arg(0).U32() >= resources.size()) {
@@ -220,7 +227,13 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 ir.IAdd(ir.Imm32(scratch_base), ir.ShiftLeftLogical(subgroup_id, ir.Imm32(2u)));
             ir.WriteShared(32, mask_low, offset);
             ir.Barrier();
-            const IR::U64 mask = IR::U64{ir.LoadShared(64, false, offset)};
+            // The two 32-lane subgroups of one wave64 share the pair's 64-bit word; reading at
+            // this subgroup's own slot would mix it with the next pair and overrun the last one.
+            const IR::U32 pair =
+                IR::U32{ir.BitwiseAnd(subgroup_id, ir.Imm32(~1u))};
+            const IR::U32 pair_offset =
+                ir.IAdd(ir.Imm32(scratch_base), ir.ShiftLeftLogical(pair, ir.Imm32(2u)));
+            const IR::U64 mask = IR::U64{ir.LoadShared(64, false, pair_offset)};
             ir.Barrier();
             inst->ReplaceUsesWithAndRemove(mask);
         } else if (inst->GetOpcode() == IR::Opcode::ReadLane) {

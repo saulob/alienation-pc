@@ -257,8 +257,8 @@ BufferCache::DiagnosticReadbackCompletion BufferCache::DiagnosticReadback(
             request.status = DiagnosticReadbackStatus::NotGpuWritten;
             continue;
         }
-        const auto [buffer, offset] = tracked ? ObtainBuffer(request.address, request.size, false)
-                                              : ObtainBufferForDiagnostics(request.address, request.size);
+        const auto [buffer, offset] =
+            ObtainBufferForDiagnostics(request.address, request.size);
         if (!buffer) {
             request.status = DiagnosticReadbackStatus::InvalidMapping;
             continue;
