@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Check the generated Xbox controller assets: artwork, mip chain and callout anchors.
 
-    py -3.13 tools/prompts/verify_prompts.py
+    py -3.13 -I -B tools/prompts/verify_prompts.py --no-export
 """
 from __future__ import annotations
 
+import argparse
 import math
 import re
 import sys
@@ -16,7 +17,6 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "launcher" / "controller_prompts_data.c"
-OUT = ROOT / "cache" / "prompt_check"
 
 ELEM = {10: 4, 35: 8, 37: 16, 41: 16}
 DXGI = {35: 71, 37: 77, 41: 98}
@@ -406,6 +406,11 @@ def read_stream_block(stream: Path, offset: int, payload_offset: int, zsize: int
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    exports = parser.add_mutually_exclusive_group()
+    exports.add_argument("--no-export", action="store_true", help="verify without exporting PNGs (default)")
+    exports.add_argument("--output-dir", type=Path, help="export PNGs to this directory")
+    output_dir = parser.parse_args().output_dir
     text = DATA.read_text(encoding="utf-8")
     arrays = {}
     for match in re.finditer(r"static const unsigned char (k_[A-Za-z0-9_]+)\[\] = \{(.*?)\};", text, re.S):
@@ -414,7 +419,8 @@ def main() -> int:
                       text)
     scenes = re.findall(r'\{"([^"]+)", "([^"]+)", (0x[0-9a-f]+), (\d+)u, (\d+)u, (0x[0-9a-f]+)u, (\d+)u, (\d+)u, (0x[0-9a-f]+)u, (k_scene_[A-Za-z0-9_]+)\}',
                         text)
-    OUT.mkdir(parents=True, exist_ok=True)
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
     failures = []
     seen = set()
     controller = None
@@ -431,7 +437,8 @@ def main() -> int:
             alpha = array[:, :, 3]
             print(f"    {tag} {width}x{height} alpha mean {alpha.mean():.1f} "
                   f"coverage {100 * (alpha > 8).mean():.1f}%")
-            image.save(OUT / f"{build}_{name}_{tag}.png")
+            if output_dir is not None:
+                image.save(output_dir / f"{build}_{name}_{tag}.png")
         if name == "controller_color":
             array = np.array(images[0][3]).astype(int)
             controller = array

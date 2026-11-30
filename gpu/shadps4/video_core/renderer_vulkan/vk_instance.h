@@ -260,6 +260,20 @@ public:
         return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
     }
 
+    u32 RequiredComputeSubgroupSize() const {
+        if (!vk13_features.subgroupSizeControl ||
+            !(vk13_props.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute)) {
+            return 0;
+        }
+        if (vk13_props.minSubgroupSize <= 64 && vk13_props.maxSubgroupSize >= 64) {
+            return 64;
+        }
+        if (vk13_props.minSubgroupSize <= 32 && vk13_props.maxSubgroupSize >= 32) {
+            return 32;
+        }
+        return 0;
+    }
+
     /// Returns true when VK_KHR_workgroup_memory_explicit_layout is supported.
     bool IsWorkgroupMemoryExplicitLayoutSupported() const {
         return workgroup_memory_explicit_layout &&

@@ -135,8 +135,9 @@ $line = Format-BuildLine 1 $null 3 0
 Check ($line -eq 'Building 1 test target | 3s | waiting for ninja' -and -not $line.Contains('%')) 'no percentage before ninja reports a step'
 Check ((Format-BuildLine 22 $status 65 40).Length -le 40) 'the build line fits the terminal'
 
-$work = Join-Path ([IO.Path]::GetTempPath()) "aln-progress-tests-$PID"
-New-Item -ItemType Directory -Force -Path $work | Out-Null
+. (Join-Path $PSScriptRoot 'support\test_temp_dir.ps1')
+$fixture = New-TestTempDirectory 'aln-progress-tests' $root
+$work = $fixture.Path
 try {
     # --- a log another process still writes
     $log = Join-Path $work 'ninja.txt'
@@ -208,7 +209,7 @@ try {
     $eta = Get-ProgressEta $run 0
     Check ([Math]::Abs($eta.Seconds - 12) -lt 0.001 -and -not $eta.Confident) 'ETA of the selection only; the unknown suite is taken for a known one, with low confidence'
 } finally {
-    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-TestTempDirectory $fixture
 }
 
 # --- the timing report

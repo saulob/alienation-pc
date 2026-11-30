@@ -1,3 +1,4 @@
+#include "test_temp_dir.h"
 // The data folder: the game, saves, settings and logs sit beside the program; on Linux beside the AppImage file (never
 // inside its read-only mount), or in $XDG_DATA_HOME/AlienationPC when that folder cannot be written. No window.
 // Run: aln-paths-tests
@@ -10,6 +11,7 @@
 #include <system_error>
 
 #ifndef _WIN32
+#include <cerrno>
 #include <grp.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -51,13 +53,6 @@ bool Under(const fs::path& path, const fs::path& folder) {
   const std::string inner = path.lexically_normal().generic_string();
   const std::string outer = folder.lexically_normal().generic_string();
   return inner.size() > outer.size() && inner.compare(0, outer.size(), outer) == 0 && inner[outer.size()] == '/';
-}
-
-fs::path MakeTemp(const char* name) {
-  const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-  const fs::path path = fs::temp_directory_path() / (std::string(name) + "-" + std::to_string(now));
-  fs::create_directories(path);
-  return path;
 }
 
 void TestPortableDefaults(const fs::path& temp) {
@@ -113,15 +108,29 @@ void TestAppImageDataFolder(const fs::path& temp) {
 }
 
 // A read-only folder holding the AppImage: run as a user the folder's permissions apply to (root may write anywhere).
-int ReadOnlyFolderChild() {
-  const fs::path temp = MakeTemp("aln-paths-readonly");
+void ReadOnlyFolderChild() try {
+  // The harness temp root is private to root; the dropped-privilege child creates its own under /tmp.
+  SetEnv("TMPDIR", "/tmp");
+  const TestTempDir fixture("aln-paths-readonly");
+  const auto& temp = fixture.path;
   const fs::path games = temp / "Games";
   fs::create_directories(games);
   const fs::path image = games / "AlienationPC-v0.1.0-x86_64.AppImage";
   if (std::FILE* file = std::fopen(image.c_str(), "wb")) {
     std::fclose(file);
   }
-  chmod(games.c_str(), 0555);
+  struct stat original{};
+  const int stat_result = stat(games.c_str(), &original);
+  CHECK(stat_result == 0);
+  if (stat_result != 0) {
+    return;
+  }
+  struct RestorePermissions {
+    const fs::path& path;
+    mode_t mode;
+    ~RestorePermissions() { CHECK(chmod(path.c_str(), mode) == 0); }
+  } restore{games, original.st_mode & 07777};
+  CHECK(chmod(games.c_str(), 0555) == 0);
   SetEnv("APPIMAGE", image.string());
   SetEnv("XDG_DATA_HOME", (temp / "xdg").string());
   UnsetEnv("ALN_PORTABLE_DIR");
@@ -134,9 +143,9 @@ int ReadOnlyFolderChild() {
   SetEnv("HOME", (temp / "home").string());
   CHECK(Resolve(out));
   CHECK(Under(out.user_dir, temp / "home" / ".local" / "share" / "AlienationPC"));
-  chmod(games.c_str(), 0755);
-  fs::remove_all(temp);
-  return g_failures;
+} catch (const std::exception& error) {
+  std::fprintf(stderr, "read-only fixture: %s\n", error.what());
+  CHECK(false);
 }
 
 void TestReadOnlyFolder() {
@@ -153,11 +162,19 @@ void TestReadOnlyFolder() {
     if (setgroups(0, nullptr) != 0 || setgid(nobody) != 0 || setuid(nobody) != 0) {
       _exit(90);
     }
-    _exit(ReadOnlyFolderChild() == 0 ? 0 : 1);
+    ReadOnlyFolderChild();
+    _exit(g_failures == 0 ? 0 : 1);
+  }
+  CHECK(child > 0);
+  if (child < 0) {
+    return;
   }
   int status = 0;
-  waitpid(child, &status, 0);
-  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  pid_t waited;
+  do {
+    waited = waitpid(child, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  CHECK(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 #endif
 
@@ -166,14 +183,13 @@ void TestReadOnlyFolder() {
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   UnsetEnv("ALN_GAME_BUILD");
-  const fs::path temp = MakeTemp("aln-paths-tests");
+  const TestTempDir fixture("aln-paths-tests");
+  const auto& temp = fixture.path;
   TestPortableDefaults(temp);
 #ifndef _WIN32
   TestAppImageDataFolder(temp);
   TestReadOnlyFolder();
 #endif
-  std::error_code ec;
-  fs::remove_all(temp, ec);
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

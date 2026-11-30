@@ -8,9 +8,9 @@ import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { makeTestDirectory } from './support/test_temp_dir.mjs';
 
 const OLD_WORKER = '3a255ef';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -21,14 +21,7 @@ const check = (ok, what) => {
   assert.ok(ok, what);
 };
 
-// The only folder this test deletes: its own, directly under the system temporary folder.
-const tempRoot = fs.realpathSync(os.tmpdir());
-const work = fs.mkdtempSync(path.join(tempRoot, 'aln-worker-do-'));
-function removeWork() {
-  const real = fs.realpathSync(work);
-  if (path.dirname(real) !== tempRoot || !path.basename(real).startsWith('aln-worker-do-')) throw new Error(`refusing to delete ${real}`);
-  fs.rmSync(real, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 });
-}
+const { path: work, remove: removeWork } = makeTestDirectory(repo, 'aln-worker-do');
 
 function gitShow(spec) {
   return execFileSync('git', ['-C', repo, 'show', spec], { maxBuffer: 16 * 1024 * 1024 });

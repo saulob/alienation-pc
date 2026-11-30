@@ -1,3 +1,4 @@
+#include "test_temp_dir.h"
 // Real trg-updater flow, run from an isolated copy: static imports, parent wait, install, restart quoting, child
 // environment cleanup and protected data.
 // Run: aln-update-helper-tests [trg-updater.exe]
@@ -35,19 +36,8 @@ int g_checks = 0;
     }                                                               \
   } while (0)
 
-class TempDir {
- public:
-  TempDir() {
-    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-    path = std::filesystem::temp_directory_path() / ("ALN Update Test " + std::to_string(now));
-    std::error_code ec;
-    std::filesystem::create_directories(path, ec);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-  std::filesystem::path path;
+struct TempDir : TestTempDir {
+    TempDir() : TestTempDir("ALN Update Test") {}
 };
 
 class ScopedEnvironment {

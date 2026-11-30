@@ -373,12 +373,17 @@ static void classification(void) {
     CHECK(aln_crash_classify(ALN_CRASH_FATAL_STOP, 1, 1) == ALN_FAULT_IGNORE);
 }
 
+#include "test_root_guard.h"
+
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--child")) return run_child(argv[2], argv[3]);
-    char temp[MAX_PATH];
-    GetTempPathA(sizeof(temp), temp);
-    snprintf(directory, sizeof(directory), "%saln-crash-guard-tests-%lu", temp, GetCurrentProcessId());
-    CreateDirectoryA(directory, NULL);
+    AlnTestTemp fixture;
+    if (!aln_test_temp_create(&fixture, "aln-crash-guard", ALN_SOURCE_DIR)) return 1;
+    if (strlen(fixture.path) >= sizeof(directory)) {
+        aln_test_temp_remove(&fixture, ALN_SOURCE_DIR);
+        return 1;
+    }
+    memcpy(directory, fixture.path, strlen(fixture.path) + 1);
     classification();
 
     static const char *const read_text[] = {"CRASH: access violation (0xc0000005) read at 0x10", "Detail: the detailed report ran",
@@ -438,7 +443,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) run_case(argv[0], &cases[i]);
 
     remove_files();
-    RemoveDirectoryA(directory);
+    CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
     if (!failures) puts("crash guard tests passed");
     return failures ? 1 : 0;
 }

@@ -49,19 +49,14 @@ constexpr uint32_t kL1 = Bit(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER), kR1 = Bit(SDL_GA
 constexpr uint32_t kBack = Bit(SDL_GAMEPAD_BUTTON_BACK), kUp = Bit(SDL_GAMEPAD_BUTTON_DPAD_UP);
 constexpr uint32_t kDown = Bit(SDL_GAMEPAD_BUTTON_DPAD_DOWN), kSouth = Bit(SDL_GAMEPAD_BUTTON_SOUTH);
 
+AlnTestTemp fixture{};
+
 std::string RootPath() {
-    return std::string(ALN_TEST_BUILD_DIR) + "/" + kLeaf;
+    return fixture.path;
 }
 
 bool PrepareRoot() {
-    const std::string root = RootPath();
-    if (!aln_test_root_safe(root.c_str(), kLeaf, ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR)) {
-        return false;
-    }
-    std::error_code error;
-    fs::remove_all(root, error);
-    fs::create_directories(root, error);
-    return !error;
+    return aln_test_temp_create(&fixture, kLeaf, ALN_SOURCE_DIR);
 }
 
 std::string WriteSettings(const std::string& name, const std::string& text) {
@@ -900,7 +895,10 @@ int main(int argc, char** argv) {
                     g_failures);
         return g_failures ? 1 : 0;
     }
-    CHECK(PrepareRoot());
+    if (!PrepareRoot()) {
+        std::puts("FAIL: could not create temporary fixture");
+        return 1;
+    }
     TestTable();
     TestRecognition();
     TestRouting();
@@ -911,9 +909,8 @@ int main(int argc, char** argv) {
     if (!g_failures) {
         TestPersistence();
         TestVisualDiagKey();
-        std::error_code error;
-        fs::remove_all(RootPath(), error);
     }
+    CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
     if (g_failures) {
         std::printf("%d of %d check(s) failed\n", g_failures, g_checks);
         return 1;

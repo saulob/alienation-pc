@@ -40,19 +40,14 @@ namespace fs = std::filesystem;
 namespace fr = aln::frame_rate;
 constexpr char kLeaf[] = "gameplay-frame-rate-tests";
 
+AlnTestTemp fixture{};
+
 std::string RootPath() {
-    return std::string(ALN_TEST_BUILD_DIR) + "/" + kLeaf;
+    return fixture.path;
 }
 
 bool PrepareRoot() {
-    const std::string root = RootPath();
-    if (!aln_test_root_safe(root.c_str(), kLeaf, ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR)) {
-        return false;
-    }
-    std::error_code error;
-    fs::remove_all(root, error);
-    fs::create_directories(root, error);
-    return !error;
+    return aln_test_temp_create(&fixture, kLeaf, ALN_SOURCE_DIR);
 }
 
 std::string WriteSettings(const std::string& name, const std::string& text) {
@@ -354,7 +349,10 @@ void TestOptionsChoice() {
 } // namespace
 
 int main() {
-    CHECK(PrepareRoot());
+    if (!PrepareRoot()) {
+        std::puts("FAIL: could not create temporary fixture");
+        return 1;
+    }
     TestChoices();
     TestPresentation();
     TestOptionsRow();
@@ -363,9 +361,8 @@ int main() {
         TestLauncherChoice();
         TestLegacyFiles();
         TestOptionsChoice();
-        std::error_code error;
-        fs::remove_all(RootPath(), error);
     }
+    CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
     if (g_failures) {
         std::printf("%d of %d check(s) failed\n", g_failures, g_checks);
         return 1;

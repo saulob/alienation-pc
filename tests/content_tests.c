@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "test_root_guard.h"
 #include <errno.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -28,34 +29,14 @@
 #define fileno_fd fileno
 #endif
 
-static char test_directory[512], original_directory[4096];
+static AlnTestTemp fixture;
+static char original_directory[4096];
 static int event_queue_full;
 
 void runtime_log_fatal(const char *what, int status) {
     fprintf(stderr, "%s\n", what ? what : "fatal");
     fflush(NULL);
     _Exit(status);
-}
-
-static void cleanup(void) {
-#ifdef _WIN32
-    RemoveDirectoryA("content-test-data/escape-link");
-#else
-    unlink("content-test-data/escape-link");
-#endif
-    remove("content-quiet.log");
-    remove("content-test-outside/secret.txt");
-    remove_dir("content-test-outside");
-    remove("content-test-data/probe.txt");
-    remove_dir("content-test-data");
-    remove("content-test-user/data/rename-source.txt");
-    remove("content-test-user/data/save.bin");
-    remove_dir("content-test-user/temp0");
-    remove_dir("content-test-user/download0");
-    remove_dir("content-test-user/data");
-    remove_dir("content-test-user");
-    change_dir(original_directory);
-    remove_dir(test_directory);
 }
 
 static int checks, failures;
@@ -152,20 +133,11 @@ int main(int argc, char **argv) {
     event_queue_full = argc == 2 && !strcmp(argv[1], "--queue-full");
     if (!current_dir(original_directory, sizeof(original_directory)))
         return 1;
-#ifdef _WIN32
-    char temporary[512];
-    if (!GetTempPathA(sizeof(temporary), temporary) || !GetTempFileNameA(temporary, "aln", 0, test_directory))
+    if (!aln_test_temp_create(&fixture, "aln-content", ALN_SOURCE_DIR)) return 1;
+    if (change_dir(fixture.path)) {
+        aln_test_temp_remove(&fixture, ALN_SOURCE_DIR);
         return 1;
-    if (remove(test_directory) || make_dir(test_directory))
-        return 1;
-#else
-    strcpy(test_directory, "/tmp/aln-content-XXXXXX");
-    if (!mkdtemp(test_directory))
-        return 1;
-#endif
-    if (change_dir(test_directory))
-        return 1;
-    atexit(cleanup);
+    }
 
     make_dir("content-test-data");
     make_dir("content-test-outside");
@@ -227,6 +199,8 @@ int main(int argc, char **argv) {
         CHECK(!list(0, NULL, 0, &hits) && hits == 0);
         CHECK(get(0, kCatalogLabels[0], &info) != 0);
         CHECK(mount(0, kCatalogLabels[0], point) != 0);
+        CHECK(change_dir(original_directory) == 0);
+        CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
         printf("%d checks, %d failures (no DLC installed)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -244,6 +218,8 @@ int main(int argc, char **argv) {
         CHECK(get(0, kCatalogLabels[1], &info) != 0);
         char point[16];
         CHECK(!mount(0, kCatalogLabels[0], point) && !strcmp(point, "/addcont0"));
+        CHECK(change_dir(original_directory) == 0);
+        CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
         printf("%d checks, %d failures (1 DLC installed)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -258,6 +234,8 @@ int main(int argc, char **argv) {
             CHECK(!mount(0, label, point));
         }
         CHECK(!strcmp(point, "/addcont255"));
+        CHECK(change_dir(original_directory) == 0);
+        CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
         printf("%d checks, %d failures (256 DLC limit)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -355,11 +333,13 @@ int main(int argc, char **argv) {
     if (create_junction("content-test-data/escape-link", "content-test-outside")) {
         CHECK(runtime_file_translate("/addcont0/escape-link/secret.txt", host, sizeof(host)) == EACCES);
         CHECK(runtime_file_open("/addcont0/escape-link/secret.txt", 0, 0) == -EACCES);
+        CHECK(RemoveDirectoryA("content-test-data/escape-link"));
     }
 #else
     if (symlink("../content-test-outside", "content-test-data/escape-link") == 0) {
         CHECK(runtime_file_translate("/addcont0/escape-link/secret.txt", host, sizeof(host)) == EACCES);
         CHECK(runtime_file_open("/addcont0/escape-link/secret.txt", 0, 0) == -EACCES);
+        CHECK(unlink("content-test-data/escape-link") == 0);
     }
 #endif
 
@@ -397,6 +377,8 @@ int main(int argc, char **argv) {
     CHECK(!init(reserved, boot));
     CHECK(entitlement_events == 1);
 
+    CHECK(change_dir(original_directory) == 0);
+    CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

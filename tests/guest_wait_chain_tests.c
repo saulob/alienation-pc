@@ -61,24 +61,27 @@ static void *start(Entry entry, void *arg, const char *name) {
     return thread;
 }
 
+#include "test_root_guard.h"
+
+static char diag_log[600];
+
 static void snapshot(char *out, size_t size) {
     fflush(stdout);
     const int saved = dup(fileno(stdout));
-    if (!freopen(ALN_GUEST_WAIT_DIAG_LOG, "w", stdout)) { out[0] = 0; return; }
+    if (!freopen(diag_log, "w", stdout)) { out[0] = 0; return; }
     runtime_thread_diag_dump();
     runtime_sema_diag_dump();
     fflush(stdout);
     dup2(saved, fileno(stdout));
     close(saved);
     out[0] = 0;
-    FILE *f = fopen(ALN_GUEST_WAIT_DIAG_LOG, "rb");
+    FILE *f = fopen(diag_log, "rb");
     if (!f) return;
     size_t n = fread(out, 1, size - 1, f), kept = 0;
     fclose(f);
     for (size_t i = 0; i < n; ++i)
         if (out[i] != '\r') out[kept++] = out[i];
     out[kept] = 0;
-    remove(ALN_GUEST_WAIT_DIAG_LOG);
 }
 static int count(const char *text, const char *needle) {
     int found = 0;
@@ -402,6 +405,12 @@ int main(void) {
     sema_cancel = (SemaCancelFn)resolve("4DM06U2BNEY#libkernel");
     sema_delete = (SemaDeleteFn)resolve("R1Jvn8bSCW8#libkernel");
     if (failures) return 1;
+    AlnTestTemp fixture;
+    if (!aln_test_temp_create(&fixture, "aln-guest-wait", ALN_SOURCE_DIR)) {
+        puts("FAIL: could not create temporary fixture");
+        return 2;
+    }
+    snprintf(diag_log, sizeof(diag_log), "%s/diag.txt", fixture.path);
     runtime_thread_track_waits(1);
 
     start_scheduler();
@@ -413,6 +422,7 @@ int main(void) {
     test_semaphore_contract();
     test_fault_mark_nesting();
     runtime_thread_track_waits(0);
+    CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
     printf("guest wait chain tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

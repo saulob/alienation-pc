@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
+#include <spirv/unified1/spirv.hpp11>
 #include "common/gpu_trace.h"
 #include "common/logging/classes.h"
 #include "shader_recompiler/info.h"
@@ -16,9 +21,38 @@
 namespace Shader::Optimization {
 
 u32 Wave64BinaryRevision(const Info& info) {
-    return info.hw_stage == HwStage::Compute && info.shared_memory_scratch_size != 0
-               ? Wave64LoweringRevision
-               : 0u;
+    if (info.hw_stage != HwStage::Compute) {
+        return 0;
+    }
+    return info.shared_memory_scratch_size || info.wave64_masked_bit_count ? Wave64LoweringRevision
+                                                                         : 0;
+}
+
+bool LegacyWave64SpirvNeedsRecompile(std::span<const u32> spirv) {
+    if (spirv.size() < 5 || spirv[0] != spv::MagicNumber) {
+        return true;
+    }
+    for (size_t i = 5; i < spirv.size();) {
+        const size_t words = spirv[i] >> 16;
+        if (words == 0 || words > spirv.size() - i) {
+            return true;
+        }
+        switch (spv::Op(spirv[i] & 0xffffu)) {
+        case spv::Op::OpGroupNonUniformBallot:
+        case spv::Op::OpGroupNonUniformBroadcast:
+            return true;
+        case spv::Op::OpDecorate:
+            if (words >= 4 && spirv[i + 2] == u32(spv::Decoration::BuiltIn) &&
+                spirv[i + 3] == u32(spv::BuiltIn::SubgroupLtMask)) {
+                return true;
+            }
+            break;
+        default:
+            break;
+        }
+        i += words;
+    }
+    return false;
 }
 
 static bool IsWrittenBinding(const IR::Inst& inst, auto&& resources) {
@@ -32,6 +66,7 @@ static bool IsWrittenBinding(const IR::Inst& inst, auto&& resources) {
 // is only safe under conditions built without one.
 static bool VariesInWorkgroup(const IR::Inst& inst, const Info& info) {
     switch (inst.GetOpcode()) {
+    case IR::Opcode::Phi:
     case IR::Opcode::LaneId:
     case IR::Opcode::WarpId:
     case IR::Opcode::GetExec:
@@ -122,6 +157,9 @@ static std::vector<IR::Block*> FindUniformBlocks(const IR::Program& program) {
                 blocks.push_back(node.data.block);
             }
             break;
+        case Type::Return:
+        case Type::Unreachable:
+            return blocks;
         default:
             break;
         }
@@ -132,45 +170,316 @@ static std::vector<IR::Block*> FindUniformBlocks(const IR::Program& program) {
     return blocks;
 }
 
-static IR::Inst* FindBallotForMaskedBitCount(const IR::Inst& mbcnt) {
-    IR::Value value = mbcnt.Arg(0);
-    if (value.IsImmediate()) {
-        return nullptr;
+struct BallotRendezvous {
+    IR::Block* block;
+    std::vector<IR::U1> guards;
+};
+
+static IR::U1 UnwrapCondition(IR::U1 condition) {
+    if (!condition.IsImmediate() &&
+        condition.Inst()->GetOpcode() == IR::Opcode::ConditionRef) {
+        return IR::U1{condition.Inst()->Arg(0)};
     }
-    IR::Inst* inst = value.Inst();
-    if (inst->GetOpcode() != IR::Opcode::CompositeExtractU32x2 || inst->Arg(0).IsImmediate()) {
-        return nullptr;
+    return condition;
+}
+
+// Maps a block inside a conditional to the nearest block executed by every invocation that reaches
+// the condition. Loops are skipped: their body runs a varying number of times, but the block after
+// a loop is converged again.
+static auto FindBallotRendezvous(const IR::Program& program,
+                                const std::vector<IR::Block*>& uniform_blocks) {
+    using Type = IR::AbstractSyntaxNode::Type;
+    std::unordered_map<IR::Block*, BallotRendezvous> rendezvous;
+    IR::Block* last_block{};
+    IR::Block* header{};
+    std::vector<IR::U1> guards;
+    u32 loop_depth{};
+    for (const auto& node : program.syntax_list) {
+        switch (node.type) {
+        case Type::Block:
+            last_block = node.data.block;
+            if (loop_depth == 0 && header) {
+                rendezvous.emplace(last_block, BallotRendezvous{header, guards});
+            }
+            break;
+        case Type::If: {
+            if (loop_depth != 0) {
+                break;
+            }
+            if (guards.empty()) {
+                header = std::ranges::contains(uniform_blocks, last_block) ? last_block : nullptr;
+            }
+            guards.push_back(UnwrapCondition(node.data.if_node.cond));
+            break;
+        }
+        case Type::EndIf:
+            if (loop_depth != 0) {
+                break;
+            }
+            if (guards.empty()) {
+                return rendezvous;
+            }
+            guards.pop_back();
+            if (guards.empty()) {
+                header = nullptr;
+            }
+            last_block = nullptr;
+            break;
+        case Type::Loop:
+            ++loop_depth;
+            break;
+        case Type::Repeat:
+            if (loop_depth == 0) {
+                return rendezvous;
+            }
+            --loop_depth;
+            last_block = nullptr;
+            break;
+        case Type::Break:
+            if (loop_depth == 0) {
+                return rendezvous;
+            }
+            break;
+        case Type::Return:
+        case Type::Unreachable:
+            return rendezvous;
+        }
     }
-    inst = inst->Arg(0).Inst();
-    if (inst->GetOpcode() != IR::Opcode::UnpackUint2x32 || inst->Arg(0).IsImmediate()) {
-        return nullptr;
+    return rendezvous;
+}
+
+static bool CanSpeculateForBallot(const IR::Inst& inst) {
+    using enum IR::Opcode;
+    switch (inst.GetOpcode()) {
+    case GetAttributeU32:
+        switch (inst.Arg(0).Attribute()) {
+        case IR::Attribute::LocalInvocationId:
+        case IR::Attribute::LocalInvocationIndex:
+        case IR::Attribute::WorkgroupId:
+        case IR::Attribute::WorkgroupIndex:
+            return true;
+        default:
+            return false;
+        }
+    case SelectU1:
+    case SelectU32:
+    case LogicalAnd:
+    case LogicalOr:
+    case LogicalXor:
+    case LogicalNot:
+    case IEqual32:
+    case INotEqual32:
+    case SLessThan32:
+    case ULessThan32:
+    case SGreaterThan32:
+    case UGreaterThan32:
+    case SLessThanEqual32:
+    case ULessThanEqual32:
+    case SGreaterThanEqual32:
+    case UGreaterThanEqual32:
+    case IAdd32:
+    case ISub32:
+    case IMul32:
+    case BitwiseAnd32:
+    case BitwiseOr32:
+    case BitwiseXor32:
+    case BitwiseNot32:
+        return true;
+    default:
+        return false;
     }
-    inst = inst->Arg(0).Inst();
-    return inst->GetOpcode() == IR::Opcode::Ballot ? inst : nullptr;
+}
+
+struct BallotMove {
+    const BallotRendezvous* rendezvous;
+    std::vector<const IR::Inst*> copies;
+};
+
+static std::optional<BallotMove> PlanBallotMove(const BallotRendezvous& rendezvous,
+                                             const IR::U1& predicate) {
+    BallotMove move{&rendezvous, {}};
+    std::unordered_set<const IR::Inst*> seen;
+    const auto collect = [&](this auto&& collect, const IR::Value& value) -> bool {
+        if (value.IsImmediate() || value.Inst()->GetParent() == rendezvous.block) {
+            return true;
+        }
+        const IR::Inst* inst = value.Inst();
+        if (seen.contains(inst)) {
+            return true;
+        }
+        if (seen.size() >= 64 || !CanSpeculateForBallot(*inst)) {
+            return false;
+        }
+        seen.insert(inst);
+        for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+            if (!collect(inst->Arg(arg))) {
+                return false;
+            }
+        }
+        move.copies.push_back(inst);
+        return true;
+    };
+    if (!collect(predicate) || !std::ranges::all_of(rendezvous.guards, collect)) {
+        return std::nullopt;
+    }
+    return move;
+}
+
+static IR::U1 CloneBallotPredicate(const BallotMove& move, const IR::U1& predicate) {
+    IR::Block& header = *move.rendezvous->block;
+    std::unordered_map<const IR::Inst*, IR::Value> values;
+    const auto remap = [&](const IR::Value& value) {
+        const auto copy = values.find(value.TryInst());
+        return copy == values.end() ? value : copy->second;
+    };
+    for (const IR::Inst* original : move.copies) {
+        const auto copy = header.PrependNewInst(header.end(), *original);
+        for (size_t arg = 0; arg < original->NumArgs(); ++arg) {
+            copy->SetArg(arg, remap(original->Arg(arg)));
+        }
+        values.emplace(original, IR::Value{&*copy});
+    }
+    IR::IREmitter ir{header};
+    IR::U1 active{remap(predicate)};
+    for (const IR::U1& guard : move.rendezvous->guards) {
+        active = ir.LogicalAnd(active, IR::U1{remap(guard)});
+    }
+    return active;
+}
+
+static IR::U32 PairAddress(IR::IREmitter& ir, const IR::U32& index, u32 scratch_base) {
+    const IR::U32 pair = ir.ShiftLeftLogical(ir.ShiftRightLogical(index, ir.Imm32(6u)),
+                                           ir.Imm32(3u));
+    return ir.IAdd(ir.Imm32(scratch_base), pair);
+}
+
+static IR::U64 EmitWave64Ballot(IR::IREmitter& ir, const IR::U1& predicate, u32 scratch_base) {
+    const IR::U32 index = ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
+    const IR::U32 half_lane = ir.BitwiseAnd(index, ir.Imm32(31u));
+    const IR::U32 low_address = PairAddress(ir, index, scratch_base);
+    const IR::U32 high_address = ir.IAdd(low_address, ir.Imm32(4u));
+    const IR::U1 leader = ir.IEqual(ir.BitwiseAnd(index, ir.Imm32(63u)), ir.Imm32(0u));
+    // Shared stores discard out-of-range addresses. One lane clears both words, even in a partial wave.
+    for (const IR::U32& address : {low_address, high_address}) {
+        const IR::U32 destination{ir.Select(leader, address, ir.Imm32(~0u))};
+        ir.WriteShared(32, ir.Imm32(0u), destination);
+    }
+    ir.Barrier();
+    const IR::U1 high_half =
+        ir.INotEqual(ir.BitwiseAnd(index, ir.Imm32(32u)), ir.Imm32(0u));
+    const IR::U32 word{ir.Select(high_half, high_address, low_address)};
+    const IR::U32 bit{ir.Select(predicate, ir.ShiftLeftLogical(ir.Imm32(1u), half_lane),
+                               ir.Imm32(0u))};
+    (void)ir.SharedAtomicOr(word, bit, false);
+    ir.Barrier();
+    const IR::U32 low{ir.LoadShared(32, false, low_address)};
+    const IR::U32 high{ir.LoadShared(32, false, high_address)};
+    ir.Barrier();
+    return ir.PackUint2x32(ir.CompositeConstruct(low, high));
+}
+
+static IR::U32 EmitWave64ReadLane(IR::IREmitter& ir, const IR::U32& value, u32 lane,
+                                u32 scratch_base, u32 num_threads) {
+    const IR::U32 index = ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
+    const IR::U32 address = PairAddress(ir, index, scratch_base);
+    const IR::U32 wave = ir.BitwiseAnd(index, ir.Imm32(~63u));
+    const IR::U32 source = ir.IAdd(wave, ir.Imm32(lane & 63u));
+    const IR::U1 present = ir.ILessThan(source, ir.Imm32(num_threads), false);
+    const IR::U32 writer{ir.Select(present, source, wave)};
+    const IR::U32 destination{ir.Select(ir.IEqual(index, writer), address, ir.Imm32(~0u))};
+    ir.WriteShared(32, IR::U32{ir.Select(present, value, ir.Imm32(0u))}, destination);
+    ir.Barrier();
+    const IR::U32 selected{ir.LoadShared(32, false, address)};
+    ir.Barrier();
+    return selected;
+}
+
+static void LowerMaskedBitCounts(IR::Program& program) {
+    std::vector<IR::Inst*> worklist;
+    for (IR::Block* block : program.blocks) {
+        for (IR::Inst& inst : *block) {
+            if (inst.GetOpcode() == IR::Opcode::MaskedBitCount32) {
+                worklist.push_back(&inst);
+            }
+        }
+    }
+    for (IR::Inst* inst : worklist) {
+        IR::IREmitter ir{*inst->GetParent(), IR::Block::InstructionList::s_iterator_to(*inst)};
+        const IR::U32 invocation_index = ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
+        const IR::U32 lane = ir.BitwiseAnd(invocation_index, ir.Imm32(63));
+        const IR::U64 mask =
+            ir.ISub(ir.ShiftLeftLogical(ir.Imm64(u64{1}), lane), ir.Imm64(u64{1}));
+        const IR::U32 thread_mask{
+            ir.CompositeExtract(ir.UnpackUint2x32(mask), inst->Arg(2).U1() ? 1u : 0u)};
+        const IR::U32 masked_value{
+            ir.BitCount(ir.BitwiseAnd(IR::U32{inst->Arg(0)}, thread_mask))};
+        inst->ReplaceUsesWithAndRemove(ir.IAdd(masked_value, IR::U32{inst->Arg(1)}));
+    }
+    program.info.wave64_masked_bit_count = !worklist.empty();
 }
 
 void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info,
                            const Profile& profile) {
-    if (program.info.hw_stage != HwStage::Compute || profile.subgroup_size == 64) {
+    if (program.info.hw_stage != HwStage::Compute) {
+        return;
+    }
+    if (profile.subgroup_size == 64) {
         return;
     }
 
     const auto [size_x, size_y, size_z] = runtime_info.hw.cs.workgroup_size;
     const u32 num_threads = size_x * size_y * size_z;
+    if (profile.subgroup_size != 32) {
+        if (num_threads <= profile.subgroup_size) {
+            return;
+        }
+        for (const IR::Block* block : program.blocks) {
+            if (std::ranges::any_of(*block, [](const IR::Inst& inst) {
+                    return inst.GetOpcode() == IR::Opcode::Ballot ||
+                           inst.GetOpcode() == IR::Opcode::ReadLane;
+                })) {
+                LOG_WARNING(Render_Recompiler,
+                            "Wave64 emulation unsupported for subgroup size {} (cs {:#x})",
+                            profile.subgroup_size, program.info.pgm_hash);
+                break;
+            }
+        }
+        return;
+    }
     if (num_threads <= 32) {
         return;
     }
+    LowerMaskedBitCounts(program);
 
     std::vector<IR::Inst*> worklist;
     const auto uniform_blocks = FindUniformBlocks(program);
-    // The shared-memory exchange needs a workgroup barrier, which divergent control flow cannot
-    // execute: such operations stay subgroup-wide (32 lanes) and are reported once per opcode.
+    const u32 scratch_base = Common::AlignUp(runtime_info.hw.cs.shared_memory_size, sizeof(u64));
+    const u32 scratch_size = (Common::AlignUp(num_threads, 64) / 32) * sizeof(u32);
+    const bool has_scratch = scratch_base + scratch_size <= profile.max_shared_memory_size;
+    const auto rendezvous = FindBallotRendezvous(program, uniform_blocks);
+    std::unordered_map<IR::Inst*, BallotMove> moved_ballots;
+    for (IR::Block* block : program.blocks) {
+        const auto move = rendezvous.find(block);
+        if (!has_scratch || move == rendezvous.end() || std::ranges::contains(uniform_blocks, block)) {
+            continue;
+        }
+        for (IR::Inst& inst : *block) {
+            if (inst.GetOpcode() == IR::Opcode::Ballot &&
+                std::ranges::any_of(inst.Uses(), [](const IR::Use& use) {
+                    return use.user->GetOpcode() == IR::Opcode::UnpackUint2x32;
+                })) {
+                if (auto plan = PlanBallotMove(move->second, UnwrapCondition(IR::U1{inst.Arg(0)}))) {
+                    moved_ballots.emplace(&inst, std::move(*plan));
+                }
+            }
+        }
+    }
     bool reported_ballot = false;
     bool reported_read_lane = false;
     for (IR::Block* block : program.blocks) {
         const bool is_uniform = std::ranges::contains(uniform_blocks, block);
         const auto push_worklist = [&](IR::Inst& inst) {
-            if (is_uniform) {
+            if (has_scratch && (is_uniform || moved_ballots.contains(&inst))) {
                 worklist.push_back(&inst);
                 return;
             }
@@ -180,8 +489,11 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 return;
             }
             LOG_WARNING(Render_Recompiler,
-                        "{} instruction in non uniform control flow (cs {:#x}): left subgroup-wide",
-                        inst.GetOpcode(), program.info.pgm_hash);
+                        "Wave64 {} emulation unavailable ({}, cs {:#x}, subgroup size {}): "
+                        "using subgroup-local results; "
+                        "cross-subgroup lanes may be missing",
+                        inst.GetOpcode(), has_scratch ? "non-uniform control flow" : "shared memory limit",
+                        program.info.pgm_hash, profile.subgroup_size);
             Common::GpuTrace::Record(Common::GpuTrace::Event::NonUniformSubgroupOp,
                                      program.info.pgm_hash,
                                      Common::GpuTrace::Tag(is_ballot ? "Ballot" : "ReadLane"));
@@ -196,12 +508,6 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 if (std::ranges::any_of(inst.Uses(), is_unpack)) {
                     push_worklist(inst);
                 }
-            } else if (inst.GetOpcode() == IR::Opcode::MaskedBitCount32) {
-                IR::Inst* const ballot = FindBallotForMaskedBitCount(inst);
-                if (ballot == nullptr ||
-                    std::ranges::contains(uniform_blocks, ballot->GetParent())) {
-                    worklist.push_back(&inst);
-                }
             }
         }
     }
@@ -209,55 +515,26 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
         return;
     }
 
-    const u32 scratch_base = Common::AlignUp(runtime_info.hw.cs.shared_memory_size, sizeof(u64));
-    const u32 scratch_size =
-        (Common::AlignUp(num_threads, 64) / profile.subgroup_size) * sizeof(u32);
     program.info.shared_memory_scratch_size =
         scratch_base + scratch_size - runtime_info.hw.cs.shared_memory_size;
 
     for (IR::Inst* inst : worklist) {
         LOG_INFO(Render_Recompiler, "Lowering {} instruction for wave64", inst->GetOpcode());
+        if (const auto move = moved_ballots.find(inst); move != moved_ballots.end()) {
+            const IR::U1 active =
+                CloneBallotPredicate(move->second, UnwrapCondition(IR::U1{inst->Arg(0)}));
+            IR::IREmitter ir{*move->second.rendezvous->block};
+            inst->ReplaceUsesWithAndRemove(EmitWave64Ballot(ir, active, scratch_base));
+            program.info.wave64_divergent_ballot = true;
+            continue;
+        }
         IR::IREmitter ir{*inst->GetParent(), IR::Block::InstructionList::s_iterator_to(*inst)};
-        const IR::U32 invocation_index = ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
-        const IR::U32 subgroup_id = ir.ShiftRightLogical(invocation_index, ir.Imm32(5));
         if (inst->GetOpcode() == IR::Opcode::Ballot) {
-            const IR::U32 mask_low =
-                IR::U32{ir.CompositeExtract(ir.UnpackUint2x32(ir.Ballot(IR::U1{inst->Arg(0)})), 0)};
-            const IR::U32 offset =
-                ir.IAdd(ir.Imm32(scratch_base), ir.ShiftLeftLogical(subgroup_id, ir.Imm32(2u)));
-            ir.WriteShared(32, mask_low, offset);
-            ir.Barrier();
-            // The two 32-lane subgroups of one wave64 share the pair's 64-bit word; reading at
-            // this subgroup's own slot would mix it with the next pair and overrun the last one.
-            const IR::U32 pair =
-                IR::U32{ir.BitwiseAnd(subgroup_id, ir.Imm32(~1u))};
-            const IR::U32 pair_offset =
-                ir.IAdd(ir.Imm32(scratch_base), ir.ShiftLeftLogical(pair, ir.Imm32(2u)));
-            const IR::U64 mask = IR::U64{ir.LoadShared(64, false, pair_offset)};
-            ir.Barrier();
-            inst->ReplaceUsesWithAndRemove(mask);
+            inst->ReplaceUsesWithAndRemove(
+                EmitWave64Ballot(ir, UnwrapCondition(IR::U1{inst->Arg(0)}), scratch_base));
         } else if (inst->GetOpcode() == IR::Opcode::ReadLane) {
-            const IR::U32 lane32 = ir.BitwiseAnd(IR::U32{inst->Arg(1)}, ir.Imm32(31));
-            const IR::U32 half = ir.ShiftRightLogical(IR::U32{inst->Arg(1)}, ir.Imm32(5u));
-            const IR::U32 offset =
-                ir.IAdd(ir.Imm32(scratch_base), ir.ShiftLeftLogical(subgroup_id, ir.Imm32(2u)));
-            ir.WriteShared(32, ir.ReadLane(IR::U32{inst->Arg(0)}, lane32), offset);
-            ir.Barrier();
-            const IR::U32 value =
-                IR::U32{ir.LoadShared(32, false,
-                                      ir.IAdd(ir.BitwiseAnd(offset, ir.Imm32(~7u)),
-                                              ir.ShiftLeftLogical(half, ir.Imm32(2u))))};
-            ir.Barrier();
-            inst->ReplaceUsesWithAndRemove(value);
-        } else if (inst->GetOpcode() == IR::Opcode::MaskedBitCount32) {
-            const IR::U32 subgroup_invocation_id = ir.BitwiseAnd(invocation_index, ir.Imm32(63));
-            const IR::U64 mask = ir.ISub(
-                ir.ShiftLeftLogical(ir.Imm64(u64{1}), subgroup_invocation_id), ir.Imm64(u64{1}));
-            const IR::U32 thread_mask{
-                ir.CompositeExtract(ir.UnpackUint2x32(mask), inst->Arg(2).U1() ? 1u : 0u)};
-            const IR::U32 masked_value{
-                ir.BitCount(ir.BitwiseAnd(IR::U32{inst->Arg(0)}, thread_mask))};
-            inst->ReplaceUsesWithAndRemove(ir.IAdd(masked_value, IR::U32{inst->Arg(1)}));
+            inst->ReplaceUsesWithAndRemove(EmitWave64ReadLane(
+                ir, IR::U32{inst->Arg(0)}, inst->Arg(1).U32(), scratch_base, num_threads));
         }
     }
 }

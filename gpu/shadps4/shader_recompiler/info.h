@@ -141,6 +141,9 @@ struct Info : InfoPersistent {
     bool uses_group_quad{};
     bool uses_group_shuffle{};
     bool uses_group_ballot{};
+    bool wave64_divergent_ballot{};
+    bool wave64_masked_bit_count{};
+    std::optional<u32> cached_wave64_revision;
     IR::Type shared_types{};
     bool uses_fp16{};
     bool uses_fp64{};

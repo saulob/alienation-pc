@@ -23,21 +23,14 @@ function Invoke-Instance([string[]]$Arguments) {
     [pscustomobject]@{ Code = $LASTEXITCODE; Text = $text }
 }
 
-function Remove-OwnedFolder([string]$Path, [string]$Prefix) {
-    $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
-    $full = [IO.Path]::GetFullPath($Path)
-    if ((Split-Path $full -Parent) -ne $temp.TrimEnd('\', '/') -or -not (Split-Path $full -Leaf).StartsWith($Prefix)) { return }
-    Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue
-}
-
-$prefix = 'aln-online-instance-tests-'
-$work = Join-Path ([IO.Path]::GetTempPath()) "$prefix$PID"
+. (Join-Path $PSScriptRoot 'support\test_temp_dir.ps1')
+$fixture = New-TestTempDirectory 'aln-online-instance-tests' $root
+$work = $fixture.Path
 $name = "wi-$PID"
 $instanceUser = Join-Path $root "user\test-client-$name"
 $instanceLogs = Join-Path $root "build\logs\test-client-$name"
 
 try {
-    New-Item -ItemType Directory -Force -Path $work | Out-Null
     $exe = Join-Path $work 'stand-in.exe'
     Set-Content -LiteralPath $exe -Value 'not an executable'
     $copyFrom = Join-Path $work 'user'
@@ -214,7 +207,7 @@ try {
     else { Write-Host 'skipped: long path scenario (PowerShell 7 required)' }
 }
 finally {
-    Remove-OwnedFolder $work $prefix
+    Remove-TestTempDirectory $fixture
 }
 
 if ($script:failures -gt 0) {

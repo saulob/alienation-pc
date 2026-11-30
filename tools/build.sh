@@ -31,6 +31,7 @@ step() { printf '\n==> %s\n' "$*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
 
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || die 'This script builds for Linux x86_64 only (Windows: tools\build.ps1).'
+source "$root/tools/_test_temp.sh"
 
 # BEGIN build log
 project_name() {
@@ -58,10 +59,15 @@ reserve_build_log() {
     return 1
 }
 build_log_open=0
-close_build_log() { # exit code; idempotent, never changes the exit code
+test_dir=
+close_build_log() {
     local code=$1
     ((build_log_open)) || return 0
     build_log_open=0
+    if [[ -n $test_dir ]] && ! remove_owned_test_tree "$root" "$test_dir"; then
+        echo "ERROR: unsafe test cleanup path: $test_dir" >&2
+        code=1
+    fi
     exec 1>&3 2>&4
     [[ -n ${tee_pid:-} ]] && wait "$tee_pid" 2>/dev/null || true
     {
@@ -70,6 +76,7 @@ close_build_log() { # exit code; idempotent, never changes the exit code
         printf 'Result: %s\nExit code: %d\nFinished: %s\n' "$( ((code == 0)) && echo SUCCESS || echo FAILED)" "$code" "$(date '+%Y-%m-%d %H:%M:%S %z')"
     } >> "$build_log"
     echo "Build log: $build_log"
+    return "$code"
 }
 project=$(project_name)
 # With --run the game continues this log, so one invocation has one log.
@@ -79,7 +86,7 @@ exec 3>&1 4>&2
 exec > >(tee -a "$build_log") 2>&1
 tee_pid=$!
 build_log_open=1
-trap 'close_build_log $?' EXIT
+trap 'close_build_log $? || exit $?' EXIT
 ((run)) && printf '[build]\n'
 printf 'Project: %s\nStarted: %s\nConfiguration: %s\nMode: %s\n\n' "$project" "$(date '+%Y-%m-%d %H:%M:%S %z')" "$config" \
     "$( ((clean)) && echo 'complete (--clean)' || echo incremental)"
@@ -150,7 +157,7 @@ if ! grep -qs "CMAKE_BUILD_TYPE:STRING=$config" "$build_dir/CMakeCache.txt" || [
 fi
 step 'Building'
 targets=(alienation)
-tests=(aln-image-format-tests aln-resolution-patch-tests aln-frame-pacing-tests aln-gameplay-frame-rate-tests aln-runtime-tests aln-sigpipe-tests aln-fault-signal-tests aln-runtime-overlay-tests aln-savedata-tests aln-stall-diag-tests aln-content-tests aln-addon-install-tests aln-np-tests aln-online-status-tests aln-online-view-tests aln-local-pad-tests aln-controller-prompts-tests aln-true-ultrawide-tests aln-exit-game-tests aln-exit-game-menu-tests aln-store-shortcut-tests aln-text-fix-tests aln-menu-buttons-tests aln-options-shortcut-tests aln-cheats-tests aln-script-hook-tests aln-skip-intro-tests aln-stepper-diag-tests aln-module-history-tests aln-rtc-tests aln-ime-keyboard-tests aln-json2-tests aln-thread-cancel-tests aln-guest-wait-chain-tests aln-avplayer-thread-tests aln-tiling-tests aln-gds-lane-offset-tests aln-spawn-loop-bound-tests aln-gpu-crash-trace-tests aln-gpu-recording-tests aln-pipeline-cache-tests aln-renderer-selection-tests aln-opengl-backend-tests aln-opengl-perf-tests aln-cursor-tests aln-window-tests aln-sdl-compat-tests aln-present-tests aln-trophy-tests aln-incident-tests aln-paths-tests aln-game-install-tests aln-recomplauncher-tests aln-build-diagnostics-tests aln-update-tests aln-update-network-tests aln-audio-backlog-tests aln-buffer-arena-tests aln-gpu-write-through-tests aln-gpu-readback-tests aln-visual-diag-tests aln-gpu-write-through-settings-tests aln-command-snapshot-tests aln-device-lost-tests aln-launcher-renderer-tests aln-launcher-startup-tests aln-launcher-ui-tests aln-render-lifetime-tests aln-shader-interface-tests aln-video-frame-tests aln-wave64-lowering-tests)
+tests=(aln-image-format-tests aln-resolution-patch-tests aln-frame-pacing-tests aln-gameplay-frame-rate-tests aln-runtime-tests aln-sigpipe-tests aln-fault-signal-tests aln-runtime-overlay-tests aln-savedata-tests aln-stall-diag-tests aln-content-tests aln-addon-install-tests aln-np-tests aln-online-status-tests aln-online-view-tests aln-local-pad-tests aln-controller-prompts-tests aln-true-ultrawide-tests aln-exit-game-tests aln-exit-game-menu-tests aln-store-shortcut-tests aln-text-fix-tests aln-menu-buttons-tests aln-options-shortcut-tests aln-cheats-tests aln-script-hook-tests aln-skip-intro-tests aln-stepper-diag-tests aln-module-history-tests aln-rtc-tests aln-ime-keyboard-tests aln-json2-tests aln-thread-cancel-tests aln-guest-wait-chain-tests aln-avplayer-thread-tests aln-tiling-tests aln-gds-lane-offset-tests aln-spawn-loop-bound-tests aln-gpu-crash-trace-tests aln-gpu-recording-tests aln-pipeline-cache-tests aln-renderer-selection-tests aln-opengl-backend-tests aln-opengl-perf-tests aln-cursor-tests aln-window-tests aln-sdl-compat-tests aln-present-tests aln-trophy-tests aln-incident-tests aln-paths-tests aln-game-install-tests aln-recomplauncher-tests aln-build-diagnostics-tests aln-update-tests aln-update-network-tests aln-audio-backlog-tests aln-buffer-arena-tests aln-gpu-write-through-tests aln-gpu-readback-tests aln-visual-diag-tests aln-perf-monitor-tests aln-gpu-write-through-settings-tests aln-command-snapshot-tests aln-device-lost-tests aln-launcher-renderer-tests aln-launcher-startup-tests aln-launcher-ui-tests aln-render-lifetime-tests aln-shader-interface-tests aln-video-frame-tests aln-wave64-lowering-tests)
 # Run with a loopback development lobby below. The Windows-only suites (memory, log, crash guard, update helper) are
 # not defined here; tests/feature_parity_tests.py names their Linux counterparts.
 lobby_tests=(aln-online-hle-tests aln-incident-upload-tests)
@@ -160,20 +167,33 @@ loader=$build_dir/bin/alienation
 [[ -x $loader ]] || die "Missing $loader"
 
 # The portable Python suites of tools/test.ps1; they need the project .venv (cryptography, pillow, numpy).
-python_tests=(tests/game_profile_tests.py tests/feature_parity_tests.py tests/release_contract_tests.py tests/recomplauncher_manifest_tests.py tests/patch_site_tests.py tests/display_aspect_tests.py tests/controller_prompts_static_tests.py tests/prompt_language_tests.py tools/prompts/verify_prompts.py)
+python_tests=(tests/game_profile_tests.py tests/feature_parity_tests.py tests/release_contract_tests.py tests/recomplauncher_manifest_tests.py tests/patch_site_tests.py tests/display_aspect_tests.py tests/controller_prompts_static_tests.py tests/prompt_language_tests.py tests/python_bytecode_tests.py tests/tree_snapshot_tests.py)
+prompt_test=tools/prompts/verify_prompts.py
 if ((test)); then
     # Every suite runs even after one fails; a missing dependency fails its suites by name.
-    export SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy
+    test_dir=$(new_test_temp_directory "$root" aln-test) || die 'Could not create an isolated test directory'
+    export TMPDIR=$test_dir TMP=$test_dir TEMP=$test_dir
+    if [[ -n ${ALN_TEST_PACKAGES:-} ]]; then
+        ALN_TEST_PACKAGES=$(realpath -e -- "$ALN_TEST_PACKAGES") || die 'Missing test package directory'
+        export ALN_TEST_PACKAGES
+    fi
+    if [[ -n ${ALN_TEST_DLC_PACKAGES:-} ]]; then
+        ALN_TEST_DLC_PACKAGES=$(realpath -e -- "$ALN_TEST_DLC_PACKAGES") || die 'Missing test DLC package directory'
+        export ALN_TEST_DLC_PACKAGES
+    fi
+    export SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy PYTHONDONTWRITEBYTECODE=1
     unset ALN_LOBBY ALN_ONLINE ALN_ONLINE_NAME ALN_UPNP ALN_UDP_PORT ALN_STUN ALN_TEST_LOBBY ALN_TEST_ADMIN_TOKEN
     passed=() failed=() skipped=()
     checks=0
-    out=$(mktemp)
+    out=$test_dir/suite.log
+    timed_suite_command() { timeout --kill-after=5s 900s "$@"; }
     suite() { # name command...
         local name=$1 code=0 count
         shift
         step "Running $name"
         "$@" >"$out" 2>&1 || code=$?
         cat "$out"
+        if ((code != 0)); then printf 'Suite exit code: %d\n' "$code"; fi
         count=$(grep -oE '[0-9]+ checks' "$out" | tail -1 | grep -oE '^[0-9]+' || true)
         checks=$((checks + ${count:-0}))
         if ((code == 0)) && ! grep -qE '^\s*(FAIL|FAILED)\b' "$out"; then passed+=("$name"); else failed+=("$name"); fi
@@ -181,24 +201,40 @@ if ((test)); then
     }
     missing() { step "Running $1"; echo "MISSING: $2"; failed+=("$1"); }
 
-    for t in "${tests[@]}"; do suite "$t" "$build_dir/bin/$t"; done
-    suite 'DLC runtime (no DLC)' "$build_dir/bin/aln-content-tests" --empty
-    suite 'DLC runtime (1 DLC)' "$build_dir/bin/aln-content-tests" --one
-    suite 'DLC runtime (256 DLC)' "$build_dir/bin/aln-content-tests" --limit
-    suite 'DLC runtime (queue full)' "$build_dir/bin/aln-content-tests" --queue-full
+    in_test_directory() (
+        local directory
+        directory=$(mktemp -d -- "$test_dir/suite.XXXXXXXX") || exit 1
+        cd -- "$directory" || exit 1
+        export TMPDIR=$directory TMP=$directory TEMP=$directory
+        timed_suite_command "$@"
+    )
+
+    for t in "${tests[@]}"; do suite "$t" in_test_directory "$build_dir/bin/$t"; done
+    suite 'DLC runtime (no DLC)' in_test_directory "$build_dir/bin/aln-content-tests" --empty
+    suite 'DLC runtime (1 DLC)' in_test_directory "$build_dir/bin/aln-content-tests" --one
+    suite 'DLC runtime (256 DLC)' in_test_directory "$build_dir/bin/aln-content-tests" --limit
+    suite 'DLC runtime (queue full)' in_test_directory "$build_dir/bin/aln-content-tests" --queue-full
+    for choice in 'back+dpad_up' 'l1+dpad_up' 'r1+dpad_up' off; do
+        suite "Options shortcut ($choice)" in_test_directory "$build_dir/bin/aln-options-shortcut-tests" --navigation "$choice"
+    done
+    suite 'Script hooks (No Clip)' in_test_directory "$build_dir/bin/aln-script-hook-tests" --noclip
+    suite 'Script hooks (local co-op)' in_test_directory "$build_dir/bin/aln-script-hook-tests" --coop
+    suite 'Cheats (local co-op)' in_test_directory "$build_dir/bin/aln-cheats-tests" --coop
 
     step 'Every test target is run'
-    unlisted=$(ninja -C "$build_dir" -t targets all | grep -oE '^aln-[a-z0-9-]+-tests:' | tr -d : | sort -u |
+    available=$(ninja -C "$build_dir" -t targets all) || die 'Could not enumerate native test targets'
+    unlisted=$(printf '%s\n' "$available" | grep -oE '^aln-[a-z0-9-]+-tests:' | tr -d : | sort -u |
                grep -vxF -f <(printf '%s\n' "${tests[@]}" "${lobby_tests[@]}") || true)
     if [[ -n $unlisted ]]; then echo "Not run by tools/build.sh --test: $unlisted"; failed+=(coverage); else passed+=(coverage); fi
 
-    venv_python=$root/.venv/bin/python
+    venv_python=${ALN_TEST_PYTHON:-$root/.venv/bin/python}
     if [[ ! -x $venv_python ]]; then
-        for t in "${python_tests[@]}"; do missing "$t" 'the project .venv: python3 -m venv .venv && .venv/bin/pip install cryptography pillow numpy'; done
-    elif ! "$venv_python" -I -c 'import cryptography, PIL, numpy'; then
-        for t in "${python_tests[@]}"; do missing "$t" 'cryptography, pillow or numpy in .venv'; done
+        for t in "${python_tests[@]}" "$prompt_test"; do missing "$t" 'the project .venv: python3 -m venv .venv && .venv/bin/pip install cryptography pillow numpy'; done
+    elif ! "$venv_python" -I -B -c 'import cryptography, PIL, numpy'; then
+        for t in "${python_tests[@]}" "$prompt_test"; do missing "$t" 'cryptography, pillow or numpy in .venv'; done
     else
-        for t in "${python_tests[@]}"; do suite "$t" "$venv_python" -I "$root/$t"; done
+        for t in "${python_tests[@]}"; do suite "$t" timed_suite_command "$venv_python" -I -B "$root/$t"; done
+        suite "$prompt_test" timed_suite_command "$venv_python" -I -B "$root/$prompt_test" --no-export
     fi
 
     node_ok=0
@@ -210,7 +246,8 @@ if ((test)); then
         missing 'lobby backend tests' 'Node.js 22.13 or later (see docs/ONLINE.md)'
         for t in "${lobby_tests[@]}"; do missing "$t" 'Node.js 22.13 or later for the loopback lobby'; done
     else
-        suite 'lobby backend tests' bash -c "cd '$root/server/lobby' && node --no-warnings --test 'test/*.test.js'"
+        suite 'lobby backend tests' timed_suite_command bash -c \
+            'cd -- "$1" && exec node --no-warnings --test "test/*.test.js"' bash "$root/server/lobby"
         # The development lobby in memory on a free loopback port; it never reaches the production service.
         port=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')
         # A token of this run only, for the lobby's loopback /admin API (the developer's side of Bug Report tests).
@@ -219,12 +256,12 @@ if ((test)); then
             --test-admin >/dev/null 2>&1 &
         lobby_pid=$!
         for _ in $(seq 1 40); do
-            curl -fs "http://127.0.0.1:$port/" >/dev/null 2>&1 && break
+            curl -fs --max-time 2 "http://127.0.0.1:$port/" >/dev/null 2>&1 && break
             sleep 0.25
         done
-        if curl -fs "http://127.0.0.1:$port/" >/dev/null; then
+        if curl -fs --max-time 2 "http://127.0.0.1:$port/" >/dev/null; then
             for t in "${lobby_tests[@]}"; do
-                suite "$t" env ALN_TEST_LOBBY="ws://127.0.0.1:$port/" ALN_TEST_ADMIN_TOKEN="$admin_token" "$build_dir/bin/$t"
+                suite "$t" in_test_directory env ALN_TEST_LOBBY="ws://127.0.0.1:$port/" ALN_TEST_ADMIN_TOKEN="$admin_token" "$build_dir/bin/$t"
             done
         else
             for t in "${lobby_tests[@]}"; do missing "$t" 'the development lobby did not start'; done
@@ -233,26 +270,27 @@ if ((test)); then
         # The Worker on workerd needs the Wrangler already installed; nothing is installed for it.
         wrangler_js=$(command -v wrangler >/dev/null && readlink -f "$(command -v wrangler)" || true)
         if [[ $wrangler_js == *.js ]]; then
-            suite 'Worker on workerd (Durable Object SQLite)' node --no-warnings "$root/tests/worker_do_migration_tests.mjs" "$wrangler_js"
+            suite 'Worker on workerd (Durable Object SQLite)' timed_suite_command node --no-warnings "$root/tests/worker_do_migration_tests.mjs" "$wrangler_js"
         else
             echo 'Worker on workerd (Durable Object SQLite): skipped, Wrangler is not installed (npm install -g wrangler)' >>"$out.skipped"
         fi
     fi
 
     if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        suite 'git diff --check' bash -c "git -C '$root' diff --check && git -C '$root' diff --cached --check"
+        suite 'git diff --check' timed_suite_command bash -c \
+            'git -C "$1" diff --check && git -C "$1" diff --cached --check' bash "$root"
     else
         echo "git diff --check: skipped, $root is not a git checkout (tools/test.ps1 checks the checkout)" >>"$out.skipped"
     fi
 
-    step 'Platform parity (scripts/feature_parity.py)'
-    if [[ -x $venv_python ]]; then "$venv_python" -I "$root/scripts/feature_parity.py" --summary || failed+=('platform parity'); fi
+    if [[ -x $venv_python ]]; then
+        suite 'platform parity summary' timed_suite_command "$venv_python" -I -B "$root/scripts/feature_parity.py" --summary
+    fi
 
     step 'Summary'
     printf 'total suites: %d   passed: %d   failed: %d   checks counted: %d\n' \
         $((${#passed[@]} + ${#failed[@]})) "${#passed[@]}" "${#failed[@]}" "$checks"
     if [[ -s $out.skipped ]]; then echo 'parts the suites skipped (not failures):'; sed 's/^/  /' "$out.skipped" | sort -u; fi
-    rm -f "$out" "$out.skipped"
     ((${#failed[@]} == 0)) || die "FAILED: ${failed[*]}"
     echo 'All portable suites passed.'
 fi
@@ -280,7 +318,7 @@ done
     echo 'The game is not installed yet: start the loader and use Install game... on the launcher'\''s Play page.'
 printf '\nBuilt %s\n' "$loader"
 ((run)) || exit 0
-close_build_log 0
+close_build_log 0 || exit 1
 trap - EXIT
 build_section=$(cat -- "$build_log")
 run_args=("${loader_args[@]}")

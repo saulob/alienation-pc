@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "runtime_log.h"
+#include "test_root_guard.h"
 
 static int read_all(const char *path, char *out, size_t size) {
     HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -18,11 +19,10 @@ static int read_all(const char *path, char *out, size_t size) {
 }
 
 int main(void) {
-    char temp[MAX_PATH], dir[MAX_PATH], log[4200], text[8192];
-    DWORD length = GetTempPathA(sizeof(temp), temp);
-    if (!length || length >= sizeof(temp)) return 1;
-    snprintf(dir, sizeof(dir), "%saln_log_tests_%lu", temp, GetCurrentProcessId());
-    CreateDirectoryA(dir, NULL);
+    char log[4200], text[8192];
+    AlnTestTemp fixture;
+    if (!aln_test_temp_create(&fixture, "aln-log", ALN_SOURCE_DIR)) return 1;
+    const char *dir = fixture.path;
 
     /* ALN-YB9NZA: the dump of a crashed session keeps its number, so the next log is never paired with it. */
     char dump[4200];
@@ -76,9 +76,5 @@ int main(void) {
 
     fclose(stdout);
     fclose(stderr);
-    DeleteFileA(log);
-    DeleteFileA(dump);
-    DeleteFileA(second);
-    RemoveDirectoryA(dir);
-    return 0;
+    return aln_test_temp_remove(&fixture, ALN_SOURCE_DIR) ? 0 : 1;
 }

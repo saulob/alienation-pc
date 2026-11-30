@@ -31,19 +31,14 @@ namespace fs = std::filesystem;
 namespace WT = VideoCore::GuestWriteThrough;
 constexpr char kLeaf[] = "gpu-write-through-settings-tests";
 
+AlnTestTemp fixture{};
+
 std::string RootPath() {
-    return std::string(ALN_TEST_BUILD_DIR) + "/" + kLeaf;
+    return fixture.path;
 }
 
 bool PrepareRoot() {
-    const std::string root = RootPath();
-    if (!aln_test_root_safe(root.c_str(), kLeaf, ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR)) {
-        return false;
-    }
-    std::error_code error;
-    fs::remove_all(root, error);
-    fs::create_directories(root, error);
-    return !error;
+    return aln_test_temp_create(&fixture, kLeaf, ALN_SOURCE_DIR);
 }
 
 std::string WriteFile(const std::string& name, const std::string& text) {
@@ -221,8 +216,7 @@ int main() {
     TestStatusLine();
     TestGameStartWiring();
     TestGraphicsPage();
-    std::error_code error;
-    fs::remove_all(RootPath(), error);
+    CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
     std::printf("gpu write-through settings tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -1,3 +1,4 @@
+#include "test_temp_dir.h"
 // Focused tests of the persistent pipeline cache rules: blob seal, corrupt-data recovery, atomic
 // writes, the IO queue, cache identity, the warm-up mode and the failure policy. No Vulkan.
 #include <algorithm>
@@ -42,18 +43,7 @@ using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 using Bytes = std::vector<std::uint8_t>;
 
-struct TempDir {
-    fs::path path;
-    explicit TempDir(const char* name) : path{fs::temp_directory_path() / name} {
-        std::error_code error;
-        fs::remove_all(path, error);
-        fs::create_directories(path);
-    }
-    ~TempDir() {
-        std::error_code error;
-        fs::remove_all(path, error);
-    }
-};
+using TempDir = TestTempDir;
 
 Bytes Pattern(std::size_t size, std::uint8_t seed = 1) {
     Bytes bytes(size);
@@ -395,9 +385,11 @@ void TestTemporaryFilesAreCleanedAtOpen() {
     for (const auto& temp : {old_temp, older_style, fresh_temp}) {
         std::ofstream(temp, std::ios::binary) << "partial";
     }
-    const auto long_ago = fs::file_time_type::clock::now() - 2h;
+    const auto now = fs::file_time_type::clock::now();
+    const auto long_ago = now - 2h;
     fs::last_write_time(old_temp, long_ago);
     fs::last_write_time(older_style, long_ago);
+    fs::last_write_time(fresh_temp, now - 1s);
 
     // A write another process is making right now is not an orphan.
     CHECK(PipelineCacheFiles::RemoveLeftoverTemps(dir.path) == 2);
@@ -1057,8 +1049,9 @@ void TestBinaryCacheFallbacksAreUntouched() {
 
     // A changed Wave64 lowering changes the SPIR-V name before binary lookup, so the old blob
     // (and the pipeline binary keyed from it) is not eligible.
-    CHECK(Count(serialization, "Wave64BinaryRevision(info)") == 1);
+    CHECK(Count(serialization, "Wave64BinaryRevision(info)") == 2);
     CHECK(Pos(serialization, "Wave64BinaryRevision(info)") < Pos(serialization, "ShaderBinaryName"));
+    CHECK(Count(serialization, "LoadShaderSpirv(") == 5);
     const auto wave64 =
         ReadSource("gpu/shadps4/shader_recompiler/ir/passes/lower_wave64_pass.cpp");
     CHECK(Count(wave64, "shared_memory_scratch_size") >= 1);

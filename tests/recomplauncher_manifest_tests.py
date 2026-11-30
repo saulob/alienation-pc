@@ -14,12 +14,13 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
+isolated_temp_directory = runpy.run_path(str(ROOT / "tests" / "support" / "test_temp_dir.py"))["isolated_temp_directory"]
 failures = []
 checks = 0
 
@@ -408,7 +409,7 @@ def check_linux_packaging():
     cases = {'recomplauncher.json': True, 'usr/recomplauncher.json': False, 'usr/bin/recomplauncher.json': False,
              'settings.json': False, 'recomplauncher.json.bak': False, 'usr/share/doc/a.json': True,
              'usr/bin/alienation': True}
-    with tempfile.TemporaryDirectory(prefix='aln-recomp-appdir-') as appdir:
+    with isolated_temp_directory(ROOT, 'aln-recomp-appdir') as appdir:
         script = [f"forbidden_patterns='{patterns.group(1)}'"]
         for rel, allowed in cases.items():
             item = Path(appdir) / rel

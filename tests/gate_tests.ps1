@@ -44,9 +44,10 @@ function New-StandInNpm([string]$Folder, [string[]]$Lines, [int]$Code) {
     Set-Content -LiteralPath (Join-Path $Folder 'npm.cmd') -Value $body -Encoding ascii
 }
 
-$work = Join-Path ([IO.Path]::GetTempPath()) "aln-gate-tests-$PID"
+. (Join-Path $PSScriptRoot 'support\test_temp_dir.ps1')
+$fixture = New-TestTempDirectory 'aln-gate-tests' $root
+$work = $fixture.Path
 try {
-    New-Item -ItemType Directory -Force -Path $work | Out-Null
 
     $errors = $null
     $text = Get-Content -Raw -LiteralPath $gate
@@ -187,11 +188,7 @@ try {
         Check ($run.Text.Contains("`r") -and $run.Text.Contains('0/1 suites | aln-log-tests')) 'a forced progress line names the suite and the selected count'
     }
 } finally {
-    $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/')
-    $full = [IO.Path]::GetFullPath($work)
-    if ((Split-Path $full -Parent) -eq $temp -and (Split-Path $full -Leaf).StartsWith('aln-gate-tests-')) {
-        Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue
-    }
+    Remove-TestTempDirectory $fixture
 }
 
 Write-Host "$script:checks checks, $script:failures failed"

@@ -282,20 +282,17 @@ static void test_flip_wait_timeout_reports_at_once(void) {
 }
 
 int main(void) {
-    snprintf(root, sizeof(root), "%s", ALN_STALL_TEST_ROOT);
-    if (!aln_test_root_safe(root, "stall-diag-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR)) {
-        printf("FAIL: unsafe test root, nothing deleted\n");
+    AlnTestTemp fixture;
+    if (!aln_test_temp_create(&fixture, "aln-stall-diag", ALN_SOURCE_DIR)) {
+        puts("FAIL: could not create temporary fixture");
         return 2;
     }
+    snprintf(root, sizeof(root), "%s", fixture.path);
 #ifdef _WIN32
-    compat_remove_tree(root);
     _putenv("ALN_BOOT_DIAGNOSTIC=1");
 #else
-    char command[700]; snprintf(command, sizeof(command), "rm -rf '%s'", root);
-    if (system(command)) return 2;
     setenv("ALN_BOOT_DIAGNOSTIC", "1", 1);
 #endif
-    make_dir(root);
     snprintf(user_dir, sizeof(user_dir), "%s/user", root);
     snprintf(log_path, sizeof(log_path), "%s/log.txt", root);
     runtime_file_configure(root, user_dir);
@@ -305,6 +302,7 @@ int main(void) {
     save_umount = (UmountFn)runtime_savedata_resolve("sceSaveDataUmount");
     if (!init || !save_mount || !save_umount || !aln_boot_diag_enabled()) {
         printf("FAIL: save data exports or the boot diagnostic missing\n");
+        CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
         return 1;
     }
     CHECK(init(NULL) == 0);
@@ -317,7 +315,7 @@ int main(void) {
     test_snapshots_bounded();
     hook_begin = aln_boot_diag_flips;
     test_flip_wait_timeout_reports_at_once();
-    remove(log_path);
+    CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
     printf("stall diag tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

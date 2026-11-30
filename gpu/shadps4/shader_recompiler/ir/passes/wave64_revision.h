@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <span>
 #include "common/types.h"
 
 namespace Shader {
@@ -10,10 +11,9 @@ struct Info;
 
 namespace Shader::Optimization {
 
-/// SPIR-V generated before the wave64 ballot lowering read the wrong shared word must not be
-/// reused. The added scratch is recorded in Info, so only those shaders get a new binary name.
-inline constexpr u32 Wave64LoweringRevision = 100;
+inline constexpr u32 Wave64LoweringRevision = 104;
 
 u32 Wave64BinaryRevision(const Info& info);
+bool LegacyWave64SpirvNeedsRecompile(std::span<const u32> spirv);
 
 } // namespace Shader::Optimization

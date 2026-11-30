@@ -1,3 +1,4 @@
+#include "test_temp_dir.h"
 // The launcher opens without Vulkan: the Vulkan probe on scripted systems, the graphics card list and its crash marker,
 // the probe's delay after the window is shown, the saved card, and the launcher renderer option's path through the
 // arguments. No window, no SDL, no Vulkan and no game; tools/test-linux-launcher.sh compiles and runs it on Linux too.
@@ -239,9 +240,8 @@ AlnGpuProbe Answer(probe::Status status, const std::vector<std::string>& names) 
 }
 
 void TestGraphicsCards() {
-    const fs::path folder = fs::temp_directory_path() / "aln_launcher_startup_tests";
-    fs::remove_all(folder);
-    fs::create_directories(folder);
+    const TestTempDir fixture("aln-launcher-startup");
+    const auto& folder = fixture.path;
     const fs::path marker = folder / kGpuProbeMarker;
 
     {
@@ -322,7 +322,6 @@ void TestGraphicsCards() {
         CHECK(before.state == GraphicsCards::State::kNotAsked &&
               std::string(GraphicsCardsProblem(before)) == "Detecting graphics cards...");
     }
-    fs::remove_all(folder);
 }
 
 // The probe freezes the UI thread, so it waits for a few complete frames after the window is shown.

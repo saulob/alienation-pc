@@ -331,7 +331,7 @@ add_executable(aln-thread-cancel-tests EXCLUDE_FROM_ALL tests/thread_cancel_test
 target_include_directories(aln-thread-cancel-tests PRIVATE src launcher ${CMAKE_BINARY_DIR}/generated)
 set_target_properties(aln-thread-cancel-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-thread-cancel-tests PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror -fno-omit-frame-pointer>)
-target_compile_definitions(aln-thread-cancel-tests PRIVATE ALN_THREAD_DIAG_LOG="${CMAKE_BINARY_DIR}/thread-cancel-diag.txt")
+target_compile_definitions(aln-thread-cancel-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 if (WIN32)
     target_compile_definitions(aln-thread-cancel-tests PRIVATE _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000007)
     target_link_libraries(aln-thread-cancel-tests PRIVATE aln_launcher alngpu SDL3::SDL3 Freetype::Freetype ZLIB::ZLIB onecore bcrypt ws2_32 -pthread)
@@ -344,7 +344,7 @@ add_executable(aln-guest-wait-chain-tests EXCLUDE_FROM_ALL tests/guest_wait_chai
 target_include_directories(aln-guest-wait-chain-tests PRIVATE src launcher ${CMAKE_BINARY_DIR}/generated)
 set_target_properties(aln-guest-wait-chain-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-guest-wait-chain-tests PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror -fno-omit-frame-pointer>)
-target_compile_definitions(aln-guest-wait-chain-tests PRIVATE ALN_GUEST_WAIT_DIAG_LOG="${CMAKE_BINARY_DIR}/guest-wait-chain-diag.txt")
+target_compile_definitions(aln-guest-wait-chain-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 if (WIN32)
     target_compile_definitions(aln-guest-wait-chain-tests PRIVATE _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000007)
     target_link_libraries(aln-guest-wait-chain-tests PRIVATE aln_launcher alngpu SDL3::SDL3 Freetype::Freetype ZLIB::ZLIB onecore bcrypt ws2_32 -pthread)
@@ -616,7 +616,7 @@ endif()
 add_executable(aln-runtime-overlay-tests EXCLUDE_FROM_ALL tests/runtime_file_overlay_tests.c src/runtime_file.c
     $<$<BOOL:${WIN32}>:src/compat_win.c>)
 target_include_directories(aln-runtime-overlay-tests PRIVATE src)
-target_compile_definitions(aln-runtime-overlay-tests PRIVATE ALN_OVERLAY_TEST_ROOT="${CMAKE_BINARY_DIR}/runtime-overlay-tests")
+target_compile_definitions(aln-runtime-overlay-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 if (WIN32)
     target_link_libraries(aln-runtime-overlay-tests PRIVATE bcrypt -pthread)
 else()
@@ -628,15 +628,13 @@ endif()
 add_executable(aln-savedata-tests EXCLUDE_FROM_ALL tests/savedata_tests.c src/runtime_savedata.c src/runtime_file.c
     $<$<BOOL:${WIN32}>:src/compat_win.c>)
 target_include_directories(aln-savedata-tests PRIVATE src)
-target_compile_definitions(aln-savedata-tests PRIVATE ALN_SAVEDATA_TEST_ROOT="${CMAKE_BINARY_DIR}/savedata-tests"
-    ALN_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}" ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_definitions(aln-savedata-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_compile_options(aln-savedata-tests PRIVATE -Wall -Wextra -Werror)
 # ALN-VECBNJ: the stall watchdog over the real save data layer on a controlled clock (tools/test.ps1).
 add_executable(aln-stall-diag-tests EXCLUDE_FROM_ALL tests/stall_diag_tests.c src/boot_diagnostic.c
     src/runtime_savedata.c src/runtime_file.c $<$<BOOL:${WIN32}>:src/compat_win.c>)
 target_include_directories(aln-stall-diag-tests PRIVATE src)
-target_compile_definitions(aln-stall-diag-tests PRIVATE ALN_STALL_TEST_ROOT="${CMAKE_BINARY_DIR}/stall-diag-tests"
-    ALN_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}" ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_definitions(aln-stall-diag-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_compile_options(aln-stall-diag-tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aln-stall-diag-tests PRIVATE aln_startup_phase
     $<IF:$<BOOL:${WIN32}>,bcrypt;-pthread,Threads::Threads;${CMAKE_DL_LIBS}>)
@@ -679,6 +677,15 @@ target_include_directories(aln-online-view-tests PRIVATE launcher src)
 set_target_properties(aln-online-view-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-online-view-tests PRIVATE -Wall -Wextra)
 target_link_libraries(aln-online-view-tests PRIVATE aln_net)
+
+foreach(target IN ITEMS aln-paths-tests aln-online-hle-tests aln-trophy-tests
+                        aln-update-network-tests aln-incident-upload-tests aln-opengl-backend-tests
+                        aln-update-helper-tests aln-local-pad-tests aln-content-tests
+                        aln-log-tests aln-crash-guard-tests)
+    if(TARGET ${target})
+        target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+    endif()
+endforeach()
 
 if (NOT WIN32)
     # Focused tests of the memory and fiber layers (tools/build.sh --test); not part of the default build.

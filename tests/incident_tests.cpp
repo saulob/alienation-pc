@@ -1,3 +1,4 @@
+#include "test_temp_dir.h"
 // Focused tests of the Bug Report page's logic: which logs it offers, what the privacy filter leaves, and that the preview
 // and the request are the same report. Synthetic logs in a temporary folder; no window, no network.
 #include <chrono>
@@ -54,25 +55,8 @@ const std::string kGameplaySession = kGameSession + "Runtime: guest thread 'gues
 const std::string kLauncherSession = "[run] 2026-11-05T03:51:00\nLauncher: shown\nLauncher: closed\n";
 const std::string kLauncherCrash = "[run] 2026-11-05T03:51:00\nLauncher: shown\nLauncher: window 1689x840\n";
 
-struct TempFolder {
-    fs::path path;
-    TempFolder() {
-        const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
-        path = fs::temp_directory_path() / ("aln-incident-tests-" + std::to_string(tick));
-        fs::create_directories(path);
-    }
-    ~TempFolder() {
-        // Only the folder this helper made: directly in the system temp folder, under its own prefix.
-        std::error_code ec;
-        const fs::path temp = fs::weakly_canonical(fs::temp_directory_path(), ec);
-        const fs::path own = fs::weakly_canonical(path, ec);
-        if (ec || !own.is_absolute() || own.parent_path() != temp ||
-            !own.filename().string().starts_with("aln-incident-tests-")) {
-            std::printf("TempFolder: not removing %s\n", path.string().c_str());
-            return;
-        }
-        fs::remove_all(own, ec);
-    }
+struct TempFolder : TestTempDir {
+    TempFolder() : TestTempDir("aln-incident-tests") {}
 };
 
 std::string LogName(int number) {

@@ -277,20 +277,23 @@ static void *ABI equeue_waiter(void *queue) {
     const int32_t r = tracked_wait(queue, NULL, 1, &out, NULL);
     return r == 0 && out == 1 ? NORMAL_RESULT : NULL;
 }
+#include "test_root_guard.h"
+
+static char diag_log[600];
+
 static void thread_list(char *out, size_t size) {
     fflush(stdout);
     const int saved = dup(fileno(stdout));
-    if (!freopen(ALN_THREAD_DIAG_LOG, "w", stdout)) { out[0] = 0; return; }
+    if (!freopen(diag_log, "w", stdout)) { out[0] = 0; return; }
     runtime_thread_diag_dump();
     fflush(stdout);
     dup2(saved, fileno(stdout));
     close(saved);
     out[0] = 0;
-    FILE *f = fopen(ALN_THREAD_DIAG_LOG, "rb");
+    FILE *f = fopen(diag_log, "rb");
     if (!f) return;
     out[fread(out, 1, size - 1, f)] = 0;
     fclose(f);
-    remove(ALN_THREAD_DIAG_LOG);
 }
 static void test_event_queue_wait_named(void) {
     CHECK(runtime_thread_track_import("1jfXLRVzisc#libkernel", 7) == 7);
@@ -388,6 +391,12 @@ int main(int argc, char **argv) {
     event_wait = (EventWaitFn)resolve("JTvBflhYazQ#libkernel");
     if (failures) return 1;
     if (argc == 2 && !strcmp(argv[1], "--shutdown-child")) return shutdown_child();
+    AlnTestTemp fixture;
+    if (!aln_test_temp_create(&fixture, "aln-thread-cancel", ALN_SOURCE_DIR)) {
+        puts("FAIL: could not create temporary fixture");
+        return 2;
+    }
+    snprintf(diag_log, sizeof(diag_log), "%s/diag.txt", fixture.path);
 
     CHECK(mutex_init(&mutex_handle, NULL, "m") == 0);
     CHECK(cond_init(&cond_handle, NULL, "c") == 0);
@@ -450,6 +459,7 @@ int main(int argc, char **argv) {
     test_event_queue_wait_named();
     test_event_queue_timeout_hook();
     test_cancel_during_shutdown(argv[0]);
+    CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

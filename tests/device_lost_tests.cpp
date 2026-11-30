@@ -20,6 +20,7 @@
 #include "common/device_lost.h"
 #include "common/gpu_address_map.h"
 #include "common/gpu_trace.h"
+#include "test_child_process.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
 extern "C" void alngpu_set_fatal_stop(void (*stop)(const char* what, int status));
@@ -858,7 +859,8 @@ void RetirementWaitsForRealCompletion() {
 
 void DriverTextIsBounded() {
     char out[8];
-    CopyDriverText(out, sizeof(out), "abc\r\ndefghij", 12);
+    const char driver_text[] = "abc\r\ndefghij";
+    CopyDriverText(out, sizeof(out), driver_text, sizeof(driver_text));
     CHECK(std::string{out} == "abc  de");
     const char unterminated[4] = {'a', 'b', 'c', 'd'};
     CopyDriverText(out, sizeof(out), unterminated, sizeof(unterminated));
@@ -1044,11 +1046,7 @@ int DeviceLostChild(const std::string& path) {
 // The production monitor: the GPU trace, the fault report and one fatal stop with the root cause; an assertion
 // on another thread afterwards is a consequence, not a second crash reason.
 void ProductionMonitorEndsThroughTheFatalStop(const char* self, const std::string& path) {
-    const std::string command = std::string{"\""} + self + "\" --device-lost-child";
-    int status = std::system(command.c_str());
-#ifndef _WIN32
-    status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-#endif
+    const int status = RunTestChild(self, "--device-lost-child", path);
     CHECK(status == ExitStatus + StopMarkStatus);
     const std::string text = ReadFile(path);
     const size_t root = text.find("GPU device lost: first detected in vkQueueSubmit (submit), result -4, thread ");
@@ -1074,11 +1072,13 @@ void ProductionMonitorEndsThroughTheFatalStop(const char* self, const std::strin
 } // namespace
 
 int main(int argc, char** argv) {
-    const std::string self = argc > 0 ? argv[0] : "device_lost_tests";
-    const std::string child_path = self + ".child.txt";
-    if (argc == 2 && std::string{argv[1]} == "--device-lost-child") {
-        return DeviceLostChild(child_path);
+    if (argc > 1) {
+        if (argc != 3 || std::string_view(argv[1]) != "--device-lost-child" ||
+            !ValidTestChildOutput(argv[2], "aln-device-lost-")) return 2;
+        return DeviceLostChild(argv[2]);
     }
+    const TestTempDir fixture("aln-device-lost");
+    const auto child_path = (fixture.path / "child.txt").string();
     HealthyAcceptsNormalResults();
     FirstDeviceLostTransitionsOnce();
     LaterReportsKeepTheRootCause();
@@ -1108,8 +1108,7 @@ int main(int argc, char** argv) {
     WindowCloseLeavesTheReportToTheOwner();
     StartupCheckpointsAreOneShot();
     NoTemporaryDiagnostics();
-    ProductionMonitorEndsThroughTheFatalStop(self.c_str(), child_path);
-    std::remove(child_path.c_str());
+    ProductionMonitorEndsThroughTheFatalStop(argv[0], child_path);
     std::printf("%d checks, %d failures\n", g_checks.load(), g_failures.load());
     return g_failures == 0 ? 0 : 1;
 }

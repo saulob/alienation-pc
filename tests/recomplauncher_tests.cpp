@@ -1,3 +1,4 @@
+#include "test_temp_dir.h"
 // ALN-ISSUE15: RecompLauncher's data folder, its setup step through the production installer, the settings it writes and
 // its ownership of release updates. Synthetic folders and packages in a temporary folder this test owns; no window, no
 // game files, no network.
@@ -89,22 +90,6 @@ std::vector<std::string> Lines(const std::string& text) {
     return lines;
 }
 
-// A destructive test only ever works under the system temporary folder, never in a link that leaves it.
-fs::path MakeScratch() {
-    const fs::path temp = fs::weakly_canonical(fs::temp_directory_path());
-    const fs::path scratch = temp / ("aln-recomplauncher-tests-" + std::to_string(std::rand()));
-    std::error_code ec;
-    fs::remove_all(scratch, ec);
-    fs::create_directories(scratch);
-    const fs::path real = fs::weakly_canonical(scratch);
-    const fs::path relative = real.lexically_relative(temp);
-    if (!scratch.is_absolute() || relative.empty() || *relative.begin() == ".." || fs::is_symlink(scratch)) {
-        std::printf("unsafe scratch folder %s\n", Utf8(scratch).c_str());
-        std::exit(2);
-    }
-    return real;
-}
-
 void TestDataRootValidation(const fs::path& scratch) {
     std::printf("data root validation\n");
     const fs::path release = scratch / "release";
@@ -135,6 +120,7 @@ void TestDataRootValidation(const fs::path& scratch) {
     std::error_code ec;
     fs::create_directory_symlink(release, scratch / "link-to-release", ec);
     CHECK(!ec && refused(scratch / "link-to-release", "program's folder"));
+    if (!ec) CHECK(fs::remove(scratch / "link-to-release"));
 #endif
 }
 
@@ -363,8 +349,8 @@ void TestPrepare(const fs::path& scratch) {
 
     // A copy that must be installed and fails, or is cancelled, leaves the installed builds exactly as they were.
     WriteGameFolder(copies / "base-again", base);
-    fs::remove_all(roots.prepared / base.folder);
-    fs::remove_all(roots.image / base.folder);
+    CHECK(RemoveTestSubtree(scratch, roots.prepared / base.folder));
+    CHECK(RemoveTestSubtree(scratch, roots.image / base.folder));
     prepared_before = Tree(roots.prepared);
     run = Prepare(scratch, {copies / "base-again", {}}, roots, builds);
     CHECK(run.exit_code == kPrepareFailed && WellFormedProgress(run));
@@ -552,7 +538,8 @@ void TestFrameRateInterpretation(const fs::path& scratch) {
 
 int main() {
     std::srand(unsigned(std::random_device{}()));
-    const fs::path scratch = MakeScratch();
+    const TestTempDir fixture("aln-recomplauncher");
+    const auto& scratch = fixture.path;
     TestDataRootValidation(scratch);
     TestResolvedFolders(scratch);
     TestUpdaterOwnership();
@@ -562,8 +549,6 @@ int main() {
     TestSettingsRoundTrip(scratch);
     TestFrameRateInterpretation(scratch);
     ClearEnvironment();
-    std::error_code ec;
-    fs::remove_all(scratch, ec);
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     std::printf("%s\n", g_failures ? "FAILED" : "RecompLauncher tests passed");
     return g_failures ? 1 : 0;

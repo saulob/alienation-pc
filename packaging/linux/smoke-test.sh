@@ -7,6 +7,8 @@
 # driver, as a desktop has them. Elsewhere it needs Xvfb already.
 # Usage: smoke-test.sh path/to/AlienationPC-*.AppImage
 set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+source "$root/tools/_test_temp.sh"
 appimage=$(readlink -f -- "$1")
 if [[ $(id -u) == 0 ]]; then
     if command -v apt-get >/dev/null; then
@@ -22,8 +24,8 @@ fi
 grep -m1 PRETTY_NAME /etc/os-release || true
 ldd --version | sed -n 1p # head would end ldd with SIGPIPE (pipefail)
 
-work=$(mktemp -d)
-trap 'kill "${xvfb:-0}" 2>/dev/null || true; rm -rf "$work"' EXIT
+work=$(new_test_temp_directory "$root" aln-appimage-smoke)
+trap 'if [[ -n ${xvfb:-} ]]; then kill "$xvfb" 2>/dev/null || true; fi; remove_owned_test_tree "$root" "$work" || exit 1' EXIT
 mkdir "$work/home" "$work/beside" "$work/tmp"
 cp "$appimage" "$work/beside/game.AppImage"
 chmod 755 "$work/beside/game.AppImage"
@@ -52,7 +54,8 @@ expect_launcher() { # label status log
     grep -q 'Launcher: shown' "$log" || { echo "FAIL ($label): the launcher did not open its window" >&2; exit 1; }
     [[ -d $work/beside/logs ]] || { echo "FAIL ($label): no logs folder beside the AppImage" >&2; exit 1; }
     echo "OK ($label)"
-    rm -rf "$work/beside/logs" "$work/beside/user"
+    remove_owned_test_tree "$root" "$work" "$work/beside/logs"
+    remove_owned_test_tree "$root" "$work" "$work/beside/user"
 }
 
 status=0

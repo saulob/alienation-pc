@@ -1,3 +1,5 @@
+#include "test_temp_dir.h"
+#include "install_fixtures.h"
 #include "addon_install.h"
 #include "dlc_catalog.h"
 #include "dlc_diagnostics.h"
@@ -211,36 +213,6 @@ const GameBuild* FindBuild(std::string_view folder) {
     }
     return nullptr;
 }
-
-#ifdef _WIN32
-bool CreateJunction(const fs::path& link, const fs::path& target) {
-    fs::create_directory(link);
-    HANDLE handle = CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-    struct {
-        DWORD tag;
-        WORD length, reserved, sub_offset, sub_length, print_offset, print_length;
-        wchar_t text[2048];
-    } data{};
-    const std::wstring print = fs::absolute(target).wstring();
-    const std::wstring sub = std::wstring(L"\\??\\") + print;
-    data.tag = IO_REPARSE_TAG_MOUNT_POINT;
-    data.sub_length = WORD(sub.size() * 2);
-    data.print_offset = WORD((sub.size() + 1) * 2);
-    data.print_length = WORD(print.size() * 2);
-    std::memcpy(data.text, sub.c_str(), (sub.size() + 1) * 2);
-    std::memcpy(reinterpret_cast<char*>(data.text) + data.print_offset, print.c_str(), (print.size() + 1) * 2);
-    data.length = WORD(8 + data.print_offset + data.print_length + 2);
-    DWORD done = 0;
-    const bool ok =
-        DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, &data, DWORD(8 + data.length), nullptr, 0, &done, nullptr);
-    CloseHandle(handle);
-    return ok;
-}
-#endif
 
 void TestCatalog() {
     constexpr std::array<const char*, 21> kExpectedOrder = {
@@ -516,14 +488,14 @@ void TestInstalledContractAndRuntime(const fs::path& scratch) {
 
 #ifdef _WIN32
     const fs::path owner = scratch / "owner-games-junction";
-    CHECK(CreateJunction(owner, scratch / "contract" / "game"));
+    CHECK(install_fixtures::CreateJunction(owner, scratch / "contract" / "game"));
     CHECK(InstalledAddons({owner / "prepared", {}}, "CUSA00062").size() == 1);
     CHECK(RemoveDirectoryW(owner.c_str()));
 
     const fs::path moved = scratch / "parked-addcont";
     const fs::path managed = root.parent_path();
     fs::rename(managed, moved);
-    CHECK(CreateJunction(managed, moved));
+    CHECK(install_fixtures::CreateJunction(managed, moved));
     CHECK(InstalledAddons(roots, "CUSA00062").empty());
     CHECK(RemoveDirectoryW(managed.c_str()));
     fs::rename(moved, managed);
@@ -1137,7 +1109,7 @@ void TestAddonRemoval(const fs::path& scratch) {
     Write(external_target / "precious.txt", "do-not-delete");
     const fs::path link_slot = root / catalog[2].label; // currently not installed
 #ifdef _WIN32
-    CHECK(CreateJunction(link_slot, external_target));
+    CHECK(install_fixtures::CreateJunction(link_slot, external_target));
     CHECK(RemoveAddon(roots, "CUSA00062", catalog[2].label).status == AddonRemoveStatus::kUnsafeOrInvalid);
     CHECK(fs::exists(external_target / "precious.txt"));
     CHECK(RemoveDirectoryW(link_slot.c_str()));
@@ -1165,9 +1137,9 @@ void TestAddonRemoval(const fs::path& scratch) {
     }
 
     // Restore clean 19 valid installed DLCs and verify Remove all removes all 19 cleanly -> 0 of 19 installed.
-    fs::remove_all(root / catalog[0].label);
-    fs::remove_all(root / catalog[1].label);
-    fs::remove_all(root / catalog[3].label);
+    CHECK(RemoveTestSubtree(base, root / catalog[0].label));
+    CHECK(RemoveTestSubtree(base, root / catalog[1].label));
+    CHECK(RemoveTestSubtree(base, root / catalog[3].label));
     for (const DlcProfile& profile : catalog) {
         PlaceValidInstalledAddon(roots, profile);
     }
@@ -1795,9 +1767,8 @@ extern "C" int runtime_content_addon(const char* label, const char*) {
 }
 
 int main(int argc, char** argv) {
-    const fs::path scratch =
-        fs::temp_directory_path() /
-        ("aln-addon-tests-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const TestTempDir fixture("aln-addon");
+    const auto& scratch = fixture.path;
     g_isolated_scratch = NormalizeTestPath(scratch);
     AssertIsolatedPath(g_isolated_scratch);
     TestCatalog();
@@ -1812,8 +1783,6 @@ int main(int argc, char** argv) {
     TestStartupDlcLogging(scratch);
     TestLauncherContracts();
     TestRealPackages(scratch, argc, argv);
-    std::error_code ec;
-    fs::remove_all(scratch, ec);
     std::cout << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;
 }

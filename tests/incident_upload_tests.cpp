@@ -30,6 +30,8 @@
 #include "net/lobby_link.h"
 #include "net/online_version.h"
 
+#include "test_temp_dir.h"
+
 namespace fs = std::filesystem;
 using namespace aln;
 
@@ -48,17 +50,8 @@ int g_checks = 0, g_failures = 0;
 
 bool Has(const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; }
 
-struct TempFolder {
-    fs::path path;
-    TempFolder() {
-        const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
-        path = fs::temp_directory_path() / ("aln-incident-upload-" + std::to_string(tick));
-        fs::create_directories(path);
-    }
-    ~TempFolder() {
-        std::error_code ec;
-        fs::remove_all(path, ec);
-    }
+struct TempFolder : TestTempDir {
+    TempFolder() : TestTempDir("aln-incident-upload") {}
 };
 
 const std::string kGameplayLog = "[run] 2026-11-05T03:51:00\nLauncher: closed, starting the game\nALN: game build CUSA00062 1.06\n"

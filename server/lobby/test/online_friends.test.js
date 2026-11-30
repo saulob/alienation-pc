@@ -1,31 +1,32 @@
 // tools/online-friends.mjs, the A/B test tool: two test instances become friends through the normal friend request and
 // accept, the second run changes nothing, and nobody is shown online by it.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
+import { makeTestDirectory } from '../../../tests/support/test_temp_dir.mjs';
 import { makeFriends, readIdentity } from '../../../tools/online-friends.mjs';
 import { startLobbyServer } from '../local/server.js';
 
 let server;
 let url;
-let dir;
+let fixture;
 
 before(async () => {
   server = await startLobbyServer({ port: 0 });
   url = `ws://127.0.0.1:${server.port}/`;
-  dir = mkdtempSync(join(tmpdir(), 'aln-online-friends-'));
+  fixture = makeTestDirectory(fileURLToPath(new URL('../../../', import.meta.url)), 'aln-online-friends');
 });
 
 after(async () => {
-  await server.close();
-  rmSync(dir, { recursive: true, force: true });
+  try { await server?.close(); }
+  finally { fixture?.remove(); }
 });
 
 function identity(name, account, byte) {
-  const file = join(dir, `${name}.ini`);
+  const file = join(fixture.path, `${name}.ini`);
   writeFileSync(file, `; Online identity\naccount=${account}\nsecret=${byte.repeat(32)}\n`);
   return { name, identity: readIdentity(file) };
 }
@@ -92,7 +93,7 @@ test('a request already sent the other way is completed, and four players all be
 });
 
 test('an identity file that is not one is refused before anything is sent', () => {
-  const file = join(dir, 'broken.ini');
+  const file = join(fixture.path, 'broken.ini');
   writeFileSync(file, 'account=0\nsecret=xyz\n');
   assert.throws(() => readIdentity(file), /not an online identity/);
 });

@@ -22,25 +22,17 @@ if ($PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {
 }
 
 $shell = (Get-Process -Id $PID).Path
-$work = Join-Path ([IO.Path]::GetTempPath()) "aln-worker-script-tests-$PID"
-$repo = Join-Path $work 'repo'
-$lobby = Join-Path $repo 'server\lobby'
-$bin = Join-Path $work 'bin'
-$calls = Join-Path $work 'calls.txt'
+. (Join-Path $PSScriptRoot 'support\test_temp_dir.ps1')
+$fixture = New-TestTempDirectory 'aln-worker-script-tests' $root
+$work = $fixture.Path
 $goodConfig = "name = `"alienation-lobby`"`nmain = `"src/worker.js`"`n"
 
-# Everything this suite deletes is its own folder under the system temporary folder.
-function Assert-OwnFolder([string]$Path) {
-    $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
-    $full = [IO.Path]::GetFullPath($Path)
-    if (-not $full.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase) -or (Split-Path -Leaf $full) -notlike 'aln-worker-script-tests-*') {
-        throw "refusing to delete $full"
-    }
-}
-
 function Reset-Tree([AllowNull()][object]$Config = $goodConfig, [bool]$Entry = $true, [string[]]$Tools = @('wrangler')) {
-    Assert-OwnFolder $work
-    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+    $scenario = Join-Path $work ('scenario-' + [guid]::NewGuid().ToString('N'))
+    $script:repo = Join-Path $scenario 'repo'
+    $script:lobby = Join-Path $repo 'server\lobby'
+    $script:bin = Join-Path $scenario 'bin'
+    $script:calls = Join-Path $scenario 'calls.txt'
     New-Item -ItemType Directory -Force -Path (Join-Path $repo 'tools'), (Join-Path $lobby 'src'), $bin | Out-Null
     Copy-Item -LiteralPath (Join-Path $root 'tools\worker.ps1') -Destination (Join-Path $repo 'tools\worker.ps1')
     if ($null -ne $Config) { Set-Content -LiteralPath (Join-Path $lobby 'wrangler.toml') -Value $Config -NoNewline }
@@ -117,8 +109,7 @@ try {
     Check ($source -notmatch "'login'|secret put|ALN_DASHBOARD_TOKEN|npm install [^-]") 'worker.ps1 never logs in, sets no secret and installs nothing'
     Check ($source -match "'--no-install'") 'npx keeps --no-install'
 } finally {
-    Assert-OwnFolder $work
-    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+    Remove-TestTempDirectory $fixture
 }
 
 if ($script:failures) {

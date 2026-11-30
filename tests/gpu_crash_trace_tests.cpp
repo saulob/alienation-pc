@@ -21,6 +21,7 @@
 #include "common/gpu_address_map.h"
 #include "common/gpu_trace.h"
 #include "log_line.h"
+#include "test_child_process.h"
 #include "shader_recompiler/backend/spirv/geometry_output.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -192,13 +193,36 @@ void TraceIsBoundedAndPrintedOnce(const char* path) {
     SetReplaySite("vk_rasterizer.cpp", 1234);
 
     std::fflush(stderr);
-    if (!std::freopen(path, "w", stderr)) {
+#ifdef _WIN32
+    const int original_stderr = _dup(_fileno(stderr));
+#else
+    const int original_stderr = dup(fileno(stderr));
+#endif
+    if (original_stderr < 0) {
         CHECK(false);
         return;
     }
-    VulkanFailure("semwait", -4, 34967);
-    Dump("second dump is ignored");
-    std::fflush(stderr);
+    FILE* capture = std::fopen(path, "w");
+#ifdef _WIN32
+    const int redirected = capture ? _dup2(_fileno(capture), _fileno(stderr)) : -1;
+#else
+    const int redirected = capture ? dup2(fileno(capture), fileno(stderr)) : -1;
+#endif
+    if (capture) std::fclose(capture);
+    CHECK(redirected >= 0);
+    if (redirected >= 0) {
+        VulkanFailure("semwait", -4, 34967);
+        Dump("second dump is ignored");
+        std::fflush(stderr);
+    }
+#ifdef _WIN32
+    CHECK(_dup2(original_stderr, _fileno(stderr)) == 0);
+    _close(original_stderr);
+#else
+    CHECK(dup2(original_stderr, fileno(stderr)) >= 0);
+    close(original_stderr);
+#endif
+    if (redirected < 0) return;
 
     const std::string text = ReadFile(path);
     CHECK(Count(text, "GPU trace: Vulkan device lost") == 1);
@@ -334,11 +358,7 @@ int AssertChild(const std::string& path) {
 // ALN-XXJJ7R: a GPU assertion (device lost, a failed Vulkan call) ends through the runtime's fatal stop, which writes
 // the crash report and minidump, after the GPU trace; it used to end the process with no dump.
 void AssertionReachesFatalStop(const char* self, const std::string& path) {
-    const std::string command = std::string{"\""} + self + "\" --assert-child";
-    int status = std::system(command.c_str());
-#ifndef _WIN32
-    status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-#endif
+    const int status = RunTestChild(self, "--assert-child", path);
     CHECK(status == 23 + StopMarkStatus);
     const std::string text = ReadFile(path.c_str());
     const size_t trace = text.find("GPU trace: GPU assertion failed");
@@ -510,11 +530,7 @@ int ReportTransitionChild(const std::string& path) {
 }
 
 void ReportTransitionAsserts(const char* self, const std::string& path) {
-    const std::string command = std::string{"\""} + self + "\" --report-transition-child";
-    int status = std::system(command.c_str());
-#ifndef _WIN32
-    status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-#endif
+    const int status = RunTestChild(self, "--report-transition-child", path);
     CHECK(status == 23 + StopMarkStatus);
     const std::string text = ReadFile(path.c_str());
     const size_t line = text.find("Image barrier outside the image: uid 0 ");
@@ -785,11 +801,7 @@ int CopyEventChild(const std::string& path) {
 }
 
 void CopyEventNamesBothImages(const char* self, const std::string& path) {
-    const std::string command = std::string{"\""} + self + "\" --copy-event-child";
-    int status = std::system(command.c_str());
-#ifndef _WIN32
-    status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-#endif
+    const int status = RunTestChild(self, "--copy-event-child", path);
     CHECK(status == 0);
     const std::string text = ReadFile(path.c_str());
     const std::string report_copy =
@@ -850,11 +862,7 @@ int TimelineChild(const std::string& path) {
 }
 
 void TimelinesStaySeparate(const char* self, const std::string& path) {
-    const std::string command = std::string{"\""} + self + "\" --timeline-child";
-    int status = std::system(command.c_str());
-#ifndef _WIN32
-    status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-#endif
+    const int status = RunTestChild(self, "--timeline-child", path);
     CHECK(status == 0);
     const std::string text = ReadFile(path.c_str());
     CHECK(Count(text, "GPU trace: Vulkan device lost") == 1);
@@ -960,11 +968,7 @@ double MsAfter(const std::string& text, const std::string& prefix) {
 }
 
 void ReportShapeIsTimedAndBounded(const char* self, const std::string& path) {
-    const std::string command = std::string{"\""} + self + "\" --report-shape-child";
-    int status = std::system(command.c_str());
-#ifndef _WIN32
-    status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-#endif
+    const int status = RunTestChild(self, "--report-shape-child", path);
     CHECK(status == 0);
     const std::string text = ReadFile(path.c_str());
     CHECK(Count(text, "GPU trace: Vulkan device lost") == 1);
@@ -1208,11 +1212,7 @@ int LinesChild(const std::string& path) {
 }
 
 void TraceLinesStayWhole(const char* self, const std::string& path) {
-    const std::string command = std::string{"\""} + self + "\" --lines-child";
-    int status = std::system(command.c_str());
-#ifndef _WIN32
-    status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-#endif
+    const int status = RunTestChild(self, "--lines-child", path);
     CHECK(status == 0);
     const std::string text = ReadFile(path.c_str());
     size_t torn = 0, noise = 0, start = 0;
@@ -1311,31 +1311,20 @@ void ModuleLabels() {
 } // namespace
 
 int main(int argc, char** argv) {
-    const std::string self = argc > 0 ? argv[0] : "gpu_crash_trace_tests";
-    const std::string assert_path = self + ".assert.txt";
-    const std::string timeline_path = self + ".timelines.txt";
-    if (argc == 2 && std::string{argv[1]} == "--assert-child") {
-        return AssertChild(assert_path);
+    constexpr auto prefix = "aln-gpu-crash-trace-";
+    if (argc > 1) {
+        if (argc != 3 || !ValidTestChildOutput(argv[2], prefix)) return 2;
+        const std::string mode = argv[1], path = argv[2];
+        if (mode == "--assert-child") return AssertChild(path);
+        if (mode == "--timeline-child") return TimelineChild(path);
+        if (mode == "--lines-child") return LinesChild(path);
+        if (mode == "--report-shape-child") return ReportShapeChild(path);
+        if (mode == "--report-transition-child") return ReportTransitionChild(path);
+        if (mode == "--copy-event-child") return CopyEventChild(path);
+        return 2;
     }
-    if (argc == 2 && std::string{argv[1]} == "--timeline-child") {
-        return TimelineChild(timeline_path);
-    }
-    const std::string lines_path = self + ".lines.txt";
-    if (argc == 2 && std::string{argv[1]} == "--lines-child") {
-        return LinesChild(lines_path);
-    }
-    const std::string report_shape_path = self + ".report-shape.txt";
-    if (argc == 2 && std::string{argv[1]} == "--report-shape-child") {
-        return ReportShapeChild(report_shape_path);
-    }
-    const std::string transition_path = self + ".transition.txt";
-    if (argc == 2 && std::string{argv[1]} == "--report-transition-child") {
-        return ReportTransitionChild(transition_path);
-    }
-    const std::string copy_event_path = self + ".copy-event.txt";
-    if (argc == 2 && std::string{argv[1]} == "--copy-event-child") {
-        return CopyEventChild(copy_event_path);
-    }
+    const TestTempDir fixture("aln-gpu-crash-trace");
+    const auto output = [&](const char* leaf) { return (fixture.path / leaf).string(); };
     FaultAddressesArePlaced();
     AddressMapStaysBoundedUnderConcurrency();
     InstrumentationCost();
@@ -1347,37 +1336,27 @@ int main(int argc, char** argv) {
     VertexLimit();
     ImageBarrierStages();
     MemoryHeapKinds();
-    AssertionReachesFatalStop(self.c_str(), assert_path);
-    std::remove(assert_path.c_str());
+    AssertionReachesFatalStop(argv[0], output("assert.txt"));
     SubresourceRangeBounds();
     ResolvedImageCoversEachCount();
     ImageBarrierSubresources();
     ReportBindingStaysInBounds();
-    ReportTransitionAsserts(self.c_str(), transition_path);
-    std::remove(transition_path.c_str());
+    ReportTransitionAsserts(argv[0], output("transition.txt"));
     DepthRedirectNeedsTheViewRange();
     DepthLinkLifetime();
     DepthRedirectChecksTheViewRange();
     ReportCopyStaysInsideBothImages();
     VolumeCopiesStayInsideBothImages();
     CopyRegionAspects();
-    CopyEventNamesBothImages(self.c_str(), copy_event_path);
-    std::remove(copy_event_path.c_str());
-    TimelinesStaySeparate(self.c_str(), timeline_path);
-    std::remove(timeline_path.c_str());
-    TraceLinesStayWhole(self.c_str(), lines_path);
-    std::remove(lines_path.c_str());
-    ReportShapeIsTimedAndBounded(self.c_str(), report_shape_path);
-    std::remove(report_shape_path.c_str());
+    CopyEventNamesBothImages(argv[0], output("copy_event.txt"));
+    TimelinesStaySeparate(argv[0], output("timeline.txt"));
+    TraceLinesStayWhole(argv[0], output("lines.txt"));
+    ReportShapeIsTimedAndBounded(argv[0], output("report_shape.txt"));
     SubgroupSummaries();
-    const std::string format_path = self + ".format.txt";
-    LogLineFormatting(format_path);
-    std::remove(format_path.c_str());
+    LogLineFormatting(output("format.txt"));
     LayersFromTheEnvironment();
     ModuleLabels();
-    const std::string trace_path = self + ".trace.txt";
-    TraceIsBoundedAndPrintedOnce(trace_path.c_str());
-    std::remove(trace_path.c_str());
+    TraceIsBoundedAndPrintedOnce(output("trace.txt").c_str());
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

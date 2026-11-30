@@ -47,6 +47,8 @@
 #include "trg/launcher.h"
 #include "trg/layout.h"
 
+#include "test_temp_dir.h"
+
 namespace fs = std::filesystem;
 using namespace aln;
 
@@ -269,17 +271,8 @@ void TestTracker() {
     CHECK(!tiny.TakeSettled(5.0) && !tiny.Flush());
 }
 
-struct TempFolder {
-    fs::path path;
-    TempFolder() {
-        path = fs::temp_directory_path() / ("aln_launcher_ui_" + std::to_string(std::rand()) + std::to_string(g_checks));
-        fs::create_directories(path);
-    }
-    ~TempFolder() {
-        std::error_code ec;
-        fs::permissions(path / "alienation.ini", fs::perms::owner_all, fs::perm_options::add, ec);
-        fs::remove_all(path, ec);
-    }
+struct TempFolder : TestTempDir {
+    TempFolder() : TestTempDir("aln-launcher-ui") {}
 };
 
 void TestSettingsRoundTrip() {
@@ -310,6 +303,15 @@ void TestSettingsRoundTrip() {
         CHECK(settings.SaveNow(PlacementValues(Placed(100, 100, 1280, 720))));
     }
     const std::string before = ReadAll(file);
+    struct RestorePermissions {
+        const fs::path& path;
+        fs::perms previous;
+        ~RestorePermissions() {
+            std::error_code error;
+            fs::permissions(path, previous, error);
+            CHECK(!error);
+        }
+    } restore{file, fs::status(file).permissions()};
     fs::permissions(file, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
     LauncherSettings locked(file);
     if (!locked.SaveNow(PlacementValues(Placed(900, 500, 1280, 720)))) {

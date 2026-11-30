@@ -76,6 +76,7 @@ static SetParamFn save_set_param;
 static DeleteFn save_delete;
 static SearchFn save_search;
 
+static AlnTestTemp fixture;
 static char root[512], user_a[600], user_b[600];
 
 static int exists(const char *path) { struct stat st; return !stat(path, &st); }
@@ -320,7 +321,7 @@ static void test_local_players(void) {
         CHECK(save_umount(&r[u].point) == 0);
     }
     for (int u = 0; u < 4; ++u) {
-        char file[700], leaf[64];
+        char file[700], leaf[700];
         snprintf(file, sizeof(file), "%s/savedata/%d/CUSA00062/savedata/savedata.dat", user_a, u + 1);
         snprintf(expected, sizeof(expected), "local player %d", u + 1);
         read_text(file, text, sizeof(text));
@@ -456,12 +457,12 @@ static void test_mount_failures_are_logged(void) {
         make_dir(locked);
         snprintf(locked, sizeof(locked), "%s/savedata/8/CUSA00062", user_a);
         make_dir(locked);
-        chmod(locked, 0500);
+        CHECK(chmod(locked, 0500) == 0);
         CHECK(logged_mount(8, &dir, MODE_RDWR | MODE_CREATE, &r, log, sizeof(log)) == ERR_INTERNAL);
         char expected[64];
         snprintf(expected, sizeof(expected), "cannot create its folder (host error %d: ", EACCES);
         CHECK(strstr(log, expected) != NULL);
-        chmod(locked, 0755);
+        CHECK(chmod(locked, 0755) == 0);
     }
 #endif
     remove(log_path);
@@ -781,30 +782,30 @@ static int make_junction(const char *link, const char *target) {
  * the repository, its parent, the build folder itself, a foreign leaf and a link pointing at the repository. */
 static void test_root_guard(void) {
     char path[1200];
-    CHECK(aln_test_root_safe(root, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
-    CHECK(!aln_test_root_safe("", "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
-    CHECK(!aln_test_root_safe(NULL, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
-    CHECK(!aln_test_root_safe(".", ".", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
-    CHECK(!aln_test_root_safe("..", "..", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
-    CHECK(!aln_test_root_safe("savedata-tests", "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
-    CHECK(!aln_test_root_safe(ALN_SOURCE_DIR, "alienation-pc", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    CHECK(aln_test_root_safe(root, strrchr(root, '/') + 1, fixture.parent, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe("", "savedata-tests", fixture.parent, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe(NULL, "savedata-tests", fixture.parent, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe(".", ".", fixture.parent, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe("..", "..", fixture.parent, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe("savedata-tests", "savedata-tests", fixture.parent, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe(ALN_SOURCE_DIR, "alienation-pc", fixture.parent, ALN_SOURCE_DIR));
     snprintf(path, sizeof(path), "%s/..", ALN_SOURCE_DIR);
-    CHECK(!aln_test_root_safe(path, "..", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe(path, "..", fixture.parent, ALN_SOURCE_DIR));
     snprintf(path, sizeof(path), "%s/.git", ALN_SOURCE_DIR);
-    CHECK(!aln_test_root_safe(path, ".git", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe(path, ".git", fixture.parent, ALN_SOURCE_DIR));
     snprintf(path, sizeof(path), "%s/.claude", ALN_SOURCE_DIR);
-    CHECK(!aln_test_root_safe(path, ".claude", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
-    snprintf(path, sizeof(path), "%s/.git/savedata-tests", ALN_TEST_BUILD_DIR);
-    CHECK(!aln_test_root_safe(path, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
-    snprintf(path, sizeof(path), "%s/x/../savedata-tests", ALN_TEST_BUILD_DIR);
-    CHECK(!aln_test_root_safe(path, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
-    snprintf(path, sizeof(path), "%s//savedata-tests", ALN_TEST_BUILD_DIR);
-    CHECK(!aln_test_root_safe(path, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
-    CHECK(!aln_test_root_safe(ALN_TEST_BUILD_DIR, "clang64", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
-    snprintf(path, sizeof(path), "%s/other-tests", ALN_TEST_BUILD_DIR);
-    CHECK(!aln_test_root_safe(path, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe(path, ".claude", fixture.parent, ALN_SOURCE_DIR));
+    snprintf(path, sizeof(path), "%s/.git/savedata-tests", fixture.parent);
+    CHECK(!aln_test_root_safe(path, "savedata-tests", fixture.parent, ALN_SOURCE_DIR));
+    snprintf(path, sizeof(path), "%s/x/../savedata-tests", fixture.parent);
+    CHECK(!aln_test_root_safe(path, "savedata-tests", fixture.parent, ALN_SOURCE_DIR));
+    snprintf(path, sizeof(path), "%s//savedata-tests", fixture.parent);
+    CHECK(!aln_test_root_safe(path, "savedata-tests", fixture.parent, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe(fixture.parent, "clang64", fixture.parent, ALN_SOURCE_DIR));
+    snprintf(path, sizeof(path), "%s/other-tests", fixture.parent);
+    CHECK(!aln_test_root_safe(path, "savedata-tests", fixture.parent, ALN_SOURCE_DIR));
     snprintf(path, sizeof(path), "%s/src/savedata-tests", ALN_SOURCE_DIR);
-    CHECK(!aln_test_root_safe(path, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+    CHECK(!aln_test_root_safe(path, "savedata-tests", fixture.parent, ALN_SOURCE_DIR));
     char link[700];
     snprintf(link, sizeof(link), "%s/link-to-repository", root);
 #ifdef _WIN32
@@ -815,7 +816,7 @@ static void test_root_guard(void) {
     const int linked = symlink(ALN_SOURCE_DIR, link) == 0;
 #endif
     if (linked) {
-        CHECK(!aln_test_root_safe(link, "link-to-repository", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR));
+        CHECK(!aln_test_root_safe(link, "link-to-repository", fixture.parent, ALN_SOURCE_DIR));
 #ifdef _WIN32
         RemoveDirectoryA(link);
 #else
@@ -828,18 +829,11 @@ static void test_root_guard(void) {
 }
 
 int main(void) {
-    snprintf(root, sizeof(root), "%s", ALN_SAVEDATA_TEST_ROOT);
-    if (!aln_test_root_safe(root, "savedata-tests", ALN_TEST_BUILD_DIR, ALN_SOURCE_DIR)) {
-        printf("FAIL: unsafe test root, nothing deleted\n");
+    if (!aln_test_temp_create(&fixture, "aln-savedata", ALN_SOURCE_DIR)) {
+        puts("FAIL: could not create temporary fixture");
         return 2;
     }
-#ifdef _WIN32
-    compat_remove_tree(root);
-#else
-    char command[700]; snprintf(command, sizeof(command), "rm -rf '%s'", root);
-    if (system(command)) return 2;
-#endif
-    make_dir(root);
+    snprintf(root, sizeof(root), "%s", fixture.path);
     snprintf(user_a, sizeof(user_a), "%s/user", root);
     snprintf(user_b, sizeof(user_b), "%s/user/test-client-b", root);
     use_profile(user_a);
@@ -852,6 +846,7 @@ int main(void) {
     save_search = (SearchFn)runtime_savedata_resolve("sceSaveDataDirNameSearch");
     if (!init || !save_mount || !save_mount2 || !save_umount || !save_set_param || !save_delete || !save_search) {
         printf("FAIL: save data exports missing\n");
+        CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
         return 1;
     }
     CHECK(init(NULL) == 0);
@@ -867,6 +862,7 @@ int main(void) {
     test_lock_contention();
     runtime_savedata_set_test_hooks(NULL, NULL);
     test_root_guard();
+    CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
     printf("savedata tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

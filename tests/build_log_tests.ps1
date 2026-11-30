@@ -22,8 +22,9 @@ function Get-LogFiles([string]$Directory, [string]$Filter) {
 }
 
 $shell = (Get-Process -Id $PID).Path
-$work = Join-Path ([IO.Path]::GetTempPath()) "aln-build-log-tests-$PID"
-New-Item -ItemType Directory -Force -Path $work | Out-Null
+. (Join-Path $PSScriptRoot 'support\test_temp_dir.ps1')
+$fixture = New-TestTempDirectory 'aln-build-log-tests' $root
+$work = $fixture.Path
 
 try {
     Check ((Get-ProjectName) -eq 'alienation') 'the log name comes from .recomp.json (alienation)'
@@ -185,7 +186,7 @@ Stop-Tool 'simulated early failure'
 }
 finally {
     $script:BuildLog = $null
-    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-TestTempDirectory $fixture
 }
 
 if ($script:failures -gt 0) {

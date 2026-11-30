@@ -134,6 +134,25 @@ bool IsLinkOrJunction(const fs::path& path) {
 #endif
 }
 
+bool HasLinkedComponent(const fs::path& path) {
+    std::error_code ec;
+    const fs::path absolute = fs::absolute(path, ec);
+    if (ec || !absolute.is_absolute()) {
+        return true;
+    }
+    fs::path prefix = absolute.root_path();
+    for (const auto& part : absolute.relative_path()) {
+        if (part.empty() || part == ".") {
+            continue;
+        }
+        prefix /= part;
+        if (IsLinkOrJunction(prefix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool HasProtectedSegment(const fs::path& path) {
     for (const fs::path& part : path) {
         std::string name = Utf8(part);
@@ -145,6 +164,10 @@ bool HasProtectedSegment(const fs::path& path) {
         }
     }
     return false;
+}
+
+bool UnsafeSourcePath(const fs::path& path) {
+    return path.empty() || HasProtectedSegment(path) || HasLinkedComponent(path);
 }
 
 // Skipped as scripts/game_view.py skips them: extraction leftovers, markers and installer staging/backup folders.
@@ -355,10 +378,8 @@ struct Layout {
     fs::path app0, image, app0_stage, app0_backup, image_stage, image_backup;
 };
 
-bool OverlapsPackageSource(const fs::path& raw_source, const fs::path& source, const GameRoots& roots,
-                           std::span<const GameBuild> builds) {
-    if (raw_source.empty() || source.empty() || IsLinkOrJunction(raw_source) || IsLinkOrJunction(source) ||
-        HasProtectedSegment(raw_source) || HasProtectedSegment(source)) {
+bool OverlapsPackageSource(const fs::path& source, const GameRoots& roots, std::span<const GameBuild> builds) {
+    if (source.empty() || HasProtectedSegment(source)) {
         return true;
     }
     const fs::path prepared_root = Normal(roots.prepared);
@@ -378,10 +399,8 @@ bool OverlapsPackageSource(const fs::path& raw_source, const fs::path& source, c
 
 // Allows reading an exact prepared build folder (same or another build) while rejecting staging, backup, image,
 // ancestor, nested-subdirectory and symlink/junction sources.
-bool OverlapsFolderSource(const fs::path& raw_source, const fs::path& source, const GameRoots& roots,
-                          std::span<const GameBuild> builds) {
-    if (raw_source.empty() || source.empty() || source == source.root_path() || IsLinkOrJunction(raw_source) ||
-        IsLinkOrJunction(source) || HasProtectedSegment(raw_source) || HasProtectedSegment(source)) {
+bool OverlapsFolderSource(const fs::path& source, const GameRoots& roots, std::span<const GameBuild> builds) {
+    if (source.empty() || source == source.root_path() || HasProtectedSegment(source)) {
         return true;
     }
     const fs::path prepared_root = Normal(roots.prepared);
@@ -882,12 +901,11 @@ namespace {
 constexpr char kRemovingSuffix[] = ".removing";
 
 bool SafeDestinationRoot(const fs::path& root) {
-    if (root.empty() || !root.is_absolute()) {
+    if (root.empty() || !root.is_absolute() || HasProtectedSegment(root) || HasLinkedComponent(root)) {
         return false;
     }
     const fs::path norm = Normal(root);
-    if (norm.empty() || !norm.is_absolute() || norm == norm.root_path() || HasProtectedSegment(root) ||
-        HasProtectedSegment(norm) || IsLinkOrJunction(root) || IsLinkOrJunction(norm)) {
+    if (norm.empty() || !norm.is_absolute() || norm == norm.root_path() || HasProtectedSegment(norm)) {
         return false;
     }
     std::error_code ec;
@@ -1144,11 +1162,14 @@ InstallResult InstallGame(const fs::path& source, const GameRoots& roots, const 
     if (!SafeDestinationRoots(roots)) {
         return Failure(InstallStatus::kForeignFolder, Utf8(roots.prepared) + " or " + Utf8(roots.image));
     }
+    if (UnsafeSourcePath(source)) {
+        return Failure(InstallStatus::kOverlapping, Utf8(source));
+    }
     std::error_code ec;
     const fs::path normalized = Normal(source);
     const bool is_dir = fs::is_directory(source, ec);
-    if (is_dir ? OverlapsFolderSource(source, normalized, roots, builds)
-               : OverlapsPackageSource(source, normalized, roots, builds)) {
+    if (is_dir ? OverlapsFolderSource(normalized, roots, builds)
+               : OverlapsPackageSource(normalized, roots, builds)) {
         return Failure(InstallStatus::kOverlapping, Utf8(normalized));
     }
     FinishInterruptedInstalls(roots, builds);
@@ -1181,17 +1202,19 @@ InstallResult InstallFromPackage(const fs::path& package_file, const GameRoots& 
             hooks.phase(text);
         }
     };
-    const fs::path source = Normal(package_file);
-
     phase("Checking the package...");
     if (!SafeDestinationRoots(roots)) {
         return Failure(InstallStatus::kForeignFolder, Utf8(roots.prepared) + " or " + Utf8(roots.image));
     }
+    if (UnsafeSourcePath(package_file)) {
+        return Failure(InstallStatus::kOverlapping, Utf8(package_file));
+    }
+    const fs::path source = Normal(package_file);
     std::error_code ec;
     if (!fs::is_regular_file(source, ec)) {
         return Failure(InstallStatus::kNotPackage, Utf8(source));
     }
-    if (OverlapsPackageSource(package_file, source, roots, builds)) {
+    if (OverlapsPackageSource(source, roots, builds)) {
         return Failure(InstallStatus::kOverlapping, Utf8(source));
     }
     Package package;
@@ -1243,16 +1266,18 @@ InstallResult InstallFromFolder(const fs::path& source_dir, const GameRoots& roo
         }
     };
     std::error_code ec;
-    const fs::path source = Normal(source_dir);
-
     phase("Checking the game folder...");
     if (!SafeDestinationRoots(roots)) {
         return Failure(InstallStatus::kForeignFolder, Utf8(roots.prepared) + " or " + Utf8(roots.image));
     }
+    if (UnsafeSourcePath(source_dir)) {
+        return Failure(InstallStatus::kOverlapping, Utf8(source_dir));
+    }
+    const fs::path source = Normal(source_dir);
     if (!fs::is_regular_file(source / "eboot.bin", ec) || !fs::is_regular_file(source / "sce_sys" / "param.sfo", ec)) {
         return Failure(InstallStatus::kNotGameFolder, Utf8(source));
     }
-    if (OverlapsFolderSource(source_dir, source, roots, builds)) {
+    if (OverlapsFolderSource(source, roots, builds)) {
         return Failure(InstallStatus::kOverlapping, Utf8(source));
     }
     const GameCheck check = CheckGameTree(source, builds);

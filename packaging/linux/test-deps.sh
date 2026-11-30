@@ -34,4 +34,4 @@ apt-get install -y -qq --no-install-recommends python3.9 python3.9-venv >/dev/nu
 [[ -x $checkout/.venv/bin/python ]] || python3.9 -m venv "$checkout/.venv"
 "$checkout/.venv/bin/python" -m pip install --quiet --disable-pip-version-check --upgrade pip
 "$checkout/.venv/bin/python" -m pip install --quiet --disable-pip-version-check cryptography pillow numpy
-"$checkout/.venv/bin/python" -I -c 'import sys, cryptography, PIL, numpy; print(sys.version.split()[0], cryptography.__version__, PIL.__version__, numpy.__version__)'
+"$checkout/.venv/bin/python" -I -B -c 'import sys, cryptography, PIL, numpy; print(sys.version.split()[0], cryptography.__version__, PIL.__version__, numpy.__version__)'

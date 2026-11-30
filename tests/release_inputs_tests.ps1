@@ -20,9 +20,10 @@ function Check([bool]$Passed, [string]$Name) {
 }
 function Read-Source([string]$Relative) { Get-Content -LiteralPath (Join-Path $root $Relative) -Raw }
 
-$scratch = Join-Path ([IO.Path]::GetTempPath()) ("aln-release-inputs-" + [Guid]::NewGuid().ToString('N'))
+. (Join-Path $PSScriptRoot 'support\test_temp_dir.ps1')
+$fixture = New-TestTempDirectory 'aln-release-inputs' $root
+$scratch = $fixture.Path
 try {
-    New-Item -ItemType Directory -Force $scratch | Out-Null
 
     $runtimeFile = Join-Path $scratch 'reviewed-runtime'
     [IO.File]::WriteAllText($runtimeFile, 'reviewed runtime')
@@ -74,7 +75,7 @@ try {
         Check ((Read-Source $file) -match "--exclude '/cache'|\|cache\|") "$file keeps cache\ out of the mirror and the package"
     }
 } finally {
-    Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-TestTempDirectory $fixture
 }
 
 if ($script:failures) {

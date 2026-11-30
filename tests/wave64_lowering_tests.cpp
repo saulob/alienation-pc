@@ -1,12 +1,22 @@
-// Wave64 Ballot lowering on a 32-wide host: the lowering adds workgroup barriers, so it must only run where the
-// whole workgroup takes the same path. Hand-built IR, the production pass: no Vulkan, no window, no game files.
+// Wave64 ballot lowering on a 32-wide host: a ballot is completed across both native subgroups at a
+// converged block, while unsupported divergent cases keep subgroup-local results. Hand-built IR, the
+// production pass: no Vulkan, no window, no game files.
 #include <algorithm>
+#include <bit>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
+#include <spirv/unified1/spirv.hpp11>
+
+#include "aln_toggles.h"
 #include "common/object_pool.h"
+#include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/breadth_first_search.h"
 #include "shader_recompiler/ir/ir_emitter.h"
@@ -16,6 +26,8 @@
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
+
+std::uint64_t runtime_disabled_optimizations = 0;
 
 namespace {
 
@@ -53,6 +65,7 @@ struct ComputeShader {
         runtime.Initialize(HwStage::Compute, SwStage::Compute);
         runtime.hw.cs.workgroup_size = {64, 1, 1};
         profile.subgroup_size = 32;
+        profile.max_shared_memory_size = 64 * 1024;
     }
 
     IR::Block* Block() {
@@ -69,9 +82,10 @@ struct ComputeShader {
         const IR::U1 condition = cond(ir);
         IR::Block* merge = block_pool.Create(insts);
         Node if_node{.type = Node::Type::If};
-        if_node.data.if_node = {condition, nullptr, merge};
+        const size_t header = program.syntax_list.size();
         program.syntax_list.push_back(if_node);
         IR::Block* inner = Block();
+        program.syntax_list[header].data.if_node = {condition, inner, merge};
         body(inner);
         Node end{.type = Node::Type::EndIf};
         end.data.end_if.merge = merge;
@@ -109,6 +123,36 @@ struct ComputeShader {
 
     void Lower() {
         Optimization::LowerWave64BallotPass(program, runtime, profile);
+        Optimization::LowerHardwareIntrinsics(program);
+    }
+
+    std::vector<u32> Emit() {
+        program.syntax_list.push_back(Node{.type = Node::Type::Return});
+        program.post_order_blocks.assign(program.blocks.rbegin(), program.blocks.rend());
+        info.buffers.clear();
+        profile.supported_spirv = 0x00010500;
+        profile.support_int64 = true;
+        profile.supports_workgroup_explicit_memory_layout = true;
+        profile.support_fp32_signed_zero_inf_nan_preserve = true;
+        profile.support_fp32_denorm_flush = true;
+        Optimization::CollectShaderInfoPass(program, profile);
+        Backend::Bindings bindings{};
+        return Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
+    }
+
+    std::vector<u32> EmitProbe() {
+        program.syntax_list.push_back(Node{.type = Node::Type::Return});
+        program.post_order_blocks.assign(program.blocks.rbegin(), program.blocks.rend());
+        info.buffers = {BufferResource{
+            .used_types = IR::Type::U32, .buffer_type = BufferType::Guest, .is_written = true}};
+        profile.supported_spirv = 0x00010500;
+        profile.support_int64 = true;
+        profile.supports_workgroup_explicit_memory_layout = true;
+        profile.support_fp32_signed_zero_inf_nan_preserve = true;
+        profile.support_fp32_denorm_flush = true;
+        Optimization::CollectShaderInfoPass(program, profile);
+        Backend::Bindings bindings{};
+        return Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
     }
 };
 
@@ -138,35 +182,16 @@ size_t Ballots(const IR::Block* block) {
 
 using Condition = std::function<IR::U1(IR::IREmitter&)>;
 
-// A Ballot under `cond` keeps its subgroup-wide form and no barrier is added anywhere.
-void StaysSubgroupWide(const char* name, const Condition& cond) {
+void MovesOutsideDivergentBranch(const char* name, const Condition& cond) {
     ComputeShader shader;
     IR::Block* entry = shader.Block();
     IR::Block* body = shader.If(entry, cond, [](IR::Block* inner) { ComputeShader::Ballot(inner); });
     shader.Lower();
-    const bool ok = Barriers(shader) == 0 && Ballots(body) == 1;
+    const bool ok = Barriers(entry) == 3 && Barriers(body) == 0 && Ballots(body) == 0;
     if (!ok) {
         std::printf("  %s: %zu barriers, %zu Ballot in the branch\n", name, Barriers(shader), Ballots(body));
     }
     CHECK(ok);
-}
-
-bool UsesPairWord(const IR::Value& value) {
-    if (value.IsImmediate()) {
-        return false;
-    }
-    return IR::BreadthFirstSearch(value.Inst(), [](const IR::Inst* inst) -> std::optional<bool> {
-               if (inst->GetOpcode() != IR::Opcode::BitwiseAnd32) {
-                   return std::nullopt;
-               }
-               for (size_t i = 0; i < inst->NumArgs(); ++i) {
-                   if (inst->Arg(i).IsImmediate() && inst->Arg(i).Type() == IR::Type::U32 &&
-                       inst->Arg(i).U32() == ~u32{1}) {
-                       return true;
-                   }
-               }
-               return std::nullopt;
-           }).value_or(false);
 }
 
 void UniformBallotIsLowered() {
@@ -174,19 +199,11 @@ void UniformBallotIsLowered() {
     IR::Block* entry = shader.Block();
     ComputeShader::Ballot(entry);
     shader.Lower();
-    CHECK(Barriers(entry) == 2);
-
-    // Both 32-lane halves of a wave64 read the pair's word; the odd half cannot read its own
-    // slot (the next pair) or past the scratch.
-    const IR::Inst* load = nullptr;
-    for (const IR::Inst& inst : *entry) {
-        if (inst.GetOpcode() == IR::Opcode::LoadSharedU64) {
-            load = &inst;
-            break;
-        }
-    }
-    CHECK(load != nullptr);
-    CHECK(load && UsesPairWord(load->Arg(0)));
+    CHECK(Barriers(entry) == 3);
+    CHECK(Ballots(entry) == 0);
+    CHECK(std::ranges::count_if(*entry, [](const IR::Inst& inst) {
+        return inst.GetOpcode() == IR::Opcode::SharedAtomicOr32;
+    }) == 1);
 }
 
 void LoweredShadersGetANewBinaryRevision() {
@@ -195,7 +212,16 @@ void LoweredShadersGetANewBinaryRevision() {
     ComputeShader::Ballot(entry);
     CHECK(Optimization::Wave64BinaryRevision(lowered.info) == 0);
     lowered.Lower();
+    CHECK(!lowered.info.wave64_divergent_ballot);
     CHECK(Optimization::Wave64BinaryRevision(lowered.info) == Optimization::Wave64LoweringRevision);
+
+    ComputeShader partial;
+    partial.runtime.hw.cs.workgroup_size = {96, 1, 1};
+    IR::Block* partial_entry = partial.Block();
+    ComputeShader::Ballot(partial_entry);
+    partial.Lower();
+    CHECK(Optimization::Wave64BinaryRevision(partial.info) ==
+          Optimization::Wave64LoweringRevision);
 
     ComputeShader plain;
     plain.Block();
@@ -203,21 +229,145 @@ void LoweredShadersGetANewBinaryRevision() {
     CHECK(Optimization::Wave64BinaryRevision(plain.info) == 0);
 }
 
+u32 EvaluateScratchAddress(IR::Value value, u32 invocation) {
+    if (value.IsImmediate()) {
+        return value.U32();
+    }
+    const IR::Inst& inst = *value.Inst();
+    if (inst.GetOpcode() == IR::Opcode::GetAttributeU32) {
+        CHECK(inst.Arg(0).Attribute() == IR::Attribute::LocalInvocationIndex);
+        return invocation;
+    }
+    const u32 lhs = EvaluateScratchAddress(inst.Arg(0), invocation);
+    const u32 rhs = EvaluateScratchAddress(inst.Arg(1), invocation);
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::IAdd32:
+        return lhs + rhs;
+    case IR::Opcode::BitwiseAnd32:
+        return lhs & rhs;
+    case IR::Opcode::ShiftLeftLogical32:
+        return lhs << rhs;
+    case IR::Opcode::ShiftRightLogical32:
+        return lhs >> rhs;
+    default:
+        CHECK(false);
+        return 0;
+    }
+}
+
 void MultipleWavePairsAndPartialWorkgroups() {
-    for (u32 threads : {33u, 64u, 96u, 128u}) {
+    constexpr u32 shared_bytes = 12;
+    constexpr u32 scratch_base = 16;
+    for (u32 threads : {33u, 64u, 65u, 96u, 128u, 1024u}) {
         ComputeShader shader;
         shader.runtime.hw.cs.workgroup_size = {threads, 1, 1};
+        shader.runtime.hw.cs.shared_memory_size = shared_bytes;
         IR::Block* entry = shader.Block();
         ComputeShader::Ballot(entry);
         ComputeShader::Ballot(entry);
         shader.Lower();
-        CHECK(Barriers(entry) == 4);
+        CHECK(Barriers(entry) == 6);
+        const u32 scratch_end = shared_bytes + shader.info.shared_memory_scratch_size;
+        CHECK(scratch_end == scratch_base + ((threads + 63) / 64) * 8);
         u32 loads = 0;
         for (const IR::Inst& inst : *entry) {
-            loads += inst.GetOpcode() == IR::Opcode::LoadSharedU64;
+            if (inst.GetOpcode() != IR::Opcode::LoadSharedU32) {
+                continue;
+            }
+            for (u32 invocation = 0; invocation < threads; ++invocation) {
+                const u32 address = EvaluateScratchAddress(inst.Arg(0), invocation);
+                CHECK(address == scratch_base + (invocation / 64) * 8 + (loads % 2) * 4);
+                CHECK(address + 4 <= scratch_end);
+            }
+            ++loads;
         }
-        CHECK(loads == 2);
-        CHECK(shader.info.shared_memory_scratch_size >= ((threads + 63) / 64) * 8);
+        CHECK(loads == 4);
+    }
+}
+
+void BallotSpirv() {
+    for (u32 subgroup : {32u, 64u}) {
+        for (bool divergent : {false, true}) {
+            ComputeShader shader;
+            shader.profile.subgroup_size = subgroup;
+            shader.runtime.hw.cs.shared_memory_size = 8;
+            IR::Block* entry = shader.Block();
+            if (divergent) {
+                shader.If(entry, [](IR::IREmitter& ir) {
+                    const auto lane = ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
+                    return ir.ILessThan(lane, ir.Imm32(48u), false);
+                }, [](IR::Block* inner) { ComputeShader::Ballot(inner); });
+            } else {
+                ComputeShader::Ballot(entry);
+            }
+            shader.Lower();
+            const auto spirv = shader.Emit();
+            CHECK(spirv.size() > 5 && spirv[0] == spv::MagicNumber);
+            size_t ballots = 0;
+            size_t barriers = 0;
+            std::vector<u32> true_targets;
+            u32 block = 0;
+            u32 ballot_block = 0;
+            for (size_t i = 5; i < spirv.size();) {
+                const size_t words = spirv[i] >> 16;
+                if (words == 0 || words > spirv.size() - i) {
+                    CHECK(false);
+                    break;
+                }
+                const auto opcode = spv::Op(spirv[i] & 0xffff);
+                if (opcode == spv::Op::OpGroupNonUniformBallot) {
+                    ++ballots;
+                    ballot_block = block;
+                } else if (opcode == spv::Op::OpControlBarrier) {
+                    ++barriers;
+                } else if (opcode == spv::Op::OpBranchConditional) {
+                    true_targets.push_back(spirv[i + 2]);
+                } else if (opcode == spv::Op::OpLabel) {
+                    block = spirv[i + 1];
+                }
+                i += words;
+            }
+            CHECK(ballots == (subgroup == 64 ? 1 : 0));
+            CHECK(barriers == (subgroup == 32 ? 3 : 0));
+            CHECK((std::ranges::find(true_targets, ballot_block) != true_targets.end()) ==
+                  (subgroup == 64 && divergent));
+            CHECK(Optimization::LegacyWave64SpirvNeedsRecompile(spirv) == (subgroup == 64));
+        }
+    }
+}
+
+void DivergentMaskAndLaneRankReference() {
+    struct Case {
+        u64 exec;
+        u64 predicate;
+        u64 expected;
+    };
+    for (const auto& [exec, predicate, expected] : {
+             Case{0, ~u64{0}, 0},
+             Case{1, 1, 1},
+             Case{0x00000000ffffffff, ~u64{0}, 0x00000000ffffffff},
+             Case{0xffffffff00000000, ~u64{0}, 0xffffffff00000000},
+             Case{0x0000ffffffffffff, 0x5555555555555555, 0x0000555555555555},
+         }) {
+        u64 gcn = 0;
+        for (u32 lane = 0; lane < 64; ++lane) {
+            const u64 bit = u64{1} << lane;
+            if ((exec & bit) && (predicate & bit)) {
+                gcn |= bit;
+            }
+        }
+        CHECK(gcn == expected);
+        for (u32 lane = 0; lane < 64; ++lane) {
+            if ((gcn & (u64{1} << lane)) == 0) {
+                continue;
+            }
+            const u32 subgroup_ballot = u32(gcn >> (lane & 32));
+            const auto subgroup_rank = std::popcount(subgroup_ballot & ((u32{1} << (lane & 31)) - 1));
+            const auto wave_rank = std::popcount(gcn & ((u64{1} << lane) - 1));
+            const auto missing = lane < 32 ? 0 : std::popcount(u32(gcn));
+            CHECK(wave_rank - subgroup_rank == missing);
+            CHECK((subgroup_rank != wave_rank) == (missing != 0));
+        }
     }
 }
 
@@ -233,36 +383,36 @@ void UniformConditionsStillLower() {
         IR::Block* entry = shader.Block();
         IR::Block* body = shader.If(entry, *cond, [](IR::Block* inner) { ComputeShader::Ballot(inner); });
         shader.Lower();
-        CHECK(Barriers(body) == 2);
+        CHECK(Barriers(body) == 3);
     }
 }
 
 // ALN-XXJJ7R: conditions that differ between the invocations of one workgroup. Before, only lane and invocation ids
 // counted, so a Ballot under any of these got a workgroup barrier only part of the workgroup reaches (a GPU hang).
 void DivergentConditionsKeepBarriersOut() {
-    StaysSubgroupWide("local invocation id", [](IR::IREmitter& ir) {
+    MovesOutsideDivergentBranch("local invocation id", [](IR::IREmitter& ir) {
         return ir.IEqual(ir.GetAttributeU32(IR::Attribute::LocalInvocationId), ir.Imm32(3u));
     });
-    StaysSubgroupWide("per-lane buffer atomic", [](IR::IREmitter& ir) {
+    MovesOutsideDivergentBranch("per-lane buffer atomic", [](IR::IREmitter& ir) {
         const IR::U32 slot{ir.BufferAtomicIAdd(ir.Imm32(WrittenBuffer), ir.Imm32(0u), ir.Imm32(1u), {})};
         return ir.ILessThan(slot, ir.Imm32(256u), false);
     });
-    StaysSubgroupWide("GDS append index", [](IR::IREmitter& ir) {
+    MovesOutsideDivergentBranch("GDS append index", [](IR::IREmitter& ir) {
         const IR::U32 index = ir.DataAppend(ir.Imm32(0u));
         index.Inst()->SetArg(1, ir.Imm1(true));
         return ir.ILessThan(index, ir.Imm32(512u), false);
     });
-    StaysSubgroupWide("shared atomic", [](IR::IREmitter& ir) {
+    MovesOutsideDivergentBranch("shared atomic", [](IR::IREmitter& ir) {
         const IR::U32 count{ir.SharedAtomicIAdd(ir.Imm32(0u), ir.Imm32(1u), false)};
         return ir.IEqual(count, ir.Imm32(0u));
     });
-    StaysSubgroupWide("shared memory read", [](IR::IREmitter& ir) {
+    MovesOutsideDivergentBranch("shared memory read", [](IR::IREmitter& ir) {
         return ir.IEqual(IR::U32{ir.LoadShared(32, false, ir.Imm32(0u))}, ir.Imm32(0u));
     });
-    StaysSubgroupWide("wave-uniform value", [](IR::IREmitter& ir) {
+    MovesOutsideDivergentBranch("wave-uniform value", [](IR::IREmitter& ir) {
         return ir.IEqual(ir.ReadFirstLane(ir.Imm32(7u)), ir.Imm32(7u));
     });
-    StaysSubgroupWide("load from a written buffer", [](IR::IREmitter& ir) {
+    MovesOutsideDivergentBranch("load from a written buffer", [](IR::IREmitter& ir) {
         return ir.IEqual(IR::U32{ir.LoadBufferU32(1, ir.Imm32(WrittenBuffer), ir.Imm32(0u), {})}, ir.Imm32(1u));
     });
 }
@@ -286,16 +436,234 @@ void NestedDivergence() {
                 [](IR::Block* inner_body) { ComputeShader::Ballot(inner_body); });
         });
     shader.Lower();
-    CHECK(Barriers(outer) == 2);
+    CHECK(Barriers(outer) == 3);
     CHECK(inner && Barriers(inner) == 0 && Ballots(inner) == 1);
-    CHECK(Barriers(shader) == 2);
+    CHECK(Barriers(shader) == 3);
 }
 
-// The GDS append idiom of the ALN-NKBTJV compute shaders (cs 0x91516e37, 0x8c0c9537, 0x1016fb25, 0x7d39f28a): the
-// lane rank from ballot(exec) is added to a ds_append result, under branches on the invocation id, once inside a
-// counter-bounded loop. The rank also seeds other data, so the Ballot stays alive.
+void BallotAfterReconvergenceIsHoisted() {
+    ComputeShader shader;
+    IR::Block* entry = shader.Block();
+    IR::IREmitter pre{*entry};
+    const IR::U1 predicate =
+        pre.ILessThan(pre.GetAttributeU32(IR::Attribute::LocalInvocationId), pre.Imm32(16u), false);
+    IR::Block* body = shader.If(
+        entry,
+        [](IR::IREmitter& ir) {
+            return ir.ILessThan(ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex),
+                                ir.Imm32(48u), false);
+        },
+        [&](IR::Block* inner) {
+            IR::IREmitter ir{*inner};
+            const IR::U64 mask = ir.Ballot(predicate);
+            ir.WriteShared(32, IR::U32{ir.CompositeExtract(ir.UnpackUint2x32(mask), 0)},
+                           ir.Imm32(0u));
+        });
+    shader.Lower();
+    CHECK(Ballots(entry) == 0);
+    CHECK(Ballots(body) == 0);
+    CHECK(Barriers(entry) == 3);
+    CHECK(Barriers(shader) == 3);
+    CHECK(shader.info.wave64_divergent_ballot);
+    CHECK(shader.info.shared_memory_scratch_size == 8);
+    CHECK(Optimization::Wave64BinaryRevision(shader.info) ==
+          Optimization::Wave64LoweringRevision);
+}
+
+void NestedDivergentBallotsShareTheRendezvous() {
+    ComputeShader shader;
+    IR::Block* entry = shader.Block();
+    IR::IREmitter pre{*entry};
+    const IR::U1 outer_cond =
+        pre.ILessThan(pre.GetAttributeU32(IR::Attribute::LocalInvocationIndex), pre.Imm32(48u), false);
+    const IR::U1 inner_cond =
+        pre.ILessThan(pre.GetAttributeU32(IR::Attribute::LocalInvocationId), pre.Imm32(4u), false);
+    const IR::U1 predicate =
+        pre.ILessThan(pre.GetAttributeU32(IR::Attribute::LocalInvocationId), pre.Imm32(2u), false);
+    IR::Block* outer_body = nullptr;
+    IR::Block* inner_body = nullptr;
+    shader.If(entry, [&](IR::IREmitter&) { return outer_cond; }, [&](IR::Block* body) {
+        outer_body = body;
+        shader.If(body, [&](IR::IREmitter&) { return inner_cond; }, [&](IR::Block* inner) {
+            inner_body = inner;
+            IR::IREmitter ir{*inner};
+            const IR::U64 mask = ir.Ballot(predicate);
+            ir.WriteShared(32, IR::U32{ir.CompositeExtract(ir.UnpackUint2x32(mask), 0)},
+                           ir.Imm32(0u));
+        });
+    });
+    shader.Lower();
+    CHECK(Ballots(entry) == 0);
+    CHECK(outer_body && Ballots(outer_body) == 0);
+    CHECK(inner_body && Ballots(inner_body) == 0);
+    CHECK(Barriers(entry) == 3);
+    CHECK(Barriers(shader) == 3);
+}
+
+void BallotInsideLoopStaysSubgroupWide() {
+    for (u32 subgroup : {32u, 64u}) {
+        ComputeShader shader;
+        shader.profile.subgroup_size = subgroup;
+        shader.Block();
+        IR::Block* loop_body = shader.Loop(
+            [](IR::Block* body) { ComputeShader::Ballot(body); });
+        shader.Lower();
+        CHECK(Barriers(shader) == 0);
+        CHECK(Ballots(loop_body) == 1);
+        CHECK(!shader.info.wave64_divergent_ballot);
+    }
+}
+
+void GuardedLoadStaysInItsBranch() {
+    ComputeShader shader;
+    IR::Block* entry = shader.Block();
+    IR::Block* body = shader.If(
+        entry,
+        [](IR::IREmitter& ir) {
+            return ir.ILessThan(ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex),
+                                ir.Imm32(48u), false);
+        },
+        [](IR::Block* inner) {
+            IR::IREmitter ir{*inner};
+            const IR::U32 index = ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
+            const IR::U32 loaded{ir.LoadBufferU32(1, ir.Imm32(ReadOnlyBuffer), index, {})};
+            const IR::U64 mask = ir.Ballot(ir.INotEqual(loaded, ir.Imm32(0u)));
+            ir.WriteShared(32, ir.CompositeExtract(ir.UnpackUint2x32(mask), 0), ir.Imm32(0u));
+        });
+    shader.Lower();
+    CHECK(Barriers(shader) == 0 && Ballots(body) == 1);
+    CHECK(std::ranges::none_of(*entry, [](const IR::Inst& inst) {
+        return inst.GetOpcode() == IR::Opcode::LoadBufferU32;
+    }));
+}
+
+void SharedMemoryLimitPreventsExchange() {
+    ComputeShader shader;
+    shader.runtime.hw.cs.shared_memory_size = shader.profile.max_shared_memory_size - 4;
+    IR::Block* entry = shader.Block();
+    ComputeShader::Ballot(entry);
+    shader.Lower();
+    CHECK(Barriers(shader) == 0 && Ballots(entry) == 1);
+    CHECK(shader.info.shared_memory_scratch_size == 0);
+    CHECK(Optimization::Wave64BinaryRevision(shader.info) == 0);
+}
+
+void BallotAfterLoopIsHoisted() {
+    ComputeShader shader;
+    shader.Block();
+    IR::Block* loop_body = shader.Loop([](IR::Block* body) { ComputeShader::Ballot(body); });
+    IR::Block* merge = shader.program.blocks.back();
+    IR::IREmitter pre{*merge};
+    const IR::U1 predicate =
+        pre.ILessThan(pre.GetAttributeU32(IR::Attribute::LocalInvocationId), pre.Imm32(3u), false);
+    IR::Block* body = shader.If(
+        merge,
+        [](IR::IREmitter& ir) {
+            return ir.ILessThan(ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex),
+                                ir.Imm32(48u), false);
+        },
+        [&](IR::Block* inner) {
+            IR::IREmitter ir{*inner};
+            const IR::U64 mask = ir.Ballot(predicate);
+            ir.WriteShared(32, IR::U32{ir.CompositeExtract(ir.UnpackUint2x32(mask), 0)},
+                           ir.Imm32(0u));
+        });
+    shader.Lower();
+    CHECK(Ballots(loop_body) == 1);
+    CHECK(Ballots(merge) == 0);
+    CHECK(Ballots(body) == 0);
+    CHECK(Barriers(merge) == 3);
+    CHECK(Barriers(shader) == 3);
+}
+
+void UnsupportedSubgroupsAreNotLowered() {
+    for (u32 subgroup : {8u, 16u}) {
+        ComputeShader shader;
+        shader.profile.subgroup_size = subgroup;
+        IR::Block* entry = shader.Block();
+        ComputeShader::Ballot(entry);
+        shader.Lower();
+        CHECK(Barriers(shader) == 0);
+        CHECK(Ballots(entry) == 1);
+        CHECK(shader.info.shared_memory_scratch_size == 0);
+        CHECK(!shader.info.wave64_divergent_ballot);
+        CHECK(Optimization::Wave64BinaryRevision(shader.info) == 0);
+    }
+}
+
+void DivergentBallotSpirvKeepsTheBallotConverged() {
+    ComputeShader shader;
+    IR::Block* entry = shader.Block();
+    IR::IREmitter pre{*entry};
+    const IR::U1 predicate =
+        pre.ILessThan(pre.GetAttributeU32(IR::Attribute::LocalInvocationId), pre.Imm32(16u), false);
+    shader.If(entry,
+              [](IR::IREmitter& ir) {
+                  return ir.ILessThan(ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex),
+                                      ir.Imm32(48u), false);
+              },
+              [&](IR::Block* inner) {
+                  IR::IREmitter ir{*inner};
+                  const IR::U64 mask = ir.Ballot(predicate);
+                  ir.WriteShared(32, IR::U32{ir.CompositeExtract(ir.UnpackUint2x32(mask), 0)},
+                                 ir.Imm32(0u));
+              });
+    shader.Lower();
+    const auto spirv = shader.Emit();
+    CHECK(spirv.size() > 5 && spirv[0] == spv::MagicNumber);
+    size_t atomics = 0;
+    std::vector<u32> barrier_blocks;
+    std::vector<u32> true_targets;
+    u32 block = 0;
+    for (size_t i = 5; i < spirv.size();) {
+        const size_t words = spirv[i] >> 16;
+        if (words == 0 || words > spirv.size() - i) {
+            CHECK(false);
+            break;
+        }
+        const auto opcode = spv::Op(spirv[i] & 0xffff);
+        if (opcode == spv::Op::OpAtomicOr) {
+            ++atomics;
+        } else if (opcode == spv::Op::OpControlBarrier) {
+            barrier_blocks.push_back(block);
+        } else if (opcode == spv::Op::OpBranchConditional) {
+            true_targets.push_back(spirv[i + 2]);
+        } else if (opcode == spv::Op::OpLabel) {
+            block = spirv[i + 1];
+        }
+        i += words;
+    }
+    CHECK(atomics == 1);
+    CHECK(barrier_blocks.size() == 3);
+    for (u32 barrier_block : barrier_blocks) {
+        CHECK(std::ranges::find(true_targets, barrier_block) == true_targets.end());
+    }
+}
+
+void BallotAndReadLaneAfterReconvergence() {
+    ComputeShader shader;
+    IR::Block* entry = shader.Block();
+    const auto lane = [](IR::IREmitter& ir) {
+        return ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
+    };
+    shader.If(entry, [&](IR::IREmitter& ir) {
+        return ir.ILessThan(lane(ir), ir.Imm32(33u), false);
+    }, [](IR::Block* inner) { ComputeShader::Ballot(inner); });
+    IR::Block* merge = shader.program.blocks.back();
+    ComputeShader::Ballot(merge);
+    IR::IREmitter ir{*merge};
+    const IR::U32 read = ir.ReadLane(lane(ir), ir.Imm32(47u));
+    ir.WriteShared(32, read, ir.Imm32(0u));
+    shader.Lower();
+    CHECK(Barriers(merge) == 5);
+    CHECK(Barriers(shader) == 8);
+    const auto read_lane = std::ranges::find_if(merge->rbegin(), merge->rend(), [](const IR::Inst& inst) {
+        return inst.GetOpcode() == IR::Opcode::LoadSharedU32;
+    });
+    CHECK(read_lane != merge->rend() && EvaluateScratchAddress(read_lane->Arg(0), 47) == 0);
+}
+
 struct AppendIdiom {
-    IR::Inst* ballot;
     IR::Inst* append;
     IR::Inst* index;
 };
@@ -312,7 +680,7 @@ AppendIdiom EmitAppendIdiom(IR::Block* block) {
     const IR::U32 index{ir.IAdd(append, rank)};
     ir.WriteShared(32, index, ir.Imm32(0u));
     ir.WriteShared(32, ir.IMul(rank, ir.Imm32(0x19660du)), ir.Imm32(4u));
-    return {mask.Inst(), append.Inst(), index.Inst()};
+    return {append.Inst(), index.Inst()};
 }
 
 bool DependsOnBallot(const IR::Value& value) {
@@ -325,9 +693,7 @@ bool DependsOnBallot(const IR::Value& value) {
            }).value_or(false);
 }
 
-// ALN-NKBTJV: the shaders that warned "left subgroup-wide" before the device loss. On a 32-wide host that Ballot sees
-// only its own half of the wave, so it must neither get a workgroup barrier (only part of the workgroup is in the
-// branch) nor reach the append index (lanes 32-63 would take the slots of lanes 0-31).
+// The GDS append index stays independent of the ballot used for the particle seed.
 void ReportAppendIdiomStaysSafe() {
     ComputeShader shader;
     const auto lane_branch = [](IR::IREmitter& ir) {
@@ -350,29 +716,258 @@ void ReportAppendIdiomStaysSafe() {
     shader.Lower();
 
     CHECK(idioms.size() == 2);
-    CHECK(Barriers(shader) == 0);
+    CHECK(Barriers(shader) == 3);
     for (const AppendIdiom& idiom : idioms) {
-        CHECK(idiom.ballot->GetOpcode() == IR::Opcode::Ballot);
         CHECK(!DependsOnBallot(IR::Value{idiom.index}));
         CHECK(idiom.index->Arg(0) == IR::Value{idiom.append});
     }
-    for (const IR::Block* body : bodies) {
-        CHECK(Ballots(body) == 1);
-    }
+    CHECK(Barriers(bodies[0]) == 0 && Ballots(bodies[0]) == 0);
+    CHECK(Barriers(bodies[1]) == 0 && Ballots(bodies[1]) == 1);
     const auto repeat = std::ranges::find_if(shader.program.syntax_list,
                                              [](const Node& node) { return node.type == Node::Type::Repeat; });
     CHECK(repeat != shader.program.syntax_list.end() && !DependsOnBallot(repeat->data.repeat.cond));
 }
 
+// Dumps production SPIR-V for a physical-GPU probe. The probe is external and headless; the suite
+// itself never needs a GPU.
+enum class ProbeGuard { None, Lower48, Upper16, Lower32, Upper32, Nested };
+enum class ProbePred { All, Lower48, Upper48, Even, LaneZero, InBody };
+enum class ProbeKind { Ballot, ReadLane };
+
+IR::U1 ProbePredicate(IR::IREmitter& ir, const IR::U32& lane, ProbePred pred) {
+    switch (pred) {
+    case ProbePred::All:
+        return ir.ILessThan(lane, ir.Imm32(64u), false);
+    case ProbePred::Lower48:
+        return ir.ILessThan(lane, ir.Imm32(48u), false);
+    case ProbePred::Upper48:
+        return ir.ILessThan(ir.Imm32(47u), lane, false);
+    case ProbePred::Even:
+        return ir.IEqual(ir.BitwiseAnd(lane, ir.Imm32(1u)), ir.Imm32(0u));
+    case ProbePred::LaneZero:
+        return ir.IEqual(lane, ir.Imm32(0u));
+    case ProbePred::InBody:
+        break;
+    }
+    return ir.ILessThan(lane, ir.Imm32(64u), false);
+}
+
+IR::U1 ProbeGuardCondition(IR::IREmitter& ir, const IR::U32& lane, ProbeGuard guard) {
+    switch (guard) {
+    case ProbeGuard::None:
+    case ProbeGuard::Nested:
+        return ir.ILessThan(lane, ir.Imm32(48u), false);
+    case ProbeGuard::Lower48:
+        return ir.ILessThan(lane, ir.Imm32(48u), false);
+    case ProbeGuard::Upper16:
+        return ir.ILessThan(ir.Imm32(15u), lane, false);
+    case ProbeGuard::Lower32:
+        return ir.ILessThan(lane, ir.Imm32(32u), false);
+    case ProbeGuard::Upper32:
+        return ir.ILessThan(ir.Imm32(31u), lane, false);
+    }
+    return ir.ILessThan(lane, ir.Imm32(48u), false);
+}
+
+void EmitProbeBody(IR::Block* block, const IR::Value& index, const IR::U32& lane,
+                   const IR::U1& predicate, bool predicate_in_body) {
+    IR::IREmitter ir{*block};
+    const IR::U1 pred =
+        predicate_in_body ? ir.ILessThan(lane, ir.Imm32(48u), false) : predicate;
+    const IR::U64 mask = ir.Ballot(pred);
+    const IR::Value parts = ir.UnpackUint2x32(mask);
+    const IR::U32 low{ir.CompositeExtract(parts, 0)};
+    const IR::U32 high{ir.CompositeExtract(parts, 1)};
+    const IR::U32 high_rank = ir.MaskedBitCount(high, ir.Imm32(0u), true);
+    const IR::U32 rank = ir.MaskedBitCount(low, high_rank, false);
+    const IR::U32 base = ir.IMul(IR::U32{index}, ir.Imm32(4u));
+    const IR::Value handle{ir.Imm32(0u)};
+    ir.StoreBufferU32(1, handle, ir.IAdd(base, ir.Imm32(0u)), low, {});
+    ir.StoreBufferU32(1, handle, ir.IAdd(base, ir.Imm32(1u)), high, {});
+    ir.StoreBufferU32(1, handle, ir.IAdd(base, ir.Imm32(2u)), rank, {});
+    ir.StoreBufferU32(1, handle, ir.IAdd(base, ir.Imm32(3u)),
+                      IR::U32{ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex)}, {});
+}
+
+void EmitProbeReadLane(IR::Block* block, const IR::Value& index) {
+    IR::IREmitter ir{*block};
+    const IR::U32 value = ir.ReadLane(IR::U32{index}, ir.Imm32(47u));
+    ir.StoreBufferU32(1, ir.Imm32(0u), ir.IMul(IR::U32{index}, ir.Imm32(4u)), value, {});
+}
+
+void DumpProbeShaders(const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory);
+    struct Case {
+        const char* name;
+        u32 threads;
+        ProbeGuard guard;
+        ProbePred pred;
+        ProbeKind kind;
+    };
+    const Case cases[] = {
+        {"both-halves-64", 64, ProbeGuard::Lower48, ProbePred::All, ProbeKind::Ballot},
+        {"lower-half-64", 64, ProbeGuard::Lower32, ProbePred::All, ProbeKind::Ballot},
+        {"upper-half-64", 64, ProbeGuard::Upper32, ProbePred::All, ProbeKind::Ballot},
+        {"upper-range-64", 64, ProbeGuard::Upper16, ProbePred::All, ProbeKind::Ballot},
+        {"no-guard-even-64", 64, ProbeGuard::None, ProbePred::Even, ProbeKind::Ballot},
+        {"lane-zero-64", 64, ProbeGuard::None, ProbePred::LaneZero, ProbeKind::Ballot},
+        {"no-active-lanes-64", 64, ProbeGuard::Lower32, ProbePred::Upper48, ProbeKind::Ballot},
+        {"lower-pred-64", 64, ProbeGuard::None, ProbePred::Lower48, ProbeKind::Ballot},
+        {"upper-pred-64", 64, ProbeGuard::None, ProbePred::Upper48, ProbeKind::Ballot},
+        {"both-halves-128", 128, ProbeGuard::Lower48, ProbePred::All, ProbeKind::Ballot},
+        {"upper-half-128", 128, ProbeGuard::Upper16, ProbePred::All, ProbeKind::Ballot},
+        {"partial-33", 33, ProbeGuard::Lower48, ProbePred::All, ProbeKind::Ballot},
+        {"partial-96", 96, ProbeGuard::Lower48, ProbePred::All, ProbeKind::Ballot},
+        {"nested-64", 64, ProbeGuard::Nested, ProbePred::All, ProbeKind::Ballot},
+        {"readlane-64", 64, ProbeGuard::None, ProbePred::All, ProbeKind::ReadLane},
+        {"readlane-128", 128, ProbeGuard::None, ProbePred::All, ProbeKind::ReadLane},
+        {"readlane-96", 96, ProbeGuard::None, ProbePred::All, ProbeKind::ReadLane},
+        {"unsupported-predicate-64", 64, ProbeGuard::Lower48, ProbePred::InBody, ProbeKind::Ballot},
+        {"unsupported-predicate-1024", 1024, ProbeGuard::Lower48, ProbePred::InBody, ProbeKind::Ballot},
+    };
+    std::ofstream manifest{directory / "cases.txt"};
+    for (const Case& c : cases) {
+        ComputeShader shader;
+        shader.runtime.hw.cs.workgroup_size = {c.threads, 1, 1};
+        IR::Block* entry = shader.Block();
+        IR::IREmitter pre{*entry};
+        const IR::U32 index = pre.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
+        const IR::U32 lane = pre.BitwiseAnd(index, pre.Imm32(63u));
+        if (c.kind == ProbeKind::ReadLane) {
+            EmitProbeReadLane(entry, index);
+            shader.Lower();
+            const std::vector<u32> spirv = shader.EmitProbe();
+            std::ofstream file{directory / (std::string(c.name) + ".spv"), std::ios::binary};
+            file.write(reinterpret_cast<const char*>(spirv.data()),
+                       static_cast<std::streamsize>(spirv.size() * sizeof(u32)));
+            manifest << c.name << ' ' << c.threads << ' ' << static_cast<int>(c.guard) << ' '
+                     << static_cast<int>(c.pred) << " 1 " << static_cast<int>(c.kind) << '\n';
+            continue;
+        }
+        const bool predicate_in_body = c.pred == ProbePred::InBody;
+        const IR::U1 predicate =
+            predicate_in_body ? IR::U1{} : ProbePredicate(pre, lane, c.pred);
+        const IR::U1 guard = ProbeGuardCondition(pre, lane, c.guard);
+        const IR::U1 inner = pre.ILessThan(pre.Imm32(15u), lane, false);
+        const auto body = [&](IR::Block* block) {
+            EmitProbeBody(block, index, lane, predicate, predicate_in_body);
+        };
+        if (c.guard == ProbeGuard::None) {
+            body(entry);
+        } else if (c.guard == ProbeGuard::Nested) {
+            shader.If(entry, [&](IR::IREmitter&) { return guard; }, [&](IR::Block* outer) {
+                shader.If(outer, [&](IR::IREmitter&) { return inner; }, body);
+            });
+        } else {
+            shader.If(entry, [&](IR::IREmitter&) { return guard; }, body);
+        }
+        shader.Lower();
+        const std::vector<u32> spirv = shader.EmitProbe();
+        std::ofstream file{directory / (std::string(c.name) + ".spv"), std::ios::binary};
+        file.write(reinterpret_cast<const char*>(spirv.data()),
+                   static_cast<std::streamsize>(spirv.size() * sizeof(u32)));
+        manifest << c.name << ' ' << c.threads << ' ' << static_cast<int>(c.guard) << ' '
+                 << static_cast<int>(c.pred) << ' ' << (shader.info.shared_memory_scratch_size != 0) << ' '
+                 << static_cast<int>(c.kind) << '\n';
+    }
+}
+
+void MaskedBitCountIsLoweredWithoutAWave64Ballot() {
+    ComputeShader shader;
+    IR::Block* entry = shader.Block();
+    IR::Block* body = shader.If(
+        entry,
+        [](IR::IREmitter& ir) {
+            return ir.ILessThan(ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex),
+                                ir.Imm32(48u), false);
+        },
+        [](IR::Block* inner) { EmitAppendIdiom(inner); });
+    shader.Lower();
+    CHECK(shader.info.wave64_divergent_ballot);
+    CHECK(Barriers(shader) == 3);
+    CHECK(Ballots(body) == 0);
+    size_t mbcnt = 0;
+    for (const IR::Block* block : shader.program.blocks) {
+        for (const IR::Inst& inst : *block) {
+            mbcnt += inst.GetOpcode() == IR::Opcode::MaskedBitCount32;
+        }
+    }
+    CHECK(mbcnt == 0);
+}
+
+void NativeSubgroup64LowersMaskedBitCountWithoutBarriers() {
+    ComputeShader shader;
+    shader.profile.subgroup_size = 64;
+    IR::Block* entry = shader.Block();
+    IR::IREmitter ir{*entry};
+    const IR::U64 mask = ir.Ballot(ir.ILessThan(ir.GetAttributeU32(IR::Attribute::LocalInvocationId),
+                                                ir.Imm32(4u), false));
+    const IR::Value parts = ir.UnpackUint2x32(mask);
+    (void)ir.MaskedBitCount(IR::U32{ir.CompositeExtract(parts, 0)}, ir.Imm32(0u), false);
+    shader.Lower();
+    CHECK(Barriers(shader) == 0);
+    CHECK(Ballots(entry) == 1);
+    size_t mbcnt = 0;
+    for (const IR::Inst& inst : *entry) {
+        mbcnt += inst.GetOpcode() == IR::Opcode::MaskedBitCount32;
+    }
+    CHECK(mbcnt == 0);
+    CHECK(Optimization::Wave64BinaryRevision(shader.info) == 0);
+}
+
 } // namespace
 
-int main() {
+static void PhiSelectingConstantsKeepsReadLaneSubgroupLocal() {
+    ComputeShader shader;
+    IR::Block* entry = shader.Block();
+    const auto lane_predicate = [](IR::IREmitter& ir) {
+        return ir.ILessThan(ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex), ir.Imm32(32u), false);
+    };
+    IR::Block* first_body = shader.If(entry, lane_predicate, [](IR::Block*) {});
+    IR::Block* merge = shader.program.blocks.back();
+    auto& selected = *merge->PrependNewInst(merge->begin(), IR::Opcode::Phi);
+    selected.SetFlags(IR::Type::U32);
+    selected.AddPhiOperand(entry, IR::Value{0u});
+    selected.AddPhiOperand(first_body, IR::Value{1u});
+    const auto phi_predicate = [&](IR::IREmitter& ir) {
+        return ir.IEqual(IR::U32{IR::Value{&selected}}, ir.Imm32(1u));
+    };
+    IR::Block* body = shader.If(merge, phi_predicate, [](IR::Block* block) {
+        IR::IREmitter ir{*block};
+        const auto index = ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
+        ir.WriteShared(32, ir.ReadLane(index, ir.Imm32(47u)), ir.Imm32(0u));
+    });
+    shader.Lower();
+    CHECK(Barriers(shader) == 0);
+    CHECK(std::ranges::any_of(*body, [](const auto& inst) { return inst.GetOpcode() == IR::Opcode::ReadLane; }));
+}
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view{argv[1]} == "--dump-spirv") {
+        DumpProbeShaders(argv[2]);
+        std::printf("dumped probe shaders\n");
+        return 0;
+    }
     UniformBallotIsLowered();
     LoweredShadersGetANewBinaryRevision();
     MultipleWavePairsAndPartialWorkgroups();
+    BallotSpirv();
+    DivergentMaskAndLaneRankReference();
     UniformConditionsStillLower();
     DivergentConditionsKeepBarriersOut();
     NestedDivergence();
+    BallotAfterReconvergenceIsHoisted();
+    NestedDivergentBallotsShareTheRendezvous();
+    BallotInsideLoopStaysSubgroupWide();
+    GuardedLoadStaysInItsBranch();
+    SharedMemoryLimitPreventsExchange();
+    BallotAfterLoopIsHoisted();
+    UnsupportedSubgroupsAreNotLowered();
+    DivergentBallotSpirvKeepsTheBallotConverged();
+    MaskedBitCountIsLoweredWithoutAWave64Ballot();
+    NativeSubgroup64LowersMaskedBitCountWithoutBarriers();
+    BallotAndReadLaneAfterReconvergence();
+    PhiSelectingConstantsKeepsReadLaneSubgroupLocal();
     ReportAppendIdiomStaysSafe();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

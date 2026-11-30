@@ -6,28 +6,31 @@
 set -u
 root="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$root" || exit 2
+source "$root/tools/_test_temp.sh"
+cxx=${CXX:-g++}
 
 flags=(-std=c++20 -fsyntax-only -Wall -Wextra -Ilauncher -Isrc -Igpu/shim -Ithird_party/trg-launcher/include)
 failed=0
 for unit in launcher/header_art.cpp launcher/page_icons.cpp launcher/incident_report.cpp launcher/log_scrubber.cpp launcher/report_history.cpp; do
-    output="$(g++ "${flags[@]}" "$unit" 2>&1)" || failed=1
+    output="$("$cxx" "${flags[@]}" "$unit" 2>&1)" || failed=1
     [[ $output == *"warning:"* ]] && failed=1
     [[ -n $output ]] && printf '%s\n' "$output"
 done
 for header in trg/layout.h trg/page_navigation.h frame_pacer.h launcher_renderer.h graphics_cards.h startup_timing.h aln_vulkan_probe.h; do
-    output="$(printf '#include <%s>\n' "$header" | g++ "${flags[@]}" -x c++ - 2>&1)" || failed=1
+    output="$(printf '#include <%s>\n' "$header" | "$cxx" "${flags[@]}" -x c++ - 2>&1)" || failed=1
     [[ $output == *"warning:"* ]] && failed=1
     [[ -n $output ]] && printf '%s\n' "$output"
 done
 echo "LINUX-LAUNCHER|syntax|$([ "$failed" = 0 ] && echo PASS || echo FAIL)"
 
 # The renderer order, attempts and fallback, the Vulkan probe and the startup logic are pure: they run here for real.
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+work=$(new_test_temp_directory "$root" aln-linux-launcher) || exit 2
+trap 'remove_owned_test_tree "$root" "$work" || exit 2' EXIT
+export TMPDIR=$work TMP=$work TEMP=$work
 run_suite() {
     local name=$1 ok=1
     shift
-    g++ -std=c++20 -Wall -Wextra -Werror -Ilauncher -Isrc -Igpu/shim -DALN_SOURCE_DIR="\"$root\"" "$@" -o "$work/$name" \
+    "$cxx" -std=c++20 -Wall -Wextra -Werror -pthread -Ilauncher -Isrc -Igpu/shim -DALN_SOURCE_DIR="\"$root\"" "$@" -o "$work/$name" \
         > "$work/$name.build" 2>&1 || ok=0
     cat "$work/$name.build"
     if [ "$ok" = 1 ]; then "$work/$name" || ok=0; fi

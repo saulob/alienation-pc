@@ -163,11 +163,7 @@ static int core_files_stay_local(char *pattern, size_t size) {
     return pattern[0] && pattern[0] != '|' && !strchr(pattern, '/');
 }
 
-static void remove_folder(const char *dir) {
-    char command[4400];
-    snprintf(command, sizeof(command), "rm -rf '%s'", dir);
-    if (system(command)) printf("note: %s was not removed\n", dir);
-}
+#include "test_root_guard.h"
 
 typedef struct {
     const char *mode;
@@ -177,20 +173,24 @@ typedef struct {
 } Case;
 
 static int run_case(const char *self, const Case *test, long core_limit, int *core_dumped) {
-    char dir[256];
-    snprintf(dir, sizeof(dir), "/tmp/aln-fault-signal-%d-%s", (int)getpid(), test->mode);
-    remove_folder(dir);
-    if (mkdir(dir, 0700)) {
-        printf("FAILED: %s: no folder\n", test->mode);
+    AlnTestTemp fixture;
+    if (!aln_test_temp_create(&fixture, "aln-fault-signal", ALN_SOURCE_DIR)) {
+        printf("FAIL: %s: no temporary folder\n", test->mode);
         ++failures;
         return 0;
     }
+    const char *dir = fixture.path;
     char limit_text[32];
     snprintf(limit_text, sizeof(limit_text), "%ld", core_limit);
     const pid_t child = fork();
     if (child == 0) {
         execl(self, self, "--child", test->mode, dir, limit_text, (char *)NULL);
         _exit(95);
+    }
+    if (child < 0) {
+        CHECK(child > 0);
+        CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
+        return 0;
     }
     int status = 0, ended = 0;
     for (int wait = 0; wait < 1000 && !ended; ++wait) {
@@ -227,7 +227,7 @@ static int run_case(const char *self, const Case *test, long core_limit, int *co
         if (!strstr(log, *text)) { printf("FAILED: %s: log lacks \"%s\"\n", test->mode, *text); ++failures; }
     *core_dumped = WIFSIGNALED(status) && WCOREDUMP(status);
     if (failures != before && log) printf("---- %s log ----\n%s\n", test->mode, log);
-    remove_folder(dir);
+    CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
     return ended;
 }
 

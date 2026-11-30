@@ -1,3 +1,4 @@
+#include "test_temp_dir.h"
 // Unsupported-build diagnostics without a window: identification, SELF and ELF layout, modules and the in-memory image,
 // the production locators and verifiers on synthetic images, stream.dat blocks and Stated bytecode, the report and its
 // path through Bug Report, and the install flow refusing without writing. The prepared builds in game\prepared, when
@@ -994,7 +995,10 @@ void TestSafety(const fs::path& scratch) {
     const BuildDiagnosis d = Diagnose(source.get(), sfo);
     CHECK(d.classification == SourceClass::kAlienation && Snapshot(game) == before);
     CHECK(Has(d, "Render Resolution: accepted") && Snapshot(game) == before);
-    if (linked) CHECK(Has(d, " links not followed"));
+    if (linked) {
+        CHECK(Has(d, " links not followed"));
+        CHECK(fs::remove(game / "Havok" / "escape"));
+    }
 
     // A file larger than the limits is never read whole.
     MemorySource giant(true);
@@ -1157,7 +1161,7 @@ void TestPreparedBuilds(const fs::path& scratch) {
             const Bytes boot = ReadBytes(image / "boot.bin");
             CHECK(boot.size() > linked.image.size() &&
                   std::equal(linked.image.begin(), linked.image.end(), boot.end() - std::ptrdiff_t(linked.image.size())));
-            fs::remove_all(written);
+            CHECK(RemoveTestSubtree(scratch, written));
         } else {
             std::printf("note: build/image/%s is absent; the boot image comparison was not run\n", build.folder);
         }
@@ -1273,10 +1277,8 @@ void TestRealPackages() {
 } // namespace
 
 int main() {
-    const fs::path scratch = fs::temp_directory_path() / "aln-build-diagnostics-tests";
-    std::error_code ec;
-    fs::remove_all(scratch, ec);
-    fs::create_directories(scratch);
+    const TestTempDir fixture("aln-build-diagnostics");
+    const auto& scratch = fixture.path;
     TestIdentity();
     TestExecutable();
     TestModules();
@@ -1288,7 +1290,6 @@ int main() {
     TestInstallFlow(scratch);
     TestPreparedBuilds(scratch);
     TestRealPackages();
-    fs::remove_all(scratch, ec);
     std::printf("%d checks, %d failures\n", checks, failures);
     std::printf("%s\n", failures ? "FAILED" : "build diagnostics tests passed");
     return failures ? 1 : 0;

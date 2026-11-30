@@ -1,3 +1,4 @@
+#include "test_temp_dir.h"
 // Updater tests: semantic versions, release parsing, SHA-256, ZIP path safety, staging validation and rollback.
 // Run: aln-update-tests
 
@@ -39,19 +40,8 @@ int g_checks = 0;
     }                                                               \
   } while (0)
 
-class TempDir {
- public:
-  TempDir() {
-    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-    path = std::filesystem::temp_directory_path() / ("aln-update-tests-" + std::to_string(now));
-    std::error_code ec;
-    std::filesystem::create_directories(path, ec);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-  std::filesystem::path path;
+struct TempDir : TestTempDir {
+    TempDir() : TestTempDir("aln-update-tests") {}
 };
 
 void WriteFile(const std::filesystem::path& path, const std::string& content) {
@@ -251,7 +241,7 @@ void TestZipAndStaging() {
 
   WriteFile(flat_root / "game" / "eboot.bin", "game");
   CHECK(!ValidateStaging(flat_root, {"alienation.exe"}, error));
-  std::filesystem::remove_all(flat_root / "game");
+  CHECK(RemoveTestSubtree(temp.path, flat_root / "game"));
 
   WriteFile(flat_root / "alienation.ini", "settings");
   CHECK(!ValidateStaging(flat_root, {"alienation.exe"}, error));
@@ -259,13 +249,13 @@ void TestZipAndStaging() {
 
   WriteFile(flat_root / "logs" / "a.log", "log");
   CHECK(!ValidateStaging(flat_root, {"alienation.exe"}, error));
-  std::filesystem::remove_all(flat_root / "logs");
+  CHECK(RemoveTestSubtree(temp.path, flat_root / "logs"));
 
   for (const char* folder : {"game", "user", "logs", "cache", "settings", "saves", "profiles", "online-instances"}) {
     WriteFile(flat_root / folder / "nested" / "note.txt", "x");
     CHECK(!ValidateStaging(flat_root, {"alienation.exe"}, error));
     CHECK(ListStagingFiles(flat_root, error).empty() && !error.empty());
-    std::filesystem::remove_all(flat_root / folder);
+    CHECK(RemoveTestSubtree(temp.path, flat_root / folder));
   }
 
   CHECK(!ValidateStaging(flat_root, {"missing.exe"}, error));
@@ -284,7 +274,7 @@ void TestZipAndStaging() {
     CHECK(!bytes.empty());
     WriteFile(unsafe_archive, bytes);
     const std::filesystem::path unsafe_staging = temp.path / "unsafe-staging";
-    std::filesystem::remove_all(unsafe_staging);
+    CHECK(RemoveTestSubtree(temp.path, unsafe_staging));
     if (!ExtractZip(unsafe_archive, unsafe_staging, {}, error)) {
       ++rejected;
     }
@@ -321,7 +311,7 @@ void TestZipAndStaging() {
   for (const char* name : {"AlienationPC-v0.7.0-windows-x64/assets/recomplauncher.json",
                            "AlienationPC-v0.7.0-windows-x64/settings.json", "user/recomplauncher.json"}) {
     const std::filesystem::path other_staging = temp.path / "manifest-other-staging";
-    std::filesystem::remove_all(other_staging);
+    CHECK(RemoveTestSubtree(temp.path, other_staging));
     WriteFile(manifest_archive, MakeZip({{"AlienationPC-v0.7.0-windows-x64/alienation.exe", "launcher"}, {name, "{}"}}));
     CHECK(!ExtractZip(manifest_archive, other_staging, {}, error));
   }

@@ -789,16 +789,23 @@ size_t Occurrences(const std::string& text, const std::string& needle) {
 void TestStaleCacheBypassed() {
     using PipelineCachePolicy::ShaderBinaryName;
     const auto gds = Optimization::SpawnLoopBoundRevision(ComputeInfo(true));
+    auto wave64_info = ComputeInfo(true);
+    wave64_info.shared_memory_scratch_size = 8;
+    const u32 combined = gds + Optimization::Wave64BinaryRevision(wave64_info);
     for (const u64 hash : std::initializer_list<u64>{Spawner106, Spawner100, 0xc7ba9905ULL}) {
         for (const size_t perm : {size_t{0}, size_t{1}}) {
             CHECK(ShaderBinaryName(hash, perm, gds) != ShaderBinaryName(hash, perm, 0));
             CHECK(ShaderBinaryName(hash, perm, gds) != ShaderBinaryName(hash, perm, 1));
+            CHECK(ShaderBinaryName(hash, perm, combined) != ShaderBinaryName(hash, perm, gds + 100));
+            CHECK(ShaderBinaryName(hash, perm, combined) != ShaderBinaryName(hash, perm, gds + 101));
+            CHECK(ShaderBinaryName(hash, perm, combined) != ShaderBinaryName(hash, perm, gds));
         }
     }
     CHECK(ShaderBinaryName(Spawner106, 0, 0) == "0x00000000e114750a_0");
     CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r2");
-    CHECK(ShaderBinaryName(Spawner106, 0, gds + Optimization::Wave64LoweringRevision) ==
+    CHECK(ShaderBinaryName(Spawner106, 0, gds + 100) ==
           "0x00000000e114750a_0_r102");
+    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r106");
     CHECK(ShaderBinaryName(0x03813bb4ULL, 2, Optimization::SpawnLoopBoundRevision(ComputeInfo(false))) ==
           "0x0000000003813bb4_2");
 
@@ -806,7 +813,7 @@ void TestStaleCacheBypassed() {
         ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp");
     CHECK(Occurrences(serialization, "\"{:#018x}_{}\"") == 0);
     const size_t binary_uses = Occurrences(serialization, "BlobType::ShaderBinary");
-    CHECK(binary_uses >= 3);
+    CHECK(binary_uses == 2);
     CHECK(Occurrences(serialization, "SpirvBlobName(") == binary_uses + 1);
     for (size_t at = serialization.find("BlobType::ShaderBinary"); at != std::string::npos;
          at = serialization.find("BlobType::ShaderBinary", at + 1)) {
@@ -819,14 +826,15 @@ void TestStaleCacheBypassed() {
     }
     CHECK(serialization.find("const u32 spawn = Shader::Optimization::SpawnLoopBoundRevision(info);") !=
           std::string::npos);
-    CHECK(serialization.find("const u32 wave64 = Shader::Optimization::Wave64BinaryRevision(info);") !=
+    CHECK(serialization.find("Shader::Optimization::Wave64BinaryRevision(info)") !=
           std::string::npos);
     CHECK(serialization.find("const u32 revision = wave64 ? spawn + wave64 : spawn;") != std::string::npos);
     CHECK(serialization.find("SpirvBlobName(info, perm_idx)") != std::string::npos);
-    CHECK(serialization.find("SpirvBlobName(program->info, perm_idx)") != std::string::npos);
-    CHECK(serialization.find("SpirvBlobName(candidate->info, loaded_idx)") != std::string::npos);
-    CHECK(serialization.find("SpirvBlobName(loaded_info, loaded_idx)") != std::string::npos);
-    CHECK(serialization.find("SpirvBlobName(stage->program->info, stage->perm_idx)") != std::string::npos);
+    CHECK(serialization.find("LoadShaderSpirv(program->info, spec.runtime_info, perm_idx") != std::string::npos);
+    CHECK(serialization.find("LoadShaderSpirv(candidate->info, spec.runtime_info, loaded_idx") != std::string::npos);
+    CHECK(serialization.find("LoadShaderSpirv(loaded_info, spec.runtime_info, loaded_idx") != std::string::npos);
+    CHECK(serialization.find("LoadShaderSpirv(stage->program->info, stage->spec.runtime_info,") !=
+          std::string::npos);
 
     const std::string cache = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp");
     CHECK(cache.find("RegisterShaderBinary(std::move(build->binary), build->info, build->permutation);") !=

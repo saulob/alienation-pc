@@ -332,7 +332,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .max_geometry_output_vertices = instance.MaxGeometryOutputVertices(),
         .max_geometry_total_output_components = instance.MaxGeometryTotalOutputComponents(),
         .supported_spirv = SpirvVersion1_6,
-        .subgroup_size = instance.SubgroupSize(),
+        .subgroup_size = instance.RequiredComputeSubgroupSize()
+                             ? instance.RequiredComputeSubgroupSize()
+                             : instance.SubgroupSize(),
         .sparse_page_shift = sparse_page_shift,
         .support_int8 = instance.IsShaderInt8Supported(),
         .support_int16 = instance.IsShaderInt16Supported(),

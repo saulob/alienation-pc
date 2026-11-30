@@ -152,7 +152,7 @@ Add-Exes $s @(
     , @('aln-gpu-write-through-settings-tests', 'ALN-ISSUE13: the launcher''s Graphics GPU Performance (Experimental) choice (Off (Default) / On, plain help text) saved as gpu_write_through, Off by default for new and older settings files, On and back Off, Reset, missing and invalid values Off, launcher and game reading every value alike, read once per game start (a change during a session waits for the next start), the startup line always printed, no environment variable, no in-game switch, the Graphics page rows kept in order; ALN-ISSUE5: the On and Off runs of the manual comparison start from the launcher alone; ALN-GNXP8B: the Options menu with the capture row')
     , @('aln-pipeline-cache-tests', 'ALN-JBAVZY: the store state each run reports: the first run after installation cold (new store), later runs and restarts warm (store reused), a changed profile, another build, a corrupt or missing identity record each cold with its reason; persistent Vulkan pipeline cache hardening: sealed blobs reject truncated, empty, zero-filled, bit-flipped, trailing-garbage and old unsealed files and rebuild; corrupt vector counts, string lengths and reads past the end are skipped as corrupt data before any allocation; atomic writes keep the previous file on a failed write, replace it exactly otherwise, leave no temporary file, never share one between writers, and orphans are removed at open; the IO queue count stays exact under concurrent producers, the worker keeps the queue alive, Close drains for a bounded time; cache identity per game build and serialization layout, corrupt identity rebuilds, a driver change keeps the store; a refused warm-up pipeline is dropped and never fatal, a game pipeline gets one clean retry and a second refusal stays fatal, parallel warm-up failures select serial builds only for that GPU and driver, game builds go ahead of warm-up builds; driver pipeline binaries (graphics and compute) and their fallbacks are untouched; startup with pipeline binaries: background warm-up first, on demand when it cannot start or ALN_PIPELINE_ON_DEMAND is set to anything but empty or 0, the path without binaries and the concurrent-read guard unchanged; the startup order records pipelines used after an earlier snapshot (a mid-session save does not freeze the list); fast-start validated binary key index (hit without key query/compile, cold/stale/partial/zero-entry/corrupt/GPU/driver/build/schema/version invalidation, single-entry failure isolation, next-launch persistence), startup-priority ordering, on-demand disk shader restoration, claim-based duplicate avoidance and deterministic Drain shutdown during active warm-up, the warm-up reader pool split across the entry list with one stage table per reader, a stored permutation reused from any slot before translating it again; ALN-VECBNJ: unchanged by the pipeline build counters of the stall snapshot; ALN-ISSUE14: a warm restore that loads another specialization into the next slot never gives the draw that slot''s fetch data, SPIR-V hash or pipeline key, nor writes the draw''s permutation over it on disk (six warm sessions over one store; the replayed upstream choice gets it wrong)', 100)
     , @('aln-render-lifetime-tests','memory-pressure warnings (image over budget or in system memory, buffer over budget, arena backing) bounded to the first 16 and every 512th with its count, trace records and fatal lines unthrottled; ALN-GKAQG9: a sampler lives until the GPU finishes its last draw, bounded under a lagging GPU; an evicted sampler is retired through the scheduler and destroyed once, after the tick open at eviction, even when its draw landed in a later tick than its stamp, and nothing more while the GPU stalls; buffers retry only a budget refusal, once, over budget with their other flags kept, and images move on only for a full device memory without adding requirements; ALN-XXJJ7R: texture cache eviction stays bounded past pinned render targets and under critical pressure, LRU list whole under concurrent touch and free, frame image budget fallback, suboptimal images presented; ALN-MKL8FP: with the report''s thresholds every pressured pass reaches idle images past a pinned prefix larger than its budget, and the cache shrinks; Issue #9: on a 6 GB card at 3360x1440 the cache stays under the device budget with critical passes evicting past forty pinned render targets; ALN-7E2Z9T: eviction decisions unchanged for every flag and tiling combination (only clean GPU-written images are downloadable, tiled ones stay), each evicted image classified by what rebuilds it (guest memory, GPU buffers, CPU overwrite, dropped GPU-only content, written back), re-created images found among the last 256 evicted, and the report''s 1035 s of pressure summarized in one exact line a minute that keeps every eviction and fits the bug report''s 64 KiB log tail; ALN-ISSUE14: the production GC thresholds for 2, 4, 6, 8 and 12 GiB heaps and both Issue #14 logs (1536/3072 and 1829/3658 MiB), the pressure mark raised by the driver usage eviction cannot free, never past the 1 GiB spacing or the critical mark, the Windows log''s working set no longer evicted and created again, the Linux log''s streaming kept under the startup budget, budget now in the summary line; SRT walkers restored from a warm shader cache before any is compiled are fault-handled (patched to read zero) like compiled ones; ALN-LFSFCL/ALN-GJD59K: texture GC marks never above 90/75 percent of the driver''s current budget (the reports'' 2800 MiB budget under a 3072 MiB critical mark), a 6000-tick run of the reports'' machine stays under the live budget only with them, a recovery pass after device memory was full evicts every unpinned image old enough, the summary names sparse backing and recovery passes; ALN-GNXP8B: texture cache with the whole-image uploaded-content check and a non-pressured GC pass waiting 120 ticks and stopping below its trigger')
-    , @('aln-wave64-lowering-tests', 'ALN-NKBTJV: the GDS append idiom of the report''s compute shaders keeps its Ballot subgroup-wide, with no barrier and an append index free of it, in nested branches and a loop; ALN-XXJJ7R: wave64 Ballot lowering adds no workgroup barrier under conditions from atomics, GDS append, shared memory, wave-uniform values or written buffers, nested or not; ALN-GNXP8B: the 64-bit result is read from the pair''s shared word, never from the odd subgroup''s own slot (the next pair) or past the scratch; only shaders that received this lowering get a new SPIR-V cache revision, so the old modules are not reused and everything else stays warm; multiple wave pairs and 33, 64, 96 and 128-thread workgroups keep every pair read inside the scratch and two barriers per lowered operation, also with two Ballots in one block')
+    , @('aln-wave64-lowering-tests', 'ALN-4GDQDQ: production IR and SPIR-V on subgroup32 and subgroup64 profiles, a CPU reference for EXEC masks and lane ranks, aligned scratch bounds, partial waves, hoisted divergent ballots and cache revision, and preservation of the divergent GDS append index without workgroup barriers', 100)
     , @('aln-spawn-loop-bound-tests', 'issue #10: every particle spawn loop (one GDS append per index, all writes under the append budget, counters that only grow) stops appending once its budget is spent: normal emitters keep every particle, slot and counter value; saturated, infinite, NaN, negative and extreme emitters finish within budget + 2 appends per lane with the original counter value; near-miss loops are untouched; a bounded loop is printed to the normal log; SPIR-V cached before the bound is never preloaded or warmed up; ALN-GNXP8B: the GDS compute shader cache revision named once')
     , @('aln-gpu-crash-trace-tests', 'GPU crash trace and geometry output; ALN-2RDFRU: pipelines of unfinished ticks, heap kinds and budget crossings, buffer fallbacks; ALN-XXJJ7R: a GPU assertion ends through the fatal stop after the GPU trace; ALN-GLZYXD: draw, present, flip and sparse-bind ticks kept per timeline, unfinished-tick pipelines only from draw submissions, a failure on the present timeline printed as one, one fault report and the first failure''s trace kept; issue #10: an unfinished submission names every compute shader, at most 16 graphics pipelines and its newest 32 dispatches in order; ALN-S396F4: trace lines stay whole while another thread writes to the same unbuffered log, an indirect dispatch is printed as indirect (not 0x0x0), line writer cut and format, Vulkan layers and drivers chosen through the environment listed with paths hidden, a module in the game folder marked as such; ALN-X3L4LH: a texture binding is redirected to the depth-stencil image linked at its address only when that image holds the binding''s levels and layers (the report''s 16-layer storage view on a 1 x 1 depth image; levels and layers checked each on its own, zero-sized and overflowing ranges, stale, unregistered and missing links, run on headless Image objects), every depth redirect site passes its view range, a resolved image must cover the requested levels and the requested layers each on its own, Image::GetBarriers partial, full, repeated and zero-sized transitions index only existing subresources, and the report''s transition logs the image metadata once before the barrier assertion ends the process; ALN-PJ28VW: the report''s Intel Arc event shape (a submit and wait per draw tick, DrawRec and present submits between them, tick 1019599 never completed, the wait on 1019601 ended by the semread loss) prints how long each timeline had not advanced, how long the failed wait ran, the longest wait that returned and a wait still pending, the newest 48 events in full with their age, older successful submits and waits as one line per thread and timeline while other events stay whole, under 9 KiB; compute subgroup width on the device line (64 required, fixed, chosen by the driver, unknown); ALN-JBAVZY: a device fault address placed among the buffer device address ranges recorded at creation and destruction (inside with offset and guest address, at the first byte, at the end and past it, outside with the nearest ranges, a destroyed buffer, a reused address with the destroyed one named, two overlapping buffers, nothing recorded, instruction pointers not compared), a fault report reading while another thread creates and destroys buffers, the map bounded at its capacity, the cost of the notes and records measured; the unfinished tick names its raw device-address readers apart, and the trace states a warm or cold shader store with the shaders translated and restored from disk; ALN-SWYMQ3: every vkCmdCopyImage region of Runtime::CopyImage stays inside both images (the report''s 4 layers into a grown 5-layer image copies layers 0..3 and leaves the fifth to the guest upload, 5 into 4, matching layers, partial mips, mismatched sizes, 1 x 1 tails, 3D into a deeper or shallower 3D, 2D array into 3D and back with too few or matching layers, aspects per side), and the report''s event order (the coerced copy between the wait on draw tick 1100000 and the DrawRec submit of 1100001, the semwait loss on 1100003) prints the copy kind, both images'' type, color or depth, layers, base, levels, size and format, the destination''s prior layout and the layers copied, once per coerced mip, never for matching layers; ALN-LFSFCL: a recovered sparse backing allocation is named in the trace with its pieces, memory type and GPU wait')
     , @('aln-gpu-recording-tests', 'GPU deferred command recording')
@@ -185,7 +185,9 @@ foreach ($choice in 'back+dpad_up', 'l1+dpad_up', 'r1+dpad_up', 'off') {
 }
 Add-Suite $s 'python' 'tests\controller_prompts_static_tests.py' 'Xbox and PlayStation prompt data, mapping and callout scenes'
 Add-Suite $s 'python' 'tests\prompt_language_tests.py' 'prompt glyph atlases, font cells per language and build, and DLC language independence'
-Add-Suite $s 'python' 'tools\prompts\verify_prompts.py' 'generated controller artwork, mip chain and callout anchors'
+Add-Suite $s 'python' 'tests\python_bytecode_tests.py' 'isolated Python runs disable bytecode caches and prompt checks export nothing'
+Add-Suite $s 'python' 'tests\tree_snapshot_tests.py' 'working tree snapshots detect changes, errors and warnings deterministically'
+Add-Suite $s 'python' 'tools\prompts\verify_prompts.py' 'generated controller artwork, mip chain and callout anchors' @{ Args = @('--no-export') }
 
 $s = 'Game patches'
 Add-Exes $s @(
@@ -313,7 +315,9 @@ if ($suites.Count -eq 0) {
 # ---------------------------------------------------------------------------------------------------------------------
 # Running things
 # ---------------------------------------------------------------------------------------------------------------------
-$tempDir = Join-Path ([IO.Path]::GetTempPath()) "aln-test-$PID"
+. (Join-Path $root 'tests\support\test_temp_dir.ps1')
+$fixture = New-TestTempDirectory 'aln-test' $root
+$tempDir = $fixture.Path
 
 function ConvertTo-CmdArg([string]$Text) {
     if ($Text -eq '' -or $Text -match '[\s"&|<>^()]') { return '"' + ($Text -replace '"', '""') + '"' }
@@ -333,7 +337,6 @@ function Stop-LiveProcess {
 # Runs a program with stdout and stderr merged in order into a file, a timeout and no window; returns the exit code and lines.
 # While it runs, $script:WaitHook gets the output file every 250 ms.
 function Invoke-Process([string]$File, [string[]]$Arguments = @(), [string]$WorkDir = $root, [int]$TimeoutSec = 900) {
-    New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
     $out = Join-Path $tempDir ('out-{0}.txt' -f [guid]::NewGuid().ToString('N'))
     $command = (@($File) + $Arguments | ForEach-Object { ConvertTo-CmdArg $_ }) -join ' '
     $info = New-Object System.Diagnostics.ProcessStartInfo
@@ -378,7 +381,7 @@ function Get-VenvPythonOrNull {
         $python = Get-VenvPython
         if ($python) {
             $statement = 'import ' + (@($script:PythonPackages.Keys) -join ', ')
-            $probe = Invoke-Process $python @('-I', '-c', $statement) $root 120
+            $probe = Invoke-Process $python @('-I', '-B', '-c', $statement) $root 120
             if ($probe.Code -eq 0) { $script:VenvPython = $python }
         }
     }
@@ -584,25 +587,15 @@ function Test-GitWhitespace {
     return New-Result $code @($lines)
 }
 
-function Get-TreeFingerprint {
-    $parts = New-Object System.Collections.Generic.List[string]
-    foreach ($arguments in @('diff'), @('diff', '--cached'), @('ls-files', '--others', '--exclude-standard'), @('ls-files', '--stage')) {
-        $parts.Add((Get-GitLines $arguments).Lines -join "`n")
-    }
-    $untracked = @((Get-GitLines @('ls-files', '--others', '--exclude-standard')).Lines | Where-Object { $_ })
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        foreach ($relative in $untracked) {
-            $path = Join-Path $root $relative
-            if (Test-Path -LiteralPath $path -PathType Leaf) { $parts.Add($relative + ':' + [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($path)))) }
-        }
-        return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($parts -join "`n"))))
-    } finally { $sha.Dispose() }
+function Invoke-TreeSnapshot([string[]]$Arguments) {
+    $python = Get-Python
+    if (-not $python) { return New-Result 2 @('Python is required for working tree snapshots') }
+    return Invoke-Process $python.Exe ($python.Args + @('-I', '-B', (Join-Path $root 'tools\tree_snapshot.py')) + $Arguments) $root 120
 }
 
 function Test-TreeUnchanged {
-    $after = Get-TreeFingerprint
-    if ($after -ne $script:TreeBefore) { return New-Result 1 @('a suite changed tracked, staged or untracked files: compare git status and git diff with the state before the run') }
+    $result = Invoke-TreeSnapshot @('compare', $script:TreeBefore, $script:TreeCurrent)
+    if ($result.Code -ne 0) { return New-Result 1 (@('working tree differs from the start:') + $result.Lines) }
     return New-Result 0 @('git state identical before and after')
 }
 
@@ -652,10 +645,10 @@ function Get-StaleTargets([string[]]$Targets) {
     if (-not $script:NinjaReady -or -not $Targets.Count) { return @() }
     $manifest = Invoke-Process 'ninja' @('-C', $buildDir, 'build.ninja') $root 600
     if ($manifest.Code -ne 0) { return @() }
-    $planFile = Join-Path $buildDir 'build.plan.ninja'
+    $planFile = Join-Path $tempDir 'build.plan.ninja'
     try {
         Copy-Item -LiteralPath (Join-Path $buildDir 'build.ninja') -Destination $planFile -Force
-        $plan = Invoke-Process 'ninja' (@('-C', $buildDir, '-f', 'build.plan.ninja', '-n', '-k', '0') + $Targets) $root 300
+        $plan = Invoke-Process 'ninja' (@('-C', $buildDir, '-f', $planFile, '-n', '-k', '0') + $Targets) $root 300
     } finally {
         Remove-Item -LiteralPath $planFile -Force -ErrorAction SilentlyContinue
     }
@@ -678,6 +671,14 @@ function Get-BinaryProblem([string]$Name) {
     return $null
 }
 
+function Invoke-NativeSuite([string]$Exe, [string[]]$Arguments = @(), [int]$TimeoutSec = 900) {
+    $directory = Join-Path $tempDir ('suite-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $directory -ErrorAction Stop | Out-Null
+    $env:TEMP = $env:TMP = $env:TMPDIR = $directory
+    try { return Invoke-Process $Exe $Arguments $directory $TimeoutSec }
+    finally { $env:TEMP = $env:TMP = $env:TMPDIR = $tempDir }
+}
+
 function Invoke-SuiteRun($Suite) {
     switch ($Suite.Kind) {
         'check' { return & $Suite.Options['Run'] }
@@ -691,20 +692,20 @@ function Invoke-SuiteRun($Suite) {
                     @(Get-ChildItem -LiteralPath (Join-Path $root 'game') -Filter '*.pkg' -File -ErrorAction SilentlyContinue).Count) { $folder = Join-Path $root 'game' }
                 if ($folder -and -not (Test-Path -LiteralPath $folder -PathType Container)) { return New-Result 1 @("the real package folder does not exist: $folder") }
                 $previous = $env:ALN_TEST_PACKAGES
-                $env:ALN_TEST_PACKAGES = $folder
-                try { return Invoke-Process $exe @() $root }
+                $env:ALN_TEST_PACKAGES = if ($folder) { (Get-Item -LiteralPath $folder).FullName }
+                try { return Invoke-NativeSuite $exe }
                 finally { $env:ALN_TEST_PACKAGES = $previous }
             }
             if ($Suite.Options['DlcPackages']) {
                 if ($DlcPackages -and -not (Test-Path -LiteralPath $DlcPackages -PathType Container)) { return New-Result 1 @("the real DLC package folder does not exist: $DlcPackages") }
                 $previousDlc = $env:ALN_TEST_DLC_PACKAGES
-                $env:ALN_TEST_DLC_PACKAGES = $DlcPackages
-                try { return Invoke-Process $exe @() $root }
+                $env:ALN_TEST_DLC_PACKAGES = if ($DlcPackages) { (Get-Item -LiteralPath $DlcPackages).FullName }
+                try { return Invoke-NativeSuite $exe }
                 finally { $env:ALN_TEST_DLC_PACKAGES = $previousDlc }
             }
             $arguments = @()
             if ($Suite.Options['Args']) { $arguments = @($Suite.Options['Args']) }
-            return Invoke-Process $exe $arguments $root
+            return Invoke-NativeSuite $exe $arguments
         }
         'python' {
             $python = Get-VenvPythonOrNull
@@ -713,7 +714,7 @@ function Invoke-SuiteRun($Suite) {
             }
             $script = Join-Path $root $Suite.Name
             if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { return New-Result 127 @("missing script: $script") }
-            return Invoke-Process $python @('-I', $script) $root
+            return Invoke-Process $python (@('-I', '-B', $script) + @($Suite.Options['Args'] | Where-Object { $_ })) $root
         }
         'script' {
             $script = Join-Path $root $Suite.Name
@@ -736,7 +737,7 @@ function Invoke-SuiteRun($Suite) {
             try {
                 if ($lobby.Error) { return New-Result 1 @($lobby.Error) }
                 $env:ALN_TEST_LOBBY = "ws://127.0.0.1:$($lobby.Port)/"
-                return Invoke-Process $exe @() $root 600
+                return Invoke-NativeSuite $exe @() 600
             } finally {
                 $env:ALN_TEST_LOBBY = $null
                 $env:ALN_TEST_ADMIN_TOKEN = $null
@@ -824,22 +825,37 @@ $script:SuiteClock = New-Object System.Diagnostics.Stopwatch
 $script:Finished = $false
 
 # Nothing may open a window or an audio device, and nothing may reach a real lobby by environment.
-$environment = [ordered]@{ SDL_VIDEODRIVER = 'dummy'; SDL_AUDIODRIVER = 'dummy'; ALN_LOBBY = $null; ALN_ONLINE = $null; ALN_ONLINE_NAME = $null;
+$environment = [ordered]@{ TEMP = $tempDir; TMP = $tempDir; TMPDIR = $tempDir;
+    SDL_VIDEODRIVER = 'dummy'; SDL_AUDIODRIVER = 'dummy'; PYTHONDONTWRITEBYTECODE = '1'; ALN_LOBBY = $null; ALN_ONLINE = $null; ALN_ONLINE_NAME = $null;
     ALN_UPNP = $null; ALN_UDP_PORT = $null; ALN_STUN = $null; ALN_TEST_LOBBY = $null; ALN_TEST_ADMIN_TOKEN = $null;
-    NPM_CONFIG_UPDATE_NOTIFIER = 'false'; NPM_CONFIG_FUND = 'false'; NPM_CONFIG_AUDIT = 'false' }
+    NPM_CONFIG_UPDATE_NOTIFIER = 'false'; NPM_CONFIG_FUND = 'false'; NPM_CONFIG_AUDIT = 'false'; GIT_OPTIONAL_LOCKS = '0' }
 $savedEnvironment = @{}
 foreach ($name in $environment.Keys) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name) }
 
 $results = New-Object System.Collections.Generic.List[object]
 $notes = New-Object System.Collections.Generic.List[string]
 $clock = [System.Diagnostics.Stopwatch]::StartNew()
+$diagnostics = New-TestTempDirectory 'aln-tree-snapshots' $root
+$script:TreeBefore = Join-Path $diagnostics.Path '000-before.json'
+$script:TreeCurrent = $script:TreeBefore
+$script:TreeStopped = $false
+Write-Host "Working tree snapshots: $($diagnostics.Path)"
 
 try {
     foreach ($name in $environment.Keys) { [Environment]::SetEnvironmentVariable($name, $environment[$name]) }
-    $script:TreeBefore = Get-TreeFingerprint
+    $snapshot = Invoke-TreeSnapshot @('snapshot', $root, $script:TreeBefore)
+    if ($snapshot.Code -ne 0) { $script:TreeStopped = $true; throw "Cannot capture initial working tree: $($snapshot.Lines -join ' ')" }
+    $snapshot.Lines | ForEach-Object { Write-Host $_ }
 
     $cppSuites = @($suites | Where-Object { $_.Kind -in 'exe', 'hle' } | ForEach-Object { $_.Name } | Sort-Object -Unique)
     Update-TestBinaries $cppSuites
+    $afterBuild = Join-Path $diagnostics.Path '001-after-build.json'
+    $snapshot = Invoke-TreeSnapshot @('snapshot', $root, $afterBuild)
+    if ($snapshot.Code -ne 0) { $script:TreeStopped = $true; throw "Cannot capture working tree after test build: $($snapshot.Lines -join ' ')" }
+    $snapshot.Lines | ForEach-Object { Write-Host $_ }
+    $comparison = Invoke-TreeSnapshot @('compare', $script:TreeCurrent, $afterBuild)
+    if ($comparison.Code -ne 0) { $script:TreeStopped = $true; throw "Test build changed the working tree: $($comparison.Lines -join '; ')" }
+    $script:TreeCurrent = $afterBuild
 
     $historyPath = if ($env:ALN_TEST_HISTORY) { $env:ALN_TEST_HISTORY } else { Join-Path $root 'build\test-history\timings.json' }
     $script:History = New-TestHistory $historyPath
@@ -863,6 +879,21 @@ try {
         try { $run = Invoke-SuiteRun $suite }
         catch { $run = New-Result 1 @("the suite could not run: $($_.Exception.Message)") }
         $watch.Stop()
+
+        $afterSuite = Join-Path $diagnostics.Path ('{0:D3}-after-suite.json' -f ($index + 1))
+        $snapshot = Invoke-TreeSnapshot @('snapshot', $root, $afterSuite)
+        if ($snapshot.Code -ne 0) {
+            $script:TreeStopped = $true
+            $run = New-Result 1 (@("working tree snapshot failed after ${label}:") + $snapshot.Lines)
+        } else {
+            $snapshot.Lines | ForEach-Object { Write-Host $_ }
+            $comparison = Invoke-TreeSnapshot @('compare', $script:TreeCurrent, $afterSuite, $label)
+            if ($comparison.Code -ne 0) {
+                $script:TreeStopped = $true
+                $run = New-Result 1 ($comparison.Lines + @("before: $script:TreeCurrent", "after: $afterSuite"))
+            }
+            $script:TreeCurrent = $afterSuite
+        }
 
         $lines = @($run.Lines)
         $status = if ($run.Code -eq 0) { 'PASS' } else { 'FAIL' }
@@ -913,6 +944,7 @@ try {
             $lines | ForEach-Object { Write-Host $_ }
             Write-Host '  ----- end of output -----' -ForegroundColor Red
         }
+        if ($script:TreeStopped) { break }
     }
     $script:Finished = $true
 } finally {
@@ -920,14 +952,14 @@ try {
     Stop-LiveProcess
     Clear-ProgressLine $script:Progress
     $script:SuiteClock.Stop()
-    if ($script:History) {
+    if ($script:History -and -not $script:TreeStopped) {
         $complete = $script:Finished -and -not @($results | Where-Object { $_.Status -eq 'FAIL' }).Count
         $null = Add-RunSample $script:History (Get-RunKey $Filter $suites.Count) $complete $script:SuiteClock.Elapsed.TotalSeconds $suites.Count
         $null = Save-TestHistory $script:History
     }
     if (-not $script:Finished) { Write-Host 'Run stopped before the last suite finished; its process was ended and no summary is written.' -ForegroundColor Yellow }
     foreach ($name in $environment.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name]) }
-    if (Test-Path -LiteralPath $tempDir) { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
+    if (-not $script:TreeStopped) { Remove-TestTempDirectory $fixture }
 }
 
 # ---------------------------------------------------------------------------------------------------------------------

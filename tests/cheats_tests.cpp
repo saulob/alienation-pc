@@ -1,3 +1,4 @@
+#include "test_temp_dir.h"
 // Cheats: the one list the launcher page, the F10 menu, the Options menu's Cheats page, the saved settings and the
 // runtime share; saved and session-only values; the Online Play lock from the settings file and ALN_ONLINE; the F10
 // menu model (scale, scrolling, keys, row state); the F10 hotkey; the arithmetic a game hook applies. No window, no game.
@@ -1026,10 +1027,8 @@ int main(int argc, char** argv) {
     std::printf("local co-op: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
   }
-  const fs::path temp =
-      fs::temp_directory_path() /
-      ("aln-cheats-tests-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-  fs::create_directories(temp);
+  const TestTempDir fixture("aln-cheats");
+  const auto& temp = fixture.path;
   TestCanonicalList();
   TestChoicesAndDefaults();
   TestSavedParsing();
@@ -1048,8 +1047,6 @@ int main(int argc, char** argv) {
   TestVerifiedHooks();
   TestActions();
   TestSingleDefinition();
-  std::error_code ec;
-  fs::remove_all(temp, ec);
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -1,3 +1,4 @@
+#include "test_temp_dir.h"
 // True Ultrawide: aspect math for the supported shapes, the in-game pause covers on the real bytecode together with the
 // other script patches, the video side fill, and that the menu UI stays retail.
 #include <algorithm>
@@ -541,8 +542,8 @@ void TestRealMapAndVideoSites(const char *build, const UltrawideScriptBuild &tab
 void TestOverlay(const char *build, const std::filesystem::path &app0) {
     const AlnControllerScenePatch *block = MenuLayout(build);
     if (!block) return;
-    const std::filesystem::path user = std::filesystem::temp_directory_path() / "aln-true-ultrawide-tests";
-    std::filesystem::create_directories(user);
+    const TestTempDir fixture("aln-true-ultrawide");
+    const auto& user = fixture.path;
     runtime_file_configure(app0.string().c_str(), user.string().c_str());
     char detail[160] = "";
     CHECK(aln_ultrawide_layout_install(app0.string().c_str(), build, 1920, 1080, 0, detail, sizeof(detail)) == 0);
@@ -695,20 +696,30 @@ void TestRealCameraSites() {
         UltrawideCameraSite moved = *site;
         moved.fov_int_store += 1;
         CHECK(ultrawide_camera_verify(image.data(), image.size(), &moved, &why) == 0 && ultrawide_camera_verify(image.data(), image.size(), nullptr, &why) == 0);
-        std::vector<unsigned char> stubs(ultrawide_camera_stub_bytes());
         std::vector<unsigned char> installed = image;
-        CHECK(ultrawide_camera_install(installed.data(), installed.size(), build, 1.095445, stubs.data(), stubs.size()) == 1);
+        const auto stub_size = ultrawide_camera_stub_bytes();
+        installed.resize(image.size() + stub_size);
+        auto* stubs = installed.data() + image.size();
+        CHECK(ultrawide_camera_install(installed.data(), image.size(), build, 1.095445, stubs, stub_size) == 1);
         size_t changed = 0;
         for (size_t i = 0; i < image.size(); ++i) changed += image[i] != installed[i];
         CHECK(changed > 0 && changed <= 7 + 10 + 10);
         CHECK(installed[site->camera_new] == 0xe9 && installed[site->fov_float_store] == 0xe9 && installed[site->fov_int_store] == 0xe9);
+        size_t slot = 0;
+        for (const auto offset : {site->camera_new, site->fov_float_store, site->fov_int_store}) {
+            int32_t displacement = 0;
+            std::memcpy(&displacement, installed.data() + offset + 1, sizeof(displacement));
+            const int64_t target = int64_t(offset) + 5 + displacement;
+            CHECK(target == int64_t(image.size() + slot * (stub_size / 3)));
+            ++slot;
+        }
         std::vector<unsigned char> broken = image;
         broken[site->fov_int_store + 3] ^= 0x01;
         const std::vector<unsigned char> broken_original = broken;
-        CHECK(ultrawide_camera_install(broken.data(), broken.size(), build, 1.095445, stubs.data(), stubs.size()) == 0 && broken == broken_original);
+        CHECK(ultrawide_camera_install(broken.data(), broken.size(), build, 1.095445, stubs, stub_size) == 0 && broken == broken_original);
         std::vector<unsigned char> retail = image;
-        CHECK(ultrawide_camera_install(retail.data(), retail.size(), build, 1.0, stubs.data(), stubs.size()) == 0 && retail == image);
-        CHECK(ultrawide_camera_install(retail.data(), retail.size(), "CUSA99999-1.00", 1.1, stubs.data(), stubs.size()) == 0 && retail == image);
+        CHECK(ultrawide_camera_install(retail.data(), retail.size(), build, 1.0, stubs, stub_size) == 0 && retail == image);
+        CHECK(ultrawide_camera_install(retail.data(), retail.size(), "CUSA99999-1.00", 1.1, stubs, stub_size) == 0 && retail == image);
         std::printf("%s camera: setter stores verified, hooks install\n", build);
     }
 }

@@ -1,3 +1,4 @@
+#include "test_temp_dir.h"
 #include <cstdio>
 #include <fcntl.h>
 #include <cstring>
@@ -688,7 +689,7 @@ void TestRegionsAndMissingData(const fs::path& base) {
     }
     CHECK(fs::exists(TrophyDirectory(user, kNpId) / "progress_user1.txt"));
 
-    fs::remove_all(us);
+    CHECK(RemoveTestSubtree(base, us));
     const fs::path reinstalled = MakeGame(base, "region-us", BuildTrp(StandardEntries()));
     {
         Session s(reinstalled, user);
@@ -930,9 +931,8 @@ void TestNoEmbeddedKey() {
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const fs::path base = fs::temp_directory_path() / ("aln_trophy_tests_" + std::to_string(getpid()));
-    fs::remove_all(base);
-    fs::create_directories(base);
+    const TestTempDir fixture("aln-trophy");
+    const auto& base = fixture.path;
 
     TestErrorCodes();
     TestParsing();
@@ -950,8 +950,6 @@ int main() {
     TestLauncherPieces(base);
     TestNoEmbeddedKey();
 
-    std::error_code ec;
-    fs::remove_all(base, ec);
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

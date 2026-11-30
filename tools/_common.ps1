@@ -148,7 +148,7 @@ function Invoke-Script([string]$Name, [string[]]$Arguments = @()) {
     $python = Get-Python
     if (-not $python) { Stop-Tool 'Python 3 not found. Run tools\setup.ps1.' }
     $script = Join-Path $script:RepoRoot "scripts\$Name"
-    & $python.Exe @($python.Args) '-I' $script @Arguments | Out-Host
+    & $python.Exe @($python.Args) '-I' '-B' $script @Arguments | Out-Host
     return $LASTEXITCODE
 }
 
@@ -158,7 +158,7 @@ $script:PythonPackages = [ordered]@{ cryptography = 'cryptography'; PIL = 'pillo
 function Test-PythonModule([string]$Module) {
     $python = Get-Python
     if (-not $python) { return $false }
-    & $python.Exe @($python.Args) '-I' '-c' "import $Module" 2>$null
+    & $python.Exe @($python.Args) '-I' '-B' '-c' "import $Module" 2>$null
     return ($LASTEXITCODE -eq 0)
 }
 

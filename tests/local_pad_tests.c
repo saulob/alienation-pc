@@ -679,26 +679,17 @@ static int run_scenario(const char *name, const char *dir) {
     return result || failures ? 1 : 0;
 }
 
-static void remove_scenario_files(const char *dir) {
-    char path[600];
-    snprintf(path,sizeof(path),"%s/gamecontrollerdb.txt",dir);
-    chmod(path,S_IRUSR|S_IWUSR);
-    SDL_RemovePath(path);
-    snprintf(path,sizeof(path),"%s/alienation.ini",dir);
-    SDL_RemovePath(path);
-    SDL_RemovePath(dir);
-}
+#include "test_root_guard.h"
 
 static void run_scenarios(const char *self) {
     static const char *const names[]={"missing","invalid-dir","invalid-text","unreadable","valid","env","crowd"};
-    const char *temp=getenv("TEMP");
-    if (!temp || !*temp) temp=getenv("TMPDIR");
-    if (!temp || !*temp) temp="/tmp";
     for (size_t i=0;i<sizeof(names)/sizeof(*names);++i) {
-        char dir[600];
-        snprintf(dir,sizeof(dir),"%s/aln-pad-mapping-%llu-%s",temp,(unsigned long long)SDL_GetPerformanceCounter(),names[i]);
-        remove_scenario_files(dir);
-        CHECK(SDL_CreateDirectory(dir));
+        AlnTestTemp fixture;
+        if (!aln_test_temp_create(&fixture, "aln-pad-mapping", ALN_SOURCE_DIR)) {
+            CHECK(0 && "could not create temporary fixture");
+            return;
+        }
+        const char *dir = fixture.path;
         const char *args[]={self,"scenario",names[i],dir,NULL};
         SDL_Process *child=SDL_CreateProcess(args,false);
         CHECK(child!=NULL);
@@ -709,7 +700,12 @@ static void run_scenarios(const char *self) {
         }
         if (code!=0) printf("scenario %s exited with %d\n",names[i],code);
         CHECK(code==0);
-        remove_scenario_files(dir);
+        char mapping[600];
+        snprintf(mapping, sizeof(mapping), "%s/gamecontrollerdb.txt", dir);
+        if (!strcmp(names[i], "unreadable") || !strcmp(names[i], "valid")) {
+            if (guard_validate_path(mapping)) CHECK(chmod(mapping, S_IRUSR | S_IWUSR) == 0);
+        }
+        CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
     }
 }
 

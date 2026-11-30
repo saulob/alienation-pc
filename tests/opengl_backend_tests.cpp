@@ -1,3 +1,4 @@
+#include "test_temp_dir.h"
 // OpenGL backend tests without OpenGL: the CPU detiler against the game's own tiler, and the GLSL the emitter writes,
 // compiled by glslangValidator. No context, no window, no game files.
 #include <array>
@@ -806,9 +807,8 @@ int main(int argc, char** argv) {
     TestDetile(TileMode::Thin2DThin, 8, false, true);
     TestDetile(TileMode::Thin1DThin, 32, false, true);
     TestDetile(TileMode::Thin2DThin, 64, false, false);
-    const auto folder = argc > 1 && argv[1][0] ? std::filesystem::path(argv[1])
-                                 : std::filesystem::temp_directory_path() / "aln_opengl_backend_tests";
-    std::filesystem::create_directories(folder);
+    const TestTempDir fixture("aln-opengl-backend", argc > 1 ? argv[1] : nullptr);
+    const auto& folder = fixture.path;
     TestGlsl(folder);
     TestRefusesWhatGlsl330Lacks();
     TestGlesShaders(folder);

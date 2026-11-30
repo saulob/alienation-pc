@@ -24,8 +24,9 @@ function Get-Failure([scriptblock]$Block) {
 
 $tc = Resolve-Toolchain 'auto'
 $cmake = Join-Path $tc.Bin 'cmake.exe'
-$work = Join-Path ([IO.Path]::GetTempPath()) "aln-angle-tests-$PID"
-New-Item -ItemType Directory -Force -Path $work | Out-Null
+. (Join-Path $PSScriptRoot 'support\test_temp_dir.ps1')
+$tempFixture = New-TestTempDirectory 'aln-angle-tests' $root
+$work = $tempFixture.Path
 
 function Test-Pin {
     $pin = Read-AnglePin
@@ -279,7 +280,7 @@ try {
     Test-NothingStartsTheGame
 }
 finally {
-    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-TestTempDirectory $tempFixture
 }
 Write-Host "ANGLE dependency tests: $script:checks checks, $script:failures failures"
 exit $(if ($script:failures -eq 0) { 0 } else { 1 })

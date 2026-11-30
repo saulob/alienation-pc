@@ -7,7 +7,7 @@
 $ErrorActionPreference = 'Stop'
 $ReleaseCheck = Join-Path $PSScriptRoot 'check-release-folder.ps1'
 $Root = Split-Path $PSScriptRoot -Parent
-$StageRoot = Join-Path ([IO.Path]::GetTempPath()) 'aln_release_check'
+. (Join-Path $Root 'tests\support\test_temp_dir.ps1')
 $PowerShell = (Get-Process -Id $PID).Path
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
@@ -155,8 +155,9 @@ function Write-Sidecar([string]$Zip, [string]$Hash = $null, [string]$Name = $nul
 
 $failures = 0
 $total = 0
+$fixture = New-TestTempDirectory 'aln-release-check-tests' $Root
+$StageRoot = $fixture.Path
 try {
-    New-Item -ItemType Directory -Force $StageRoot | Out-Null
     foreach ($case in $Cases.Keys) {
         $total++
         $stage = Join-Path $StageRoot ($case -replace '\W', '_')
@@ -225,7 +226,7 @@ try {
         }
     }
 } finally {
-    Remove-Item -LiteralPath $StageRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-TestTempDirectory $fixture
 }
 Write-Host "$total release check cases, $failures failures"
 if ($failures) { throw 'Release check tests failed' }

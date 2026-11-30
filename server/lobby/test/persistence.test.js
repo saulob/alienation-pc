@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
+import { makeTestDirectory } from '../../../tests/support/test_temp_dir.mjs';
 import { LIMITS, Lobby } from '../src/lobby.js';
 import { LocalHost, sqliteStore } from '../local/host.js';
 import { readIdentity, startLobbyServer } from '../local/server.js';
@@ -41,12 +42,12 @@ class Run {
 const identityOf = (client) => ({ account: client.account, secret: client.secret });
 
 function tempDb() {
-  const dir = mkdtempSync(join(tmpdir(), 'alienation-lobby-'));
-  return { dir, file: join(dir, 'lobby.sqlite') };
+  const fixture = makeTestDirectory(fileURLToPath(new URL('../../../', import.meta.url)), 'alienation-lobby');
+  return { ...fixture, dir: fixture.path, file: join(fixture.path, 'lobby.sqlite') };
 }
 
 test('accounts, friend codes and friendships survive a lobby restart; rooms and presence do not', () => {
-  const { dir, file } = tempDb();
+  const { file, remove, removeFile } = tempDb();
   const first = new Run(file);
   const a = first.connect();
   const codeA = a.hello({ name: 'ClientA' }).friend_code;
@@ -86,17 +87,17 @@ test('accounts, friend codes and friendships survive a lobby restart; rooms and 
   assert.equal(forged.hello().code, 'unauthorized');
   third.stop();
 
-  for (const suffix of ['', '-wal', '-shm']) rmSync(file + suffix, { force: true });
+  for (const suffix of ['', '-wal', '-shm']) removeFile('lobby.sqlite' + suffix);
   const fresh = new Run(file);
   assert.deepEqual(fresh.lobby.stats(), { accounts: 0, friendships: 0, requests: 0 });
   const a4 = fresh.connect(idA);
   assert.notEqual(a4.hello().friend_code, codeA);
   fresh.stop();
-  rmSync(dir, { recursive: true, force: true });
+  remove();
 });
 
 test('pending friend requests survive a restart', () => {
-  const { dir, file } = tempDb();
+  const { file, remove } = tempDb();
   const first = new Run(file);
   const a = first.connect();
   a.hello();
@@ -110,11 +111,11 @@ test('pending friend requests survive a restart', () => {
   b2.hello();
   assert.deepEqual(b2.call('friends.requests').incoming.map((r) => r.account), [idA.account]);
   second.stop();
-  rmSync(dir, { recursive: true, force: true });
+  remove();
 });
 
 test('after a Durable Object restart, seats without a socket get the grace period, then go', () => {
-  const { dir, file } = tempDb();
+  const { file, remove } = tempDb();
   const clock = { now: 1_700_000_000_000 };
   const first = new Run(file, { clock });
   const host = first.connect();
@@ -140,11 +141,11 @@ test('after a Durable Object restart, seats without a socket get the grace perio
   late.hello();
   assert.equal(late.call('room.resume', { room: room.id, member: 0x10 }).code, 'not_found');
   second.stop();
-  rmSync(dir, { recursive: true, force: true });
+  remove();
 });
 
 test('the development server keeps its state file, seeds test friends on request and logs no secrets', async () => {
-  const { dir, file } = tempDb();
+  const { dir, file, remove } = tempDb();
   const secretA = '1a'.repeat(32), secretB = '2b'.repeat(32);
   writeFileSync(join(dir, 'a.ini'), `; identity\r\naccount=1111\r\nsecret=${secretA}\r\n`);
   writeFileSync(join(dir, 'b.ini'), `account=2222\nsecret=${secretB}\n`);
@@ -169,5 +170,5 @@ test('the development server keeps its state file, seeds test friends on request
     /another secret/);
   await server.close();
   assert.ok(existsSync(file));
-  rmSync(dir, { recursive: true, force: true });
+  remove();
 });

@@ -175,8 +175,7 @@ target_compile_options(aln-cheats-tests PRIVATE -Wall -Wextra -Werror)
 add_executable(aln-gameplay-frame-rate-tests EXCLUDE_FROM_ALL ../tests/gameplay_frame_rate_tests.cpp
     ${PROJECT_SOURCE_DIR}/gpu/shim/aln_settings.cpp)
 target_include_directories(aln-gameplay-frame-rate-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/shim ${PROJECT_SOURCE_DIR}/tests)
-target_compile_definitions(aln-gameplay-frame-rate-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
-    ALN_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}")
+target_compile_definitions(aln-gameplay-frame-rate-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(aln-gameplay-frame-rate-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-gameplay-frame-rate-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-gameplay-frame-rate-tests PRIVATE -Wall -Wextra -Werror)
@@ -186,8 +185,7 @@ add_executable(aln-gpu-write-through-settings-tests EXCLUDE_FROM_ALL ../tests/gp
     ${PROJECT_SOURCE_DIR}/gpu/shim/aln_settings.cpp)
 target_include_directories(aln-gpu-write-through-settings-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/shim
     ${PROJECT_SOURCE_DIR}/gpu/shadps4 ${PROJECT_SOURCE_DIR}/tests)
-target_compile_definitions(aln-gpu-write-through-settings-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
-    ALN_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}")
+target_compile_definitions(aln-gpu-write-through-settings-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(aln-gpu-write-through-settings-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-gpu-write-through-settings-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS OFF)
@@ -214,8 +212,7 @@ add_executable(aln-options-shortcut-tests EXCLUDE_FROM_ALL ../tests/options_shor
     ${PROJECT_SOURCE_DIR}/src/runtime_cheats.cpp ${ALN_TEST_IMGUI_SOURCES})
 target_include_directories(aln-options-shortcut-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/shim ${PROJECT_SOURCE_DIR}/tests
     ${IMGUI_DIR})
-target_compile_definitions(aln-options-shortcut-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
-    ALN_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}")
+target_compile_definitions(aln-options-shortcut-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(aln-options-shortcut-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-options-shortcut-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-options-shortcut-tests PRIVATE -Wall -Wextra -Werror)

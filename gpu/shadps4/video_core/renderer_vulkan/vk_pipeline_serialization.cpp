@@ -42,6 +42,7 @@ static constexpr u32 ShaderBinaryVersion = 8u; // aln: geometry output mode and 
 static constexpr u32 ShaderMetaVersion = 7u; // aln: ImageResource::needs_native
 static constexpr u32 PipelineKeyVersion = 5u; // aln: Info layout (ImageResource::needs_native)
 static constexpr size_t MaxStoredPermutations = 32;
+static constexpr u32 Wave64MetaTag = 0x34365657; // WV64
 } // namespace Serialization
 
 namespace Vulkan {
@@ -174,7 +175,8 @@ u64 ElapsedNs(std::chrono::steady_clock::time_point started) {
 }
 std::string SpirvBlobName(const Shader::Info& info, size_t perm_idx) {
     const u32 spawn = Shader::Optimization::SpawnLoopBoundRevision(info);
-    const u32 wave64 = Shader::Optimization::Wave64BinaryRevision(info);
+    const u32 wave64 = info.cached_wave64_revision.value_or(
+        Shader::Optimization::Wave64BinaryRevision(info));
     const u32 revision = wave64 ? spawn + wave64 : spawn;
     return PipelineCachePolicy::ShaderBinaryName(info.pgm_hash, perm_idx, revision);
 }
@@ -633,6 +635,10 @@ void RegisterShaderMeta(const Shader::Info& info,
 
     spec.Serialize(ar);
     info.Serialize(ar);
+    if (info.hw_stage == Shader::HwStage::Compute) {
+        meta.Write(Serialization::Wave64MetaTag);
+        meta.Write(Shader::Optimization::Wave64BinaryRevision(info));
+    }
 
     Storage::DataBase::Instance().Save(Storage::BlobType::ShaderMeta,
                                        fmt::format("{:#018x}", perm_hash), ar.TakeOff());
@@ -672,6 +678,19 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
 
         spec.Deserialize(ar);
         info.Deserialize(ar);
+        if (info.hw_stage == Shader::HwStage::Compute && ar.Remaining() >= sizeof(u32) * 2) {
+            u32 tag{};
+            meta.Read(tag);
+            u32 revision{};
+            meta.Read(revision);
+            if (tag == Serialization::Wave64MetaTag && revision != 0 &&
+                revision != Shader::Optimization::Wave64LoweringRevision) {
+                return false;
+            }
+            if (tag == Serialization::Wave64MetaTag) {
+                info.cached_wave64_revision = revision;
+            }
+        }
     } catch (const Serialization::CorruptData&) {
         Storage::DataBase::Instance().ReportCorrupt("shader entry");
         return false;
@@ -685,6 +704,26 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
 
     fetch_shader_data = spec.fetch_shader_data;
     return true;
+}
+
+static std::vector<u32> LoadShaderSpirv(const Shader::Info& info,
+                                        const Shader::RuntimeInfo& runtime, size_t perm_idx,
+                                        const Shader::Profile& profile) {
+    const bool legacy_compute = info.hw_stage == Shader::HwStage::Compute &&
+                                !info.cached_wave64_revision.has_value();
+    if (legacy_compute && info.shared_memory_scratch_size) {
+        return {};
+    }
+    std::vector<u32> spirv;
+    Storage::DataBase::Instance().Load(Storage::BlobType::ShaderBinary,
+                                       SpirvBlobName(info, perm_idx), spirv);
+    if (legacy_compute && profile.subgroup_size != 64) {
+        const auto [x, y, z] = runtime.hw.cs.workgroup_size;
+        if (u64{x} * y * z > 32 && Shader::Optimization::LegacyWave64SpirvNeedsRecompile(spirv)) {
+            return {};
+        }
+    }
+    return spirv;
 }
 
 void ComputePipelineKey::Serialize(Serialization::Archive& ar) const {
@@ -851,10 +890,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
         return false;
     }
 
-    std::vector<u32> spv{};
-    Storage::DataBase::Instance().Load(Storage::BlobType::ShaderBinary,
-                                       SpirvBlobName(program->info, perm_idx),
-                                       spv);
+    const auto spv = LoadShaderSpirv(program->info, spec.runtime_info, perm_idx, profile);
     if (spv.empty()) {
         return false;
     }
@@ -916,8 +952,7 @@ bool PipelineCache::TryLoadProgramFromDisk(u64 pgm_hash) {
             loaded_idx != expected_idx || candidate->info.pgm_hash != pgm_hash) {
             break;
         }
-        std::vector<u32> spv;
-        db.Load(Storage::BlobType::ShaderBinary, SpirvBlobName(candidate->info, loaded_idx), spv);
+        const auto spv = LoadShaderSpirv(candidate->info, spec.runtime_info, loaded_idx, profile);
         if (spv.empty()) {
             break;
         }
@@ -971,8 +1006,7 @@ bool PipelineCache::TryLoadPermutationFromDisk(Program& program, u64 pgm_hash,
             loaded_idx != stored || loaded_info.pgm_hash != pgm_hash || spec != wanted) {
             return false;
         }
-        std::vector<u32> spv;
-        db.Load(Storage::BlobType::ShaderBinary, SpirvBlobName(loaded_info, loaded_idx), spv);
+        const auto spv = LoadShaderSpirv(loaded_info, spec.runtime_info, loaded_idx, profile);
         if (spv.empty()) {
             return false;
         }
@@ -1433,9 +1467,9 @@ bool PipelineCache::ReadWarmEntry(BackgroundWarmup& warm,
                 Serialization::Archive meta_ar{std::move(meta_blob)};
                 if (LoadShaderMeta(meta_ar, stage->program->info, stage->fetch, stage->spec,
                                    stage->perm_idx)) {
-                    std::vector<u32> spv;
-                    db.Load(Storage::BlobType::ShaderBinary,
-                            SpirvBlobName(stage->program->info, stage->perm_idx), spv);
+                    const auto spv =
+                        LoadShaderSpirv(stage->program->info, stage->spec.runtime_info,
+                                        stage->perm_idx, profile);
                     if (!spv.empty()) {
                         stage->spv_hash = HashSpirv(spv);
                         const auto module_started = std::chrono::steady_clock::now();

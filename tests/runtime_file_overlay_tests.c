@@ -1,6 +1,7 @@
 /* runtime_file_overlay borrows its patch data: nothing is copied, so the caller's buffers stay the source of truth for
  * the life of the process. */
 #include "runtime.h"
+#include "test_root_guard.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,10 +95,14 @@ static int64_t read_all(const char *guest, unsigned char *out, uint64_t size) {
 }
 
 int main(void) {
+    AlnTestTemp fixture;
+    if (!aln_test_temp_create(&fixture, "aln-overlay", ALN_SOURCE_DIR)) {
+        puts("FAIL: could not create temporary fixture");
+        return 2;
+    }
     char app0[512], user[512], host[600];
-    snprintf(app0, sizeof(app0), "%s/overlay-tests", ALN_OVERLAY_TEST_ROOT);
+    snprintf(app0, sizeof(app0), "%s/overlay-tests", fixture.path);
     snprintf(user, sizeof(user), "%s/user", app0);
-    make_dir(ALN_OVERLAY_TEST_ROOT);
     make_dir(app0);
     make_dir(user);
     snprintf(host, sizeof(host), "%s/arch.cpk", app0);
@@ -149,6 +154,7 @@ int main(void) {
 
     test_read_observer();
 
+    CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
     printf("runtime overlay tests: %d checks, %d failures\n", checks, failures);
     free(patch);
     return failures ? 1 : 0;

@@ -32,6 +32,8 @@
 
 #define SYSV __attribute__((sysv_abi))
 
+#include "test_temp_dir.h"
+
 namespace fs = std::filesystem;
 using namespace aln;
 
@@ -1527,8 +1529,8 @@ int main() {
         std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "OK", g_failures);
         return g_failures ? 1 : 0;
     }
-    const fs::path base = fs::temp_directory_path() / "aln-online-hle-tests";
-    fs::remove_all(base);
+    const TestTempDir fixture("aln-online-hle");
+    const auto& base = fixture.path;
     g_settings.enabled = true;
     g_settings.config.lobby = "ws://127.0.0.1:1/";
     g_settings.config.upnp = false;

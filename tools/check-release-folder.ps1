@@ -21,6 +21,7 @@ param(
 . (Join-Path $PSScriptRoot '_common.ps1')
 
 $root = $script:RepoRoot
+. (Join-Path $root 'tests\support\test_temp_dir.ps1')
 $RootFiles = @('alienation.exe', 'trg-updater.exe', 'README.txt', 'LICENSE.txt')
 # RecompLauncher reads its manifest next to alienation.exe: the only JSON file a release may hold, the repository's copy.
 $RecompManifest = 'recomplauncher.json'
@@ -215,13 +216,13 @@ function Test-ReleaseZip([string]$Path) {
     }
     if ($problems.Count) { return $problems }
 
-    $temp = Join-Path ([IO.Path]::GetTempPath()) ("aln-release-check-" + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $temp | Out-Null
+    $fixture = New-TestTempDirectory 'aln-release-check' $root
+    $temp = $fixture.Path
     try {
         [IO.Compression.ZipFile]::ExtractToDirectory($file, $temp)
         foreach ($problem in Test-ReleaseFolder (Join-Path $temp $wrapper)) { $problems.Add($problem) }
     } finally {
-        Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-TestTempDirectory $fixture
     }
     return $problems
 }

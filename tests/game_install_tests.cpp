@@ -1,3 +1,4 @@
+#include "test_temp_dir.h"
 // Install game and Install update without a window: package identity and kind, the title and version gates, staging,
 // failure rollback, version detection and update removal, on synthetic folders and metadata-only packages in a temporary
 // folder this test owns. ALN_TEST_PACKAGES names a folder with the player's real packages, which are only read.
@@ -44,6 +45,28 @@ namespace fs = std::filesystem;
 namespace {
 
 int failures = 0;
+
+void RemoveFixtureTree(const fs::path& path, std::error_code& ec) {
+    AssertIsolatedTestPath(path);
+    if (!RemoveTestSubtree(IsolatedScratchRoot(), path))
+        ec = std::make_error_code(std::errc::operation_not_permitted);
+}
+
+template <typename... Args>
+void RemoveFixtureFile(const fs::path& path, Args&... args) {
+    if (path.filename().empty() || HasForbiddenTestSegment(path.filename())) {
+        std::fputs("FAIL: unsafe fixture file removal\n", stderr);
+        std::exit(2);
+    }
+    AssertIsolatedTestPath(path.parent_path());
+    fs::remove(path, args...);
+}
+
+void RenameFixture(const fs::path& source, const fs::path& target) {
+    AssertIsolatedTestPath(source);
+    AssertIsolatedTestPath(target);
+    fs::rename(source, target);
+}
 
 #define CHECK(condition) \
     do { \
@@ -297,13 +320,13 @@ void TestPackageGates(const fs::path& scratch) {
     const fs::path inside = BuildPaths(roots, eu100).app0 / "copy.pkg";
     WriteSfoOnlyPackage(inside, FinishedSfo(eu106));
     CHECK(attempt(inside, PackageKind::kUpdate).status == InstallStatus::kOverlapping);
-    fs::remove(inside);
+    RemoveFixtureFile(inside);
 
     CHECK(RefusedPackageKind(InstallStatus::kExpectedBasePackage) && RefusedPackageKind(InstallStatus::kExpectedUpdatePackage));
     CHECK(!RefusedPackageKind(InstallStatus::kUpdateForOtherTitle) && !RefusedPackageKind(InstallStatus::kInstalled));
     CHECK(DescribeInstall(InstallStatus::kUpdateNeedsBase).text.find("same title ID") != std::string::npos);
     std::error_code ec;
-    fs::remove_all(root, ec);
+    RemoveFixtureTree(root, ec);
 }
 
 // Install update never goes back to an older update than the active one.
@@ -336,7 +359,7 @@ void TestOlderUpdate(const fs::path& scratch) {
     MakeActive(roots, builds[0], 5);
     CHECK(attempt(builds[1]).status == InstallStatus::kUpdateNeedsBase);
     std::error_code ec;
-    fs::remove_all(root, ec);
+    RemoveFixtureTree(root, ec);
 }
 
 // A failed or cancelled installation leaves the installed game, its boot image and the user's files exactly as they
@@ -384,12 +407,12 @@ void TestFailedInstallKeepsGame(const fs::path& scratch) {
     unchanged();
 
     // A folder of its own files that the installer did not write is never replaced.
-    fs::remove(target.app0 / kPreparedMarker);
+    RemoveFixtureFile(target.app0 / kPreparedMarker);
     hooks.progress = nullptr;
     CHECK(InstallFromFolder(source, roots, hooks, builds).status == InstallStatus::kForeignFolder);
     CHECK(Read(target.app0 / "keep.txt") == "the installed game");
     std::error_code ec;
-    fs::remove_all(root, ec);
+    RemoveFixtureTree(root, ec);
 }
 
 // Selecting an installed version activates it; the active build and its version come from the installed metadata; Remove
@@ -476,7 +499,7 @@ void TestVersionRefreshAndRemoval(const fs::path& scratch) {
     Write(update_paths.app0 / "sce_sys" / "param.sfo", FinishedSfo(builds[2]));
     CHECK(RemoveInstalledUpdate(roots, update, builds).status == RemoveStatus::kForeignFolder);
     CHECK(fs::exists(update_paths.app0 / "eboot.bin"));
-    fs::remove_all(root, ec);
+    RemoveFixtureTree(root, ec);
 }
 
 // A complete package folder installs with Install game as the build it completes, only with that build's executable; installed, it is
@@ -539,7 +562,7 @@ void TestCompletePackageInstall(const fs::path& scratch) {
     CHECK(InstalledPackageAlias(paths.app0, update) == nullptr);
     CHECK(InstalledUpdatesOf(roots, kTestTitle, builds).size() == 1);
     std::error_code ec;
-    fs::remove_all(root, ec);
+    RemoveFixtureTree(root, ec);
 }
 
 // The installation's provenance decides the update actions, whatever the runtime build: an update laid over its base is
@@ -619,7 +642,7 @@ void TestInstallLineage(const fs::path& scratch) {
     before = snapshot();
     CHECK(!attempt(foreign, PackageKind::kUpdate, true).ok() && snapshot() == before);
     std::error_code ec;
-    fs::remove_all(root, ec);
+    RemoveFixtureTree(root, ec);
 }
 
 void WriteCompletePackage(const GameRoots& roots, const GameBuild& build) {
@@ -758,7 +781,7 @@ void TestVersionManagement(const fs::path& scratch) {
 
     // A complete package that is not ready is never activated or silently replaced.
     CHECK(ActivateInstalledBuild(roots, base, builds).status == InstallStatus::kActivated);
-    fs::remove(update_paths.image_dir / "boot.bin");
+    RemoveFixtureFile(update_paths.image_dir / "boot.bin");
     installed = InstalledBuilds(roots, builds);
     CHECK(installed.size() == 2 && !installed[1].has_image);
     before = snapshot();
@@ -781,11 +804,11 @@ void TestVersionManagement(const fs::path& scratch) {
     WritePrepared(roots, update);
     MakeActive(roots, update, 11);
     CHECK(InstalledUpdatesOf(roots, kTestTitle, builds).size() == 1);
-    fs::rename(base_paths.image_dir / "boot.bin", root / "boot.bin.aside");
+    RenameFixture(base_paths.image_dir / "boot.bin", root / "boot.bin.aside");
     before = snapshot();
     RemoveAllResult removed = RemoveInstalledUpdatesOf(roots, kTestTitle, builds);
     CHECK(removed.base_missing && !removed.ok() && removed.removed == 0 && snapshot() == before);
-    fs::rename(root / "boot.bin.aside", base_paths.image_dir / "boot.bin");
+    RenameFixture(root / "boot.bin.aside", base_paths.image_dir / "boot.bin");
     removed = RemoveInstalledUpdatesOf(roots, kTestTitle, builds);
     CHECK(removed.ok() && removed.removed == 1 && removed.base_selected);
     CHECK(!fs::exists(update_paths.app0) && !fs::exists(update_paths.image_dir));
@@ -795,7 +818,7 @@ void TestVersionManagement(const fs::path& scratch) {
     // 18. Saves, settings and DLC files are untouched by all of it.
     CHECK(Tree(root / "user") == user_before && Tree(root / "addcont") == dlc_before);
     std::error_code ec;
-    fs::remove_all(root, ec);
+    RemoveFixtureTree(root, ec);
 }
 
 // ALN-R8P4L: an installation stopped during its swap leaves the previous installation, or the finished new one, never a mix.
@@ -818,13 +841,13 @@ void TestInterruptedInstallRecovery(const fs::path& scratch) {
     // Stopped after the installed game was moved aside: it is put back.
     WritePrepared(roots, base);
     Write(paths.app0 / "stream.dat", "old");
-    fs::rename(paths.app0, app0_backup);
+    RenameFixture(paths.app0, app0_backup);
     WriteGameFolder(app0_stage, base);
     CHECK(FinishInterruptedInstalls(roots, builds));
     CHECK(ready() && Read(paths.app0 / "stream.dat") == "old");
 
     // The new game in place but not its image: the previous installation is put back whole.
-    fs::rename(paths.app0, app0_backup);
+    RenameFixture(paths.app0, app0_backup);
     WriteGameFolder(paths.app0, base);
     Write(paths.app0 / "stream.dat", "new");
     Write(image_stage / "boot.bin", "new image");
@@ -832,8 +855,8 @@ void TestInterruptedInstallRecovery(const fs::path& scratch) {
     CHECK(ready() && Read(paths.app0 / "stream.dat") == "old" && Read(paths.image_dir / "boot.bin") == "boot");
 
     // Both swapped, only the backups left: the new installation stays.
-    fs::rename(paths.app0, app0_backup);
-    fs::rename(paths.image_dir, image_backup);
+    RenameFixture(paths.app0, app0_backup);
+    RenameFixture(paths.image_dir, image_backup);
     WritePrepared(roots, base);
     Write(paths.app0 / "stream.dat", "new");
     CHECK(FinishInterruptedInstalls(roots, builds));
@@ -846,7 +869,7 @@ void TestInterruptedInstallRecovery(const fs::path& scratch) {
     CHECK(FinishInterruptedInstalls(roots, builds));
     CHECK(ready() && Tree(paths.app0) == prepared_before && !fs::exists(Suffixed(paths.app0, ".install-update")));
     std::error_code ec;
-    fs::remove_all(root, ec);
+    RemoveFixtureTree(root, ec);
 }
 
 // ALN-R8P4L: files held open by another program stop a removal, a staging or an activation before anything changes.
@@ -894,7 +917,7 @@ void TestLockedFiles(const fs::path& scratch) {
     CloseHandle(held);
     CHECK(!activated.ok() && LastPreparedBuild(roots, builds) == &update);
     std::error_code ec;
-    fs::remove_all(root, ec);
+    RemoveFixtureTree(root, ec);
 #else
     (void)scratch;
     std::printf("skipped: locked files are a Windows sharing mode\n");
@@ -1064,23 +1087,23 @@ void TestExtractedFolderInstallAndReinstall(const fs::path& scratch) {
     }
     Write(kr_source / "eboot.bin", kr_eboot);
     CHECK(InstallGame(kr_source, roots, base_hooks, kr_builds).status == InstallStatus::kPrepareFailed);
-    fs::remove(kr_source / "video" / "splash_SIE.mp4");
+    RemoveFixtureFile(kr_source / "video" / "splash_SIE.mp4");
     CHECK(InstallGame(kr_source, roots, base_hooks, kr_builds).status == InstallStatus::kIncomplete);
 
     // Invalid extracted folders: missing eboot, missing param.sfo, missing module, missing data, foreign eboot,
     // unsupported title ID, wrong game, unsupported version.
     const std::string saved_eboot = Read(source / "eboot.bin");
     const std::string saved_sfo = Read(source / "sce_sys" / "param.sfo");
-    fs::remove(source / "eboot.bin");
+    RemoveFixtureFile(source / "eboot.bin");
     CHECK(install(source, base_hooks).status == InstallStatus::kNotGameFolder);
     Write(source / "eboot.bin", saved_eboot);
-    fs::remove(source / "sce_sys" / "param.sfo");
+    RemoveFixtureFile(source / "sce_sys" / "param.sfo");
     CHECK(install(source, base_hooks).status == InstallStatus::kNotGameFolder);
     Write(source / "sce_sys" / "param.sfo", saved_sfo);
-    fs::remove(source / "sce_module" / "libc.prx");
+    RemoveFixtureFile(source / "sce_module" / "libc.prx");
     CHECK(install(source, base_hooks).status == InstallStatus::kIncomplete);
     Write(source / "sce_module" / "libc.prx", "module");
-    fs::remove(source / "sce_discmap.plt");
+    RemoveFixtureFile(source / "sce_discmap.plt");
     CHECK(install(source, base_hooks).status == InstallStatus::kIncomplete);
     Write(source / "sce_discmap.plt", "discmap");
     Write(source / "eboot.bin", "modified-eboot");
@@ -1111,15 +1134,15 @@ void TestExtractedFolderInstallAndReinstall(const fs::path& scratch) {
         Write(unsafe / "sce_sys" / "param.sfo", saved_sfo);
         CHECK(install(unsafe, base_hooks).status == InstallStatus::kOverlapping);
         std::error_code rm_ec;
-        fs::remove(unsafe / "eboot.bin", rm_ec);
-        fs::remove_all(unsafe / "sce_sys", rm_ec);
+        RemoveFixtureFile(unsafe / "eboot.bin", rm_ec);
+        RemoveFixtureTree(unsafe / "sce_sys", rm_ec);
     }
     std::error_code rm_ec;
     for (const fs::path& leftover : {Suffixed(target.app0, ".install-temp"), Suffixed(target.app0, ".install-backup"),
                                      Suffixed(target.app0, ".install-update"), Suffixed(target.app0, ".removing"),
                                      target.image_dir, Suffixed(target.image_dir, ".install-temp"),
                                      Suffixed(target.image_dir, ".install-backup"), nested, target.app0}) {
-        fs::remove_all(leftover, rm_ec);
+        RemoveFixtureTree(leftover, rm_ec);
     }
 
     // A symlink source is refused.
@@ -1127,7 +1150,7 @@ void TestExtractedFolderInstallAndReinstall(const fs::path& scratch) {
     fs::create_directory_symlink(source, symlink_source, rm_ec);
     if (!rm_ec) {
         CHECK(install(symlink_source, base_hooks).status == InstallStatus::kOverlapping);
-        fs::remove(symlink_source, rm_ec);
+        RemoveFixtureFile(symlink_source, rm_ec);
     }
 
     // Installation from a complete folder inside game/extracted succeeds up to boot image build.
@@ -1144,8 +1167,8 @@ void TestExtractedFolderInstallAndReinstall(const fs::path& scratch) {
     Write(root / "addcont" / kTestTitle / "ANTESTADDON00001" / ".aln_addon", "EP9000-CUSA99999_00-ANTESTADDON00001\n");
     const auto dlc_before = Tree(root / "addcont");
     MakeActive(roots, base, 1);
-    const auto game_before = Tree(target.app0);
-    const auto image_before = Tree(target.image_dir);
+    auto game_before = Tree(target.app0);
+    auto image_before = Tree(target.image_dir);
     CHECK(install(source, base_hooks).status == InstallStatus::kUpToDate);
 
     InstallHooks reinstall = base_hooks;
@@ -1186,6 +1209,7 @@ void TestExtractedFolderInstallAndReinstall(const fs::path& scratch) {
 
     // Canonical path alias to the exact current prepared directory (prepared/./CUSA99999-1.00 and prepared/x/../CUSA99999-1.00).
     CHECK(install(roots.prepared / "." / base.folder, reinstall).status == InstallStatus::kPrepareFailed);
+    fs::create_directory(roots.prepared / "alias-dir");
     CHECK(install(roots.prepared / "alias-dir" / ".." / base.folder, reinstall).status == InstallStatus::kPrepareFailed);
     CHECK(Tree(target.app0) == game_before && Tree(target.image_dir) == image_before && untouched());
 
@@ -1198,12 +1222,15 @@ void TestExtractedFolderInstallAndReinstall(const fs::path& scratch) {
     // Selecting another supported prepared build inside game/prepared activates it without copying and preserves both builds.
     const GamePaths other_target = BuildPaths(roots, update);
     WritePrepared(roots, update);
-    MakeActive(roots, base, 2);
+    MakeActive(roots, update, 0);
     const InstallResult switched = install(other_target.app0, reinstall);
     CHECK(switched.status == InstallStatus::kActivated && switched.build == &update);
     CHECK(LastPreparedBuild(roots, builds) == &update);
     CHECK(Tree(target.app0) == game_before && Tree(root / "addcont") == dlc_before && untouched());
+    MakeActive(roots, update, 2);
     MakeActive(roots, base, 3);
+    game_before = Tree(target.app0);
+    image_before = Tree(target.image_dir);
 
     // Reinstallation from PKG with replace_active also preserves the existing installation and user data on failure.
     const fs::path pkg = root / "base.pkg";
@@ -1212,7 +1239,7 @@ void TestExtractedFolderInstallAndReinstall(const fs::path& scratch) {
     CHECK(Tree(target.app0) == game_before && Tree(target.image_dir) == image_before);
     CHECK(untouched());
 
-    fs::remove_all(root, rm_ec);
+    RemoveFixtureTree(root, rm_ec);
 }
 
 void TestUnsafeDestinationPaths(const fs::path& scratch) {
@@ -1256,9 +1283,38 @@ void TestUnsafeDestinationPaths(const fs::path& scratch) {
         CHECK(ActivateInstalledBuild(bad, base, builds).status == InstallStatus::kForeignFolder);
         CHECK(RemoveInstalledUpdate(bad, update, builds).status == RemoveStatus::kForeignFolder);
     }
-    CHECK(!fs::exists(valid_prepared) && !fs::exists(valid_image) && !fs::exists(nested_image));
     std::error_code ec;
-    fs::remove_all(root, ec);
+    const fs::path linked_parent = root / "linked-parent";
+#ifdef _WIN32
+    const bool linked = CreateJunction(linked_parent, root);
+    CHECK(linked);
+#else
+    fs::create_directory_symlink(root, linked_parent, ec);
+    const bool linked = !ec;
+#endif
+    if (linked) {
+        const GameRoots linked_destination{linked_parent / valid_prepared.filename(), valid_image};
+        const GameRoots valid{valid_prepared, valid_image};
+        CHECK(InstallGame(source_dir, linked_destination, {}, builds).status == InstallStatus::kForeignFolder);
+        CHECK(InstallGame(linked_parent / source_dir.filename(), valid, {}, builds).status == InstallStatus::kOverlapping);
+        CHECK(InstallFromFolder(linked_parent / source_dir.filename(), valid, {}, builds).status == InstallStatus::kOverlapping);
+        CHECK(InstallFromPackage(linked_parent / source_pkg.filename(), valid, {}, builds).status == InstallStatus::kOverlapping);
+#ifdef _WIN32
+        AssertIsolatedTestPath(linked_parent.parent_path());
+        CHECK(RemoveDirectoryW(linked_parent.c_str()));
+#else
+        RemoveFixtureFile(linked_parent, ec);
+        CHECK(!ec);
+#endif
+    } else {
+        std::puts("skipped: cannot create an installer ancestor symlink fixture");
+    }
+    CHECK(!fs::exists(valid_prepared) && !fs::exists(valid_image) && !fs::exists(nested_image));
+    AssertIsolatedTestPath(fake_repo);
+    AssertIsolatedTestPath(fake_claude);
+    CHECK(fs::remove(fake_repo / ".git"));
+    CHECK(fs::remove(fake_claude / ".claude"));
+    RemoveFixtureTree(root, ec);
 }
 
 // The player's real packages, only read: each is recognized from its metadata whatever its file name, and the update's
@@ -1307,24 +1363,22 @@ void TestRealPackages(const fs::path& scratch) {
                 const auto with_complete = Tree(root);
                 CHECK(InstallFromPackage(it->path(), roots, hooks).status == InstallStatus::kAlreadyContainsUpdate);
                 CHECK(Tree(root) == with_complete);
-                fs::remove_all(complete.app0, ec);
+                RemoveFixtureTree(complete.app0, ec);
             }
         } else {
             CHECK(identity.layer == 0 && (identity.build == &eu100 || identity.build == &kr100));
         }
     }
     CHECK(seen > 0);
-    fs::remove_all(root, ec);
+    RemoveFixtureTree(root, ec);
 }
 
 } // namespace
 
 int main() {
-    const fs::path scratch = fs::temp_directory_path() / "aln-game-install-tests";
+    const TestTempDir fixture("aln-game-install");
+    const auto& scratch = fixture.path;
     SetIsolatedScratchRoot(scratch);
-    std::error_code ec;
-    fs::remove_all(scratch, ec);
-    fs::create_directories(scratch);
     TestProfile();
     TestIdentity();
     TestCompletePackageIdentity();
@@ -1343,7 +1397,6 @@ int main() {
     TestExtractedFolderInstallAndReinstall(scratch);
     TestUnsafeDestinationPaths(scratch);
     TestRealPackages(scratch);
-    fs::remove_all(scratch, ec);
     std::printf("%s\n", failures ? "FAILED" : "game install tests passed");
     return failures ? 1 : 0;
 }

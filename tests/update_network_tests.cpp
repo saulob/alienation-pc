@@ -42,6 +42,7 @@
 
 #include <trg/download.h>
 
+#include "test_temp_dir.h"
 #include "updater/sha256.h"
 #include "updater/third_party/miniz/miniz.h"
 #include "updater/update_controller.h"
@@ -286,19 +287,8 @@ class Server {
   std::map<std::string, std::string> requests_;
 };
 
-class TempDir {
- public:
-  TempDir() {
-    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-    path = std::filesystem::temp_directory_path() / ("aln-update-network-tests-" + std::to_string(now));
-    std::error_code ec;
-    std::filesystem::create_directories(path, ec);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-  std::filesystem::path path;
+struct TempDir : TestTempDir {
+    TempDir() : TestTempDir("aln-update-network-tests") {}
 };
 
 std::string MakeZip(const std::string& name, const std::string& content) {
@@ -1370,12 +1360,8 @@ void TestWorkspaceCleanupOffThread() {
   const std::filesystem::path system_temp = std::filesystem::temp_directory_path(ec);
   CHECK(!ec && system_temp.is_absolute());
   if (ec || !system_temp.is_absolute()) return;
-  const std::filesystem::path root =
-      std::filesystem::weakly_canonical(system_temp / ("aln-workspace-cleanup-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())), ec);
-  CHECK(!ec && root.parent_path() == std::filesystem::weakly_canonical(system_temp, ec) &&
-        root.filename().string().rfind("aln-workspace-cleanup-", 0) == 0);
-  if (ec || root.parent_path() != std::filesystem::weakly_canonical(system_temp, ec)) return;
-  std::filesystem::remove_all(root, ec);
+  const TestTempDir workspace("aln-workspace-cleanup");
+  const auto& root = workspace.path;
   std::filesystem::create_directories(root / "trg-update-stale" / "inner", ec);
   std::filesystem::create_directories(root / "trg-update-fresh", ec);
   std::filesystem::create_directories(root / "other-stale", ec);
@@ -1416,7 +1402,6 @@ void TestWorkspaceCleanupOffThread() {
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
   CHECK(stale_left() == after_destroy);
   SetTemporaryRoot(system_temp);
-  std::filesystem::remove_all(root, ec);
 
   // An exception from the scan ends neither the process nor the controller.
   {
