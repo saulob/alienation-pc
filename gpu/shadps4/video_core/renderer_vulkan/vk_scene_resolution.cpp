@@ -289,8 +289,9 @@ void SceneTargets::Resample(vk::Image src, vk::Image dst, const VideoCore::Image
         }
         cmd.endRendering();
     });
-    // The guest pipelines' dynamic state must be emitted again after this pipeline.
+    // The guest pipelines' dynamic and bound state must be emitted again after this pipeline.
     scheduler.GetDynamicState().Invalidate();
+    scheduler.GetBoundState().Invalidate();
 }
 void SceneTargets::CreateResampleResources() {
     const auto device = instance.GetDevice();

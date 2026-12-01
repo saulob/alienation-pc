@@ -82,6 +82,12 @@ constexpr u64 GcEffectiveUsage(u64 reported_usage, u64 pending_release_bytes) {
     return reported_usage > pending_release_bytes ? reported_usage - pending_release_bytes : 0;
 }
 
+/// Below-pressure collection floor so <=8 GiB GPUs (where upstream trigger is 0) do not evict
+/// textures while well below the pressure mark.
+constexpr u64 GcIdleFloor(u64 trigger, u64 pressure) {
+    return std::max(trigger, pressure - pressure / 4);
+}
+
 /// What the next use of an evicted image rebuilds it from.
 enum class EvictedContent : u8 {
     GuestMemory,    ///< never GPU-written: the same bytes are uploaded again
@@ -313,6 +319,9 @@ public:
         }
         const u64 elapsed = tick - last_pass_tick_;
         if (usage < limits.pressure) {
+            if (limits.stop_below != 0 && usage < limits.stop_below) {
+                return false;
+            }
             return elapsed >= GcMinimumIntervalTicks;
         }
         if (!has_run_ || last_pass_exhausted_) {

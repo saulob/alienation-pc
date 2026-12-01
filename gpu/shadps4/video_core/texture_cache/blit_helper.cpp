@@ -145,6 +145,7 @@ void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_sample
 
     scheduler.EndRendering();
     scheduler.GetDynamicState().Invalidate();
+    scheduler.GetBoundState().Invalidate();
 }
 
 void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
@@ -246,6 +247,7 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
 
     scheduler.EndRendering();
     scheduler.GetDynamicState().Invalidate();
+    scheduler.GetBoundState().Invalidate();
 }
 
 void BlitHelper::CreateShaders() {

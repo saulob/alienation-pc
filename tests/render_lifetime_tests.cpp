@@ -1473,6 +1473,111 @@ void PendingReleaseAndBudgetChangesStayBounded() {
     CHECK(streaming.pinned_live == 24);
 }
 
+// ALN-ZD2B4D: 7280 MiB budget with ~3250 MiB total usage (4900-5100 MiB pressure, 5192 MiB critical).
+// On <=8 GiB budgets ComputeGcThresholds yields trigger == 0, so without GcIdleFloor non-pressured passes
+// still ran every 120 ticks and evicted/recreated hundreds of working-set images well below pressure.
+void BelowPressureFloorPreventsChurnOnEightGibBudget() {
+    constexpr u64 MiB = 1ull << 20;
+    constexpr u64 budget = 7280 * MiB;
+    constexpr u64 fixed = 2250 * MiB;
+    const GcMemoryThresholds startup = ComputeGcThresholds(DiscreteGcBudget(budget));
+    CHECK(startup.trigger == 0);
+
+    const auto run = [&](bool use_floor, u64 stream_every) {
+        Lru lru;
+        struct Img {
+            u64 bytes;
+            bool alive;
+            size_t lru_id;
+        };
+        struct Reused {
+            u32 id;
+            u64 bytes, period, next;
+        };
+        std::vector<Img> imgs;
+        std::vector<Reused> working_set;
+        std::mt19937_64 rng{0x7d4b82};
+        u64 live_bytes = 0;
+        const auto add = [&](u64 bytes, u64 tick) {
+            const u32 id = static_cast<u32>(imgs.size());
+            imgs.push_back({bytes, true, lru.Insert(id, tick)});
+            live_bytes += bytes;
+            return id;
+        };
+        constexpr u64 start = 320;
+        // ~1000 MiB working set (~3250 MiB total with fixed), some textures reused every 180-360 ticks
+        // (older than the 160-tick non-pressured age, as between combat waves in Red Mercury).
+        for (size_t i = 0; i < 250; ++i) {
+            const u64 bytes = 4 * MiB;
+            const u64 period = 180 + (rng() % 180);
+            const u32 id = add(bytes, start);
+            working_set.push_back({id, bytes, period, start + 1 + (rng() % period)});
+        }
+        GcSchedule schedule;
+        size_t passes = 0, evictions = 0, recreated = 0;
+        u64 peak = 0;
+        for (u64 tick = start + 1; tick <= start + 7200; ++tick) {
+            for (auto& entry : working_set) {
+                if (tick < entry.next) {
+                    continue;
+                }
+                entry.next = tick + entry.period;
+                if (!imgs[entry.id].alive) {
+                    entry.id = add(entry.bytes, tick);
+                    ++recreated;
+                } else {
+                    lru.Touch(imgs[entry.id].lru_id, tick);
+                }
+            }
+            if (stream_every != 0 && tick % stream_every == 0) {
+                add(4 * MiB, tick);
+            }
+            const u64 total = fixed + live_bytes;
+            peak = std::max(peak, total);
+            GcLimits limits{startup.pressure, startup.critical, startup.trigger};
+            limits.pressure = GcPressureWithFixedUsage(startup, fixed);
+            limits = GcLimitsWithinBudget(limits, budget);
+            if (use_floor) {
+                limits.stop_below = GcIdleFloor(startup.trigger, limits.pressure);
+            }
+            if (!schedule.Due(false, total, limits, tick)) {
+                continue;
+            }
+            ++passes;
+            u64 pass_usage = total;
+            const GcRun r = CollectUnused(
+                lru, tick, limits, [&pass_usage] { return pass_usage; },
+                [](u32) { return GcCandidate::Free; },
+                [&](u32 id, bool) {
+                    imgs[id].alive = false;
+                    lru.Free(imgs[id].lru_id);
+                    live_bytes -= imgs[id].bytes;
+                    pass_usage = pass_usage > imgs[id].bytes ? pass_usage - imgs[id].bytes : 0;
+                });
+            schedule.RecordPass(tick, pass_usage, r);
+            evictions += r.evicted;
+        }
+        return std::tuple{passes, evictions, recreated, peak};
+    };
+
+    const auto [b_passes, b_evict, b_recreate, b_peak] = run(false, 0);
+    const auto [a_passes, a_evict, a_recreate, a_peak] = run(true, 0);
+    std::printf("  ALN-ZD2B4D 7280 MiB below-pressure: before %zu passes, %zu evictions, %zu recreated; "
+                "after %zu passes, %zu evictions, %zu recreated (peak %llu MiB)\n",
+                b_passes, b_evict, b_recreate, a_passes, a_evict, a_recreate,
+                (unsigned long long)(a_peak / MiB));
+    CHECK(b_evict >= 200 && b_recreate >= 150);
+    CHECK(a_passes == 0 && a_evict == 0 && a_recreate == 0);
+    CHECK(a_peak == b_peak && a_peak < 3500 * MiB);
+
+    // Streaming textures above the floor are still reclaimed and stay well under the live budget.
+    const auto [s_passes, s_evict, s_recreate, s_peak] = run(true, 4);
+    std::printf("  ALN-ZD2B4D 7280 MiB streaming: %zu passes, %zu evictions, %zu recreated, peak %llu MiB of %llu\n",
+                s_passes, s_evict, s_recreate, (unsigned long long)(s_peak / MiB),
+                (unsigned long long)(budget / MiB));
+    CHECK(s_evict > 500 && s_peak < budget);
+}
+
 int main() {
     AgesShrinkWithPressure();
     NonPressuredPassesWaitBetweenCollections();
@@ -1510,6 +1615,7 @@ int main() {
     CollectorUsesTheLiveBudget();
     SustainedCriticalPressurePreventsThrashing();
     PendingReleaseAndBudgetChangesStayBounded();
+    BelowPressureFloorPreventsChurnOnEightGibBudget();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

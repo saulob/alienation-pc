@@ -283,7 +283,10 @@ private:
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
     /// Returns true when the stage's images were bound from the memo.
     bool BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
-                             u32 first_image_idx, bool& barrier, TextureSet*& slot);
+                             u32 first_image_idx, bool& barrier, TextureSet*& slot,
+                             std::array<AmdGpu::Image, TextureSet::MaxImages>& local_sharps,
+                             std::array<u64, TextureSet::MaxImages>& local_hashes,
+                             bool& has_local_sharps);
     /// The prepared sharps of `stage` in the current prepared draw, if they fit it.
     const PreparedStage* FindPreparedStage(const Shader::Info& stage) const;
     /// Whether the helper may bind textures for this pipeline at all (fixed descriptor layout,

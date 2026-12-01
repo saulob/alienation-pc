@@ -1019,6 +1019,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 
     const vk::Pipeline handle = pipeline->Handle();
     const vk::Pipeline square = SquarePass(*pipeline);
+    const bool bind_pipeline = scheduler.GetBoundState().BindGraphicsPipeline(handle);
+    if (square) [[unlikely]] {
+        scheduler.GetBoundState().NoteGraphicsPipeline(square);
+    }
     const u32 num_indices = regs.num_indices;
     const u32 num_instances = regs.num_instances.NumInstances();
     const u32 first_vertex = vertex_offset;
@@ -1033,7 +1037,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
             }
         };
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        if (bind_pipeline) {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        }
         draw();
         if (square) [[unlikely]] {
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, square);
@@ -1167,17 +1173,17 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                                  : sizeof(VkDrawIndirectCommand)));
     const vk::Pipeline handle = pipeline->Handle();
     const vk::Pipeline square = SquarePass(*pipeline);
+    const bool bind_pipeline = scheduler.GetBoundState().BindGraphicsPipeline(handle);
+    if (square) [[unlikely]] {
+        scheduler.GetBoundState().NoteGraphicsPipeline(square);
+    }
     const vk::Buffer args = buffer->Handle();
     const u64 args_offset = base;
     const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
     const u64 counts_offset = count_address != 0 ? count_offset : 0;
     pipeline->TraceUse();
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-        for (const vk::Pipeline bound : {handle, square}) {
-            if (!bound) {
-                break;
-            }
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, bound);
+        const auto draw = [&] {
             if (is_indexed) {
                 if (counts) {
                     cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
@@ -1190,6 +1196,14 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             } else {
                 cmdbuf.drawIndirect(args, args_offset, max_count, stride);
             }
+        };
+        if (bind_pipeline) {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        }
+        draw();
+        if (square) [[unlikely]] {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, square);
+            draw();
         }
     });
     DebugState.IncDrawCall();
@@ -1262,8 +1276,11 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         AlnVisualDiag::Record(AlnVisualDiag::Kind::GdsDispatch, 0, cs.pgm_hash,
                               Common::GpuTrace::PackGroups(dim_x, dim_y, dim_z));
     }
+    const bool bind_pipeline = scheduler.GetBoundState().BindComputePipeline(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        if (bind_pipeline) {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        }
         cmdbuf.dispatch(dim_x, dim_y, dim_z);
     });
     DebugState.IncDispatch();
@@ -1327,8 +1344,11 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     const vk::Buffer args = buffer->Handle();
     const u64 args_offset = base;
     pipeline->TraceUse(Common::GpuTrace::IndirectGroups);
+    const bool bind_pipeline = scheduler.GetBoundState().BindComputePipeline(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        if (bind_pipeline) {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        }
         cmdbuf.dispatchIndirect(args, args_offset);
     });
     DebugState.IncDispatch();
@@ -1903,35 +1923,52 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
 }
 
 void Rasterizer::EmitVertexBuffers() {
-    // aln: only the used entries go into the recording chunk (the static vectors hold 32 of
-    // each: ~3 KiB copied per draw).
     auto& v = vertex_binds;
+    auto& bound = scheduler.GetBoundState();
     const bool dynamic_input = instance.IsVertexInputDynamicState();
     const u32 num_buffers = v.num_buffers;
-    scheduler.ReserveRecordData(
-        v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0]) +
-        num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);
-    if (dynamic_input) {
-        scheduler.Record([bindings = scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{v.bindings.data(), v.bindings.size()}),
-                          attributes = scheduler.RecordData(std::span<const vk::VertexInputAttributeDescription2EXT>{
-                              v.attributes.data(), v.attributes.size()})](
+    const std::span<const vk::VertexInputBindingDescription2EXT> v_bindings{v.bindings.data(),
+                                                                          v.bindings.size()};
+    const std::span<const vk::VertexInputAttributeDescription2EXT> v_attributes{v.attributes.data(),
+                                                                              v.attributes.size()};
+    const bool emit_input = dynamic_input && bound.SetVertexInput(v_bindings, v_attributes);
+    const std::span<const vk::Buffer> v_buffers{v.host_buffers.data(), num_buffers};
+    const std::span<const vk::DeviceSize> v_offsets{v.host_offsets.data(), num_buffers};
+    const std::span<const vk::DeviceSize> v_sizes{v.host_sizes.data(), num_buffers};
+    const std::span<const vk::DeviceSize> v_strides{v.host_strides.data(), num_buffers};
+    const bool emit_buffers =
+        num_buffers != 0 &&
+        (dynamic_input ? bound.SetVertexBuffers(v_buffers, v_offsets)
+                       : bound.SetVertexBuffers2(v_buffers, v_offsets, v_sizes, v_strides));
+    if (!emit_input && !emit_buffers) {
+        return;
+    }
+    const size_t input_bytes =
+        emit_input ? v_bindings.size_bytes() + v_attributes.size_bytes() : 0;
+    const size_t buffer_bytes =
+        emit_buffers ? num_buffers * (sizeof(vk::Buffer) + (dynamic_input ? 1 : 3) * sizeof(vk::DeviceSize))
+                     : 0;
+    scheduler.ReserveRecordData(input_bytes + buffer_bytes + 128);
+    if (emit_input) {
+        scheduler.Record([bindings = scheduler.RecordData(v_bindings),
+                          attributes = scheduler.RecordData(v_attributes)](
                              vk::CommandBuffer cmdbuf) {
             cmdbuf.setVertexInputEXT(bindings, attributes);
         });
     }
-    if (num_buffers == 0) {
+    if (!emit_buffers) {
         return;
     }
-    const auto buffers = scheduler.RecordData(std::span<const vk::Buffer>{v.host_buffers.data(), num_buffers});
-    const auto offsets = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_offsets.data(), num_buffers});
+    const auto buffers = scheduler.RecordData(v_buffers);
+    const auto offsets = scheduler.RecordData(v_offsets);
     if (dynamic_input) {
         scheduler.Record([num_buffers, buffers, offsets](vk::CommandBuffer cmdbuf) {
             cmdbuf.bindVertexBuffers(0, num_buffers, buffers.data(), offsets.data());
         });
         return;
     }
-    const auto sizes = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_sizes.data(), num_buffers});
-    const auto strides = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_strides.data(), num_buffers});
+    const auto sizes = scheduler.RecordData(v_sizes);
+    const auto strides = scheduler.RecordData(v_strides);
     scheduler.Record([num_buffers, buffers, offsets, sizes, strides](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindVertexBuffers2(0, num_buffers, buffers.data(), offsets.data(), sizes.data(),
                                   strides.data());
@@ -2070,6 +2107,10 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
 
 void Rasterizer::EmitIndexBuffer() {
     const bool sized = instance.IsMaintenance5Supported();
+    if (!scheduler.GetBoundState().SetIndexBuffer(index_bind.handle, index_bind.offset,
+                                                  index_bind.size, index_bind.type, sized)) {
+        return;
+    }
     scheduler.Record([bind = index_bind, sized](vk::CommandBuffer cmdbuf) {
         if (sized) {
             cmdbuf.bindIndexBuffer2KHR(bind.handle, bind.offset, bind.size, bind.type);
@@ -2482,7 +2523,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                               bool& barrier, bool on_helper) {
     const u32 first_image_idx = image_infos.size();
     TextureSet* set_slot = nullptr;
-    if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
+    std::array<AmdGpu::Image, TextureSet::MaxImages> local_sharps;
+    std::array<u64, TextureSet::MaxImages> local_hashes;
+    bool has_local_sharps = false;
+    if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot,
+                                          local_sharps, local_hashes, has_local_sharps)) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
             auto& set_write = set_writes[write_index++];
@@ -2514,8 +2559,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 
     for (u32 image_index = 0; image_index < stage.images.size(); ++image_index) {
         const auto& image_desc = stage.images[image_index];
-        const auto tsharp =
-            prepared ? prepared->image_sharps[image_index] : image_desc.GetSharp(stage);
+        const auto tsharp = prepared         ? prepared->image_sharps[image_index]
+                            : has_local_sharps ? local_sharps[image_index]
+                                               : image_desc.GetSharp(stage);
         // A hash lookup per texture per draw, for a diagnostic only.
         static const bool warn_meta = EmulatorSettingsImpl::Flag("ALN_WARN_META_TEXTURE");
         if (warn_meta && texture_cache.IsMeta(tsharp.Address())) {
@@ -2543,6 +2589,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             image_binding_entries.push_back(nullptr);
             binding_proxy_ok.push_back(false);
             image_descriptor_array_sizes.push_back(1);
+            set_ok = false;
             continue;
         }
 
@@ -2557,8 +2604,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                                      mip_fallback_mode == Shader::MipStorageFallbackMode::None;
 
         auto& desc_entry =
-            prepared ? CachedImageDescEntry(tsharp, image_desc, prepared->image_hashes[image_index])
-                     : CachedImageDescEntry(tsharp, image_desc);
+            prepared         ? CachedImageDescEntry(tsharp, image_desc, prepared->image_hashes[image_index])
+            : has_local_sharps ? CachedImageDescEntry(tsharp, image_desc, local_hashes[image_index])
+                               : CachedImageDescEntry(tsharp, image_desc);
         for (auto i = 0; i < num_bindings; i++) {
             // aln: a plain binding (no mip override) of the same T# resolves to the same image
             // while no image was registered or unregistered.
@@ -2810,9 +2858,12 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
 }
 
 bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
-                                     u32 first_image_idx, bool& barrier, TextureSet*& slot) {
+                                     u32 first_image_idx, bool& barrier, TextureSet*& slot,
+                                     std::array<AmdGpu::Image, TextureSet::MaxImages>& local_sharps,
+                                     std::array<u64, TextureSet::MaxImages>& local_hashes,
+                                     bool& has_local_sharps) {
     const u32 count = static_cast<u32>(stage.images.size());
-    if (!prepared || count == 0 || count > TextureSet::MaxImages ||
+    if (count == 0 || count > TextureSet::MaxImages ||
         AlnToggle::Disabled(AlnToggle::TextureSetMemo) || FrameCapture::Active()) {
         return false;
     }
@@ -2821,7 +2872,18 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             return false;
         }
     }
-    u64 key = XXH3_64bits_withSeed(prepared->image_hashes, count * sizeof(u64),
+    const u64* hashes = nullptr;
+    if (prepared) {
+        hashes = prepared->image_hashes;
+    } else {
+        for (u32 i = 0; i < count; ++i) {
+            local_sharps[i] = stage.images[i].GetSharp(stage);
+            local_hashes[i] = ImageDescHash(local_sharps[i], stage.images[i]);
+        }
+        has_local_sharps = true;
+        hashes = local_hashes.data();
+    }
+    u64 key = XXH3_64bits_withSeed(hashes, count * sizeof(u64),
                                    reinterpret_cast<u64>(&stage));
     key |= 1; // 0 marks an empty slot
     auto& set = texture_sets[key % texture_sets.size()];
@@ -2830,8 +2892,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     const bool match = set.key == key && set.stage == &stage && set.count == count &&
                        set.generation == generation &&
                        set.scene_generation == scene_targets->Generation() &&
-                       std::equal(set.hashes.begin(), set.hashes.begin() + count,
-                                  prepared->image_hashes);
+                       std::equal(set.hashes.begin(), set.hashes.begin() + count, hashes);
     if (!match) {
         ++texture_set_why[set.key != key ? 0 : set.generation != generation ? 1 : 3];
         ++texture_set_misses;
@@ -2839,7 +2900,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         set.stage = &stage;
         set.count = 0;
         set.generation = ~0ull;
-        std::copy_n(prepared->image_hashes, count, set.hashes.begin());
+        std::copy_n(hashes, count, set.hashes.begin());
         return false;
     }
     // Every image still has the backing its view belongs to and needs no refresh.

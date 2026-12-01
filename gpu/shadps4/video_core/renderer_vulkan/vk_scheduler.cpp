@@ -468,8 +468,9 @@ void Scheduler::AllocateWorkerCommandBuffers() {
     replay_rendering.Reset();
     Check<"begin a command buffer">(current_cmdbuf.begin(begin_info));
 
-    // Invalidate dynamic state so it gets applied to the new command buffer.
+    // Invalidate dynamic and bound state so they are applied to the new command buffer.
     dynamic_state.Invalidate();
+    bound_state.Invalidate();
 
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();

@@ -441,6 +441,35 @@ void TestEarlySubmitRateIsBounded() {
     CHECK(submits == 100);
 }
 
+// ALN-ZD2B4D: armed heavy frames (1500/2500/5000 draws) sample the clock at MinCommands cadence
+// and stop calling it once MaxFlushesPerSubmission is reached.
+void TestEarlySubmitClockOverheadInHeavyScenes() {
+    for (const u32 draws : {1500u, 2500u, 5000u}) {
+        Early::Policy policy;
+        u64 waits = Wait;
+        policy.EndGuestSubmission(waits);
+        Early::Clock::time_point now{};
+        u64 clock_calls = 0;
+        const auto counting_clock = [&] {
+            ++clock_calls;
+            return now;
+        };
+        u64 tick = 100;
+        u32 flushes = 0;
+        for (u32 d = 0; d < draws; ++d) {
+            now += std::chrono::microseconds(12); // ~42 draws per 500 us
+            if (policy.OnCommand(tick, waits, counting_clock)) {
+                ++flushes;
+                ++tick;
+            }
+        }
+        std::printf("  ALN-ZD2B4D early-submit %u draws: %u flushes, %llu clock calls\n", draws, flushes,
+                    (unsigned long long)clock_calls);
+        CHECK(flushes > 0 && flushes <= Early::MaxFlushesPerSubmission);
+        CHECK(clock_calls < draws / 4);
+    }
+}
+
 void Add(std::atomic<u64>& counter, u64 value) {
     counter.fetch_add(value, std::memory_order_relaxed);
 }
@@ -609,6 +638,7 @@ int main() {
     TestEarlySubmitRepeatsWithinSubmission();
     TestEarlySubmitNeverEmpty();
     TestEarlySubmitLimit();
+    TestEarlySubmitClockOverheadInHeavyScenes();
     TestReadbackLine();
     TestWaitMaximumIsExact();
     TestSources();

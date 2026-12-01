@@ -1671,6 +1671,8 @@ void TextureCache::GarbageCollectImages() {
     }
     if (recovery) {
         limits = GcRecoveryLimits();
+    } else {
+        limits.stop_below = GcIdleFloor(trigger_gc_memory, limits.pressure);
     }
     if (!gc_schedule.Due(recovery, effective_usage, limits, gc_tick)) {
         return;

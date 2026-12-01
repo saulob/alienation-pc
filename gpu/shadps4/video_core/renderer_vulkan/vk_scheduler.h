@@ -21,6 +21,7 @@
 #include "aln_toggles.h"
 #include "common/assert.h"
 #include "common/gpu_trace.h"
+#include "video_core/renderer_vulkan/vk_bound_state.h"
 #include "video_core/renderer_vulkan/vk_recording_state.h"
 #include "common/interval_set.h"
 #include "common/unique_function.h"
@@ -187,6 +188,9 @@ struct DynamicState {
     template <typename Emit>
     void CommitWith(bool depth_bounds_supported, bool color_write_mask_supported,
                     bool feedback_loop_supported, Emit&& emit) {
+        if (!AnyDirty()) {
+            return;
+        }
         using Face = vk::StencilFaceFlagBits;
         if (dirty_state.viewports) {
             dirty_state.viewports = false;
@@ -339,12 +343,14 @@ struct DynamicState {
             dirty_state.line_width = false;
             emit([v = line_width](vk::CommandBuffer c) { c.setLineWidth(v); });
         }
-        if (dirty_state.feedback_loop_enabled && feedback_loop_supported) {
+        if (dirty_state.feedback_loop_enabled) {
             dirty_state.feedback_loop_enabled = false;
-            emit([v = feedback_loop_enabled](vk::CommandBuffer c) {
-                c.setAttachmentFeedbackLoopEnableEXT(v ? vk::ImageAspectFlagBits::eColor
-                                                       : vk::ImageAspectFlagBits::eNone);
-            });
+            if (feedback_loop_supported) {
+                emit([v = feedback_loop_enabled](vk::CommandBuffer c) {
+                    c.setAttachmentFeedbackLoopEnableEXT(v ? vk::ImageAspectFlagBits::eColor
+                                                           : vk::ImageAspectFlagBits::eNone);
+                });
+            }
         }
     }
 
@@ -733,6 +739,11 @@ public:
         return dynamic_state;
     }
 
+    /// Returns the current command-buffer bind state tracking.
+    BoundState& GetBoundState() {
+        return bound_state;
+    }
+
     /// Returns the current command buffer for recording on the calling thread. With threaded
     /// recording this first waits until all commands passed to Record() are recorded, then
     /// records directly (Record() included, so callers may mix both) until the next
@@ -740,6 +751,7 @@ public:
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer(
         std::source_location origin = std::source_location::current()) {
         CheckRecordingThread(origin);
+        bound_state.Invalidate();
         if (recording_threaded && !direct_mode) {
             SyncRecording();
             direct_mode = true;
@@ -971,6 +983,7 @@ private:
     Semaphore work_semaphore;
     CommandPool command_pool;
     DynamicState dynamic_state;
+    BoundState bound_state;
     SubmitFunc on_submit{};
     vk::CommandBuffer current_cmdbuf;
     std::condition_variable_any event_cv;

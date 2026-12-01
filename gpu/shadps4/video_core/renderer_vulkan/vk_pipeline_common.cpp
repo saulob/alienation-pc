@@ -30,9 +30,11 @@ void Pipeline::TraceUse(u64 groups) const {
         const auto* info = stages[u32(stage)];
         return info ? info->pgm_hash : 0;
     };
-    const bool first = !first_use_traced.exchange(true, std::memory_order_relaxed);
+    const bool first = !first_use_traced.load(std::memory_order_relaxed) &&
+                       !first_use_traced.exchange(true, std::memory_order_relaxed);
     const u64 generation = ShaderGeneration();
-    const bool note = noted_generation.exchange(generation, std::memory_order_relaxed) != generation;
+    const bool note = noted_generation.load(std::memory_order_relaxed) != generation &&
+                      noted_generation.exchange(generation, std::memory_order_relaxed) != generation;
     if (is_compute) {
         const u64 cs = hash(Shader::SwStage::Compute);
         SetLastDispatch(cs, groups);
@@ -77,9 +79,12 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
         IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
     const auto stage_flags = IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
     const vk::PipelineLayout layout = *pipeline_layout;
-    scheduler.Record([layout, stage_flags, push_data](vk::CommandBuffer cmdbuf) {
-        cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
-    });
+    if (scheduler.GetBoundState().SetPushConstants(layout, stage_flags, &push_data,
+                                                   sizeof(push_data))) {
+        scheduler.Record([layout, stage_flags, push_data](vk::CommandBuffer cmdbuf) {
+            cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+        });
+    }
 
     // Bind descriptor set.
     if (set_writes.empty()) {

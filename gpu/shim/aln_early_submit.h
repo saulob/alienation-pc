@@ -32,7 +32,8 @@ public:
     /// After each recorded draw or dispatch; `tick` changes with every submission. True: submit now.
     template <typename Now>
     bool OnCommand(std::uint64_t tick, std::uint64_t readback_wait_ns, Now&& now) {
-        if (!Armed(readback_wait_ns)) {
+        static_assert((MinCommands & (MinCommands - 1)) == 0);
+        if (!Armed(readback_wait_ns) || flushes_this_submission_ >= MaxFlushesPerSubmission) {
             return false;
         }
         if (tick != tick_) {
@@ -40,13 +41,10 @@ public:
             commands_ = 0;
             started_ = now();
         }
-        if (++commands_ < MinCommands) {
+        if (++commands_ < MinCommands || (commands_ & (MinCommands - 1)) != 0) {
             return false;
         }
         if (now() - started_ < MinRecording) {
-            return false;
-        }
-        if (flushes_this_submission_ >= MaxFlushesPerSubmission) {
             return false;
         }
         flushed_since_end_ = true;
