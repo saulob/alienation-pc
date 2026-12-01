@@ -122,6 +122,9 @@ const uint8_t *script_loader_lengths(void);
 unsigned script_traps_deferred(void);
 int script_traps_deferred_live(void);
 
+/* Player 1's No Clip: asks the next free-movement frame to place the character on the ground under it. 1 when No Clip
+ * is moving freely and the request was queued, 0 otherwise. */
+int script_noclip_request_ground_reset(void);
 /* The stage the last No Clip snapshot named (an aln::noclip::Stage), or -1 before any. */
 int script_noclip_snapshot_stage(void);
 /* No Clip's flow counts since it went on: aln::noclip::Flow's ints from frames to accepted, the five steps,

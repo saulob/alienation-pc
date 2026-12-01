@@ -219,7 +219,29 @@ struct Sites {
   }
 };
 
+// The inventory is the source of truth: a newly registered cheat or action must already have a site that maps to its
+// bit in every supported build. The older kRealCheats constant is not consulted here.
+void TestRegisteredCheatHooks() {
+  unsigned expected = 0;
+  for (const aln::cheats::CheatInfo& info : aln::cheats::kCheats) expected |= aln::cheats::Bit(info.cheat);
+  for (const aln::cheats::ActionInfo& info : aln::cheats::kActions) expected |= aln::cheats::Bit(info.action);
+  CHECK(expected == aln::cheats::kHookedEverywhere);
+  for (const char* key : aln::cheats::kSupportedBuilds) {
+    const ScriptBuild* build = script_hook_build(key);
+    CHECK(build != nullptr);
+    if (!build) continue;
+    CHECK(script_build_cheats(build) == expected);
+    CHECK(aln::cheats::SupportedCheats(key) == expected);
+    for (size_t i = 0; i < build->site_count; ++i) {
+      const unsigned bit = script_site_cheat_bit(build->sites[i].action);
+      CHECK(bit != 0);
+      CHECK((bit & expected) == bit);
+    }
+  }
+}
+
 void TestBuildTables() {
+  TestRegisteredCheatHooks();
   for (const char* key : {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"}) {
     const ScriptBuild* build = script_hook_build(key);
     CHECK(build != nullptr);
@@ -2417,6 +2439,64 @@ void TestNoClipControlGround() {
   CHECK(g.event == Event::Crossing && g.height == 30.0f);
 }
 
+// The manual ground reset: the next free frame probes at the character's own horizontal position, and the hit is taken
+// whatever its height (a stair-step limit would keep the held one), keeping the horizontal position. No hit leaves
+// everything as it was and never queues the last good spot.
+void TestNoClipControlGroundReset() {
+  using namespace aln::noclip;
+  Control c;
+  Frame f = Standing(0, {1.0f, 2.0f, 1.0f});
+  f.wanted = true;
+  c.Step(f);
+  f.free_mode = true;
+  f.has_marker = true;
+  f.marker = f.pos;
+  CHECK(c.phase() == Phase::Free && c.height() == 2.0f);
+  // The character under ground above its held height: the probe's hit is accepted.
+  f.pos = {2.0f, -3.0f, 1.0f};
+  c.RequestGroundReset();
+  Decision d = c.Step(f);
+  CHECK(d.place && Near(d.at, {2.0f, 2.0f, 1.0f}));
+  GroundDecision g = c.Ground(GroundAt({2.0f, 2.0f, 1.0f}, {2.0f, 5.0f, 1.0f}));
+  CHECK(g.accept && g.set_height && g.height == 5.0f && g.place && Near(g.at, {2.0f, 5.0f, 1.0f}) &&
+        g.event == Event::GroundReset && c.height() == 5.0f);
+  // Above the ground: the drop is accepted too, and the horizontal position is the character's.
+  f.pos = {3.0f, 20.0f, 1.0f};
+  c.RequestGroundReset();
+  d = c.Step(f);
+  CHECK(d.place && Near(d.at, {3.0f, 5.0f, 1.0f}));
+  g = c.Ground(GroundAt({3.0f, 5.0f, 1.0f}, {3.0f, 0.0f, 1.0f}));
+  CHECK(g.accept && g.height == 0.0f && g.place && Near(g.at, {3.0f, 0.0f, 1.0f}) && c.height() == 0.0f);
+  // No ground: the character stays where it is, and the last good spot is never queued.
+  f.pos = {9.0f, 0.0f, 1.0f};
+  c.RequestGroundReset();
+  d = c.Step(f);
+  CHECK(d.place && Near(d.at, {9.0f, 0.0f, 1.0f}));
+  g = c.Ground(GroundAt({9.0f, 0.0f, 1.0f}, {}, false));
+  CHECK(!g.accept && !g.set_height && !g.place && g.event == Event::GroundResetFailed && c.height() == 0.0f);
+  // The probe did not run at the character's position: refused rather than placing it on another spot's ground.
+  c.RequestGroundReset();
+  d = c.Step(f);
+  CHECK(d.place);
+  g = c.Ground(GroundAt({20.0f, 0.0f, 1.0f}, {20.0f, 5.0f, 1.0f}));
+  CHECK(!g.accept && !g.place && g.event == Event::GroundResetFailed && c.height() == 0.0f);
+  // A request made while No Clip is off is dropped by the frame that turns it on.
+  Control off;
+  off.RequestGroundReset();
+  f.wanted = true;
+  f.free_mode = false;
+  d = off.Step(f);
+  CHECK(d.toggle && d.event == Event::Enabled && !d.place && off.phase() == Phase::Free);
+  // And a request made as No Clip goes off does not place anything.
+  c.RequestGroundReset();
+  f.wanted = false;
+  f.free_mode = true;
+  d = c.Step(f);
+  CHECK(!d.place && d.event == Event::Disabled);
+  CHECK(std::string(EventText(Event::GroundReset)).find("placed on the ground") != std::string::npos &&
+        std::string(EventText(Event::GroundResetFailed)).find("no ground under the character") != std::string::npos);
+}
+
 // The marker store: the game's step without its ramp, at the walking speed per unit of move_speed, at the held height.
 // The game's own step is 10 * delta_t * move_speed * ramp: alienation_233's speed.
 void TestNoClipControlSteer() {
@@ -3571,6 +3651,109 @@ void TestNoClipHandlerGround() {
     SetNoClip(false);
     edge.Frame();
   }
+}
+
+// The manual ground reset through the real handler: under a crate's top or high above the floor, the next frame probes
+// under the character and places it on that ground, keeping its horizontal position; the probe works below the surface.
+// Nothing under it leaves the character alone. The marker and held height follow, and a stale fall does not pull it down.
+void TestNoClipHandlerGroundReset() {
+  StartNoClip();
+  {
+    NoClipGame game;
+    game.pos = {36.5f, 8.0f, 0.0f};
+    SetNoClip(true);
+    game.Frame();
+    CHECK(game.wallhack && script_noclip_phase() == int(aln::noclip::Phase::Free));
+    // Under the crate stack (top 9.2) at the held height 8: the ground above is not followed normally.
+    game.pos = {39.0f, 8.0f, 0.0f};
+    const float x = game.pos.x, z = game.pos.z;
+    game.fall = -2.0f;
+    CHECK(script_noclip_request_ground_reset() == 1);
+    game.Frame();
+    CHECK(game.wallhack && std::fabs(game.pos.y - kCrateTop) < 0.01f && std::fabs(game.pos.x - x) < 1e-5f &&
+          std::fabs(game.pos.z - z) < 1e-5f);
+    CHECK(game.fall == 0.0f && game.OnGround());
+    game.Frame();
+    CHECK(std::fabs(game.marker.y - kCrateTop) < 0.01f && std::fabs(game.pos.y - kCrateTop) < 0.01f);
+    game.Walk(0.05f, 5);
+    CHECK(std::fabs(game.pos.y - kCrateTop) < 0.01f && game.OnGround());
+  }
+  {
+    NoClipGame game;
+    game.pos = {56.5f, kCliffTop, 0.0f};
+    SetNoClip(true);
+    game.Frame();
+    game.pos = {60.0f, kCliffTop, 0.0f};
+    CHECK(script_noclip_request_ground_reset() == 1);
+    game.Frame();
+    CHECK(game.wallhack && std::fabs(game.pos.y - 8.0f) < 0.01f && std::fabs(game.pos.x - 60.0f) < 1e-5f &&
+          game.OnGround());
+  }
+  {
+    NoClipGame game;
+    game.pos = {66.0f, 8.0f, 0.0f};
+    SetNoClip(true);
+    game.Frame();
+    game.pos = {game.void_x + 2.0f, 8.0f, 0.0f};
+    const int placements = game.placements;
+    CHECK(script_noclip_request_ground_reset() == 1);
+    game.Frame();
+    CHECK(game.wallhack && game.pos.x == game.void_x + 2.0f && game.placements == placements);
+    CHECK(game.pos.y <= 8.0f && game.pos.y > 7.99f);
+    CHECK(script_noclip_phase() == int(aln::noclip::Phase::Free));
+  }
+  {
+    NoClipGame game;
+    game.pos = {20.0f, 0.0f, 0.0f};
+    SetNoClip(true);
+    game.Frame();
+    SetNoClip(false);
+    game.Frame();
+    CHECK(script_noclip_request_ground_reset() == 0);
+  }
+}
+
+// No Clip keeps its own state while the other rows change: the ground reset still works at Movement Speed 4x, and
+// Stealth Mode can be on or off without stopping free movement or changing the No Clip row.
+void TestNoClipInteractions() {
+  {
+    NoClipGame game;
+    game.pos = {36.5f, 8.0f, 0.0f};
+    SetNoClip(true);
+    game.Frame();
+    runtime_cheat_change(int(Cheat::MovementSpeed), 0);
+    runtime_cheat_change(int(Cheat::MovementSpeed), 0);
+    CHECK(runtime_cheat_value(int(Cheat::MovementSpeed)) == 4);
+    game.pos = {39.0f, 8.0f, 0.0f};
+    CHECK(script_noclip_request_ground_reset() == 1);
+    game.Frame();
+    CHECK(game.wallhack && std::fabs(game.pos.y - kCrateTop) < 0.01f && game.OnGround());
+    const float x = game.pos.x;
+    game.Frame(0.2f);
+    CHECK(game.wallhack && game.pos.x > x && runtime_cheat_value(int(Cheat::NoClip)) == 1);
+  }
+  {
+    NoClipGame game;
+    game.pos = {36.5f, 8.0f, 0.0f};
+    SetNoClip(true);
+    game.Frame();
+    runtime_cheat_change(int(Cheat::Stealth), 0);
+    CHECK(runtime_cheat_value(int(Cheat::Stealth)) == 1 && runtime_cheat_value(int(Cheat::NoClip)) == 1);
+    float x = game.pos.x;
+    for (int i = 0; i < 10; ++i) game.Frame(0.1f);
+    CHECK(game.wallhack && game.pos.x > x);
+    runtime_cheat_change(int(Cheat::Stealth), 0);
+    CHECK(runtime_cheat_value(int(Cheat::Stealth)) == 0 && runtime_cheat_value(int(Cheat::NoClip)) == 1);
+    x = game.pos.x;
+    for (int i = 0; i < 10; ++i) game.Frame(0.1f);
+    CHECK(game.wallhack && game.pos.x > x);
+    SetNoClip(false);
+    game.Frame();
+    CHECK(runtime_cheat_value(int(Cheat::NoClip)) == 0);
+    runtime_cheat_change(int(Cheat::Stealth), 0);
+    CHECK(runtime_cheat_value(int(Cheat::Stealth)) == 1 && runtime_cheat_value(int(Cheat::NoClip)) == 0);
+  }
+  StartNoClip();
 }
 
 // alienation_233: free movement ran at the handler's own 10 * move_speed per second times a ramp that keeps growing
@@ -5035,6 +5218,7 @@ void TestNoClipCheckpointsOnlyWatch() {
 void RunNoClip() {
   TestNoClipControlBasics();
   TestNoClipControlGround();
+  TestNoClipControlGroundReset();
   TestNoClipControlSteer();
   TestNoClipWalkRate();
   TestNoClipControlLeaveUnsupported();
@@ -5049,6 +5233,8 @@ void RunNoClip() {
   TestNoClipModelKeyframedSinks();
   TestNoClipHandlerThroughWall();
   TestNoClipHandlerGround();
+  TestNoClipHandlerGroundReset();
+  TestNoClipInteractions();
   TestNoClipHandlerSpeed();
   TestNoClipHandlerOffInsideObstacle();
   TestNoClipHandlerReturns234();

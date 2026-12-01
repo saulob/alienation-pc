@@ -7,11 +7,13 @@
 #include "runtime.h"
 #include "alngpu.h"
 #include "aln_keys.h"
+#include "aln_noclip_input.h"
 #include "aln_options_shortcut.h"
 #include "aln_pad_axes.h"
 #include "aln_pad_diag.h"
 #include "aln_pad_mapping.h"
 #include "aln_sdl_compat.h"
+#include "script_hook.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -72,6 +74,7 @@ typedef struct {
     uint8_t connected_count;
     int hold_after_capture;
     AlnShortcutLatch options_shortcut;
+    AlnNoClipReset noclip_reset;
     AlnPadDiag stick_diag;
 } PadSlot;
 static PadSlot slots[MAX_PADS]; /* slots[N-1]: player N, pad handle N */
@@ -170,6 +173,7 @@ static void refresh_gamepads(void) {
         SDL_CloseGamepad(slots[i].gamepad);
         slots[i].gamepad=NULL;
         slots[i].options_shortcut=(AlnShortcutLatch){0};
+        aln_noclip_reset_init(&slots[i].noclip_reset);
         aln_pad_diag_reset(&slots[i].stick_diag);
     }
     static uint64_t last_scan, last_unmapped_scan;
@@ -189,6 +193,7 @@ static void refresh_gamepads(void) {
         const int slot=free_slot();
         slots[slot].gamepad=g;
         slots[slot].options_shortcut=(AlnShortcutLatch){0};
+        aln_noclip_reset_init(&slots[slot].noclip_reset);
         ++slots[slot].connected_count;
         const unsigned vendor=SDL_GetGamepadVendor(g), product=SDL_GetGamepadProduct(g);
         printf("Runtime: gamepad %d connected: %s (%04x:%04x%s)\n",slot+1,SDL_GetGamepadName(g),vendor,product,
@@ -315,10 +320,24 @@ static void sample_host(int slot, PadData *d) {
     SDL_Gamepad *g=slots[slot].gamepad;
     d->connected=slot_connected(slot);
     d->connected_count=slots[slot].connected_count ? slots[slot].connected_count : d->connected;
-    const uint32_t hidden=g ? options_shortcut_hidden(slot,g) : 0;
+    uint32_t hidden=g ? options_shortcut_hidden(slot,g) : 0;
     if (alngpu_overlay_captures_input()) return; /* settings menu open: neutral input */
     const bool *k=slot==0 && SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     load_button_maps();
+    /* Player 1 asks for No Clip's manual ground reset; only the accepted LB + RB chord is kept from the game. */
+    if (slot==0) {
+        uint32_t lb_rb=0;
+        if (g) {
+            if (SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) lb_rb|=1u<<SDL_GAMEPAD_BUTTON_LEFT_SHOULDER;
+            if (SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) lb_rb|=1u<<SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER;
+        }
+        const bool chord=(lb_rb & ALN_NOCLIP_RESET_BUTTONS)==ALN_NOCLIP_RESET_BUTTONS;
+        const bool home=k && k[SDL_SCANCODE_HOME] && alngpu_visual_diag_key()!=SDL_SCANCODE_HOME;
+        if (aln_noclip_reset_pressed(&slots[slot].noclip_reset,lb_rb,home) && script_noclip_request_ground_reset() && chord)
+            slots[slot].noclip_reset.hide_chord=true;
+        if (!(lb_rb & ALN_NOCLIP_RESET_BUTTONS)) slots[slot].noclip_reset.hide_chord=false;
+        if (slots[slot].noclip_reset.hide_chord) hidden|=lb_rb & ALN_NOCLIP_RESET_BUTTONS;
+    }
     if (g) {
         for (size_t i=0;i<pad_map.count;++i) {
             const int source=pad_map.entries[i].source;
@@ -554,7 +573,10 @@ static void trace_read(const PadData *d) {
 }
 
 static ABI int32_t pad_init(void) {
-    pthread_mutex_lock(&lock); initialized=1; pthread_mutex_unlock(&lock);
+    pthread_mutex_lock(&lock);
+    initialized=1;
+    for (int i=0;i<MAX_PADS;++i) aln_noclip_reset_init(&slots[i].noclip_reset);
+    pthread_mutex_unlock(&lock);
     alngpu_choice_set_input(list_buttons);
     return 0;
 }

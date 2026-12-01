@@ -1601,7 +1601,7 @@ void TestCheatsPage() {
         CHECK(aln::SessionCheatValue(Cheat::NoClip) == 0);
     }
     const std::string help = aln::CheatRowHelp(aln::cheats::Info(Cheat::NoClip));
-    CHECK(help.rfind("Walk through walls and obstacles without falling", 0) == 0 &&
+    CHECK(help.rfind("Walk through walls and obstacles without falling. Press LB + RB on your controller or Home on your keyboard to return to ground level. Only active for this session.", 0) == 0 &&
           help.find(aln::cheats::kSessionOnlyNote) != std::string::npos);
     CHECK(aln::CheatRowHelp(aln::cheats::Info(Cheat::MovementSpeed)) == aln::cheats::Info(Cheat::MovementSpeed).help);
     aln::ClearSessionCheats();

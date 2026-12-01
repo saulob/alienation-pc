@@ -3,6 +3,7 @@
  * "Local co-op"): user 1 from the start, a LOGIN event when a controller first takes a slot, scePadOpen per logged-in
  * user, OPTIONS on another controller to join, up to four players. */
 #include "runtime.h"
+#include "aln_noclip_input.h"
 #include "aln_pad_axes.h"
 #include "aln_pad_diag.h"
 #include "aln_pad_mapping.h"
@@ -40,6 +41,10 @@ static int overlay_captures; /* the Options menu open, or closing while it still
 static int options_shortcut=ALN_OPTIONS_SHORTCUT_DEFAULT;
 int alngpu_overlay_captures_input(void) { return overlay_captures; }
 uint32_t alngpu_options_shortcut_buttons(void) { return aln_options_shortcut(options_shortcut)->buttons; }
+static int visual_diag_key=SDL_SCANCODE_F3;
+int alngpu_visual_diag_key(void) { return visual_diag_key; }
+static int reset_requests, reset_accept=1;
+int script_noclip_request_ground_reset(void) { ++reset_requests; return reset_accept; }
 void alngpu_choice_set_input(uint32_t (*buttons)(void)) { (void)buttons; }
 int alngpu_latency_trace_enabled(void) { return 0; }
 uint64_t alngpu_latency_press_ns(void) { return 0; }
@@ -832,6 +837,111 @@ static void options_shortcut_tests(Virtual a, int32_t p1, Virtual b, int32_t p2)
     CHECK(buttons(p1,NULL)==0 && buttons(p2,NULL)==0);
 }
 
+/* No Clip's manual ground reset through the real pad layer: Player 1's LB + RB, one request per press, the accepted
+ * chord hidden until both are released, other controllers and No Clip off untouched. */
+static bool set_home(bool down) {
+    bool *keyboard=(bool*)SDL_GetKeyboardState(NULL);
+    if (!keyboard) return false;
+    keyboard[SDL_SCANCODE_HOME]=down;
+    return true;
+}
+static void noclip_reset_state_tests(void) {
+    AlnNoClipReset r;
+    const uint32_t chord=ALN_NOCLIP_RESET_BUTTONS;
+    aln_noclip_reset_init(&r);
+    CHECK(!aln_noclip_reset_pressed(&r,0,false));
+    CHECK(aln_noclip_reset_pressed(&r,chord,false));
+    CHECK(!aln_noclip_reset_pressed(&r,chord,false));
+    /* One shoulder released: still spent, and still not armed until the other goes too. */
+    CHECK(!aln_noclip_reset_pressed(&r,1u<<SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,false));
+    CHECK(!aln_noclip_reset_pressed(&r,0,false));
+    /* One shoulder alone is never a request; the second completes it. */
+    CHECK(!aln_noclip_reset_pressed(&r,1u<<SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,false));
+    CHECK(aln_noclip_reset_pressed(&r,chord,false));
+    CHECK(!aln_noclip_reset_pressed(&r,chord,false));
+    CHECK(!aln_noclip_reset_pressed(&r,0,false));
+    /* Home alone behaves the same, and a held Home keeps a chord press spent. */
+    CHECK(aln_noclip_reset_pressed(&r,0,true));
+    CHECK(!aln_noclip_reset_pressed(&r,0,true));
+    CHECK(!aln_noclip_reset_pressed(&r,chord,true));
+    CHECK(!aln_noclip_reset_pressed(&r,0,false));
+    CHECK(aln_noclip_reset_pressed(&r,0,true));
+    r.hide_chord=true;
+    CHECK(!aln_noclip_reset_pressed(&r,0,false) && r.hide_chord);
+}
+static void noclip_reset_tests(Virtual a, int32_t p1, Virtual b, int32_t p2) {
+    noclip_reset_state_tests();
+    visual_diag_key=SDL_SCANCODE_F3;
+    reset_accept=1;
+    set_home(false);
+    press_pair(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,false);
+    CHECK(buttons(p1,NULL)==0);
+    reset_requests=0;
+
+    /* Each shoulder alone is the game's and asks for nothing. */
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,true);
+    CHECK(buttons(p1,NULL)==BTN_L1 && reset_requests==0);
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,false);
+    CHECK(buttons(p1,NULL)==0);
+    press(a,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,true);
+    CHECK(buttons(p1,NULL)==BTN_R1 && reset_requests==0);
+    press(a,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,false);
+    CHECK(buttons(p1,NULL)==0);
+
+    /* The complete chord asks once and is kept from the game, including after a partial release. */
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,true);
+    CHECK(buttons(p1,NULL)==BTN_L1 && reset_requests==0);
+    press(a,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,true);
+    CHECK(buttons(p1,NULL)==0 && reset_requests==1);
+    CHECK(buttons(p1,NULL)==0 && reset_requests==1);
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,false);
+    CHECK(buttons(p1,NULL)==0 && reset_requests==1);
+    press(a,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,false);
+    CHECK(buttons(p1,NULL)==0);
+    press_pair(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,true);
+    CHECK(buttons(p1,NULL)==0 && reset_requests==2);
+    press_pair(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,false);
+    CHECK(buttons(p1,NULL)==0);
+
+    /* No Clip off: the chord reaches the game, nothing hidden, and a held chord still asks once. */
+    reset_accept=0;
+    press(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,true);
+    press(a,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,true);
+    CHECK(buttons(p1,NULL)==(BTN_L1|BTN_R1) && reset_requests==3);
+    CHECK(buttons(p1,NULL)==(BTN_L1|BTN_R1) && reset_requests==3);
+    press_pair(a,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,false);
+    CHECK(buttons(p1,NULL)==0);
+    reset_accept=1;
+
+    /* Another player's controller never asks, and its own shoulders reach its game. */
+    reset_requests=0;
+    press_pair(b,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,true);
+    CHECK(buttons(p2,NULL)==(BTN_L1|BTN_R1) && reset_requests==0);
+    press_pair(b,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,false);
+    CHECK(buttons(p2,NULL)==0);
+
+    /* Home asks once, needs a release, and leaves the game's buttons alone. */
+    if (SDL_WasInit(SDL_INIT_VIDEO)) {
+        reset_requests=0;
+        CHECK(set_home(true));
+        CHECK(buttons(p1,NULL)==0 && reset_requests==1);
+        CHECK(buttons(p1,NULL)==0 && reset_requests==1);
+        CHECK(set_home(false));
+        CHECK(buttons(p1,NULL)==0);
+        CHECK(set_home(true));
+        CHECK(buttons(p1,NULL)==0 && reset_requests==2);
+        CHECK(set_home(false));
+        CHECK(buttons(p1,NULL)==0);
+        /* Home is the Visual Diagnostics key: that wins, no reset. */
+        visual_diag_key=SDL_SCANCODE_HOME;
+        CHECK(set_home(true));
+        CHECK(buttons(p1,NULL)==0 && reset_requests==2);
+        CHECK(set_home(false));
+        visual_diag_key=SDL_SCANCODE_F3;
+        CHECK(buttons(p1,NULL)==0);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc>=4 && !strcmp(argv[1],"scenario")) return run_scenario(argv[2],argv[3]);
     static const char *const backends[]={"SDL_JOYSTICK_HIDAPI","SDL_JOYSTICK_RAWINPUT","SDL_JOYSTICK_DIRECTINPUT",
@@ -839,10 +949,13 @@ int main(int argc, char **argv) {
                                          "SDL_JOYSTICK_LINUX_CLASSIC","SDL_JOYSTICK_LINUX_DEADZONES"};
     for (size_t i=0;i<sizeof(backends)/sizeof(*backends);++i) SDL_SetHint(backends[i],"0");
     SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","1");
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER,"dummy");
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
         printf("local pad tests: SDL gamepad subsystem unavailable (%s)\n",SDL_GetError());
         return 1;
     }
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
+        printf("local pad tests: SDL video subsystem unavailable (%s)\n",SDL_GetError());
     runtime_pad_set_diag_sink(diag_sink);
     CHECK(((Init)pad("scePadInit"))()==0);
 
@@ -914,6 +1027,7 @@ int main(int argc, char **argv) {
         }
     }
     options_shortcut_tests(a,p1,b,p2);
+    noclip_reset_tests(a,p1,b,p2);
     /* Issue #2: left stick diagonals on player 1 and on another pad, each pad's stick its own. */
     left_stick_tests(a,p1);
     left_stick(b,-host_of(0.7071),-host_of(0.7071));
@@ -994,6 +1108,7 @@ int main(int argc, char **argv) {
     SDL_CloseJoystick(a.joystick); SDL_CloseJoystick(b.joystick); SDL_CloseJoystick(d.joystick);
     SDL_CloseJoystick(e.joystick); SDL_CloseJoystick(c2.joystick); SDL_CloseJoystick(c.joystick);
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
     run_scenarios(argv[0]);
     printf("%s (%d checks, %d failures)\n",failures ? "local pad tests FAILED" : "local pad tests OK",checks,failures);
     return failures ? 1 : 0;

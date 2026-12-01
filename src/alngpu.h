@@ -48,6 +48,8 @@ void alngpu_choice_set_input(uint32_t (*buttons)(void));
 int alngpu_overlay_captures_input(void);
 /* The SDL gamepad buttons (bit N: button N) of the Options menu's controller shortcut; 0 when it is Off. */
 uint32_t alngpu_options_shortcut_buttons(void);
+/* The SDL scancode of the Visual Diagnostics shortcut; 0 when it is Off. */
+int alngpu_visual_diag_key(void);
 /* ALN_INPUT_LATENCY_TRACE=1: 1 when set; the SDL_GetTicksNS time of the newest host button or key press. */
 int alngpu_latency_trace_enabled(void);
 uint64_t alngpu_latency_press_ns(void);

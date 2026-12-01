@@ -108,6 +108,8 @@ enum class Event : uint8_t {
     Crossing,
     Returning,
     FallSkipped,
+    GroundReset,
+    GroundResetFailed,
 };
 
 // The body found under the held height while free movement places it: what was wanted, where the body was, and what No
@@ -398,6 +400,8 @@ class Control {
 public:
     Decision Step(const Frame& f) {
         Decision d;
+        reset_pending_ = false;
+        if (phase_ != Phase::Free) reset_requested_ = false;
         if (!Adopt(f)) {
             d.ignored = true;
             return d;
@@ -419,6 +423,27 @@ public:
     GroundDecision Ground(const Probe& p) {
         GroundDecision g;
         if (!owned_ || p.machine != owner_ || (phase_ != Phase::Free && phase_ != Phase::Recovering)) return g;
+        if (phase_ == Phase::Free && reset_pending_) {
+            reset_pending_ = false;
+            if (!p.hit || !p.has_at || !Usable(p.at) || !p.has_marker || Horizontal(p.marker, reset_at_) > kSameSpot) {
+                g.accept = false;
+                g.event = Event::GroundResetFailed;
+                return g;
+            }
+            const Vec3 at{reset_at_.x, p.at.y, reset_at_.z};
+            height_ = p.at.y;
+            good_ = at;
+            safe_ = at;
+            has_safe_ = true;
+            unsupported_ = has_candidate_ = false;
+            sag_since_ms_ = sag_check_ms_ = behind_since_ms_ = -1;
+            g.set_height = true;
+            g.height = height_;
+            g.place = true;
+            g.at = at;
+            g.event = Event::GroundReset;
+            return g;
+        }
         if (!p.hit || !p.has_at || !Usable(p.at)) {
             g.accept = false;
             if (phase_ == Phase::Free) {
@@ -481,6 +506,10 @@ public:
         fall_reported_ = true;
         return Event::FallSkipped;
     }
+
+    // The next free-movement frame probes the ground under the character and places it there, keeping its horizontal
+    // position. Ignored unless the slot is moving freely.
+    void RequestGroundReset() { reset_requested_ = true; }
 
     // The slot's machine is gone (level change, quit): the next one starts clean.
     void Reset() { *this = Control{}; }
@@ -559,6 +588,16 @@ private:
             held_ = false;
             phase_ = Phase::Off;
             return;
+        }
+        if (reset_requested_) {
+            reset_requested_ = false;
+            if (f.wanted && pos_ok) {
+                reset_pending_ = true;
+                reset_at_ = {f.pos.x, height_, f.pos.z};
+                d.place = true;
+                d.at = reset_at_;
+                return;
+            }
         }
         if (f.wanted) held_ = false;
         if (pos_ok) ConfirmCandidate(f.pos);
@@ -815,6 +854,9 @@ private:
     bool has_candidate_ = false; ///< the last placement was on such ground; the next frame shows whether it held
     Vec3 candidate_;
     bool returning_ = false;
+    bool reset_requested_ = false; ///< a manual ground reset waits for the next free frame
+    bool reset_pending_ = false;   ///< ... and its probe, at the character's own horizontal position
+    Vec3 reset_at_;
     float rate_ = kFreeMoveBaseRate;
     bool measured_ = false;
     int64_t settle_start_ms_ = 0;
@@ -840,6 +882,8 @@ inline const char* EventText(Event event) {
     case Event::Returning: return "No Clip off: returning to the last spot with ground at the character's height first";
     case Event::Restored: return "No Clip safe position restored";
     case Event::Confirmed: return "No Clip off: normal movement confirmed";
+    case Event::GroundReset: return "No Clip ground reset: placed on the ground under the character";
+    case Event::GroundResetFailed: return "No Clip ground reset failed: no ground under the character";
     case Event::None: break;
     }
     return nullptr;

@@ -90,6 +90,7 @@ _CHEAT_EVERY = _CHEAT + '; every local human'
 _CHEAT_P1 = _CHEAT + '; Player 1 only'
 _STEALTH = (_CHEAT_EVERY + '; the player stealth update writes `_stealth.invisible`, which enemy sight filters read')
 _NOCLIP = ('Player 1, session only, Off under Online Play; free movement in a headless world model, tests/script_hook_tests.cpp --noclip; '
+           'manual ground reset (LB + RB or Home) headless-verified, same input layer on every platform; '
            'wall crossing is a Havok result only playing shows')
 
 
@@ -247,7 +248,8 @@ PLATFORM_FEATURES = {
                                               'label; Linux and Steam Deck not run in game'),
     'Cheats (offline and local play)': (_S, _S, _S, 'Infinite Health', 'the same script traps; Online Play turns every '
                                         'cheat Off'),
-    'No Clip': (_S, _S, _S, 'No Clip', 'the same script traps; crossing confirmed in game on Windows CUSA00062 1.06 only'),
+    'No Clip': (_S, _S, _S, 'No Clip', 'the same script traps and pad layer; manual ground reset (LB + RB or Home) '
+                'headless-verified on every platform; crossing confirmed in game on Windows CUSA00062 1.06 only'),
     'Stealth Mode': (_S, _S, _S, 'Stealth Mode', 'the same script traps; CUSA00062 1.06 confirmed in game on Windows, '
                      '1.00 and ASIA/KR headless only'),
     'Options menu controller shortcut': (_S, _S, _S, 'Options menu shortcut', 'the same SDL controller layer'),

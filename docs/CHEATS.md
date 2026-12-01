@@ -13,7 +13,7 @@ Optional gameplay modifiers for offline and local play. Every cheat is **Off** b
 | Add XP Multiplier (+1x) | action (Add) | one press raises the game's own XP multiplier (the number next to LEVEL) by 1x |
 | Movement Speed | Off / 2x / 4x | local players' walking and running speed |
 | Damage Multiplier | Off / 2x / 4x / 6x / 10x / 100x | HP enemies lose to local players' hits |
-| No Clip | Off / On | Player 1 walks through walls and obstacles without falling; session only, never saved |
+| No Clip | Off / On | Player 1 walks through walls and obstacles without falling; LB + RB or Home returns it to ground level; session only, never saved |
 | Stealth Mode | Off / On | local players are left out of enemy sight and targeting |
 
 The three actions are one-shot commands of the in-game menus (F10 and F1). They are not settings: nothing stays On,
@@ -44,7 +44,7 @@ build's own files when the game starts.
 | --- | --- |
 | Infinite Health, Infinite Ammo, Infinite Rush, Fast Cooldowns, Add 10 Ability Points, Level Up, Movement Speed, Damage Multiplier | confirmed |
 | Add XP Multiplier (+1x) | not confirmed yet |
-| No Clip | wall crossing and the return on Off confirmed on Windows, CUSA00062 1.06; not yet on 1.00, ASIA/KR or Linux |
+| No Clip | wall crossing and the return on Off confirmed on Windows, CUSA00062 1.06; the manual ground reset is headless-verified on all three builds and the pad/keyboard path is the same on every platform; not yet played on 1.00, ASIA/KR or Linux |
 | Stealth Mode | CUSA00062 1.06 confirmed in game on Windows; 1.00, ASIA/KR and Linux not yet |
 
 The launcher lists Movement Speed before Damage Multiplier; the F10 and Options menus list Damage Multiplier first.
@@ -160,6 +160,12 @@ stands there, so the character lands on trains, crate stacks and walls. No Clip 
   roof, a crate stack, a wall's top) or lower (a pit) keeps the height, so the character goes through obstacles and
   over gaps instead of onto or into them. When the ray finds nothing at all (a hole into the void, past the edge of the
   level), the game takes its own "no ground" path, which places nothing, and the marker goes back to the last spot.
+- **Manual ground reset:** LB + RB together on Player 1's controller, or Home on the keyboard, asks the next free
+  frame to probe the ground under the character's own horizontal position and place it there whatever the height (a
+  crate stack above it or a drop below it), keeping its horizontal position and orientation. The marker and held height
+  move with it, so free movement goes on. With no ground under it, nothing is placed and the character stays where it
+  is. A press asks once; another needs every reset input released first. Home is left to Visual Diagnostics when that
+  shortcut is Home.
 - **The game's own drop:** in 1.06 and KR, right after each placement free movement asks for a `fall_through` message
   (the pit triggers send it) and on true teleports the body 10 units down. While No Clip moves Player 1 that drop is
   skipped, so a pit crossed at the kept height does not pull the character under it (alienation_234). EU 1.00 has no
@@ -215,7 +221,8 @@ What it looks like:
   held` (first time the ray found nothing); `No Clip: the game's fall-through drop was skipped` (first of each On);
   `No Clip body offset steady` (once per On) and `No Clip falling` (back to the last safe ground), each with the held
   height, the body's, its offsets at the start and now and whether there was ground at that height; `No Clip
-  height not held`; `No Clip off: returning to the last spot with ground` first; `No Clip safe position restored`,
+  height not held`; `No Clip ground reset` (placed under the character) and `No Clip ground reset failed` (no ground
+  there); `No Clip off: returning to the last spot with ground` first; `No Clip safe position restored`,
   `No Clip off: normal movement confirmed`, `No Clip safe-position recovery failed`.
 - **Snapshot**, once per On, right after `movement blocked`: one `No Clip snapshot` line. It counts, since No Clip went
   on, what the game's free-movement handler did at its checkpoints, for Player 1's machine and for any machine: the
@@ -269,7 +276,8 @@ Cheats are for offline and local play. Online Play is the launcher's **Online pl
 | Part | File |
 | --- | --- |
 | The cheat and action lists, choices, session layer, action requests and Online gate | `src/aln_cheats.h` |
-| No Clip's decisions: enabling, speed and height, leaving, safe position and recovery | `src/aln_noclip.h` |
+| No Clip's decisions: enabling, speed and height, leaving, safe position, recovery and the manual ground reset | `src/aln_noclip.h` |
+| No Clip's LB + RB / Home reset input, one request per press | `src/aln_noclip_input.h`, `src/runtime_pad.c`, `gpu/shim/alngpu.cpp` |
 | The launcher's Cheats page rows and No Clip's session choice | `launcher/cheats_page.cpp`, `launcher/settings.cpp` |
 | The menu rows shared by F10 and the Options page | `src/aln_cheat_menu.h` |
 | The runtime state the menus and hooks read | `src/runtime_cheats.h`, `src/runtime_cheats.cpp` |
@@ -277,4 +285,4 @@ Cheats are for offline and local play. Online Play is the launcher's **Online pl
 | F10 menu and Options page | `gpu/shim/aln_overlay.cpp`, `gpu/shim/aln_options_menu.cpp` |
 | Bytecode verification, traps and the trap handler | `src/script_hook.h`, `src/script_hook.cpp` |
 | The interpreter table stub | `src/guest_hook.c` (`guest_hook_install_table_entry`) |
-| Tests (`tools\test.ps1`, section Cheats; `-Filter ALN-NOCLIP` for No Clip) | `tests/cheats_tests.cpp`, `tests/script_hook_tests.cpp` (`--noclip`), `tests/launcher_ui_tests.cpp`; the real files in `tests/patch_site_tests.py` |
+| Tests (`tools\test.ps1`, section Cheats; `-Filter ALN-NOCLIP` for No Clip) | `tests/cheats_tests.cpp`, `tests/script_hook_tests.cpp` (`--noclip`), `tests/launcher_ui_tests.cpp`, `tests/local_pad_tests.c`, `tests/options_shortcut_tests.cpp`, `tests/cheat_parity_tests.py`; the real files in `tests/patch_site_tests.py` |

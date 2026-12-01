@@ -855,10 +855,14 @@ void TestWiring() {
 
     const std::string pad = ReadSource("src/runtime_pad.c");
     // Hidden from the configured setting, updated even while the menu holds the game neutral.
-    const size_t hidden = pad.find("const uint32_t hidden=g ? options_shortcut_hidden(slot,g) : 0;");
+    const size_t hidden = pad.find("uint32_t hidden=g ? options_shortcut_hidden(slot,g) : 0;");
     const size_t neutral = pad.find("    if (alngpu_overlay_captures_input()) return; /* settings menu open");
     CHECK(hidden != std::string::npos && neutral != std::string::npos && hidden < neutral);
     CHECK(Contains(pad, "aln_options_shortcut_hide(&slots[slot].options_shortcut,shortcut,held)"));
+    // No Clip's own reset chord is separate, and Home is left to Visual Diagnostics when it owns that key.
+    CHECK(Contains(pad, "aln_noclip_reset_pressed(&slots[slot].noclip_reset,lb_rb,home)"));
+    CHECK(Contains(pad, "alngpu_visual_diag_key()!=SDL_SCANCODE_HOME"));
+    CHECK(Contains(pad, "script_noclip_request_ground_reset()"));
     CHECK(Contains(pad, "const uint32_t shortcut=alngpu_options_shortcut_buttons();"));
     CHECK(!Contains(pad, "const bool chord=SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_LEFT_STICK)"));
     // Cleared on a disconnect and for a new controller in the slot.

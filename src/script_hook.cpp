@@ -1631,6 +1631,13 @@ extern "C" int script_traps_deferred_live(void) {
     return g_deferred_count && g_deferred_code.load(std::memory_order_relaxed) != 0;
 }
 
+extern "C" int script_noclip_request_ground_reset(void) {
+    std::lock_guard<std::mutex> lock(g_noclip.mutex);
+    if (g_noclip.control.phase() != aln::noclip::Phase::Free) return 0;
+    g_noclip.control.RequestGroundReset();
+    return 1;
+}
+
 extern "C" int script_noclip_snapshot_stage(void) {
     std::lock_guard<std::mutex> lock(g_noclip.mutex);
     return g_noclip.stage;

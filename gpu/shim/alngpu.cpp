@@ -362,6 +362,10 @@ extern "C" uint32_t alngpu_options_shortcut_buttons(void) {
     return aln_options_shortcut(AlnSettings::Get().options_shortcut)->buttons;
 }
 
+extern "C" int alngpu_visual_diag_key(void) {
+    return AlnSettings::Get().visual_diag_key;
+}
+
 extern "C" int alngpu_latency_trace_enabled(void) {
     return AlnLatencyTrace::enabled ? 1 : 0;
 }

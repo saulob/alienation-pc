@@ -67,7 +67,7 @@ inline constexpr CheatInfo kCheats[] = {
      kMovementSpeedChoices},
     {Cheat::DamageMultiplier, "cheat_damage_multiplier", "Damage Multiplier",
      "Multiplies the damage local players deal to enemies", kMultiplierChoices},
-    {Cheat::NoClip, "cheat_no_clip", "No Clip", "Walk through walls and obstacles without falling", kOffOn, true},
+    {Cheat::NoClip, "cheat_no_clip", "No Clip", "Walk through walls and obstacles without falling. Press LB + RB on your controller or Home on your keyboard to return to ground level. Only active for this session.", kOffOn, true},
     {Cheat::Stealth, "cheat_stealth", "Stealth Mode", "Local players are ignored by enemy sight and targeting",
      kOffOn},
 };

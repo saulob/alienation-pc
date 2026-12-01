@@ -461,6 +461,7 @@ def check_cheats_and_options():
         check(row is not None, f'{key}: launcher/store_shortcut_script.c has no row')
         check((parity.PARITY[key]['Store shortcut removal'][0] == parity.SUPPORTED) == removable,
               f'{key} Store shortcut removal: the table and launcher/store_shortcut_script.c disagree')
+    check(registered('cheat_parity_tests.py'), 'the permanent cheat parity gate is not run by tools/test.ps1')
     for target in ('aln-cheats-tests', 'aln-script-hook-tests', 'aln-options-shortcut-tests', 'aln-store-shortcut-tests'):
         check(registered(target), f'{target} is not run by tools/test.ps1')
     check("Args = @('--noclip')" in read('tools/test.ps1'), 'tools/test.ps1 does not run the No Clip scenarios')

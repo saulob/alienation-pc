@@ -120,7 +120,7 @@ void TestCanonicalList() {
   for (const CheatInfo& info : kCheats) {
     CHECK(Persisted(info.cheat) == (info.cheat != Cheat::NoClip));
   }
-  CHECK(std::string(Info(Cheat::NoClip).help) == "Walk through walls and obstacles without falling");
+  CHECK(std::string(Info(Cheat::NoClip).help) == "Walk through walls and obstacles without falling. Press LB + RB on your controller or Home on your keyboard to return to ground level. Only active for this session.");
 }
 
 bool ChoicesAre(Cheat cheat, std::initializer_list<std::pair<int, const char*>> expected) {

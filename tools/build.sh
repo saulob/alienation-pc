@@ -167,7 +167,7 @@ loader=$build_dir/bin/alienation
 [[ -x $loader ]] || die "Missing $loader"
 
 # The portable Python suites of tools/test.ps1; they need the project .venv (cryptography, pillow, numpy).
-python_tests=(tests/game_profile_tests.py tests/feature_parity_tests.py tests/release_contract_tests.py tests/recomplauncher_manifest_tests.py tests/patch_site_tests.py tests/display_aspect_tests.py tests/controller_prompts_static_tests.py tests/prompt_language_tests.py tests/python_bytecode_tests.py tests/tree_snapshot_tests.py)
+python_tests=(tests/game_profile_tests.py tests/feature_parity_tests.py tests/cheat_parity_tests.py tests/release_contract_tests.py tests/recomplauncher_manifest_tests.py tests/patch_site_tests.py tests/display_aspect_tests.py tests/controller_prompts_static_tests.py tests/prompt_language_tests.py tests/python_bytecode_tests.py tests/tree_snapshot_tests.py)
 prompt_test=tools/prompts/verify_prompts.py
 if ((test)); then
     # Every suite runs even after one fails; a missing dependency fails its suites by name.

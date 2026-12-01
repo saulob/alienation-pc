@@ -2,7 +2,8 @@
 resolution, frame rate, Skip Intro, Exit Game, menu button and Issue5Diag stepper sites, and the stream.dat blocks the Exit Game bytecode
 and the Xbox prompts rewrite. No two sites of one build may overlap.
 
-A build whose prepared folder is missing is skipped. Usage: python tests/patch_site_tests.py
+A build whose prepared folder is missing fails unless --allow-missing-data is passed.
+Usage: python tests/patch_site_tests.py [--require-data|--allow-missing-data]
 """
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ import prepare_image  # noqa: E402
 from ps4_module import read_module  # noqa: E402
 
 failures = []
+ALLOW_MISSING_DATA = '--allow-missing-data' in sys.argv
 HEAP_LITERALS = (0x3bb, 0x47b)  # the startup functions that set the three GPU heap sizes, in every build
 WAS_PRESSED = bytes.fromhex('554889e541565348 89fb4189f6488b03ff5028 84c074 0f4889df4489f6 e8'.replace(' ', ''))
 WAS_PRESSED_TAIL = bytes.fromhex('3401eb0231c05b415e5dc3')
@@ -831,7 +833,11 @@ def check_display_defaults(label, image, resolution):
 def check_build(label, folder, source, skip_source, build, resolution_name, frame_name):
     eboot = ROOT / 'game' / 'prepared' / folder / 'eboot.bin'
     if not eboot.exists():
-        print(f'skipped {label}: {eboot} not found')
+        message = f'{label}: UNAVAILABLE GAME DATA: {eboot} not found'
+        if ALLOW_MISSING_DATA:
+            print(message)
+        else:
+            check(False, message)
         return
     module = read_module(eboot)
     check(module['sha256'] == re.search(r'"' + re.escape(build) + r'",\s*"([0-9a-f]{64})"', source).group(1),
@@ -948,7 +954,11 @@ def check_stream(label, folder, build):
     """Every stream.dat block a build's patches rewrite is the build's own original one."""
     path = ROOT / 'game' / 'prepared' / folder / 'stream.dat'
     if not path.exists():
-        print(f'skipped {label} stream.dat: {path} not found')
+        message = f'{label}: UNAVAILABLE GAME DATA: {path} not found'
+        if ALLOW_MISSING_DATA:
+            print(message)
+        else:
+            check(False, message)
         return
     script = (ROOT / 'launcher' / 'exit_game_script.c').read_text(encoding='utf-8')
     row = re.search(r'\{"' + re.escape(build) + r'", (0x[0-9a-f]+)u, (0x[0-9a-f]+)u, (0x[0-9a-f]+)u, (0x[0-9a-f]+)u, '
