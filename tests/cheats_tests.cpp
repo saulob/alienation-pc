@@ -95,10 +95,10 @@ std::string ReadSource(const char* relative) {
 
 void TestCanonicalList() {
   constexpr Cheat order[] = {Cheat::InfiniteHealth, Cheat::InfiniteAmmo,  Cheat::InfiniteRush,     Cheat::FastCooldowns,
-                             Cheat::MovementSpeed,  Cheat::DamageMultiplier, Cheat::NoClip};
+                             Cheat::MovementSpeed,  Cheat::DamageMultiplier, Cheat::NoClip, Cheat::Stealth};
   constexpr const char* labels[] = {"Infinite Health", "Infinite Ammo",     "Infinite Rush", "Fast Cooldowns",
-                                    "Movement Speed",  "Damage Multiplier", "No Clip"};
-  CHECK(std::size(kCheats) == kCheatCount && kCheatCount == 7 && ALN_CHEAT_COUNT == 7);
+                                    "Movement Speed",  "Damage Multiplier", "No Clip", "Stealth Mode"};
+  CHECK(std::size(kCheats) == kCheatCount && kCheatCount == 8 && ALN_CHEAT_COUNT == 8);
   for (const CheatInfo& info : kCheats) {
     CHECK(std::string(info.key) != "cheat_experience_multiplier" && std::string(info.label).find("Experience") == std::string::npos);
   }
@@ -115,7 +115,7 @@ void TestCanonicalList() {
   for (size_t i = 0; i < 4; ++i) {
     CHECK(kCheats[i].toggle());
   }
-  CHECK(!kCheats[4].toggle() && !kCheats[5].toggle() && kCheats[6].toggle());
+  CHECK(!kCheats[4].toggle() && !kCheats[5].toggle() && kCheats[6].toggle() && kCheats[7].toggle());
   // ALN-NOCLIP: No Clip is the one session-only cheat; every other cheat keeps its launcher setting.
   for (const CheatInfo& info : kCheats) {
     CHECK(Persisted(info.cheat) == (info.cheat != Cheat::NoClip));
@@ -149,6 +149,7 @@ void TestChoicesAndDefaults() {
     CHECK(ChoicesAre(kCheats[i].cheat, {{0, "Off"}, {1, "On"}}));
   }
   CHECK(ChoicesAre(Cheat::NoClip, {{0, "Off"}, {1, "On"}}) && OffValue(Cheat::NoClip) == 0);
+  CHECK(ChoicesAre(Cheat::Stealth, {{0, "Off"}, {1, "On"}}) && OffValue(Cheat::Stealth) == 0);
   for (const char* saved : {"1", "on", "true", "yes", "0", ""}) {
     CHECK(ValueFromSaved(Cheat::NoClip, saved) == 0);
   }
@@ -793,7 +794,7 @@ void TestMenuModel() {
   CHECK(kMenuRowCount == kCheatCount + kActionCount);
   constexpr const char* row_labels[] = {"Infinite Health", "Infinite Ammo", "Infinite Rush", "Fast Cooldowns",
                                         "Add 10 Ability Points", "Level Up (+1 Level)", "Add XP Multiplier (+1x)",
-                                        "Damage Multiplier", "Movement Speed", "No Clip"};
+                                        "Damage Multiplier", "Movement Speed", "No Clip", "Stealth Mode"};
   CHECK(std::size(row_labels) == kMenuRowCount);
   for (size_t i = 0; i < kMenuRowCount; ++i) {
     CHECK(std::string(kMenuRows[i].label) == row_labels[i]);
@@ -803,7 +804,7 @@ void TestMenuModel() {
         kMenuRows[6].action == Action::AddXpMultiplier);
   // Each cheat row keeps its own cheat; only the in-game order differs from kCheats, which the launcher keeps.
   constexpr Cheat row_cheats[] = {Cheat::InfiniteHealth, Cheat::InfiniteAmmo, Cheat::InfiniteRush, Cheat::FastCooldowns,
-                                  Cheat::DamageMultiplier, Cheat::MovementSpeed, Cheat::NoClip};
+                                  Cheat::DamageMultiplier, Cheat::MovementSpeed, Cheat::NoClip, Cheat::Stealth};
   for (size_t i = 0, c = 0; i < kMenuRowCount; ++i) {
     if (kMenuRows[i].kind != RowKind::Cheat) continue;
     CHECK(kMenuRows[i].cheat == row_cheats[c] && std::string(kMenuRows[i].label) == Info(row_cheats[c]).label);
@@ -906,6 +907,7 @@ void TestVerifiedHooks() {
   for (const char* build : kBuilds) {
     CHECK(SupportedCheats(build) == kAll);
     CHECK(runtime_cheats_supported_for(build) == kAll);
+    CHECK(RowUsable(Cheat::Stealth, false, SupportedCheats(build)));
   }
   CHECK(runtime_cheats_supported_for(nullptr) == 0);
   CHECK(runtime_cheats_supported_for("") == 0);

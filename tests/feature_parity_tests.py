@@ -428,6 +428,18 @@ def check_cheats_and_options():
     listed = re.search(r'kSupportedBuilds\[\] = \{([^}]*)\}', cheats)
     cheat_builds = set(re.findall(r'"(CUSA\d{5}-\d+\.\d\d)"', listed.group(1))) if listed else set()
     hook_builds = set(re.findall(r'\{"(CUSA\d{5}-\d+\.\d\d)", 0x[0-9a-f]+u, ', read('src/script_hook.cpp')))
+    rows = set(re.findall(r'\{Cheat::\w+, "[^"]+", "([^"]+)"', cheats))
+    action_rows = {'Add 10 Ability Points', 'Level Up (+1 Level)', 'Add XP Multiplier (+1x)'}
+    check(rows == set(parity.CHEATS) - action_rows, f'cheat rows {sorted(rows)} do not match the parity contract')
+    check(set(parity.PLATFORM_CHEATS) == rows, 'the platform cheat rows are not the eight cheat rows')
+    for feature in parity.CHEATS:
+        check(feature in parity.FEATURES, f'{feature} is not a declared feature')
+        for key in keys():
+            check(parity.PARITY[key][feature][0] == parity.SUPPORTED,
+                  f'{key} {feature}: a cheat must be supported on every build')
+    for feature in ('Cheats (offline and local play)', 'Stealth Mode'):
+        check(all(parity.PLATFORM_FEATURES[feature][i] == parity.SUPPORTED for i in range(3)),
+              f'{feature}: cheats must be supported on Windows, Linux and Steam Deck')
     sites = read('tests/patch_site_tests.py')
     fall = re.search(r'^NOCLIP_FALL_BUILDS = \(([^)]*)\)', sites, re.M)
     fall_builds = set(re.findall(r"'(CUSA\d{5}-\d+\.\d\d)'", fall.group(1))) if fall else set()
@@ -452,6 +464,8 @@ def check_cheats_and_options():
     for target in ('aln-cheats-tests', 'aln-script-hook-tests', 'aln-options-shortcut-tests', 'aln-store-shortcut-tests'):
         check(registered(target), f'{target} is not run by tools/test.ps1')
     check("Args = @('--noclip')" in read('tools/test.ps1'), 'tools/test.ps1 does not run the No Clip scenarios')
+    check("Args = @('--stealth')" in read('tools/test.ps1') and '--stealth' in read('tools/build.sh'),
+          'the Stealth Mode scenarios are not in both test gates')
     for key in keys():
         for feature in parity.CHEATS:
             check('Off under Online Play' in parity.PARITY[key][feature][2],

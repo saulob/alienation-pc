@@ -20,8 +20,9 @@ enum class Cheat : uint8_t {
     MovementSpeed,
     DamageMultiplier,
     NoClip,
+    Stealth,
 };
-inline constexpr size_t kCheatCount = 7;
+inline constexpr size_t kCheatCount = 8;
 
 constexpr size_t Index(Cheat cheat) {
     return static_cast<size_t>(cheat);
@@ -67,6 +68,8 @@ inline constexpr CheatInfo kCheats[] = {
     {Cheat::DamageMultiplier, "cheat_damage_multiplier", "Damage Multiplier",
      "Multiplies the damage local players deal to enemies", kMultiplierChoices},
     {Cheat::NoClip, "cheat_no_clip", "No Clip", "Walk through walls and obstacles without falling", kOffOn, true},
+    {Cheat::Stealth, "cheat_stealth", "Stealth Mode", "Local players are ignored by enemy sight and targeting",
+     kOffOn},
 };
 static_assert(std::size(kCheats) == kCheatCount);
 
@@ -380,14 +383,14 @@ constexpr int GatedValue(Cheat cheat, int value, bool online_locked, uint32_t su
     return online_locked || (supported & Bit(cheat)) == 0 ? OffValue(cheat) : Listed(cheat, value);
 }
 
-// The builds every cheat and action has script sites for in src/script_hook.cpp; each one is still offered only once
-// its sites verified against the user's own files.
+// The builds with script sites in src/script_hook.cpp; each cheat is still offered only once its sites verified
+// against the user's own files.
 constexpr const char* kSupportedBuilds[] = {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"};
 
 constexpr uint32_t kHookedEverywhere = Bit(Cheat::InfiniteHealth) | Bit(Cheat::InfiniteAmmo) | Bit(Cheat::InfiniteRush) |
                                        Bit(Cheat::FastCooldowns) | Bit(Cheat::MovementSpeed) |
-                                       Bit(Cheat::DamageMultiplier) | Bit(Cheat::NoClip) | Bit(Action::AddAbilityPoints) |
-                                       Bit(Action::LevelUp) | Bit(Action::AddXpMultiplier);
+                                       Bit(Cheat::DamageMultiplier) | Bit(Cheat::NoClip) | Bit(Cheat::Stealth) |
+                                       Bit(Action::AddAbilityPoints) | Bit(Action::LevelUp) | Bit(Action::AddXpMultiplier);
 
 constexpr uint32_t SupportedCheats(std::string_view build) {
     for (const char* supported : kSupportedBuilds) {

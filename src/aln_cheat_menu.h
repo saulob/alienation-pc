@@ -36,7 +36,7 @@ inline constexpr size_t kMenuRowCount = kCheatCount + kActionCount;
 // The in-game menus' order; the launcher keeps kCheats order.
 inline constexpr Cheat kMenuCheatOrder[] = {Cheat::InfiniteHealth, Cheat::InfiniteAmmo,     Cheat::InfiniteRush,
                                             Cheat::FastCooldowns,  Cheat::DamageMultiplier, Cheat::MovementSpeed,
-                                            Cheat::NoClip};
+                                            Cheat::NoClip,         Cheat::Stealth};
 static_assert(std::size(kMenuCheatOrder) == kCheatCount);
 
 // Every cheat in kMenuCheatOrder, each followed by the actions listed after it.

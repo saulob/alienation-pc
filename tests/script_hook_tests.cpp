@@ -52,8 +52,9 @@ constexpr unsigned kLevelUp = aln::cheats::Bit(aln::cheats::Action::LevelUp);
 constexpr unsigned kDamage = aln::cheats::Bit(Cheat::DamageMultiplier);
 constexpr unsigned kScriptCheats = kHealth | kXp | kRush | kAmmo | kMove | kCooldowns | kAddPoints | kLevelUp | kDamage;
 constexpr unsigned kNoClip = aln::cheats::Bit(Cheat::NoClip);
+constexpr unsigned kStealth = aln::cheats::Bit(Cheat::Stealth);
 // The real build tables also carry No Clip, whose synthetic sites live in their own fixture.
-constexpr unsigned kRealCheats = kScriptCheats | kNoClip;
+constexpr unsigned kRealCheats = kScriptCheats | kNoClip | kStealth;
 
 constexpr uint32_t kStateMachine = 0x4d8a5b4cu, kHealthComponent = 0x6314b388u, kHitpoints = 0x8f3258f9u,
                    kRushTimer = 0x1e310d11u, kPlayerHash = 0x9126a399u, kName = 0x04e632adu,
@@ -67,7 +68,8 @@ constexpr uint32_t kPlayerIdx = 0x3e8d78ddu;
 constexpr uint32_t kMoney = 0xd80e3428u, kPocketMultiplier = 0x2cdfb381u, kPocketMax = 0xdcd16402u,
                    kPocketIsMax = 0xbcab3081u, kUsePocket = 0x8ec68b15u;
 constexpr uint64_t kTrue = 0x0400000000000001ull, kFalse = 0x0400000000000000ull;
-constexpr uint32_t kTag = 0x39f744e4u, kFrom = 0xba6db29cu, kMinHitpoints = 0xfae020e2u, kAlienHash = 0xa1e40001u;
+constexpr uint32_t kTag = 0x39f744e4u, kFrom = 0xba6db29cu, kMinHitpoints = 0xfae020e2u, kAlienHash = 0xa1e40001u,
+                   kInvisible = 0x5651b35fu;
 constexpr uint64_t kTable = 0x2400000000000000ull, kString = 0x1c00000000000000ull, kInt = 0x0600000000000000ull,
                    kFloat = 0x0a00000000000000ull;
 
@@ -225,7 +227,7 @@ void TestBuildTables() {
     CHECK(script_build_cheats(build) == kRealCheats);
     CHECK(aln::cheats::SupportedCheats(key) == kRealCheats);
     size_t health = 0, rush = 0, magazine = 0, move = 0, grenade = 0, ability = 0, tick = 0, level = 0,
-           points = 0, menu_points = 0, damage = 0, noclip_toggle = 0, noclip_place = 0;
+           points = 0, menu_points = 0, damage = 0, noclip_toggle = 0, noclip_place = 0, stealth = 0;
     for (size_t i = 0; i < build->site_count; ++i) {
       const ScriptSite& site = build->sites[i];
       health += site.action == SCRIPT_ACTION_HEALTH_FLOOR;
@@ -241,13 +243,14 @@ void TestBuildTables() {
       damage += site.action == SCRIPT_ACTION_DAMAGE_SCALE;
       noclip_toggle += site.action == SCRIPT_ACTION_NOCLIP_TOGGLE;
       noclip_place += site.action == SCRIPT_ACTION_NOCLIP_PLACE;
+      stealth += site.action == SCRIPT_ACTION_STEALTH;
       CHECK(site.offset < build->code_size);
       CHECK(std::strlen(site.window) / 2 > site.before);
       for (size_t j = 0; j < i; ++j) CHECK(build->sites[j].offset != site.offset);
     }
     CHECK(health == 4 && rush == 4 && magazine == 4 && move == 1 && grenade == 1 && ability == 1 &&
           tick == 1 && level == 1 && points == 1 && menu_points == 1 &&
-          damage == 27 && noclip_toggle == 2 && noclip_place == 1);
+          damage == 27 && noclip_toggle == 2 && noclip_place == 1 && stealth == 1);
     CHECK(build->enemy_tag_const != 0);
     CHECK(build->charging_const != 0);
     CHECK(build->interpreter + 0x140 == build->dispatch && build->resolver != 0);
@@ -2083,6 +2086,108 @@ void TestTableStub() {
   CHECK(guest_hook_table_stub_size() <= guest_hook_stub_size());
 }
 
+void TestStealth() {
+  struct BuildSite { const char* key; uint32_t site; };
+  constexpr BuildSite builds[] = {{"CUSA00062-1.00", 0x18c1e2}, {"CUSA00062-1.06", 0x1c9ce7},
+                                  {"CUSA04430-1.00", 0x196d3f}};
+  for (const BuildSite& entry : builds) {
+    const auto* build = script_hook_build(entry.key);
+    const auto* block = exit_game_script_site(entry.key);
+    const auto path = std::filesystem::path(ALN_SOURCE_DIR) / "game" / "prepared" / entry.key / "stream.dat";
+    CHECK(build && block && std::filesystem::exists(path));
+    if (!build || !block || !std::filesystem::exists(path)) continue;
+    std::ifstream in(path, std::ios::binary);
+    in.seekg(std::streamoff(block->block + EXIT_GAME_BLOCK_HEADER));
+    std::vector<uint8_t> compressed(block->zsize), data(block->dsize);
+    in.read(reinterpret_cast<char*>(compressed.data()), std::streamsize(compressed.size()));
+    uLongf size = block->dsize;
+    CHECK(uncompress(data.data(), &size, compressed.data(), uLong(compressed.size())) == Z_OK && size == block->dsize);
+    const auto original = data;
+    const char* why = "";
+    CHECK(script_sites_verify(data.data(), data.size(), build, kStealth, &why) == kStealth);
+    CHECK(script_sites_apply(data.data(), data.size(), build, kStealth) == kStealth);
+    CHECK(script_traps_active() == kStealth && script_traps_deferred() == 0);
+    CHECK(data[build->code_base + entry.site] == SCRIPT_TRAP_OPCODE);
+    CHECK(script_build_cheats(build) == kRealCheats);
+    CHECK(aln::cheats::SupportedCheats(entry.key) == kRealCheats);
+
+    auto with_exit = original;
+    with_exit.resize(original.size() + exit_game_script_extra(block));
+    const size_t patched_size = exit_game_script_patch(with_exit.data(), with_exit.size(), block, &why);
+    CHECK(patched_size != 0);
+    CHECK(script_sites_apply(with_exit.data(), patched_size, build, kStealth) == kStealth);
+    CHECK(script_traps_active() == kStealth && script_traps_deferred() == 0);
+    CHECK(with_exit[build->code_base + entry.site] == SCRIPT_TRAP_OPCODE);
+
+    Table stealth, other, self;
+    stealth.Set({{kInvisible, 0, kFalse}});
+    other.Set({{0x11111111u, 0, kFalse}});
+    std::vector<Entry> fields{{kStateMachine, 0, S(kPlayerHash)},
+                              {kLocalPlayer, 0, kTrue},
+                              {kPlayerIdx, 0, I(0)}};
+    std::sort(fields.begin(), fields.end(), [](const Entry& a, const Entry& b) { return a.hash < b.hash; });
+    self.Set(fields);
+    std::array<uint8_t, 0x100> machine{};
+    std::array<uint8_t, 0x400> frame{};
+    std::array<uint64_t, 600> constants{};
+    constants[build->player_const] = S(kPlayerHash);
+    std::array<uint64_t, 4> stack{kFalse, stealth.Value(), 0, 0};
+    const uint64_t base = reinterpret_cast<uint64_t>(stack.data()), top = base + 16;
+    const uint64_t self_value = self.Value();
+    const int32_t self_slot = 0;
+    std::memcpy(machine.data() + 0x80, &self_value, 8);
+    std::memcpy(machine.data() + 0x90, &self_slot, 4);
+    std::memcpy(machine.data() + 0x98, &top, 8);
+    std::memcpy(machine.data() + 0xa0, &base, 8);
+    const uint64_t address = reinterpret_cast<uint64_t>(with_exit.data());
+    const uint64_t constants_address = reinterpret_cast<uint64_t>(constants.data());
+    std::memcpy(frame.data() + frame.size() - 0x3d0, &constants_address, 8);
+    std::memcpy(frame.data() + frame.size() - 0x3c8, &address, 8);
+    GuestRegs regs{};
+    regs.rbp = reinterpret_cast<uint64_t>(frame.data() + frame.size());
+    regs.r10 = reinterpret_cast<uint64_t>(machine.data());
+    regs.r11 = address + build->code_base + entry.site;
+
+    const auto start = [&](int on, bool online = false) {
+      runtime_cheats_set_online(online ? 1 : 0);
+      std::array<int, aln::cheats::kCheatCount> saved{};
+      for (const auto& info : aln::cheats::kCheats) saved[aln::cheats::Index(info.cheat)] = aln::cheats::OffValue(info.cheat);
+      saved[aln::cheats::Index(Cheat::Stealth)] = on;
+      runtime_cheats_start(saved.data(), saved.size(), kStealth);
+    };
+    const auto run = [&]() {
+      stack[0] = kFalse;
+      regs.rbx = SCRIPT_TRAP_OPCODE;
+      script_trap_handler(&regs);
+      return regs.rbx == 0x14 && stack[0] == kTrue;
+    };
+
+    start(1);
+    CHECK(run());
+    self.Field(kPlayerIdx) = I(3);
+    CHECK(run());
+    self.Field(kLocalPlayer) = kFalse;
+    CHECK(!run());
+    self.Field(kLocalPlayer) = kTrue;
+    self.Field(kStateMachine) = S(0x22222222u);
+    CHECK(!run());
+    self.Field(kStateMachine) = S(kPlayerHash);
+    start(1, true);
+    CHECK(!run());
+    start(0);
+    CHECK(!run());
+    start(1);
+    stack[1] = other.Value();
+    CHECK(!run());
+    stack[1] = stealth.Value();
+    stack[0] = I(0);
+    regs.rbx = SCRIPT_TRAP_OPCODE;
+    script_trap_handler(&regs);
+    CHECK(regs.rbx == 0x14 && stack[0] == I(0));
+    script_traps_reset();
+  }
+}
+
 // The prepared builds' own bytecode, when game\prepared holds them: every site verifies, and the traps go in.
 void TestRealBytecode() {
   for (const char* key : {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"}) {
@@ -2101,11 +2206,12 @@ void TestRealBytecode() {
     uLongf size = block->dsize;
     CHECK(uncompress(data.data(), &size, compressed.data(), uLong(compressed.size())) == Z_OK && size == block->dsize);
     const char* why = "";
-    const unsigned verified = script_sites_verify(data.data(), data.size(), build, kRealCheats, &why);
-    if (verified != kRealCheats) std::printf("  %s: %s\n", key, why);
-    CHECK(verified == kRealCheats);
+    const unsigned expected = kRealCheats;
+    const unsigned verified = script_sites_verify(data.data(), data.size(), build, expected, &why);
+    if (verified != expected) std::printf("  %s: %s\n", key, why);
+    CHECK(verified == expected);
     const std::vector<uint8_t> original(data.begin() + build->code_base, data.begin() + build->code_base + build->code_size);
-    CHECK(script_sites_apply(data.data(), data.size(), build, verified) == kRealCheats);
+    CHECK(script_sites_apply(data.data(), data.size(), build, verified) == expected);
     // The block the game loads: its loader meets exactly the original native calls; what would move that walk is
     // trapped once the game runs its first trap (after loading), on the live code.
     const uint8_t* loaded = data.data() + build->code_base;
@@ -4997,6 +5103,11 @@ void RunCoop() {
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   script_resolver_set_verified(1);
+  if (argc > 1 && std::strcmp(argv[1], "--stealth") == 0) {
+    TestStealth();
+    std::printf("stealth: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+  }
   if (argc > 1 && std::strcmp(argv[1], "--coop") == 0) {
     RunCoop();
     std::printf("local co-op: %d checks, %d failures\n", g_checks, g_failures);

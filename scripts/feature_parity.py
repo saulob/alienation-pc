@@ -54,18 +54,22 @@ FEATURES = (
     'Sessions and invitations', 'Local co-op', 'Voice-Over Language text fix',
     'Install Game', 'Install Update', 'Remove Update', 'DLC', 'Store shortcut removal',
     'Infinite Health', 'Infinite Ammo', 'Infinite Rush', 'Fast Cooldowns', 'Add 10 Ability Points',
-    'Level Up (+1 Level)', 'Add XP Multiplier (+1x)', 'Damage Multiplier', 'Movement Speed', 'No Clip',
+    'Level Up (+1 Level)', 'Add XP Multiplier (+1x)', 'Damage Multiplier', 'Movement Speed', 'No Clip', 'Stealth Mode',
     'Options menu shortcut', 'Build diagnostics', 'Bug reports',
 )
 
 # The cheat rows: Stated script traps, offered only where every site of the build verified.
 CHEATS = ('Infinite Health', 'Infinite Ammo', 'Infinite Rush', 'Fast Cooldowns', 'Add 10 Ability Points',
-          'Level Up (+1 Level)', 'Add XP Multiplier (+1x)', 'Damage Multiplier', 'Movement Speed', 'No Clip')
+          'Level Up (+1 Level)', 'Add XP Multiplier (+1x)', 'Damage Multiplier', 'Movement Speed', 'No Clip',
+          'Stealth Mode')
+# The eight toggled rows; the actions above them are not cheats.
+PLATFORM_CHEATS = ('Infinite Health', 'Infinite Ammo', 'Infinite Rush', 'Fast Cooldowns', 'Damage Multiplier',
+                   'Movement Speed', 'No Clip', 'Stealth Mode')
 
 # Features whose note is shown even when SUPPORTED: the notes that differ between builds.
 NOTED = ('Save', 'Xbox prompts', 'Xbox prompts in every language', 'Asian Menu Buttons', 'Local co-op',
          'Voice-Over Language text fix', 'Install Game', 'Install Update', 'Remove Update', 'DLC',
-         'Store shortcut removal', 'No Clip')
+         'Store shortcut removal', 'No Clip', 'Stealth Mode')
 
 _RUNTIME = 'runtime and renderer, no guest patch'
 _EXIT_MENUS = 'tests/exit_game_menu_tests.c runs the real menu bytecode'
@@ -84,6 +88,7 @@ _CHEAT = ('script sites checked on the real bytecode by tests/patch_site_tests.p
           'tests/script_hook_tests.cpp; Off under Online Play')
 _CHEAT_EVERY = _CHEAT + '; every local human'
 _CHEAT_P1 = _CHEAT + '; Player 1 only'
+_STEALTH = (_CHEAT_EVERY + '; the player stealth update writes `_stealth.invisible`, which enemy sight filters read')
 _NOCLIP = ('Player 1, session only, Off under Online Play; free movement in a headless world model, tests/script_hook_tests.cpp --noclip; '
            'wall crossing is a Havok result only playing shows')
 
@@ -92,6 +97,7 @@ def _cheats(noclip):
     rows = {name: (SUPPORTED, HEADLESS, _CHEAT_EVERY) for name in CHEATS}
     rows['Add 10 Ability Points'] = (SUPPORTED, HEADLESS, _CHEAT_P1)
     rows['No Clip'] = (SUPPORTED, HEADLESS, noclip)
+    rows['Stealth Mode'] = (SUPPORTED, HEADLESS, _STEALTH)
     return rows
 
 
@@ -242,6 +248,8 @@ PLATFORM_FEATURES = {
     'Cheats (offline and local play)': (_S, _S, _S, 'Infinite Health', 'the same script traps; Online Play turns every '
                                         'cheat Off'),
     'No Clip': (_S, _S, _S, 'No Clip', 'the same script traps; crossing confirmed in game on Windows CUSA00062 1.06 only'),
+    'Stealth Mode': (_S, _S, _S, 'Stealth Mode', 'the same script traps; CUSA00062 1.06 confirmed in game on Windows, '
+                     '1.00 and ASIA/KR headless only'),
     'Options menu controller shortcut': (_S, _S, _S, 'Options menu shortcut', 'the same SDL controller layer'),
     'Complete package form': (_S, _S, _S, ALL_BUILDS, 'runs as CUSA00062 1.06; an update over it is refused'),
     'Online Play': (_S, _S, _S, 'Online', 'one lobby protocol and online version on every platform'),

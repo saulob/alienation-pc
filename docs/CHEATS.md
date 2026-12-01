@@ -14,6 +14,7 @@ Optional gameplay modifiers for offline and local play. Every cheat is **Off** b
 | Movement Speed | Off / 2x / 4x | local players' walking and running speed |
 | Damage Multiplier | Off / 2x / 4x / 6x / 10x / 100x | HP enemies lose to local players' hits |
 | No Clip | Off / On | Player 1 walks through walls and obstacles without falling; session only, never saved |
+| Stealth Mode | Off / On | local players are left out of enemy sight and targeting |
 
 The three actions are one-shot commands of the in-game menus (F10 and F1). They are not settings: nothing stays On,
 nothing is saved to the launcher, each press is carried out once, and a press the game has not used yet is dropped
@@ -44,6 +45,7 @@ build's own files when the game starts.
 | Infinite Health, Infinite Ammo, Infinite Rush, Fast Cooldowns, Add 10 Ability Points, Level Up, Movement Speed, Damage Multiplier | confirmed |
 | Add XP Multiplier (+1x) | not confirmed yet |
 | No Clip | wall crossing and the return on Off confirmed on Windows, CUSA00062 1.06; not yet on 1.00, ASIA/KR or Linux |
+| Stealth Mode | CUSA00062 1.06 confirmed in game on Windows; 1.00, ASIA/KR and Linux not yet |
 
 The launcher lists Movement Speed before Damage Multiplier; the F10 and Options menus list Damage Multiplier first.
 
@@ -113,6 +115,10 @@ What each row does:
     path.
   - Not multiplied: the melee damage-over-time perk, hives, turrets and destructible objects with their own health
     variable, and enemy front shields.
+- **Stealth Mode**: the player's stealth update writes `_stealth.invisible`, and enemy sight filters read that field to
+  drop a target. The cheat makes that write true for local humans, so the enemy candidate lists leave them out
+  without touching the players' own state. Remote and AI-driven players are never changed, and a spawner's scripted
+  `aggro_to_player` is left as the mission sets it.
 - **Add 10 Ability Points**: the game does not store unused points. It computes them for each tree (active and
   passive) from the level schedule, talent-point items and spent upgrades, in the player and in the talent menu.
   - A press adds 5 to each tree's count wherever the game computes it, and to the HUD's cached value at once.
@@ -226,12 +232,12 @@ What it looks like:
 
 - **Launcher, Cheats page**: the saved defaults in `user/alienation.ini`:
   - `cheat_infinite_health`, `cheat_infinite_ammo`, `cheat_infinite_rush`
-  - `cheat_fast_cooldowns`, `cheat_movement_speed`, `cheat_damage_multiplier`
+  - `cheat_fast_cooldowns`, `cheat_movement_speed`, `cheat_damage_multiplier`, `cheat_stealth`
 
   A missing or invalid value is Off; a Movement Speed of 6 or 10 from an older version is Off. Lines of removed
   cheats, such as `cheat_experience_multiplier`, are left in the file and ignored. The actions are not on the
   launcher page.
-- **Launcher, Cheats page, No Clip** (last row): a choice for the game started from this launcher only. Play gives it
+- **Launcher, Cheats page, No Clip** (session-only row): a choice for the game started from this launcher only. Play gives it
   to the game (in the launcher's process, or as `--aln-session-cheat=` to the separate game process with Allow overlay
   programs on). It is never read from or written to `alienation.ini`, never given under Online Play, and is Off again
   at the next start of the program or of the game on its own.

@@ -217,6 +217,7 @@ if ((test)); then
     for choice in 'back+dpad_up' 'l1+dpad_up' 'r1+dpad_up' off; do
         suite "Options shortcut ($choice)" in_test_directory "$build_dir/bin/aln-options-shortcut-tests" --navigation "$choice"
     done
+    suite 'Script hooks (Stealth Mode)' in_test_directory "$build_dir/bin/aln-script-hook-tests" --stealth
     suite 'Script hooks (No Clip)' in_test_directory "$build_dir/bin/aln-script-hook-tests" --noclip
     suite 'Script hooks (local co-op)' in_test_directory "$build_dir/bin/aln-script-hook-tests" --coop
     suite 'Cheats (local co-op)' in_test_directory "$build_dir/bin/aln-cheats-tests" --coop

@@ -1488,8 +1488,8 @@ void TestClosingWithWorkInFlight() {
     CHECK(PlayerTestOf(folders.Saved("ALN-BBBBBB")) == PlayerTest::kAwaitingAnswer);
 }
 
-// ALN-NOCLIP: the launcher's Cheats page as the launcher draws it (DrawCheatRows): seven rows, No Clip last with Off and
-// On bound to this launcher session, never to the settings file; disabled without its verified hooks.
+// ALN-NOCLIP: the launcher's Cheats page as the launcher draws it (DrawCheatRows): eight rows, No Clip with Off and On
+// bound to this launcher session, never to the settings file, then Stealth Mode; disabled without verified hooks.
 class CheatsFrames {
 public:
     explicit CheatsFrames(uint32_t supported) : supported_(supported) {
@@ -1567,10 +1567,10 @@ void TestCheatsPage() {
     {
         CheatsFrames page(all);
         const std::vector<SeenItem> off = page.Items("Off"), on = page.Items("On");
-        // Infinite Health, Infinite Ammo, Infinite Rush, Fast Cooldowns and No Clip are Off/On; the two multipliers are
-        // combos between Fast Cooldowns and No Clip.
-        CHECK(off.size() == 5 && on.size() == 5);
-        if (off.size() != 5 || on.size() != 5) return;
+        // Infinite Health, Infinite Ammo, Infinite Rush, Fast Cooldowns and No Clip are Off/On; Stealth Mode follows
+        // No Clip. The two multipliers are combos between Fast Cooldowns and No Clip.
+        CHECK(off.size() == 6 && on.size() == 6);
+        if (off.size() != 6 || on.size() != 6) return;
         int between = 0;
         for (const SeenItem& item : g_items) {
             between += item.rect.Min.y > on[3].rect.Max.y && item.rect.Max.y < on[4].rect.Min.y;
@@ -1596,8 +1596,8 @@ void TestCheatsPage() {
         aln::ClearSessionCheats();
         CheatsFrames page(all & ~aln::cheats::Bit(Cheat::NoClip));
         const std::vector<SeenItem> on = page.Items("On");
-        CHECK(on.size() == 5 && on.size() == 5 && on[4].disabled && !on[0].disabled);
-        if (on.size() == 5) CHECK(!page.Click(on[4]));
+        CHECK(on.size() == 6 && on[4].disabled && !on[0].disabled);
+        if (on.size() == 6) CHECK(!page.Click(on[4]));
         CHECK(aln::SessionCheatValue(Cheat::NoClip) == 0);
     }
     const std::string help = aln::CheatRowHelp(aln::cheats::Info(Cheat::NoClip));

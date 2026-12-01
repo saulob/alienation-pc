@@ -35,6 +35,7 @@ typedef enum {
     SCRIPT_ACTION_NOCLIP_RESUME,    /* the first instruction after the toggle branch: counted, never changed */
     SCRIPT_ACTION_NOCLIP_STEP,      /* the instructions between it and the block's test: counted, never changed */
     SCRIPT_ACTION_NOCLIP_FALL,      /* free movement's fall_through branch (1.06, KR): its drop skipped while No Clip moves */
+    SCRIPT_ACTION_STEALTH,          /* the player's stealth `invisible` store: enemies skip local humans */
 } ScriptAction;
 
 typedef struct {

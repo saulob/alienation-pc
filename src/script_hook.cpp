@@ -42,6 +42,7 @@ constexpr uint32_t kReloadPhaseHash = 0xc5ed1f72u;
 constexpr char kAbilityCharging[] = "charging";
 constexpr uint32_t kLocalPlayerHash = 0x66a45c0fu;
 constexpr uint32_t kPlayerIdxHash = 0x3e8d78ddu;
+constexpr uint32_t kInvisibleHash = 0x5651b35fu;
 constexpr uint32_t kArmorHash = 0xbe6dbdf4u;
 constexpr uint32_t kUpgradeLevelHash = 0xe0b744b0u;
 constexpr uint32_t kActivePointsHash = 0x822f07ecu;
@@ -188,6 +189,7 @@ constexpr ScriptSite kEu100Sites[] = {
     {SCRIPT_ACTION_NOCLIP_STEP, 0x19c6ceu, 0x17, 2, "0002171f66beeb042c1cdbc61900"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x19c6d3u, 0x04, 7, "0002171f66beeb042c1cdbc61900"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x19c6d4u, 0x2c, 8, "0002171f66beeb042c1cdbc61900"},
+    {SCRIPT_ACTION_STEALTH, 0x18c1e2u, 0x14, 8, "be06002f00010b03145fb351560b"},
 };
 constexpr ScriptSite kEu106Sites[] = {
     {SCRIPT_ACTION_HEALTH_FLOOR, 0x1ac29bu, 0x14, 48, "c21a000002010b010c02021e00051788b314630b0011f958328f0b03220b0111e220e0fa0b02117f08b79e1fb0000b0114f958328f17dc5b"},
@@ -246,6 +248,7 @@ constexpr ScriptSite kEu106Sites[] = {
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1dac85u, 0x04, 7, "0002171f66beeb042c1cb5ac1d00"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1dac86u, 0x2c, 8, "0002171f66beeb042c1cb5ac1d00"},
     {SCRIPT_ACTION_NOCLIP_FALL, 0x1dada4u, 0x1d, 15, "08161409a2ad1d001bc6c71a000e011d25bf1d00"},
+    {SCRIPT_ACTION_STEALTH, 0x1c9ce7u, 0x14, 8, "be06002f00010b03145fb351560b02112781b8561c5d9f1c"},
 };
 constexpr ScriptSite kKr100Sites[] = {
     {SCRIPT_ACTION_HEALTH_FLOOR, 0x179fddu, 0x14, 48, "9f17000002010b010c02021e00051788b314630b0011f958328f0b03220b0111e220e0fa0b02117f08b79e1fb0000b0114f958328f17dc5b"},
@@ -304,6 +307,7 @@ constexpr ScriptSite kKr100Sites[] = {
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1a744fu, 0x04, 7, "0002171f66beeb042c1c7f741a00"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1a7450u, 0x2c, 8, "0002171f66beeb042c1c7f741a00"},
     {SCRIPT_ACTION_NOCLIP_FALL, 0x1a756eu, 0x1d, 15, "08c213096c751a001b08a517000e011d33861a00"},
+    {SCRIPT_ACTION_STEALTH, 0x196d3fu, 0x14, 8, "be06002f00010b03145fb351560b"},
 };
 
 constexpr ScriptBuild kBuilds[] = {
@@ -675,6 +679,20 @@ bool LocalSlot(const VmContext &vm, int *slot) {
     if (!runtime_cheat_unit_applies(int(seat.kind))) return false;
     *slot = seat.slot;
     return true;
+}
+
+// Enemy sight filters drop a target whose `_stealth.invisible` is true; the player update writes that field.
+Outcome StealthInvisible(const VmContext &vm) {
+    if (!runtime_cheat_value(int(Cheat::Stealth))) return Outcome::CheatOff;
+    if (vm.top < vm.base + 16) return Outcome::Stack;
+    if (const Outcome refused = RequireLocalHuman(vm); refused != Outcome::Applied) return refused;
+    const uint64_t stealth = TableOf(Load<uint64_t>(vm.top - 8));
+    if (!stealth || !FieldSlot(stealth, kInvisibleHash)) return Outcome::WrongTarget;
+    if ((Load<uint64_t>(vm.top - 16) & kTypeMask) != kBoolType) return Outcome::NotNumber;
+    Store<uint64_t>(vm.top - 16, kTrue);
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) std::printf("Cheats: Stealth Mode on: enemy sight skips local players\n");
+    return Outcome::Applied;
 }
 
 // The one player the one-shot actions change.
@@ -1493,6 +1511,7 @@ extern "C" unsigned script_site_cheat_bit(ScriptAction action) {
     case SCRIPT_ACTION_NOCLIP_RESUME:
     case SCRIPT_ACTION_NOCLIP_STEP:
     case SCRIPT_ACTION_NOCLIP_FALL: return aln::cheats::Bit(Cheat::NoClip);
+    case SCRIPT_ACTION_STEALTH: return aln::cheats::Bit(Cheat::Stealth);
     }
     return 0;
 }
@@ -1817,6 +1836,7 @@ Outcome Apply(ScriptAction action, const VmContext &vm) {
     case SCRIPT_ACTION_NOCLIP_RESUME: return NoClipResume(vm);
     case SCRIPT_ACTION_NOCLIP_STEP: return NoClipStep(vm);
     case SCRIPT_ACTION_NOCLIP_FALL: return NoClipFall(vm);
+    case SCRIPT_ACTION_STEALTH: return StealthInvisible(vm);
     }
     return Outcome::Unchanged;
 }

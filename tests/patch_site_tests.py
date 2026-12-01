@@ -330,9 +330,13 @@ SCRIPT_FRAME_HANDLERS = {0x08: bytes.fromhex('498b8a98000000410fb74301488bb530fc
 SCRIPT_TRAP = 0x44
 SCRIPT_SITE_COUNTS = {'HEALTH_FLOOR': 4, 'RUSH_KEEP': 4, 'MAGAZINE_KEEP': 4, 'MOVE_SPEED': 1, 'COOLDOWN_GRENADE': 1,
                       'COOLDOWN_ABILITY': 1, 'LEVEL_CHECK': 1, 'XP_TICK': 1, 'POINTS_PLAYER': 1, 'POINTS_MENU': 1,
-                      'DAMAGE_SCALE': 27, 'NOCLIP_TOGGLE': 2, 'NOCLIP_PLACE': 1, 'NOCLIP_GROUND': 1, 'NOCLIP_ENTRY': 1, 'NOCLIP_RESUME': 1, 'NOCLIP_STEP': 3}
+                      'DAMAGE_SCALE': 27, 'NOCLIP_TOGGLE': 2, 'NOCLIP_PLACE': 1, 'NOCLIP_GROUND': 1, 'NOCLIP_ENTRY': 1, 'NOCLIP_RESUME': 1, 'NOCLIP_STEP': 3,
+                      'STEALTH': 1}
 # Free movement's own fall_through branch exists in 1.06 and KR only (EU 1.00 just returns after the placement).
 NOCLIP_FALL_BUILDS = ('CUSA00062-1.06', 'CUSA04430-1.00')
+# The player stealth update's `_stealth.invisible` store and the instruction that follows it.
+STEALTH_STORE = bytes.fromhex('110784c7be06002f00010b03145fb35156')
+STEALTH_AFTER = bytes.fromhex('0b02112781b856')
 # ALN-NOCLIP: the player's `wallhack` handler: `op18 debug_events; op10 player_toggle_wallhack` before each toggle branch,
 # `add; setv wallhack_marker_pos` for the marker store, `pick 0; getf hit` before the ground probe's branch.
 NOCLIP_TOGGLE_TEST = bytes.fromhex('18d6a5fedd1060107168')
@@ -529,12 +533,24 @@ def check_script_sites(label, build, code_block):
     expected = dict(SCRIPT_SITE_COUNTS, **({'NOCLIP_FALL': 1} if build in NOCLIP_FALL_BUILDS else {}))
     check(counts == expected, f'{label}: script sites {counts}')
     check(len({offset for _, offset, *_ in sites}) == len(sites), f'{label}: two script sites share an instruction')
+    check_stealth_sites(label, code, sites)
     check_noclip_sites(label, code, sites)
     check_noclip_ground(label, code, sites, script_imports(code_block), lengths)
     check_noclip_entry(label, code, sites)
     check_noclip_fall(label, code, sites, script_imports(code_block), build in NOCLIP_FALL_BUILDS)
     check_native_xp(label, build, code, lengths, starts, {offset for _, offset, *_ in sites})
     check_points_count(label, code_block, code, lengths, sites)
+
+
+def check_stealth_sites(label, code, sites):
+    """The player stealth update: `invisible_timer > 0; reserve 1; pick 3; set invisible`, then the desired check."""
+    stores = [offset for action, offset, *_ in sites if action == 'STEALTH']
+    check(len(stores) == 1, f'{label}: Stealth sites {stores}')
+    for at in stores:
+        before = len(STEALTH_STORE) - 5
+        check(at >= before and code[at - before:at + 5] == STEALTH_STORE and
+              code[at + 5:at + 5 + len(STEALTH_AFTER)] == STEALTH_AFTER,
+              f'{label}: Stealth site {at:#x} is not the player _stealth.invisible store')
 
 
 def check_noclip_ground(label, code, sites, imports, lengths):
