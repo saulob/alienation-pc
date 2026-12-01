@@ -17,6 +17,7 @@ struct GcLimits {
     u64 pressure;
     u64 critical;
     u64 stop_below = 0; ///< a pass stops once usage is below this (the collection trigger), 0: only the budget
+    u64 aggressive = 0; ///< 0: aggressive starts at critical; otherwise max(critical, aggressive)
 };
 
 inline constexpr s64 GcDefaultPressure = 1_GB + 512_MB;
@@ -64,15 +65,21 @@ constexpr GcLimits GcLimitsWithinBudget(GcLimits limits, u64 budget) {
     if (budget == 0) {
         return limits;
     }
-    limits.critical = std::min(limits.critical, budget - budget / 10);
+    const u64 near_budget = budget - budget / 10;
+    limits.critical = std::min(limits.critical, near_budget);
     limits.pressure = std::min({limits.pressure, budget - budget / 4, limits.critical});
+    limits.aggressive = near_budget;
     return limits;
 }
 
 /// A collection right after an allocation found device memory full: every unpinned image old
 /// enough for a critical pass is a candidate.
 constexpr GcLimits GcRecoveryLimits() {
-    return {0, 0};
+    return {0, 0, 0, 0};
+}
+
+constexpr u64 GcEffectiveUsage(u64 reported_usage, u64 pending_release_bytes) {
+    return reported_usage > pending_release_bytes ? reported_usage - pending_release_bytes : 0;
 }
 
 /// What the next use of an evicted image rebuilds it from.
@@ -281,6 +288,7 @@ struct GcRun {
     bool pressured;
     bool aggressive;
     size_t evicted;
+    bool exhausted_budget = false;
 };
 
 /// The GC ticks an image must stay unused before it can be evicted: the more pressure, the younger.
@@ -288,13 +296,51 @@ constexpr u64 GcMinimumAge(bool pressured, bool aggressive) {
     return aggressive ? 16 : pressured ? 80 : 160;
 }
 
-/// Below the pressure mark a pass that evicted ten images is not worth repeating every submission: the freed images
-/// are recreated before the driver's usage has moved.
 inline constexpr u64 GcMinimumIntervalTicks = 120;
+inline constexpr u64 GcPressuredIntervalTicks = 16;
+inline constexpr u64 GcIdleBackoffTicks = 30;
+inline constexpr u64 GcUsageJumpBytes = 32_MB;
 
 inline bool GcDue(bool recovery, bool pressured, u64 tick, u64 last_pass_tick) {
     return recovery || pressured || tick - last_pass_tick >= GcMinimumIntervalTicks;
 }
+
+class GcSchedule {
+public:
+    bool Due(bool recovery, u64 usage, const GcLimits& limits, u64 tick) const {
+        if (recovery) {
+            return true;
+        }
+        const u64 elapsed = tick - last_pass_tick_;
+        if (usage < limits.pressure) {
+            return elapsed >= GcMinimumIntervalTicks;
+        }
+        if (!has_run_ || last_pass_exhausted_) {
+            return true;
+        }
+        if (usage >= last_pass_usage_ && usage - last_pass_usage_ >= GcUsageJumpBytes) {
+            return true;
+        }
+        const u64 interval =
+            last_pass_evicted_ == 0 ? GcIdleBackoffTicks : GcPressuredIntervalTicks;
+        return elapsed >= interval;
+    }
+
+    void RecordPass(u64 tick, u64 usage_after, const GcRun& run) {
+        has_run_ = true;
+        last_pass_tick_ = tick;
+        last_pass_usage_ = usage_after;
+        last_pass_evicted_ = run.evicted;
+        last_pass_exhausted_ = run.exhausted_budget;
+    }
+
+private:
+    u64 last_pass_tick_ = 0;
+    u64 last_pass_usage_ = 0;
+    size_t last_pass_evicted_ = 0;
+    bool has_run_ = false;
+    bool last_pass_exhausted_ = false;
+};
 
 /// One collection over `lru`, oldest first. `usage()` is read again after every eviction,
 /// `classify(id)` says what evicting the entry takes and `evict(id, write_back)` frees it. Only
@@ -303,13 +349,17 @@ template <typename Lru, typename Usage, typename Classify, typename Evict>
 GcRun CollectUnused(Lru& lru, u64 gc_tick, const GcLimits& limits, Usage&& usage, Classify&& classify,
                     Evict&& evict) {
     GcRun run{};
+    const u64 aggressive_mark =
+        limits.aggressive ? std::max(limits.critical, limits.aggressive) : limits.critical;
     u64 min_age = 0;
     size_t budget = 0;
+    bool stopped_below = false;
     const auto configure = [&](bool allow_aggressive) {
-        run.pressured = usage() >= limits.pressure;
-        run.aggressive = allow_aggressive && usage() >= limits.critical;
+        const u64 current = usage();
+        run.pressured = current >= limits.pressure;
+        run.aggressive = allow_aggressive && current >= aggressive_mark;
         min_age = std::min(GcMinimumAge(run.pressured, run.aggressive), gc_tick);
-        budget = run.aggressive ? 40 : run.pressured ? 20 : 10;
+        budget = run.aggressive || current >= limits.critical ? 40 : run.pressured ? 20 : 10;
     };
     const auto clean_up = [&](auto id) {
         if (budget == 0) {
@@ -323,17 +373,19 @@ GcRun CollectUnused(Lru& lru, u64 gc_tick, const GcLimits& limits, Usage&& usage
         --budget;
         evict(id, candidate == GcCandidate::WriteBackThenFree);
         ++run.evicted;
-        if (limits.stop_below && usage() < limits.stop_below) {
+        const u64 current = usage();
+        if (limits.stop_below && current < limits.stop_below) {
+            stopped_below = true;
             budget = 0;
             return true;
         }
-        if (usage() < limits.critical) {
+        if (current < aggressive_mark) {
             if (run.aggressive) {
                 budget >>= 2;
                 run.aggressive = false;
                 return false;
             }
-            if (run.pressured && usage() < limits.pressure) {
+            if (run.pressured && current < limits.pressure) {
                 budget >>= 1;
                 run.pressured = false;
             }
@@ -343,10 +395,11 @@ GcRun CollectUnused(Lru& lru, u64 gc_tick, const GcLimits& limits, Usage&& usage
 
     configure(false);
     lru.ForEachItemBelow(gc_tick - min_age, clean_up);
-    if (usage() >= limits.critical) {
+    if (usage() >= aggressive_mark) {
         configure(true);
         lru.ForEachItemBelow(gc_tick - min_age, clean_up);
     }
+    run.exhausted_budget = !stopped_below && budget == 0;
     return run;
 }
 

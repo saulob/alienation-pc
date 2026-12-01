@@ -1638,7 +1638,8 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
 void TextureCache::GarbageCollectImages() {
     AlnStats::Timer gc_timer{AlnStats::t_gc};
     u64 budget_now = 0;
-    if (instance.CanReportMemoryUsage()) {
+    const bool reports_usage = instance.CanReportMemoryUsage();
+    if (reports_usage) {
         const Vulkan::DeviceMemoryState state = instance.GetDeviceMemoryState();
         total_used_memory = state.usage;
         budget_now = state.budget;
@@ -1655,12 +1656,30 @@ void TextureCache::GarbageCollectImages() {
     if (total_used_memory < trigger_gc_memory && !recovery) {
         return;
     }
-    if (!GcDue(recovery, total_used_memory >= pressure_gc_memory, gc_tick, last_gc_tick)) {
+    const u64 usage_before = total_used_memory;
+    const u64 pending_release =
+        reports_usage ? pending_release_bytes.load(std::memory_order_relaxed) : 0;
+    const u64 effective_usage = GcEffectiveUsage(usage_before, pending_release);
+    GcLimits limits{pressure_gc_memory, critical_gc_memory, trigger_gc_memory};
+    if (reports_usage && !instance.IsIntegrated()) {
+        const u64 image_bytes = device_image_bytes.load(std::memory_order_relaxed);
+        const u64 fixed_usage = usage_before > image_bytes ? usage_before - image_bytes : 0;
+        limits.pressure = GcPressureWithFixedUsage(
+            {trigger_gc_memory, pressure_gc_memory, critical_gc_memory, pressure_gc_ceiling},
+            fixed_usage);
+        limits = GcLimitsWithinBudget(limits, budget_now);
+    }
+    if (recovery) {
+        limits = GcRecoveryLimits();
+    }
+    if (!gc_schedule.Due(recovery, effective_usage, limits, gc_tick)) {
         return;
     }
-    last_gc_tick = gc_tick;
+    if (recovery) {
+        gc_report.Recovery();
+    }
     std::scoped_lock lock{mutex};
-    const u64 usage_before = total_used_memory;
+    u64 pass_usage = effective_usage;
     const auto verdict = [](const Image& image) {
         return ClassifyForEviction(EvictionState(image.flags, image.info.IsTiled()));
     };
@@ -1671,8 +1690,11 @@ void TextureCache::GarbageCollectImages() {
         return verdict(image).candidate;
     };
     size_t written_back = 0;
-    const auto evict = [this, &verdict, &written_back](ImageId image_id, bool write_back) {
+    const auto evict = [this, reports_usage, &pass_usage, &verdict, &written_back](ImageId image_id,
+                                                                                   bool write_back) {
         const Image& image = slot_images[image_id];
+        const u64 freed_bytes =
+            reports_usage ? image.HostBytes() : Common::AlignUp(image.info.guest_size, 1024);
         const EvictedContent content = verdict(image).content;
         gc_report.Evicted(content);
         if (content == EvictedContent::GpuOnlyDropped) {
@@ -1691,24 +1713,13 @@ void TextureCache::GarbageCollectImages() {
             ++written_back;
         }
         FreeImage(image_id);
+        pass_usage = pass_usage > freed_bytes ? pass_usage - freed_bytes : 0;
     };
-    GcLimits limits{pressure_gc_memory, critical_gc_memory, trigger_gc_memory};
-    if (instance.CanReportMemoryUsage() && !instance.IsIntegrated()) {
-        const u64 image_bytes = device_image_bytes.load(std::memory_order_relaxed);
-        const u64 fixed_usage = usage_before > image_bytes ? usage_before - image_bytes : 0;
-        limits.pressure = GcPressureWithFixedUsage(
-            {trigger_gc_memory, pressure_gc_memory, critical_gc_memory, pressure_gc_ceiling},
-            fixed_usage);
-        limits = GcLimitsWithinBudget(limits, budget_now);
-    }
-    if (recovery) {
-        limits = GcRecoveryLimits();
-        gc_report.Recovery();
-    }
     const GcRun run = CollectUnused(lru_cache, gc_tick, limits,
-                                    [this] { return total_used_memory; }, classify, evict);
+                                    [&pass_usage] { return pass_usage; }, classify, evict);
+    gc_schedule.RecordPass(gc_tick, pass_usage, run);
     if (run.pressured || run.evicted != 0 || written_back != 0) {
-        gc_report.Pass(usage_before, run.evicted, written_back);
+        gc_report.Pass(effective_usage, run.evicted, written_back);
         AlnPerfCounters::gc_passes.fetch_add(1, std::memory_order_relaxed);
         AlnPerfCounters::evictions.fetch_add(run.evicted, std::memory_order_relaxed);
     }

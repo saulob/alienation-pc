@@ -1217,12 +1217,260 @@ void CollectorUsesTheLiveBudget() {
     CHECK(gc.find("limits = GcLimitsWithinBudget(limits, budget_now);") > gc.find("GcPressureWithFixedUsage("));
     CHECK(gc.find("limits = GcRecoveryLimits();") > gc.find("GcLimitsWithinBudget("));
     CHECK(gc.find("limits = GcRecoveryLimits();") < gc.find("CollectUnused("));
+    CHECK(gc.find("GcEffectiveUsage(") < gc.find("gc_schedule.Due("));
+    CHECK(gc.find("gc_schedule.Due(") < gc.find("CollectUnused("));
+    CHECK(gc.find("gc_schedule.RecordPass(") > gc.find("CollectUnused("));
+    CHECK(gc.find("image.HostBytes()") != std::string::npos);
     const std::string header = ReadSource("gpu/shadps4/video_core/texture_cache/texture_cache.h");
     const auto request = header.find("void RequestMemoryRecovery() noexcept {");
     CHECK(request != std::string::npos);
     const std::string body = header.substr(request, header.find('}', request) - request);
     CHECK(body.find("memory_recovery_requested.store(true") != std::string::npos);
     CHECK(body.find("Collect") == std::string::npos && body.find("lock") == std::string::npos);
+}
+
+struct FuxvlgMetrics {
+    size_t gc_passes = 0;
+    size_t evictions = 0;
+    size_t recreated = 0;
+    size_t write_backs = 0;
+    size_t pinned_live = 0;
+    u64 peak_usage = 0;
+};
+
+// Replays ALN-FUXVLG (4164-4184 MiB budget, 2606 MiB pressure, 3072 MiB critical) with sustained
+// pressure above critical, deferred destruction (3-tick GPU retirement), pinned tiled render targets,
+// linear GPU-written images, a hot reused working set and optional streaming textures.
+FuxvlgMetrics SimulateFuxvlgSession(bool improved, u64 fixed_bytes, size_t pinned_count,
+                                    size_t reused_count, size_t linear_gpu_count, u64 stream_every,
+                                    u64 ticks, u64 budget_bytes, u64 shrink_tick = 0,
+                                    u64 shrunk_budget = 0, u64 recover_tick = 0, u64 seed = 0xF05E) {
+    constexpr u64 MiB = 1ull << 20;
+    constexpr u64 gpu_retire_delay = 3;
+    const GcMemoryThresholds startup = ComputeGcThresholds(3630 * s64(MiB));
+    CHECK(startup.pressure_ceiling == 2606 * MiB && startup.critical == 3072 * MiB);
+
+    struct SimImage {
+        u64 bytes;
+        GcCandidate candidate;
+        bool alive;
+        size_t lru_id;
+    };
+    struct PendingRelease {
+        u64 retire_tick;
+        u64 bytes;
+    };
+    struct ReusedEntry {
+        u32 id;
+        u64 bytes, period, next;
+        GcCandidate candidate;
+    };
+
+    Lru lru;
+    std::vector<SimImage> images;
+    std::vector<PendingRelease> pending;
+    std::vector<ReusedEntry> working_set;
+    std::vector<u64> used_until;
+    u64 live_image_bytes = 0;
+    u64 pending_bytes = 0;
+    std::mt19937_64 rng{seed};
+
+    const auto add_image = [&](u64 bytes, GcCandidate candidate, u64 tick, u64 use_for) {
+        const u32 id = static_cast<u32>(images.size());
+        images.push_back({bytes, candidate, true, lru.Insert(id, tick)});
+        used_until.push_back(use_for ? tick + use_for : 0);
+        live_image_bytes += bytes;
+        return id;
+    };
+
+    constexpr u64 start = 200;
+    for (size_t i = 0; i < pinned_count; ++i) {
+        add_image(8 * MiB, GcCandidate::Pinned, start, 0);
+    }
+    for (size_t i = 0; i < reused_count; ++i) {
+        const u64 bytes = 2 * MiB + (rng() % 3) * MiB;
+        const u64 period = 20 + (rng() % 55);
+        const u32 id = add_image(bytes, GcCandidate::Free, start, 0);
+        working_set.push_back({id, bytes, period, start + 1 + (rng() % period), GcCandidate::Free});
+    }
+    for (size_t i = 0; i < linear_gpu_count; ++i) {
+        const u64 bytes = 4 * MiB;
+        const u64 period = 25 + (rng() % 45);
+        const u32 id = add_image(bytes, GcCandidate::WriteBackThenFree, start, 0);
+        working_set.push_back(
+            {id, bytes, period, start + 1 + (rng() % period), GcCandidate::WriteBackThenFree});
+    }
+
+    FuxvlgMetrics out{};
+    GcSchedule schedule;
+    u64 last_legacy_tick = 0;
+
+    for (u64 tick = start + 1; tick <= start + ticks; ++tick) {
+        std::erase_if(pending, [&](const PendingRelease& p) {
+            if (tick < p.retire_tick) {
+                return false;
+            }
+            pending_bytes -= p.bytes;
+            return true;
+        });
+
+        for (ReusedEntry& entry : working_set) {
+            if (tick < entry.next) {
+                continue;
+            }
+            entry.next = tick + entry.period;
+            if (!images[entry.id].alive) {
+                entry.id = add_image(entry.bytes, entry.candidate, tick, 0);
+                ++out.recreated;
+            } else {
+                lru.Touch(images[entry.id].lru_id, tick);
+            }
+        }
+        if (stream_every != 0 && tick % stream_every == 0) {
+            add_image(2 * MiB, GcCandidate::Free, tick, 40 + (rng() % 120));
+        }
+        for (u32 id = 0; id < images.size(); ++id) {
+            if (images[id].alive && used_until[id] >= tick && (rng() & 7) == 0) {
+                lru.Touch(images[id].lru_id, tick);
+            }
+        }
+
+        u64 live_budget = budget_bytes;
+        if (shrink_tick != 0 && tick >= start + shrink_tick &&
+            (recover_tick == 0 || tick < start + recover_tick)) {
+            live_budget = shrunk_budget;
+        }
+
+        const u64 reported_usage = fixed_bytes + live_image_bytes + pending_bytes;
+        out.peak_usage = std::max(out.peak_usage, reported_usage);
+
+        const u64 image_bytes_total = live_image_bytes + pending_bytes;
+        const u64 fixed_now = reported_usage > image_bytes_total ? reported_usage - image_bytes_total : 0;
+        GcLimits limits{startup.pressure, startup.critical, startup.trigger};
+        limits.pressure = GcPressureWithFixedUsage(startup, fixed_now);
+        if (improved) {
+            limits = GcLimitsWithinBudget(limits, live_budget);
+            const u64 effective = GcEffectiveUsage(reported_usage, pending_bytes);
+            if (!schedule.Due(false, effective, limits, tick)) {
+                continue;
+            }
+            ++out.gc_passes;
+            u64 pass_usage = effective;
+            const GcRun run = CollectUnused(
+                lru, tick, limits, [&pass_usage] { return pass_usage; },
+                [&](u32 id) { return images[id].candidate; },
+                [&](u32 id, bool write_back) {
+                    SimImage& img = images[id];
+                    img.alive = false;
+                    lru.Free(img.lru_id);
+                    live_image_bytes -= img.bytes;
+                    pending_bytes += img.bytes;
+                    pending.push_back({tick + gpu_retire_delay, img.bytes});
+                    pass_usage = pass_usage > img.bytes ? pass_usage - img.bytes : 0;
+                    out.write_backs += write_back;
+                });
+            schedule.RecordPass(tick, pass_usage, run);
+            out.evictions += run.evicted;
+        } else {
+            // Legacy 0.2.2 behavior before ALN-FUXVLG: raw pressure check in GcDue, no pending_release
+            // subtraction, aggressive starts at startup critical (3072 MiB) regardless of 4170 MiB budget.
+            if (!GcDue(false, reported_usage >= startup.pressure, tick, last_legacy_tick)) {
+                continue;
+            }
+            last_legacy_tick = tick;
+            ++out.gc_passes;
+            limits.critical = std::min(limits.critical, live_budget - live_budget / 10);
+            limits.pressure = std::min({limits.pressure, live_budget - live_budget / 4, limits.critical});
+            limits.aggressive = 0;
+            u64 pass_usage = reported_usage;
+            const GcRun run = CollectUnused(
+                lru, tick, limits, [&pass_usage] { return pass_usage; },
+                [&](u32 id) { return images[id].candidate; },
+                [&](u32 id, bool write_back) {
+                    SimImage& img = images[id];
+                    img.alive = false;
+                    lru.Free(img.lru_id);
+                    live_image_bytes -= img.bytes;
+                    pending_bytes += img.bytes;
+                    pending.push_back({tick + gpu_retire_delay, img.bytes});
+                    pass_usage = pass_usage > img.bytes ? pass_usage - img.bytes : 0;
+                    out.write_backs += write_back;
+                });
+            out.evictions += run.evicted;
+        }
+    }
+    for (const SimImage& img : images) {
+        out.pinned_live += img.alive && img.candidate == GcCandidate::Pinned;
+    }
+    return out;
+}
+
+void SustainedCriticalPressurePreventsThrashing() {
+    constexpr u64 MiB = 1ull << 20;
+    constexpr u64 budget = 4174 * MiB;
+    constexpr u64 fixed = 2650 * MiB;
+    constexpr size_t pinned = 32;      // 256 MiB pinned render targets
+    constexpr size_t reused = 100;     // ~300 MiB hot working set -> ~3206 MiB > 3072 MiB critical
+    constexpr size_t linear_gpu = 8;   // 32 MiB linear GPU-written images
+    constexpr u64 ticks = 3600;        // 60 s at 60 FPS
+
+    const FuxvlgMetrics before =
+        SimulateFuxvlgSession(false, fixed, pinned, reused, linear_gpu, 0, ticks, budget);
+    const FuxvlgMetrics after =
+        SimulateFuxvlgSession(true, fixed, pinned, reused, linear_gpu, 0, ticks, budget);
+
+    std::printf("  ALN-FUXVLG sustained critical: before %zu passes, %zu evictions, %zu recreated, "
+                "%zu sync write-backs; after %zu passes, %zu evictions, %zu recreated, %zu sync "
+                "write-backs (peak %llu MiB of %llu)\n",
+                before.gc_passes, before.evictions, before.recreated, before.write_backs,
+                after.gc_passes, after.evictions, after.recreated, after.write_backs,
+                (unsigned long long)(after.peak_usage / MiB), (unsigned long long)(budget / MiB));
+
+    CHECK(before.gc_passes == ticks);
+    CHECK(before.evictions > 500 && before.recreated > 500 && before.write_backs > 0);
+    CHECK(after.gc_passes * 20 < before.gc_passes);
+    CHECK(after.evictions == 0 && after.recreated == 0 && after.write_backs == 0);
+    CHECK(after.pinned_live == pinned);
+    CHECK(after.peak_usage < budget);
+}
+
+void PendingReleaseAndBudgetChangesStayBounded() {
+    constexpr u64 MiB = 1ull << 20;
+    constexpr u64 budget = 4174 * MiB;
+
+    // Pending deferred destruction is subtracted from reported driver usage so GC does not double-evict.
+    CHECK(GcEffectiveUsage(3800 * MiB, 100 * MiB) == 3700 * MiB);
+    CHECK(GcEffectiveUsage(100 * MiB, 200 * MiB) == 0);
+
+    // GcSchedule enforces idle backoff, pressured cooldown, usage-jump wakeup, exhausted-budget
+    // continuation and immediate recovery bypass.
+    const GcLimits limits{2606 * MiB, 3072 * MiB, 0, 3756 * MiB};
+    GcSchedule schedule;
+    CHECK(schedule.Due(false, 3200 * MiB, limits, 1));
+    schedule.RecordPass(1, 3200 * MiB, {true, false, 0, false});
+    CHECK(!schedule.Due(false, 3200 * MiB, limits, 2));
+    CHECK(!schedule.Due(false, 3200 * MiB, limits, 1 + GcIdleBackoffTicks - 1));
+    CHECK(schedule.Due(false, 3200 * MiB, limits, 1 + GcIdleBackoffTicks));
+    CHECK(schedule.Due(false, 3200 * MiB + GcUsageJumpBytes, limits, 2));
+    CHECK(schedule.Due(true, 3200 * MiB, GcRecoveryLimits(), 2));
+    schedule.RecordPass(10, 3150 * MiB, {true, false, 5, false});
+    CHECK(!schedule.Due(false, 3150 * MiB, limits, 10 + GcPressuredIntervalTicks - 1));
+    CHECK(schedule.Due(false, 3150 * MiB, limits, 10 + GcPressuredIntervalTicks));
+    schedule.RecordPass(20, 3100 * MiB, {true, false, 40, true});
+    CHECK(schedule.Due(false, 3100 * MiB, limits, 21));
+
+    // Streaming under sustained critical pressure stays bounded under the 4 GiB budget and adapts
+    // when the live Vulkan budget shrinks to 3400 MiB and later recovers.
+    const FuxvlgMetrics streaming =
+        SimulateFuxvlgSession(true, 2600 * MiB, 24, 60, 4, 2, 3600, budget, 1200, 3400 * MiB, 2400);
+    std::printf("  ALN-FUXVLG streaming + budget shift: %zu passes, %zu evictions, %zu recreated, "
+                "peak %llu MiB of %llu, %zu pinned\n",
+                streaming.gc_passes, streaming.evictions, streaming.recreated,
+                (unsigned long long)(streaming.peak_usage / MiB),
+                (unsigned long long)(budget / MiB), streaming.pinned_live);
+    CHECK(streaming.evictions > 1000);
+    CHECK(streaming.peak_usage < budget);
+    CHECK(streaming.pinned_live == 24);
 }
 
 int main() {
@@ -1260,6 +1508,8 @@ int main() {
     RecoveryPassEvictsEverythingOldEnough();
     PressureSummaryNamesBackingAndRecoveries();
     CollectorUsesTheLiveBudget();
+    SustainedCriticalPressurePreventsThrashing();
+    PendingReleaseAndBudgetChangesStayBounded();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
