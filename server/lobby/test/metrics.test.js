@@ -243,7 +243,8 @@ test('no per-session or per-player analytics table exists', () => {
     .map((r) => r.name).sort();
   assert.deepEqual(tables, ['accounts', 'friend_requests', 'friends', 'incident_dump_chunks', 'incident_dumps', 'incident_quota', 'incident_tracking', 'incidents',
     'invitations', 'members', 'meta', 'metrics_daily', 'metrics_daily_dimensions', 'metrics_samples', 'registrations',
-    'room_sessions', 'rooms']);
+    'room_sessions', 'rooms', 'unx_bounty_rotations', 'unx_characters', 'unx_counters', 'unx_country_players', 'unx_country_snapshots', 'unx_country_totals',
+    'unx_league_groups', 'unx_league_members', 'unx_players', 'unx_runs', 'unx_scores', 'unx_submissions']);
   const forbidden = /account|name|ip|port|code|friend|room_id|session_id|user|device|machine|hash|city|lat|lon|postal/;
   for (const table of tables.filter((t) => t.startsWith('metrics_'))) {
     for (const { name } of env.host.sql.all(`PRAGMA table_info(${table})`)) {

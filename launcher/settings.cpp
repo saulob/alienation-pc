@@ -58,6 +58,8 @@ constexpr ManagedSetting kBaseSettings[] = {
     {kAllowOverlayProgramsKey, "0"},
     {kOnlineEnabledKey, "0"},
     {kOnlineNameKey, net::kDefaultOnlineName},
+    {kUnxCountryKey, ""},
+    {kUnxStatisticsKey, "1"},
     {kOnlineUdpPortKey, "0"},
     {kOnlineStunKey, net::kDefaultStunServers},
     {kConnectionTestPortKey, "0"},

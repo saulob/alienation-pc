@@ -724,6 +724,7 @@ int main(int argc, char **argv) {
         trophy_runtime_configure(app0, user_dir ? user_dir : "user");
     }
     if (!check_imports) runtime_online_configure(settings_file, user_dir ? user_dir : "user", known_build ? build_key : NULL);
+    runtime_integrity_configure(user_dir ? user_dir : "user");
     runtime_cheats_set_online(runtime_online_requested());
     {
         int saved_cheats[ALN_CHEAT_COUNT];

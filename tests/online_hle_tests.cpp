@@ -28,7 +28,11 @@
 #include "online_view.h"
 #include "online_status.h"
 #include "runtime_online.h"
+#include "runtime_unx.h"
 #include "startup_phase.h"
+#include "unx/unx_router.h"
+#include "score/np_score.h"
+#include "unx/unx_session.h"
 
 #define SYSV __attribute__((sysv_abi))
 
@@ -764,6 +768,42 @@ void Sessions(const char* url, const fs::path& base, uint16_t ctx, void* const* 
         CHECK(Fn<ParseNpId>("sceNpWebApiUtilityParseNpId")(row["npId"].as_string().c_str(), np_id) == 0);
         CHECK(NpName(np_id) == "Bravo");
     }
+    // The player's own country is the "region" of their profile, in the form the game keeps: two lowercase letters.
+    auto region_of = [&](const std::string& who) {
+        const WebReply profile = Web(user, "userProfile", ("/v1/users/" + who + "/profile?fields=region,personalDetail,isOfficiallyVerified").c_str(), 0);
+        const std::optional<net::Json> parsed = net::Json::parse(profile.body);
+        return profile.status == 200 && parsed ? (*parsed)["region"].as_string() : std::string("?");
+    };
+    // The Worker's account profile decides: the launcher's copy only seeds an account without a country.
+    auto profile_country = [&]() {
+        net::Json reply;
+        std::string code;
+        return online::lobby_call("profile.get", net::Json::Object(), &reply, &code) ? reply["country"].as_string() : std::string("?");
+    };
+    auto set_profile = [&](const char* country) {
+        net::Json body = net::Json::Object();
+        body.set("country", country);
+        net::Json reply;
+        std::string code;
+        return online::lobby_call("profile.set", std::move(body), &reply, &code);
+    };
+    g_settings.config.unx_country = "";
+    CHECK(region_of("me").empty() && profile_country().empty());
+    g_settings.config.unx_country = "br";
+    CHECK(region_of("me") == "br" && region_of(g_settings.online_id) == "br" && region_of("Bravo").empty());
+    CHECK(profile_country() == "br");
+    g_settings.config.unx_country = "";
+    CHECK(region_of("me") == "br" && profile_country() == "br");
+    g_settings.config.unx_country = "jp";
+    CHECK(region_of("me") == "br");
+    CHECK(set_profile("jp"));
+    g_settings.config.unx_country = "";
+    CHECK(region_of("me") == "jp");
+    CHECK(set_profile("") && region_of("me").empty() && profile_country().empty());
+    CHECK(!set_profile("BR") && !set_profile("bra"));
+    g_settings.config.unx_country = "br";
+    CHECK(region_of("me").empty() && profile_country().empty());
+    g_settings.config.unx_country = "";
     const WebReply presence = Web(user, "userProfile", "/v1/users/Bravo/presence?type=incontext", 0);
     CHECK(presence.status == 200 && presence.body.find("\"online\"") != std::string::npos);
     CHECK(Web(user, "userProfile", "/v1/users/Alpha/blockList?fields=npId&offset=0", 0).body.find("\"totalResults\":0") !=
@@ -1521,6 +1561,174 @@ void Identities() {
 
 } // namespace
 
+// The original UNX connection through the game's own libSceNet calls, served by the real Worker behind this lobby: the
+// load balancer's first request, the login, a read, a feature this port refuses, and a second login of the same character.
+void UnxConnection() {
+    using Ntoa = int32_t SYSV (*)(int32_t, const char*, uint8_t*, int32_t, int32_t, int32_t);
+    using Connect = int32_t SYSV (*)(int32_t, const uint8_t*, uint32_t);
+    using Send = int64_t SYSV (*)(int32_t, const void*, uint64_t, int32_t);
+    using Recv = int64_t SYSV (*)(int32_t, void*, uint64_t, int32_t);
+    using namespace aln::unx;
+    online::unx_set_integrity_source([](const std::string&) { return 0; }); // a character this PC watched being made
+    CHECK(PumpUntil([] { return online::unx_service_ready(); })); // the hello offered the service
+    uint8_t ip[4] = {0};
+    CHECK(Fn<Ntoa>("sceNetResolverStartNtoa")(1, "prod.alienation.online.scee.com", ip, 0, 0, 0) == 0 && ip[0] == 127 &&
+          ip[1] == 65 && ip[2] == 76 && ip[3] == 79);
+    CHECK(Fn<Ntoa>("sceNetResolverStartNtoa")(1, "example.com", ip, 0, 0, 0) != 0);
+    const uint8_t nonce[8] = {1, 3, 3, 7, 4, 2, 4, 2};
+    auto session = [&](std::unique_ptr<ClientCodec>& codec) {
+        const int32_t fd = Fn<Socket>("sceNetSocket")("unx", 2, 1, 0);
+        uint8_t address[16];
+        Address(address, 0x4f4c417f, 0xb315, 0);
+        CHECK(Fn<Connect>("sceNetConnect")(fd, address, 16) == 0);
+        codec = std::make_unique<ClientCodec>(nonce);
+        const std::vector<uint8_t> hello = codec->hello();
+        CHECK(Fn<Send>("sceNetSend")(fd, hello.data(), hello.size(), 0) == int64_t(hello.size()));
+        uint8_t reply[12];
+        size_t got = 0;
+        for (int i = 0; i < 500 && got < 12; ++i) {
+            const int64_t n = Fn<Recv>("sceNetRecv")(fd, reply + got, 12 - got, 0);
+            if (n > 0) got += size_t(n);
+        }
+        CHECK(got == 12 && codec->accept_reply(reply, 12));
+        return fd;
+    };
+    auto ask = [&](int32_t fd, ClientCodec& codec, const char* req, Value data) -> std::optional<Value> {
+        Value message = Value::Table();
+        message.set(*name_hash("req"), Value::String(req));
+        message.set(*name_hash("seq"), Value::Int(0));
+        if (data.tag == Tag::kTable) message.set(*name_hash("data"), std::move(data));
+        const std::vector<uint8_t> frame = codec.frame(message);
+        if (Fn<Send>("sceNetSend")(fd, frame.data(), frame.size(), 0) != int64_t(frame.size())) return std::nullopt;
+        std::vector<uint8_t> in(4);
+        for (size_t got = 0; got < 4;) {
+            const int64_t n = Fn<Recv>("sceNetRecv")(fd, in.data() + got, 4 - got, 0);
+            if (n <= 0) return std::nullopt;
+            got += size_t(n);
+        }
+        const size_t length = size_t(in[0]) << 24 | size_t(in[1]) << 16 | size_t(in[2]) << 8 | in[3];
+        in.resize(4 + length);
+        for (size_t got = 0; got < length;) {
+            const int64_t n = Fn<Recv>("sceNetRecv")(fd, in.data() + 4 + got, length - got, 0);
+            if (n <= 0) return std::nullopt;
+            got += size_t(n);
+        }
+        auto messages = codec.read(in.data(), in.size());
+        if (messages.size() != 1) return std::nullopt;
+        return std::move(messages[0]);
+    };
+    auto status = [](const std::optional<Value>& v) { return v ? v->find(*name_hash("status"))->text : std::string("none"); };
+
+    std::unique_ptr<ClientCodec> lb_codec;
+    int32_t fd = session(lb_codec);
+    const auto lb = ask(fd, *lb_codec, "getServerIP", Value());
+    CHECK(status(lb) == "ok" && lb->find(*name_hash("result"))->find(*name_hash("ip"))->list.size() == 4);
+    Fn<Close>("sceNetSocketClose")(fd);
+
+    std::unique_ptr<ClientCodec> codec;
+    fd = session(codec);
+    auto login_data = [](int64_t level) {
+        Value character = Value::Table();
+        character.set(*name_hash("id"), Value::String("224630861-2026-11-20T06:21:32.94Z-Alpha"));
+        character.set(*name_hash("armor"), Value::String("health_regen"));
+        character.set(*name_hash("level"), Value::Int(level));
+        character.set(*name_hash("paragon_level"), Value::Int(2));
+        character.set(*name_hash("game_mode"), Value::String("normal"));
+        Value d = Value::Table();
+        d.set(*name_hash("character"), std::move(character));
+        d.set(*name_hash("auth_code"), Value::String("ALIENATIONPC"));
+        d.set(*name_hash("issuer_id"), Value::Int(256));
+        d.set(*name_hash("country"), Value::String("zz"));
+        return d;
+    };
+    const auto login = ask(fd, *codec, "login", login_data(14));
+    CHECK(status(login) == "ok" && login->find(*name_hash("result"))->find(*name_hash("id"))->integer > 0);
+    const int64_t player = login ? login->find(*name_hash("result"))->find(*name_hash("id"))->integer : 0;
+    const auto stats = ask(fd, *codec, "getGlobalStats", Value());
+    CHECK(status(stats) == "ok" && stats->find(*name_hash("result"))->find(*name_hash("player_count"))->integer >= 1 &&
+          stats->find(*name_hash("result"))->find(*name_hash("countries"))->list.empty() &&
+          !stats->find(*name_hash("result"))->find(*name_hash("kill_count")));
+    Value ids = Value::Table();
+    Value list = Value::List();
+    list.list.push_back(Value::Int(player));
+    ids.set(*name_hash("ids"), std::move(list));
+    const auto others = ask(fd, *codec, "getOtherPlayerData", std::move(ids));
+    CHECK(status(others) == "ok" && others->find(*name_hash("result"))->list.size() == 1);
+    if (others && !others->find(*name_hash("result"))->list.empty()) {
+        const Value& me = others->find(*name_hash("result"))->list[0];
+        CHECK(me.find(*name_hash("character"))->find(*name_hash("level"))->integer == 14 && me.find(*name_hash("country"))->text == "xx");
+        CHECK(!me.find(*name_hash("auth_code")) && !me.find(*name_hash("account_id")));
+    }
+    CHECK(status(ask(fd, *codec, "getServerInfo", Value())) == "bad_req");
+    const auto empty_league = ask(fd, *codec, "getCurrentLeagueGroupData", Value());
+    CHECK(status(empty_league) == "ok" && !empty_league->find(*name_hash("result"))->find(*name_hash("current")) &&
+          empty_league->find(*name_hash("result"))->find(*name_hash("concluded"))->list.empty());
+    Value mission = Value::Table();
+    mission.set(*name_hash("score"), Value::Int(1200));
+    mission.set(*name_hash("aliens_killed"), Value::Int(14));
+    const auto joined = ask(fd, *codec, "submitMissionEndStats", std::move(mission));
+    const Value* current = joined ? joined->find(*name_hash("result"))->find(*name_hash("current")) : nullptr;
+    CHECK(status(joined) == "ok" && current && current->find(*name_hash("tier_index"))->integer == 0 &&
+          current->find(*name_hash("end_time"))->text.size() == 20);
+    bool listed = false;
+    for (const char* zone : {"members_promote", "members_remain", "members_demote"}) {
+        const Value* members = current ? current->find(*name_hash(zone)) : nullptr;
+        if (!members) continue;
+        for (const Value& m : members->list)
+            if (m.find(*name_hash("id"))->integer == player && m.find(*name_hash("score"))->integer == 1200) listed = true;
+    }
+    CHECK(listed);
+    CHECK(status(ask(fd, *codec, "getCurrentLeagueGroupData", Value())) == "ok");
+    Fn<Close>("sceNetSocketClose")(fd);
+
+    std::unique_ptr<ClientCodec> again;
+    fd = session(again);
+    const auto relogin = ask(fd, *again, "login", login_data(15));
+    CHECK(status(relogin) == "ok" && relogin->find(*name_hash("result"))->find(*name_hash("id"))->integer == player);
+    Fn<Close>("sceNetSocketClose")(fd);
+    // the NpScore calls of the game against the same Worker: a score, the board's page, and the player's own entry
+    {
+        score::NpScore np(
+            [](const net::Json& request, net::Json* answer) {
+                net::Json body = request;
+                std::string code;
+                return online::lobby_call("unx.request", std::move(body), answer, &code, 8000);
+            },
+            [](const char*) { return true; }, [] { return uint64_t(1700000000000ull); });
+        auto finish = [&](int32_t request) {
+            int32_t result = -1;
+            for (int i = 0; i < 400 && np.Poll(request, &result) == 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return result;
+        };
+        uint8_t info[score::kInfoBytes] = {0};
+        const uint64_t info_size = 3;
+        std::memcpy(info, &info_size, 8);
+        info[8] = 1, info[9] = 2, info[10] = 3;
+        uint32_t rank = 0;
+        int32_t request = np.CreateRequest();
+        CHECK(np.RecordScore(request, 1, 4321, info, &rank) == 0 && finish(request) == 0 && rank == 1);
+        request = np.CreateRequest();
+        CHECK(np.RecordScore(request, 1, 100, info, &rank) == 0 && finish(request) == score::kNotBest);
+        std::vector<uint8_t> ranks(score::kRankBytes * 3, 0), infos(score::kInfoBytes * 3, 0);
+        uint32_t total = 0;
+        request = np.CreateRequest();
+        CHECK(np.GetRange(request, 1, 1, ranks.data(), ranks.size(), infos.data(), infos.size(), 3, nullptr, &total) == 0 &&
+              finish(request) == 1 && total == 1);
+        int64_t stored = 0;
+        std::memcpy(&stored, ranks.data() + score::layout::kScore, 8);
+        CHECK(stored == 4321 && ranks[0] != 0 && infos[8] == 1 && infos[10] == 3);
+        request = np.CreateRequest();
+        CHECK(np.GetRange(request, 7, 1, ranks.data(), ranks.size(), infos.data(), infos.size(), 3, nullptr, &total) == 0 &&
+              finish(request) == score::kNoRecord && total == 0);
+        std::vector<uint8_t> players(score::kPlayerRankBytes, 0), ids(score::kNpIdBytes, 0);
+        request = np.CreateRequest();
+        CHECK(np.GetByNpId(request, 1, ids.data(), ids.size(), players.data(), players.size(), nullptr, 0, 1, nullptr, &total) == 0 &&
+              finish(request) == 0 && players[0] == 1);
+    }
+    std::printf("online-hle: the original UNX connection: load balancer, login as player %lld, statistics, refusals\n",
+                (long long)player);
+}
+
 int main() {
     Identities();
     const char* url = std::getenv("ALN_TEST_LOBBY");
@@ -1580,6 +1788,7 @@ int main() {
     CHECK(PumpUntil([&] { return RequestById(worlds); }));
     CHECK(RequestById(worlds) && RequestById(worlds)->error == 0 && RequestById(worlds)->worlds == 1 &&
           RequestById(worlds)->world == 1);
+    UnxConnection();
     Fn<Register>("sceNpMatching2RegisterRoomEventCallback")(ctx, reinterpret_cast<void*>(&OnRoom), nullptr);
     Fn<Register>("sceNpMatching2RegisterSignalingCallback")(ctx, reinterpret_cast<void*>(&OnSignal), nullptr);
 
@@ -1641,7 +1850,13 @@ int main() {
     uint8_t local[16];
     Address(local, 0, 0, 1872);
     CHECK(Fn<Bind>("sceNetBind")(sock, local, 16) == 0);
-    CHECK(Fn<Socket>("sceNetSocket")("debug", 2, 1, 0) < 0);
+    // A TCP socket exists for the original UNX connection and reaches nothing else: another address is refused, and
+    // a non-IP family or an unknown type still fails at once.
+    const int32_t tcp = Fn<Socket>("sceNetSocket")("debug", 2, 1, 0);
+    uint8_t outside[16];
+    Address(outside, 0x08080808, 80, 0);
+    CHECK(tcp > 0 && Fn<Bind>("sceNetConnect")(tcp, outside, 16) < 0);
+    CHECK(Fn<Socket>("sceNetSocket")("debug", 2, 2, 0) < 0 && Fn<Socket>("sceNetSocket")("debug", 28, 1, 0) < 0);
     CHECK(Select(sock) == 2);
     uint8_t buffer[0x1800];
     uint8_t from[16];

@@ -1,4 +1,5 @@
 #include "script_hook.h"
+#include "unx/cheat_listener.h"
 
 #include <algorithm>
 #include <array>
@@ -1892,5 +1893,8 @@ extern "C" void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs) {
     vm.base = Load<uint64_t>(vm.machine + kMachineStackBaseOffset);
     vm.constants = Load<uint64_t>(regs->rbp + kConstantsFrameOffset);
     vm.resolver_context = regs->rbp + kResolverFrameOffset;
-    if (!runtime_cheats_online_locked() && vm.self && vm.top >= vm.base) Apply(trap->action, vm);
+    if (!runtime_cheats_online_locked() && vm.self && vm.top >= vm.base) {
+        Apply(trap->action, vm);
+        aln::unx::note_cheat_applied();
+    }
 }

@@ -37,6 +37,7 @@ static struct { void *callback, *arg; int used; } netctl_callbacks[MAX_CALLBACKS
 static int logged_availability, logged_parental, logged_plus;
 static volatile int signed_in;
 static void (*pump)(void);
+static int (*unx_ready)(void);
 
 void runtime_np_configure(int on, uint64_t account_id, const char *online_id, uint32_t ip) {
     pthread_mutex_lock(&lock);
@@ -58,10 +59,12 @@ void runtime_np_configure(int on, uint64_t account_id, const char *online_id, ui
 int runtime_np_enabled(void) { return enabled; }
 int runtime_np_signed_in(void) { return signed_in; }
 void runtime_np_set_pump(void (*fn)(void)) { pump=fn; }
+void runtime_np_set_unx_ready(int (*fn)(void)) { unx_ready=fn; }
 
 static int local_online_id(const char *online_id) {
     return online_id && !strncmp(online_id,(const char *)np_id,ONLINE_ID_CHARS);
 }
+int runtime_np_is_local_online_id(const char *online_id) { return enabled && local_online_id(online_id); }
 
 /* ---- NpManager ---- */
 static ABI int32_t np_ok(void) { return 0; }
@@ -151,8 +154,9 @@ static ABI int32_t np_poll(int32_t id, int32_t *result) {
     return r;
 }
 
-/* ---- NpAuth: the authorization code of the game's UNX Global Matrix login, never issued (online_status.h) ---- */
-/* sceNpAuthGetAuthorizationCode(request, param, SceNpAuthorizationCode *, int *issuer) */
+/* ---- NpAuth: the authorization code of the game's UNX login (docs/UNX.md) ---- */
+/* sceNpAuthGetAuthorizationCode(request, param, SceNpAuthorizationCode *, int *issuer): the code is a local marker, never a
+ * PSN credential; it reaches only the virtual UNX endpoint, which does not forward it. */
 static ABI int32_t auth_get_code(int32_t id, const void *param, char *code, int32_t *issuer) {
     (void)param;
     pthread_mutex_lock(&lock);
@@ -164,12 +168,16 @@ static ABI int32_t auth_get_code(int32_t id, const void *param, char *code, int3
     if (issuer) *issuer=NP_AUTH_ISSUER;
     return 0;
 }
-/* The game reads only the return value: 1 running, 0 done, anything else failed. */
+/* The game reads only the return value: 1 running, 0 done, anything else failed. The request stays running until the
+ * lobby offers the UNX service, so with Online play off, an old lobby or no lobby the login never starts. */
 static ABI int32_t auth_poll(int32_t id, int32_t *result) {
+    const int offered=unx_ready && unx_ready();
     pthread_mutex_lock(&lock);
-    const int slot=request_slot(id), auth=slot>=0 && requests[slot].auth;
+    const int slot=request_slot(id), pending=slot>=0 && requests[slot].auth;
+    const int issue=pending && offered;
+    if (issue) { requests[slot].auth=0; requests[slot].started=1; requests[slot].result=0; }
     pthread_mutex_unlock(&lock);
-    return auth ? NP_POLL_RUNNING : np_poll(id,result);
+    return pending && !issue ? NP_POLL_RUNNING : np_poll(id,result);
 }
 static void log_once(int *flag, const char *what) {
     pthread_mutex_lock(&lock);

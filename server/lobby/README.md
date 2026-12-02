@@ -80,7 +80,7 @@ Nothing in the repository logs in, stores a token or deploys by itself.
    runs in `server\lobby`, uses the Wrangler already installed (`npx --no-install` never downloads one), never logs in and
    keeps Wrangler's exit code. `tests\worker_script_tests.ps1` checks all of this with stand-in commands.
 5. Check it: `curl https://alienation-lobby.<your subdomain>.workers.dev/` answers
-   `{"service":"alienation-lobby","proto":1,"backend":"1.1.0"}`, and the launcher's Connection test says Lobby: Ready.
+   `{"service":"alienation-lobby","proto":1,"backend":"1.2.0"}`, and the launcher's Connection test says Lobby: Ready.
 6. If the subdomain differs from the one in `kDefaultLobbyUrl`, change that constant (players must not need `ALN_LOBBY`).
 
 The Worker uses `CF-Connecting-IP` as each player's address and `request.cf.country` for the country statistics.

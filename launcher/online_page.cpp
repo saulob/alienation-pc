@@ -12,6 +12,7 @@
 #include "localization/ui_text.h"
 #include "net/online_version.h"
 #include "online_settings.h"
+#include "net/countries.h"
 #include "page_margin.h"
 #include "settings.h"
 
@@ -212,6 +213,22 @@ void OnlinePage::ClearTest() {
     test_ = {};
 }
 
+namespace {
+
+constexpr char kCountryHelp[] =
+    "The country your finished missions count for on the original Country ranking. It is only what you choose here, never "
+    "taken from your connection. Not shared: your missions count for no country.";
+constexpr char kStatisticsHelp[] =
+    "Lets other players see your name, country, armor and level in the original UNX screens. Off keeps them private.";
+
+std::vector<trg::Option> CountryOptions() {
+    std::vector<trg::Option> options{{"", "Not shared"}};
+    for (const net::Country& country : net::map_countries()) options.push_back({country.code, country.name});
+    return options;
+}
+
+} // namespace
+
 void OnlinePage::Draw(trg::Ui& ui) {
     const OnlinePlaySwitch online = ResolveOnlinePlay(ui.settings().GetBool(kOnlineEnabledKey, false));
     const OnlineClient::State& state = client_.state();
@@ -226,6 +243,8 @@ void OnlinePage::Draw(trg::Ui& ui) {
         case OnlineSection::kStatusLine: DrawStatusLine(ui); break;
         case OnlineSection::kFriendRequests: DrawFriendRequests(ui); break;
         case OnlineSection::kOnlineName: ui.InputText("Online name", kNameHelp, kOnlineNameKey, net::kDefaultOnlineName); break;
+        case OnlineSection::kUnxCountry: DrawCountry(ui); break;
+        case OnlineSection::kUnxStatistics: ui.Toggle("Share statistics", kStatisticsHelp, kUnxStatisticsKey, true); break;
         case OnlineSection::kFriendCode: DrawFriendCode(ui); break;
         case OnlineSection::kConnectionTest: DrawConnectionTest(ui); break;
         case OnlineSection::kFriends: DrawFriends(ui); break;
@@ -235,6 +254,48 @@ void OnlinePage::Draw(trg::Ui& ui) {
         }
     }
     ui.EndRows();
+}
+
+// The Worker's account profile is the authority: a sign-in brings its country into the launcher's copy, an account that
+// never chose one takes the launcher's, and only a change made here afterwards is sent.
+void OnlinePage::DrawCountry(trg::Ui& ui) {
+    const OnlineClient::State& state = client_.state();
+    trg::SettingsStore& settings = ui.settings();
+    const auto local = [&] { return net::normalize_country(settings.Get(kUnxCountryKey, "")); };
+    if (state.profile_known && !state.profile_saving) {
+        if (state.profile_epoch != country_epoch_) {
+            country_epoch_ = state.profile_epoch;
+            if (!state.profile_country.empty() && local() != state.profile_country) {
+                settings.Set(kUnxCountryKey, state.profile_country);
+                settings.Save();
+            } else if (state.profile_country.empty() && !state.profile_chosen && !local().empty()) {
+                client_.SetCountry(local());
+            } else if (state.profile_country.empty() && state.profile_chosen && !local().empty()) {
+                settings.Set(kUnxCountryKey, "");
+                settings.Save();
+            }
+            country_seen_ = local();
+        } else if (local() != country_seen_) {
+            country_seen_ = local();
+            client_.SetCountry(country_seen_);
+        }
+    }
+    ui.Combo("Country", kCountryHelp, kUnxCountryKey, "", CountryOptions());
+    std::string text;
+    if (state.profile_failed) text = Tr("Could not save the country to your online profile. Choose it again to retry.");
+    else if (state.profile_saving) text = Tr("Saving the country to your online profile...");
+    else if (!state.profile_known) text = Tr("Connect to the online service to save the country to your profile.");
+    else if (state.profile_country.empty()) text = Tr("No country is saved in your online profile.");
+    else {
+        std::string name = state.profile_country;
+        for (const net::Country& country : net::map_countries())
+            if (state.profile_country == country.code) name = country.name;
+        text = std::string(Tr("Saved in your online profile: ")) + name;
+    }
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextColored(state.profile_failed ? ui.theme().warn : ui.theme().dim, "%s", text.c_str());
+    ImGui::PopTextWrapPos();
+    ui.Spacer(4);
 }
 
 void OnlinePage::DrawOnlinePlay(trg::Ui& ui, const OnlinePlaySwitch& online) {

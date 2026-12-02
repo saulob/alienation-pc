@@ -37,6 +37,10 @@ public:
         double lobby_updated_at = 0; // on the clock passed to Update, when lobby_fetched
         std::string lobby_problem;
         std::vector<PublicRoom> rooms;
+        // The account's country as the Worker holds it; the epoch counts the sign-ins that told it.
+        std::string profile_country;
+        bool profile_known = false, profile_chosen = false, profile_saving = false, profile_failed = false;
+        int profile_epoch = 0;
         size_t rooms_total = 0, rooms_incompatible = 0;
         bool rooms_fetched = false;
         std::string rooms_problem;
@@ -65,6 +69,8 @@ public:
     void Decline(const std::string& account); // also withdraws an outgoing request
     void Remove(const std::string& account);
     // A squad invitation: Accept asks the lobby for the session, then leaves the pending join; Decline only answers.
+    // Saves the player's explicit country choice ('' clears it) to the account's Worker profile.
+    void SetCountry(const std::string& country);
     void AcceptInvitation(const std::string& invitation);
     void DeclineInvitation(const std::string& invitation);
     // A friend's squad or a public room, through its session.
@@ -88,7 +94,7 @@ public:
 private:
     enum class Purpose {
         kFriends, kRequests, kAdd, kChange, kLobbyPublish, kLobbyList, kLobbyAdd, kLobbyChange, kRooms, kInvites,
-        kInviteAccept, kInviteDecline
+        kInviteAccept, kInviteDecline, kProfile
     };
 
     void Start(const net::OnlineConfig& config, const std::string& game, const std::string& name, double now);
@@ -120,6 +126,7 @@ private:
     std::string lobby_rev_;
     double lobby_retry_at_ = 0;
     double lobby_watched_at_ = -1e9;
+    int profile_epochs_ = 0;
     std::map<uint32_t, Purpose> pending_;
     std::map<uint32_t, SquadInvitation> accepting_;
     std::optional<PendingJoin> join_;

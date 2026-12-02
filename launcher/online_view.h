@@ -21,6 +21,8 @@ enum class OnlineSection {
     kFriendRequests,
     kInvitations,
     kOnlineName,
+    kUnxCountry,
+    kUnxStatistics,
     kFriendCode,
     kConnectionTest,
     kFriends,

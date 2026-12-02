@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "alngpu.h"
+#include "net/countries.h"
 #include "net/json.h"
 #include "net/lobby_link.h"
 #include "runtime.h"
@@ -283,6 +284,63 @@ Reply Presence(const std::string& who) {
     return {200, body.dump()};
 }
 
+// The player's country comes from the Worker's account profile; the launcher's copy only stands in while the Worker cannot
+// answer, and seeds an account that has no country yet.
+struct CountryChoice {
+    std::string country;
+    const char* source = "";
+};
+
+CountryChoice ProfileCountry() {
+    static std::mutex mutex;
+    static std::string cached_account, cached_country;
+    const std::string local = settings().config.unx_country;
+    Json reply;
+    std::string code;
+    if (lobby_call("profile.get", Json::Object(), &reply, &code, 3000)) {
+        std::string country = net::normalize_country(reply["country"].as_string());
+        const char* source = "the Worker profile";
+        if (country.empty() && !local.empty() && !reply["chosen"].as_bool()) {
+            Json body = Json::Object();
+            body.set("country", local);
+            lobby_send("profile.set", std::move(body));
+            country = local;
+            source = "the launcher choice, saved to the Worker profile";
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        cached_account = settings().online_id;
+        cached_country = country;
+        return {country, source};
+    }
+    std::printf("UNX: the Worker profile did not answer (%s)\n", code.c_str());
+    std::lock_guard<std::mutex> lock(mutex);
+    if (cached_account == settings().online_id) return {cached_country, "the last Worker profile of this account"};
+    return {local, "the launcher copy"};
+}
+
+// The game reads its own country from the top-level "region" of its profile, as two lowercase letters.
+Reply Profile(const std::string& who) {
+    const bool own = who == "me" || who == settings().online_id;
+    std::string region;
+    if (own) {
+        const CountryChoice choice = ProfileCountry();
+        region = choice.country;
+        static std::string logged = "?";
+        if (logged != region) {
+            logged = region;
+            if (region.empty()) std::printf("UNX: no country chosen; the game shows it as unknown\n");
+            else if (!net::is_map_country(region))
+                std::printf("UNX: country %s is not on the original Country map; the game shows it as unknown\n", region.c_str());
+            else std::printf("UNX: country %s from %s returned to the game as its profile region\n", region.c_str(), choice.source);
+        }
+    }
+    Json body = Json::Object();
+    body.set("region", region);
+    body.set("personalDetail", Json::Object());
+    body.set("isOfficiallyVerified", false);
+    return {200, body.dump()};
+}
+
 std::mutex g_unknown_mutex;
 std::set<std::string> g_unknown;
 
@@ -326,7 +384,7 @@ Reply Route(const std::string& group, int method, const std::string& path, const
         if (method == kGet && p[3] == "friendList") return FriendList(path);
         if (method == kGet && p[3] == "blockList") return {200, "{\"start\":0,\"size\":0,\"totalResults\":0,\"blockList\":[]}"};
         if (method == kGet && p[3] == "presence") return Presence(p[2]);
-        if (method == kGet && p[3] == "profile") return {200, "{\"region\":\"\",\"personalDetail\":{},\"isOfficiallyVerified\":false}"};
+        if (method == kGet && p[3] == "profile") return Profile(p[2]);
         if (method == kPut && p[3] == "presence") return {204, ""};
     }
     const std::string what = group + " " + std::to_string(method) + " " + (p.size() > 3 ? p[0] + "/" + p[1] + "/*/" + p[3] : path);

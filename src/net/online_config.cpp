@@ -1,4 +1,5 @@
 #include "net/online_config.h"
+#include "net/countries.h"
 
 #include <cstdlib>
 
@@ -36,6 +37,9 @@ void apply_environment(OnlineConfig& config) {
         if (port >= 0 && port <= 65535) config.udp_port = uint16_t(port);
     }
     if (const char* v = Env("ALN_STUN")) config.stun = v;
+    if (const char* v = Env("ALN_UNX")) config.unx = parse_bool(v, config.unx);
+    if (const char* v = Env("ALN_UNX_COUNTRY")) config.unx_country = v;
+    config.unx_country = net::normalize_country(config.unx_country);
 }
 
 std::vector<std::pair<std::string, uint16_t>> stun_servers(const std::string& list) {

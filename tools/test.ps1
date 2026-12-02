@@ -241,7 +241,11 @@ $s = 'Online multiplayer'
 Add-Exes $s @(
     , @('aln-np-tests', 'local NP identity, account checks and network state')
     , @('aln-online-view-tests', 'launcher Online page model: connection status, friends, invitations, public rooms')
+    , @('aln-unx-tests', 'UNX-8F3C71: the original UNX wire protocol (AES-256-CTR frames, typed values, the game''s own ping frame), the request router (supported, refused, unreachable), the virtual endpoint on a fake lobby (offline refusal, no blocking send, abort, server close), save parsing and per-character integrity marks (never cleared, unknown is never clean, cheating sessions mark only changed characters, an unreadable store is left alone)')
+    , @('aln-abi-probe-tests', 'UNX-C4B892: the foreign-call register probe names a driver call that returns with callee-saved registers changed (rdi, rbx, r15 as the crashed vkGetPipelineKeyKHR did) and leaves the caller''s registers as they were; a well-behaved call reports nothing')
+    , @('aln-score-tests', 'UNX-A6E418: the NpScore library on a fake Worker: entry layouts at the offsets the game reads, nothing written outside the requested entries, the request lifecycle (pending, finished, aborted), empty boards, a score that is not better, refusals, friends and own-entry queries')
 )
+Add-Suite $s 'python' 'tests\unx_static_tests.py' 'UNX-8F3C71: the original connection key, the client''s own ping frame, the PSN client id and the field-name hashes of src\unx\unx_names.inc against all three prepared builds'' executables and Stated blocks'
 Add-Suite $s 'script' 'tests\online_instance_tests.ps1' 'online instance script (static)' @{ Host = $hostExe }
 if ($pwsh -and $pwsh.Source -ne $hostExe) {
     Add-Suite $s 'script' 'tests\online_instance_tests.ps1' 'the same under PowerShell 7 (long path scenario)' @{ Host = $pwsh.Source; Label = ' (PowerShell 7)' }
@@ -464,7 +468,7 @@ function Test-WorkerWiring {
     $problems = New-Object System.Collections.Generic.List[string]
     $package = Get-Content -Raw -LiteralPath (Join-Path $lobby 'package.json') | ConvertFrom-Json
     if ($package.scripts.test -notmatch 'test/\*\.test\.js') { $problems.Add('server\lobby\package.json: "test" no longer runs test/*.test.js, so new test files would be skipped') }
-    foreach ($name in 'abuse', 'ingress', 'worker', 'relay', 'lobby', 'sessions', 'write_budget', 'metrics', 'public_lobby') {
+    foreach ($name in 'abuse', 'ingress', 'worker', 'relay', 'lobby', 'sessions', 'write_budget', 'metrics', 'public_lobby', 'unx') {
         if (-not (Test-Path -LiteralPath (Join-Path $lobby "test\$name.test.js") -PathType Leaf)) { $problems.Add("server\lobby\test\$name.test.js is missing") }
     }
     $toml = Get-Content -Raw -LiteralPath (Join-Path $lobby 'wrangler.toml')
@@ -477,7 +481,7 @@ function Test-WorkerWiring {
     if (-not $worker.Contains("new WebSocketRequestResponsePair('ping', 'pong')")) { $problems.Add('worker.js: the ping/pong Hibernation auto-response is missing') }
     if (-not $worker.Contains('handleUpgrade(request, env, stub)')) { $problems.Add('worker.js: upgrades no longer pass the edge limiter') }
     if ($problems.Count) { return New-Result 1 @($problems) }
-    return New-Result 0 @("limiter 30 per 60 s, namespace $namespace, ping auto-response, edge gate and 9 protection test files present")
+    return New-Result 0 @("limiter 30 per 60 s, namespace $namespace, ping auto-response, edge gate and 10 protection test files present")
 }
 
 # Files that name the markers and paths on purpose: the release checkers and their tests, and docs of what they refuse.

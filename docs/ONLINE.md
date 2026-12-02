@@ -151,6 +151,9 @@ the Worker alone decides.
 | `online_connection_test_port` | - | 0 | UDP port of the last finished Connection test |
 | `online_connection_test_result` | - | - | what that test measured and when, for the Connection status (no addresses) |
 | `show_in_lobby` | - | 0 | list the Online name in the public Lobby |
+| `unx_enabled` | `ALN_UNX` | 1 | the original UNX services of docs/UNX.md, effective with Online play on |
+| `unx_statistics` | - | 1 | other players may see this player's name, country, armor and levels |
+| `unx_country` | `ALN_UNX_COUNTRY` | empty | two letters the player chose; never taken from the game or the address |
 | - | `ALN_LOBBY` | `wss://alienation-lobby.saulobenigno.workers.dev` | developer override of the production lobby |
 | - | `ALN_UPNP` | 1 | `0` leaves the router alone |
 | - | `ALN_JOIN_CODE` | - | the game's room search returns only the room with this code (diagnostics) |
@@ -198,9 +201,10 @@ among the members with `sceNpCmpOnlineId`.
    assignments, online and global missions, bounties, leagues and global statistics. That server is gone and squads
    never needed it: the first real Alpha/Bravo test formed a squad, joined it over P2P and reached a mission while that
    login never got past "connecting". The box belongs to the status machine `AN.Menu.Network`; the `server_*` natives
-   are called only there, and only after its NP authorization code. That code is never issued now (`sceNpAuthPollAsync`
-   stays "running"), so the machine waits in WAITING_PSN for good: no server connection, no Server_Connection threads,
-   no traffic. The machine paints its text only from some of its states (the LB state's login checks, the CONNECTED
+   are called only there, and only after its NP authorization code. That code is issued only when the lobby offers the UNX service (`sceNpAuthPollAsync`
+   stays "running" until then), so with Online play off, an old lobby or no lobby the machine waits in WAITING_PSN: no
+   server connection, no Server_Connection threads, no traffic. With the service the connection is served inside the
+   game process and never leaves the PC (docs/UNX.md). The machine paints its text only from some of its states (the LB state's login checks, the CONNECTED
    entry) and clears or hides it on several paths (the LB entry, the CONNECTED fade, the helper when the menu hud is
    missing, `layout_box_set_visible(false)` on a server error or disconnect), while its dot is updated on every tick in
    every state. The script patch (`launcher/online_status_script.c`, sites found by their code in every build) makes
@@ -229,7 +233,7 @@ among the members with `sceNpCmpOnlineId`.
    `login_wait_prompt`, `connected`, `error_general`, `platform_offline`, `user_offline`), answered by a hook on the two
    lookups of the game's localize helper in all 18 languages (`src/online_status_text.inc`; every character occurs in
    that language's own texts, so its font has it). No localization block is rewritten: the CJK and Russian blocks do
-   not fit their units once recompressed. The UNX features themselves stay unavailable. Log lines:
+   not fit their units once recompressed. Only the UNX features docs/UNX.md lists are served. Log lines:
    `Online status: connecting|connected|unavailable|off (why)` on each change. The Matching2 context: `ContextStart` opens the lobby link and 0x6f02 follows the lobby's hello answer;
    `GetWorldInfoList` answers world 1; with the lobby unreachable the context starts over (0x6f01, 0x80550d02).
 3. **Rooms** (classic Matching2 over the lobby, `src/runtime_matching2.cpp`): `CreateJoinRoom` (hidden at first, flags
@@ -515,9 +519,10 @@ launcher that relies on a Worker change; Lote 11 needs no order (an older launch
 
 - Friends-only and invite-only squads are private: Join from the friend list is offered for a friend's private squad,
   and the game's host refuses a player who was not invited to an invite-only one (the lobby cannot tell the two apart).
-- The block list is always empty; leaderboards, weekly missions and leagues (NpScore, TSS) still fail cleanly, and the
-  UNX Global Matrix features (UNX assignments, online and global missions, bounties, leagues, global stats) are
-  unavailable: their server is never contacted.
+- The block list is always empty; leaderboards, weekly missions and leagues (NpScore, TSS) still fail cleanly, and
+  of the UNX Global Matrix features only login, player data and the player count are served (docs/UNX.md); UNX
+  assignments, online and global missions, bounties and leagues are refused as a bad request. The original server is
+  never contacted.
 - The in-game prompt for an invitation pauses the game's input like any overlay list while it is open.
 - The searchable int attributes and the room description (attr 0x55) are passed through unchanged. The launcher shows
   only what the game's own filter names prove: 0x4d game_mode (bit 0 Hardcore) and 0x4f world_level; mission and

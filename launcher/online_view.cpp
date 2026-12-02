@@ -31,8 +31,8 @@ std::vector<OnlineSection> OnlinePageSections(bool on, OnlineTab tab, size_t fri
     if (tab != OnlineTab::kSettings) sections.push_back(OnlineSection::kStatusLine);
     switch (tab) {
     case OnlineTab::kSettings:
-        for (const OnlineSection section : {OnlineSection::kOnlineName, OnlineSection::kFriendCode,
-                                            OnlineSection::kConnectionTest}) {
+        for (const OnlineSection section : {OnlineSection::kOnlineName, OnlineSection::kUnxCountry, OnlineSection::kUnxStatistics,
+                                            OnlineSection::kFriendCode, OnlineSection::kConnectionTest}) {
             sections.push_back(section);
         }
         break;

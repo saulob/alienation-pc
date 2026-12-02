@@ -66,6 +66,7 @@ private:
     void DrawFriends(trg::Ui& ui);
     void DrawPublicRooms(trg::Ui& ui);
     void DrawLobbyVisibility(trg::Ui& ui);
+    void DrawCountry(trg::Ui& ui);
     void DrawLobbyPlayers(trg::Ui& ui);
     void DrawLobbyHeader(trg::Ui& ui, const OnlineClient::State& state);
     void DrawLobbyList(trg::Ui& ui, const OnlineClient::State& state);
@@ -79,6 +80,8 @@ private:
     net::ConnectionFacts last_test_;
     int64_t last_test_at_ = 0;
     OnlineClient client_;
+    int country_epoch_ = -1;
+    std::string country_seen_;
     OnlineTab tab_ = OnlineTab::kSettings;
     bool was_on_ = false;
     bool pointed_ = false;

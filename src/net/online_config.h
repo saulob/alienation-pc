@@ -29,6 +29,9 @@ struct OnlineConfig {
     std::string stun = kDefaultStunServers; // "" or "off": no STUN
     uint32_t bind_ip = 0; // never configurable: a test binds loopback so it needs no firewall rule
     bool lobby_visible = false; // the player chose to appear in the public Lobby
+    bool unx = true;            // the original UNX services (unx_enabled); only effective with Online play on
+    bool unx_statistics = true; // this player's statistics may be shown to other players (unx_statistics)
+    std::string unx_country;    // two letters the player chose (unx_country); "" is "not shared", never guessed
 };
 
 // ALN_ONLINE, ALN_LOBBY, ALN_ONLINE_NAME, ALN_UPNP, ALN_UDP_PORT and ALN_STUN, when set, replace the saved values.

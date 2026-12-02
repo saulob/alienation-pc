@@ -154,6 +154,13 @@ static uint64_t phases_ms(const SaveTiming *t, int from, int to) {
     return sum;
 }
 
+static void (*mounted_listener)(const char *host);
+static void (*committed_listener)(const char *host);
+void runtime_savedata_set_listener(void (*mounted)(const char *host), void (*committed)(const char *host)) {
+    mounted_listener=mounted;
+    committed_listener=committed;
+}
+
 void runtime_savedata_configure(const char *title) {
     if (title && *title) snprintf(title_id,sizeof(title_id),"%s",title);
     const char *user=runtime_file_user_dir(), *name=user;
@@ -442,6 +449,7 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64
     }
     ++mounts_done;
     pthread_mutex_unlock(&lock);
+    if (mounted_listener) mounted_listener(host);
     char slow[96]="";
     const uint64_t took=phases_ms(w->timing,0,PHASES-1);
     if (took>=SLOW_MOUNT_MS) {
@@ -551,7 +559,7 @@ static ABI int32_t save_umount_untimed(const MountPoint *point) {
     int writable=0, committed=0;
     uint64_t seq=0, mount_ms=0, game_ms=0;
     SaveTiming total={0};
-    char name[33]="";
+    char name[33]="", saved_host[720]="";
     if (slot>=0) {
         seq=slots[slot].seq;
         if (w.a) __atomic_store_n(&w.a->seq,seq,__ATOMIC_RELEASE);
@@ -566,9 +574,11 @@ static ABI int32_t save_umount_untimed(const MountPoint *point) {
         enter(&w,-1);
         if (writable && committed>=0) ++commits_done;
         snprintf(name,sizeof(name),"%s",slots[slot].name);
+        snprintf(saved_host,sizeof(saved_host),"%s",slots[slot].host);
         slots[slot].used=0;
     }
     pthread_mutex_unlock(&lock);
+    if (writable && committed==0 && committed_listener) committed_listener(saved_host);
     for (int i=0;i<PHASES;++i) total.ms[i]+=timing.ms[i];
     total.files+=timing.files; total.bytes+=timing.bytes;
     if (writable) finish_save(seq,&total,committed<0);

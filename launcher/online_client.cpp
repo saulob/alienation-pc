@@ -113,10 +113,19 @@ void OnlineClient::Start(const net::OnlineConfig& config, const std::string& gam
     state_.link = Link::kConnecting;
 }
 
+void OnlineClient::SetCountry(const std::string& country) {
+    net::Json body = net::Json::Object();
+    body.set("country", country);
+    state_.profile_saving = Send("profile.set", std::move(body), Purpose::kProfile) != 0;
+    state_.profile_failed = !state_.profile_saving;
+}
+
 void OnlineClient::Stop() {
     // A link still connecting finishes its connect timeout before it stops: not on the UI thread.
     if (link_) std::thread([link = std::shared_ptr<net::LobbyLink>(std::move(link_))] { link->stop(); }).detach();
     pending_.clear();
+    state_.profile_known = state_.profile_saving = state_.profile_failed = false;
+    state_.profile_country.clear();
     accepting_.clear();
     fetching_ = fetch_again_ = false;
     lobby_told_ = lobby_listed_ = false;
@@ -188,6 +197,13 @@ void OnlineClient::Handle(const net::LobbyMessage& message, double now) {
         if (message.kind == Kind::kBack) link_->release_held();
         state_.link = Link::kUp;
         state_.friend_code = message.body["friend_code"].as_string();
+        if (message.body["profile"].is_object()) {
+            state_.profile_country = message.body["profile"]["country"].as_string();
+            state_.profile_chosen = message.body["profile"]["chosen"].as_bool();
+            state_.profile_known = true;
+            state_.profile_saving = state_.profile_failed = false;
+            state_.profile_epoch = ++profile_epochs_;
+        }
         fetching_ = false;
         lobby_told_ = lobby_listed_ = false;
         lobby_refresh_.Reset();
@@ -226,6 +242,16 @@ void OnlineClient::Handle(const net::LobbyMessage& message, double now) {
 void OnlineClient::Answer(Purpose purpose, const net::LobbyMessage& message, double now) {
     const bool ok = message.code == "ok";
     switch (purpose) {
+    case Purpose::kProfile:
+        state_.profile_saving = false;
+        state_.profile_failed = !ok;
+        if (ok) {
+            state_.profile_country = message.body["country"].as_string();
+            state_.profile_chosen = true;
+        } else {
+            std::printf("Online: the country could not be saved to the profile (%s)\n", message.code.c_str());
+        }
+        break;
     case Purpose::kFriends:
         if (ok) {
             state_.friends = ReadOnlinePlayers(message.body["friends"]);

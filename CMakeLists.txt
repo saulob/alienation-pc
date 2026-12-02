@@ -55,7 +55,7 @@ target_compile_options(aln_keys PRIVATE -Wall -Wextra -Werror)
 
 # The online layer of the launcher's Online page and the game's online play (identity, lobby link, STUN, UPnP, peer
 # transport); nothing in it runs unless Online play is on.
-add_library(aln_net STATIC src/net/addr.cpp src/net/connection_test.cpp src/net/crypto.cpp src/net/identity.cpp
+add_library(aln_net STATIC src/net/addr.cpp src/net/connection_test.cpp src/net/countries.cpp src/net/crypto.cpp src/net/identity.cpp
     src/net/json.cpp src/net/lobby_link.cpp src/net/online_config.cpp src/net/online_version.cpp src/net/peer_socket.cpp
     src/net/relay_frame.cpp src/net/stun.cpp src/net/upnp.cpp src/net/websocket.cpp
     $<IF:$<BOOL:${WIN32}>,src/net/websocket_win.cpp,src/net/websocket_posix.cpp>)
@@ -84,6 +84,15 @@ add_subdirectory(gpu)
 add_subdirectory(launcher)
 find_package(ZLIB REQUIRED)
 
+# The original UNX Global Matrix protocol and the per-character integrity bookkeeping (docs/UNX.md); pure C++, no game
+# or window.
+add_library(aln_unx STATIC src/unx/aes256.cpp src/unx/unx_value.cpp src/unx/unx_session.cpp src/unx/unx_router.cpp
+    src/unx/unx_integrity.cpp src/score/np_score.cpp)
+target_include_directories(aln_unx PUBLIC src)
+set_target_properties(aln_unx PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln_unx PRIVATE -Wall -Wextra)
+target_link_libraries(aln_unx PUBLIC aln_net ZLIB::ZLIB)
+
 set(ALN_RUNTIME_SOURCES
     src/boot_diagnostic.c
     src/exit_game.c
@@ -108,6 +117,9 @@ set(ALN_RUNTIME_SOURCES
     src/runtime_np.c
     src/runtime_online.cpp
     src/runtime_p2p.cpp
+    src/runtime_integrity.cpp
+    src/runtime_unx.cpp
+    src/runtime_score.cpp
     src/runtime_pad.c
     src/runtime_rtc.c
     src/runtime_rwlock.c
@@ -187,6 +199,8 @@ else()
     target_link_options(alienation PRIVATE -rdynamic)
     target_link_libraries(alienation PRIVATE aln_launcher alngpu SDL3::SDL3 Freetype::Freetype ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS} m)
 endif()
+
+target_link_libraries(alienation PRIVATE aln_unx)
 
 # The launcher reads its images next to the executable; each copy is a build output, so an image-only change syncs.
 set(ALN_LAUNCHER_ASSET_DIR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/assets/launcher")
@@ -374,6 +388,11 @@ if (WIN32)
 else()
     target_link_libraries(aln-guest-wait-chain-tests PRIVATE aln_launcher alngpu SDL3::SDL3 Freetype::Freetype ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS} m)
 endif()
+
+# The runtime sources include the UNX endpoint, its integrity record and the NpScore library, which live in aln_unx.
+foreach(target aln-rtc-tests aln-ime-keyboard-tests aln-json2-tests aln-thread-cancel-tests aln-guest-wait-chain-tests)
+    target_link_libraries(${target} PRIVATE aln_unx)
+endforeach()
 
 # Focused tests of the GPU tiling parameters and macro-tiled addresses (tools/test.ps1); not part of the default build.
 add_executable(aln-tiling-tests EXCLUDE_FROM_ALL tests/tiling_tests.cpp)
@@ -683,11 +702,29 @@ endif()
 # The classic Matching2, NpWebApi sessions, the Invitation dialog, DGRAM_P2P entry points and the launcher's online client
 # against a loopback development lobby (tools/test.ps1 starts one).
 add_executable(aln-online-hle-tests EXCLUDE_FROM_ALL tests/online_hle_tests.cpp src/runtime_matching2.cpp src/runtime_p2p.cpp
-    src/runtime_webapi.cpp src/online_status.c src/guest_hook.c launcher/online_client.cpp launcher/online_view.cpp)
+    src/runtime_unx.cpp    src/runtime_webapi.cpp src/online_status.c src/guest_hook.c launcher/online_client.cpp launcher/online_view.cpp)
 target_include_directories(aln-online-hle-tests PRIVATE src launcher)
 set_target_properties(aln-online-hle-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-online-hle-tests PRIVATE -Wall -Wextra)
-target_link_libraries(aln-online-hle-tests PRIVATE aln_net aln_startup_phase)
+target_link_libraries(aln-online-hle-tests PRIVATE aln_unx aln_net aln_startup_phase)
+# The foreign-call register probe (UNX-C4B892); no game, no window.
+add_executable(aln-abi-probe-tests EXCLUDE_FROM_ALL tests/abi_probe_tests.cpp gpu/shim/aln_abi_probe.cpp)
+target_include_directories(aln-abi-probe-tests PRIVATE gpu/shim)
+set_target_properties(aln-abi-probe-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-abi-probe-tests PRIVATE -Wall -Wextra)
+# The NpScore library on a fake Worker: entry layouts, the request lifecycle and the results the game takes specially.
+add_executable(aln-score-tests EXCLUDE_FROM_ALL tests/score_tests.cpp)
+target_include_directories(aln-score-tests PRIVATE src)
+set_target_properties(aln-score-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-score-tests PRIVATE -Wall -Wextra)
+target_link_libraries(aln-score-tests PRIVATE aln_unx aln_net $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+# The original UNX protocol, the virtual endpoint on a fake lobby, and the per-character integrity marks; no game, no window.
+add_executable(aln-unx-tests EXCLUDE_FROM_ALL tests/unx_tests.cpp src/runtime_unx.cpp)
+target_include_directories(aln-unx-tests PRIVATE src)
+set_target_properties(aln-unx-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-unx-tests PRIVATE -Wall -Wextra)
+target_compile_definitions(aln-unx-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(aln-unx-tests PRIVATE aln_unx aln_net $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
 # Local co-op input: SDL3 virtual gamepads through libScePad and libSceUserService; no window, no physical controller.
 add_executable(aln-local-pad-tests EXCLUDE_FROM_ALL tests/local_pad_tests.c src/runtime_pad.c src/runtime_users.c)
 target_include_directories(aln-local-pad-tests PRIVATE src)

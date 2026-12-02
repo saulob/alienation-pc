@@ -179,6 +179,7 @@ State g;
 // The link as the network status box sees it; read without g_mutex from the game's script threads. A link that is
 // resuming stays ready, as Matching2 also hides it from the game.
 std::atomic<int> g_service{ONLINE_SERVICE_OFF};
+std::atomic<bool> g_unx_offered{false}; // the lobby's hello names the "unx" service
 std::atomic<uint64_t> g_connecting_since{0};
 std::atomic<bool> g_context_started{false};
 std::atomic<int> g_reported_status{-1};
@@ -824,10 +825,16 @@ void NoteLobbyAddress(const std::string& ip) {
     g.lobby_on_lan = net::is_lan(net::classify_text(ip));
 }
 
+void NoteUnxCapability(const Json& hello_reply) {
+    const Json& capability = hello_reply["capabilities"]["unx"];
+    g_unx_offered = capability.is_object() && capability["version"].as_int() >= 1;
+}
+
 void OnLink(const net::LobbyMessage& m) {
     using K = net::LobbyMessage::Kind;
     if (m.kind == K::kUp) {
         NoteRelayCapability(m.body);
+        NoteUnxCapability(m.body);
         g.up = true;
         g_service = ONLINE_SERVICE_READY;
         NoteLobbyAddress(m.body["ip"].as_string());
@@ -842,6 +849,7 @@ void OnLink(const net::LobbyMessage& m) {
         std::printf("Matching2: lobby connection lost; the game is not told while it reconnects\n");
     } else if (m.kind == K::kBack) {
         NoteRelayCapability(m.body);
+        NoteUnxCapability(m.body);
         NoteLobbyAddress(m.body["ip"].as_string());
         if (g.room) {
             Json body = Json::Object();
@@ -856,6 +864,7 @@ void OnLink(const net::LobbyMessage& m) {
             g.link->release_held();
         }
     } else if (m.kind == K::kDown) {
+        g_unx_offered = false;
         PauseRelay(false);
         g.relay_capable = false;
         ConfigureRelay();
@@ -1446,6 +1455,10 @@ void lobby_send(const std::string& op, Json body) {
 }
 
 std::string own_build() { return settings().build; }
+
+bool unx_service_ready() {
+    return settings().enabled && settings().config.unx && g_unx_offered.load() && g_service.load() == ONLINE_SERVICE_READY;
+}
 
 uintptr_t matching2_export(const std::string& symbol) {
     for (const Export& e : kExports)

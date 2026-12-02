@@ -1,0 +1,86 @@
+// Per-character competitive integrity (docs/UNX.md). The host never edits or judges a save: it reads the saved characters
+// after the game commits, notes which of them a cheating session touched, and keeps those marks beside the profile. Marks
+// are only ever added. A character this PC never saw being created is UNKNOWN, never clean. This is bookkeeping for
+// future competitive services, not anti-cheat: a player who edits files outside the game defeats it.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace aln::unx {
+
+// The flags the Worker stores (server/lobby/src/unx.js INTEGRITY).
+enum : int { kIntegrityClean = 0, kIntegrityCheat = 1, kIntegrityUnknown = 4 };
+
+struct SaveCharacter {
+    std::string id;          // the character's id string, "<number>-<ISO time>-<online name>"
+    std::string fingerprint; // SHA-256 (hex) of every byte of the character's slot, so any change of it differs
+};
+
+// The characters of a savedata.dat ("AYE!" header with a CRC, then the game's tagged payload). nullopt for anything it
+// does not fully understand: a wrong CRC, an unknown tag, a truncated or oversized value.
+std::optional<std::vector<SaveCharacter>> parse_save(const uint8_t* data, size_t size, std::string* why = nullptr);
+
+// Eight hex digits that name a character in logs on both sides (the Worker computes the same value).
+std::string short_id(const std::string& character);
+
+class IntegrityStore {
+public:
+    // `path` is the profile's unx_integrity.json. A missing file is an empty store; an unreadable one or one from a newer
+    // version is kept as it is (nothing is ever written over it): no character is called clean, and a cheat mark is
+    // still held for this process.
+    explicit IntegrityStore(std::filesystem::path path);
+
+    // -1 for a character this store holds no mark for (UNKNOWN), else its flags.
+    int flags(const std::string& character) const;
+    // True when the mark is new.
+    bool mark_cheat(const std::string& character);
+    // A character seen being created while this PC watched: clean until a mark says otherwise. A known one is unchanged.
+    // True when the character was not known before.
+    bool observe_new(const std::string& character);
+    // Every character the store knows gets the cheat mark: a cheating session whose save could not be read.
+    void mark_all_known_cheat();
+    bool writable() const { return writable_; }
+    size_t size() const;
+
+private:
+    void save();
+
+    std::filesystem::path path_;
+    mutable std::mutex mutex_;
+    std::map<std::string, int> flags_;
+    bool writable_ = true;
+};
+
+// Follows one process's saves: what each mounted save looked like, and whether a cheat ran since.
+class SessionTracker {
+public:
+    explicit SessionTracker(IntegrityStore& store, std::function<void(const std::string&)> reporter = {})
+        : store_(store), reporter_(std::move(reporter)) {}
+    void cheat_used();
+    bool cheated() { std::lock_guard<std::mutex> lock(mutex_); return cheated_; }
+    // A save was mounted: its characters as they are now (an absent save is an empty list; nullopt when the file exists but
+    // the parser does not understand it, with the reason in `problem`). A failed read keeps the earlier baseline.
+    void mounted(const std::string& save, std::optional<std::vector<SaveCharacter>> characters, const std::string& problem = {});
+    // The game committed the save: its characters now.
+    void saved(const std::string& save, std::optional<std::vector<SaveCharacter>> characters, const std::string& problem = {});
+
+private:
+    void say(const std::string& line);
+    void unreadable(const std::string& save, const std::string& problem);
+
+    IntegrityStore& store_;
+    std::function<void(const std::string&)> reporter_;
+    std::map<std::string, std::string> unreadable_;
+    std::mutex mutex_;
+    std::map<std::string, std::vector<SaveCharacter>> before_;
+    bool cheated_ = false;
+};
+
+} // namespace aln::unx

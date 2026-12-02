@@ -12,6 +12,7 @@
 
 #include "common/assert.h"
 #include "common/debug.h"
+#include "aln_abi_probe.h"
 #include "aln_vk_layers.h"
 #include "common/device_lost.h"
 #include "common/gpu_trace.h"
@@ -407,7 +408,27 @@ bool InitializePipelineBinaryCache(vk::Device device, bool supported,
         LOG_WARNING(Render_Vulkan, "Pipeline binary cache functions unavailable; using normal compilation");
         return false;
     }
-    const auto result = device.getPipelineKeyKHR(nullptr, &global_key);
+    aln::AbiProbeResult probe;
+    const auto raw = aln::AbiProbeCall3(reinterpret_cast<const void*>(dispatch.vkGetPipelineKeyKHR),
+                                        reinterpret_cast<std::uintptr_t>(static_cast<VkDevice>(device)), 0,
+                                        reinterpret_cast<std::uintptr_t>(&global_key), probe);
+    if (probe.changed) {
+        // A driver or layer that returns with callee-saved registers changed corrupts its caller; the registers were
+        // restored, and the call is not trusted again this session.
+        std::string changed;
+        for (int i = 0; i < 8; ++i) {
+            if (probe.changed & (1u << i)) {
+                changed += fmt::format(" {} {:#x} -> {:#x}", aln::kAbiProbeRegisters[i], probe.before[i],
+                                       probe.after[i]);
+            }
+        }
+        fmt::print("GPU: vkGetPipelineKeyKHR ({}) changed callee-saved registers:{}; the pipeline binary cache is off "
+                   "this session\n",
+                   AlnVkLayers::ModuleOf(reinterpret_cast<const void*>(dispatch.vkGetPipelineKeyKHR)), changed);
+        global_key = {};
+        return false;
+    }
+    const auto result = static_cast<vk::Result>(static_cast<std::int32_t>(raw));
     if (result != vk::Result::eSuccess || !global_key.keySize ||
         global_key.keySize > VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR) {
         const auto key_size = global_key.keySize;

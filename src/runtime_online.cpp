@@ -14,6 +14,8 @@
 #include "net/online_version.h"
 #include "online_settings.h"
 #include "runtime_online.h"
+#include "runtime_unx.h"
+#include "runtime_unx.h"
 
 namespace aln::online {
 namespace {
@@ -53,6 +55,8 @@ extern "C" void runtime_online_configure(const char* settings_file, const char* 
     if (!ip) ip = 0x7f000001;
     runtime_np_configure(1, s.identity.account, s.online_id.c_str(), ip);
     runtime_np_set_pump(runtime_online_pump);
+    runtime_np_set_unx_ready([]() -> int { return online::unx_service_ready() ? 1 : 0; });
+    online::score_install();
     online::matching2_configure();
     online::load_pending_join(user_dir ? user_dir : "user");
     online::start_presence();

@@ -1,0 +1,371 @@
+# UNX Global Matrix
+
+Alienation's own online services ("UNX Global Matrix": assignments, missions, bounties, leagues, statistics) ran on
+Housemarque's servers, `prod.alienation.online.scee.com:5555`, which are gone. The PC port serves the part of that
+protocol it can verify from the game itself, inside the game process, backed by the Alienation lobby Worker. Nothing is
+ever sent to the original hosts or to Sony.
+
+Status: implemented and tested headlessly (protocol, router, virtual endpoint, Worker, integrity bookkeeping, and the
+real game entry points against a loopback lobby). Country statistics, leagues, mission statistics and the Ark Ship and
+Invasion boards are served. None of the on-screen behaviour has been played yet; see "Manual validation".
+
+**CONFIRMED** below means read from the game's code or scripts (executables and `stream.dat` of all three builds, checked
+by `tests/unx_static_tests.py`); **ASSUMED** is an inference.
+
+## What the original client is
+
+- Script side (CONFIRMED): one state machine, `AN.Menu.Network`, owns the connection. It resolves a host, opens a
+  connection, sends request tables with `server_send` and reads replies and events with `server_receive`. The natives are
+  `server_connection_new` / `server_connection_new_dns`, `server_send`, `server_receive`, `server_is_connected` and
+  `server_request_auth_code` (+ `_is_ready`, `_is_error`, `_get_result`). A request is `{req, seq, data}`; the reply is
+  `{seq, status: "ok" | "bad_req", result}`; the server may also push `{event, data}`. Unanswered requests time out in
+  script (`RESPONSE_TIMEOUT`).
+- Engine side (CONFIRMED): the natives drive a TCP client with Transmitter, Receiver, Pinger and Janitor threads over
+  libSceNet (`sceNetResolverStartNtoa`, `sceNetSocket`, `sceNetConnect`, `sceNetSend`, `sceNetRecv`). There is no retry in
+  the engine; a script that wants a new connection creates one. A failed connect only shows as `server_is_connected`
+  turning false. All three builds have identical netcode (1.06 `0x13d22c0`, 1.00 `0x13cd140`, KR `0x13ce3c0`).
+- Wire format (CONFIRMED from disassembly, never run against the original server):
+  - Handshake: client sends `00 00 00 08` + 8 random bytes, server answers `00 00 00 08` + 8 bytes; IV = client || server.
+  - Every later frame: `u32 length` (plain, 4..0xffff) and an AES-256-CTR body (key in the executable, one continuous
+    keystream per direction). The body is `u32 inflated size` (0: stored) and the value, raw deflate when the value is
+    at least 0x400 bytes.
+  - Values (big-endian): `0` int u32, `1` float, `2` bool (0xff/0x00), `3` string (u32 length), `4` table (u16 count,
+    entries of a u32 key and a value), `5` list (u16 count). Table keys are hashes of the field names, the string-table
+    hashes of the Stated bytecode; `src/unx/unx_names.inc` holds the ones this port uses and the test checks them in
+    every build.
+  - Ping: every 30 s the Pinger sends the fixed table `{req: "ping", seq: 0}`; the original server never answered.
+- Authentication (CONFIRMED): the game asks NpAuth for an authorization code (client id
+  `03eb6ace-3ae0-4d01-a399-c2d9ba8a409a`, scope `psn:s2s`) and the script puts it into its login request
+  (`auth_code`, `issuer_id`, `session_id`, `account_id`). The native code never sends it. The original server
+  presumably exchanged it with PSN (ASSUMED).
+- Connection order (CONFIRMED): a load balancer host answers `getServerIP` with the game server's four octets, then the
+  script opens a second connection to that address, port 5555, and sends `login`. Hosts: `prod`, `prod-qa` and `qa`, each
+  also `.show`, `.beta`, `.nonprod`, all under `.alienation.online.scee.com`.
+
+## Features and what this port serves
+
+| Feature | Original requests | Served | Notes |
+|---|---|---|---|
+| Connection, load balancer | `getServerIP` | yes, locally | answers the virtual endpoint |
+| Login, player id | `login` | yes (Worker) | result `{id}`; the game keeps it as its player id |
+| Player data (level, paragon) | `updateOwnPlayerData` | yes | the logged-in character's level and paragon level |
+| Other players | `getOtherPlayerData` | yes | name, country, armor, level of players who share statistics |
+| Global statistics | `getGlobalStats` | yes, but never asked | the 1.06 scripts handle the answer and never send the request |
+| Friends, blocked users | `submitFriends`, `submitBlockedUsers` | answered `ok` locally, dropped | friends stay with the lobby and nothing served uses the game's list; it never travels to the Worker, and the answer stops the script's upload retries |
+| UNX assignments / bounties | `getBounties` | yes (replacement rotation, see Assignments) | the original catalogue lived on the discontinued server |
+| Server info | `getServerInfo` | no (`bad_req`) | only sets the game's secure clock |
+| Global and weekly missions | `getGlobalMissions`, `startGlobalMission`, `completeGlobalMission` | no | same |
+| Online missions | create/get/update/join/leave/stats, start/stopViewing | no | the squads of this port use Matching2 rooms |
+| Country ranking | `subscribeToCountryStatsReports`, `unsubscribeFromCountryStatsReports`, event `countryStatsReport` | yes (Worker) | totals of the missions players submitted, per chosen country |
+| Leagues (1.06 only) | `getCurrentLeagueGroupData`, `joinLeague`, `submitMissionEndStats` | yes (Worker) | groups of ten, seven-day rounds on the Worker's clock, ranked by the XP of finished missions |
+| Ark Ship and Invasion boards (NpScore) | `sceNpScoreRecordScoreAsync`, `...GetRankingByRangeAsync`, `...GetFriendsRankingAsync`, `...GetRankingByNpIdAsync`, `...GetBoardInfoAsync`, request and poll calls | yes (Worker) | `src/score/np_score.cpp`; the two game-data calls are still answered "signed out" |
+| TSS configuration | `sceNpTssGetDataAsync` | no | |
+
+A refused request is answered `bad_req` exactly as the original server refused a bad request: the script logs a warning
+and carries on. No feature is ever reported as working that is not. Reset periods, reward values, challenge
+definitions and ranking categories live on the original server and were not invented.
+
+1.00 and the KR build use the same protocol and field hashes; they lack `league_tier` (leagues, weekly missions, `tss_*`
+and the league XP reward arrived with 1.06's free update, CONFIRMED by the in-game patch note).
+
+## Connection lifecycle (CONFIRMED in the 1.06 scripts)
+
+- States of `AN.Menu.Network`: `Init` (waits for the NP login and the authorization code), `LB` (dials a host, sends
+  `{req: "getServerIP", seq: 0}`, accepts `{status: "ok", result: {ip: [a, b, c, d]}}` with at least four numbers, then
+  connects to that address on port 5555), `Login` (sends `login`, expects `seq` 0, `status` and a table `result`) and
+  `Connected`.
+- The login request: `data = {account_id, user_id, country, platform, nat_type, client_version, character: {id, armor, level,
+  paragon_level, game_mode, last_login}, auth_code, issuer_id, session_id}`. The character is nested under `character`; the
+  Worker reads it from there. `status: "bad_req"` shows LOGIN FAILURE and the script retries on its login delay with a new
+  connection pair, which is what a refused login looks like in the log.
+- After `Connected` the script asks for `getServerInfo`, `getGlobalMissions`, `getCurrentLeagueGroupData` and `getBounties` and
+  uploads the friend list. A non-ok answer is logged by the script and never drops the connection. A new connection starts
+  only when the socket is lost, a message has neither `seq` nor `event`, or a request is unanswered after the script's
+  `RESPONSE_TIMEOUT`. The log shows every served request, its answer and why a connection ended (`UNX:` lines).
+- The original server never answered the client's own `ping` (every 30 s).
+
+## Country ranking
+
+The Country screen sends `subscribeToCountryStatsReports` and reads `countryStatsReport` events: `data = {current_stats:
+{created_at, stats: [...]}, previous_stats?: {...}}`, `created_at` an RFC 3339 time, each stat `{country,
+score_high_bits, score_low_bits, score_ratio, total_aliens_killed_high_bits, total_aliens_killed_low_bits}` (64-bit
+totals split in two 32-bit words; the screen orders by `score_ratio`, then country). The port pushes one report right after
+the answer and then every minute while the game stays subscribed. The Worker totals the `score` and `aliens_killed` of every
+accepted mission by the country the player chose (`unx_country`); a player without a country counts for the league only.
+The table's AVERAGE XP column prints `score` and the ranking sorts by `score_ratio`, so the Worker sends both as the average
+XP per counted player (`score` rounded down); only the kill totals are sums. `score_ratio` as an average is a replacement
+rule: its original definition is not in the client. `previous_stats` is the newest snapshot at least five minutes old; snapshots are taken at most every ten minutes.
+
+## Mission statistics and leagues
+
+- `submitMissionEndStats` `{score, aliens_killed, league_group_id}` is sent by the result screen when a mission killed at
+  least one alien; `score` is the XP the mission paid. The answer is the league data below. The scripts never send
+  `joinLeague`: playing a mission joins a round.
+- **Mission identity.** The script resends a failed submission up to three times with `retry_count` raised (CONFIRMED in the
+  bytecode). The game port gives each first submission a random 128-bit run id and reuses it for the resends, over a new
+  connection too (`mission_run_id`, `src/unx/unx_router.cpp`); the Worker keeps `(account, run)` unique in `unx_runs`. The
+  statistics never identify a mission: two missions with the same score and kills count twice, a resend counts once.
+- League data: `{current?: {id, tier_index, starts_at, end_time, members_promote, members_remain, members_demote},
+  concluded: [...]}`; a member is `{id, score}` (the player id of the login), names come from `getOtherPlayerData`. The
+  client orders each zone by score and adds the promotion rewards itself (weekly XP multiplier and bullet colour), so the
+  Worker sends no rewards and invents none. The result carries no `current` for a player who is not in a league, which the
+  game shows as NO ACTIVE LEAGUE with its "play a mission to join" text.
+- A league member row is `{id, user_id, country, score}` (`rankings.js` `leagueView`): the row renderer
+  (`AN.Menu.Items.League_Item`) prints `data.user_id` as the name, `data.country` as the flag (a 16-bit region as for the profile,
+  or a string; 0 is the unknown flag) and `data.score` as the XP, and `data.rewards` only when present. A row without `user_id`
+  and `country` was the 0.2.2 answer.
+- **Confirmed original rules** (localization and scripts): a group competes for one week (7 days); ten players; the player(s)
+  with the most XP collected during the round are promoted; "play a mission to join the next league round"; nine tiers
+  exist (`menu__league__tier0` to `tier8`, and a `LEAGUE0` to `LEAGUE8` style and title for each; their English names are only
+  "TIER0" to "TIER8" in the game, so no division names such as Bronze to Diamond are in the client or its scripts). The League
+  screen builds five `RANK0` to `RANK4` boxes and shows the tier below and above the player's own as the demotion and promotion
+  zones (`tier_index` - 1 and + 1); how those five boxes map to the nine tiers is not recoverable from the client, and the
+  Worker keeps nine tiers (a player alone always sits in tier 0); promotion rewards are an XP multiplier and bullet colours, computed by the client.
+- **Replacement rules** (not recoverable from the client; `DEFAULT_POLICY` in `server/lobby/src/rankings.js`, every value
+  overridable by the Worker variable `ALN_RANKING_POLICY`, a JSON object, out-of-range values ignored): rounds start on a
+  fixed Monday 00:00 UTC; a mission joins the round that is running (the original text suggests the next one); a group
+  holds at most ten players and the first player after a full group opens another; the top 30 % of a group (rounded down)
+  rise one tier, the bottom 30 % fall one, never below the first or above the ninth; nobody without XP is promoted;
+  players tied across the edge of a zone stay where they are; so a player alone in a group, or in a group below four,
+  never moves; a player who sat rounds out keeps the outcome of the last round they played. Reward amounts, DLC
+  entitlements and ammunition colours are never granted by the Worker.
+
+## Assignments
+
+The original "UNX ASSIGNMENTS" (the scripts call them bounties) need only one request. Recovered from the scripts of
+1.06 (the 1.00 and KR tables carry the same names):
+
+- The game asks `getBounties` after `Connected`; the answer's `result` is a list. The server can also push the event
+  `bountiesUpdated` with a list; the Worker does not push.
+- Each entry the screen reads: `id` (kept and handed back when the player claims it), `slot` (the list is sorted by it, then
+  the field is deleted), `difficulty` and `difficulty_cap_max` (their ratio, clamped to 0.2..1, scales the rewards), `expires_at`
+  (an RTC time: the countdown "New assignments available in approximately ..." is the time to the earliest) and `spec`:
+  `command` (`defeat`), `objective` (`any` or an enemy id of the screen's icon list), `weapon` (`any`, `primary`, `secondary`,
+  `heavy`, or the names `boomerang`, `mine`, `grenade`), `location` (`any` or a story mission group id), `amount` and
+  optionally `extra` (`without_dying`: dying resets it).
+- **Rewards are made by the game**, not sent: for each entry it adds `rewards` of one `metal0`..`metal4` item and one
+  `core1_3`..`core4_3`-style item, with values from the difficulty ratio and the armour's upgrade level.
+- Taking, abandoning, progress, completion and claiming are the game's own messages (`take_bounty`, `cancel_bounty`,
+  `claim_bounty`, `bounty_ingame_update`) on its save (`stats.bounties_claimed`); no request carries them, so the Worker cannot
+  see or store them. The "Complete 20 assignments" trophy counts the save's own `bounties_claimed`. The unlock (World Level) and
+  the three active assignments are checked by the scripts; the Worker does not gate them.
+- Replacement policy (`server/lobby/src/bounties.js`): six assignments per UTC day, the same for every player, made once,
+  kept in `unx_bounty_rotations` and expiring at the next UTC midnight. Even slots are "any enemy", odd slots name one of the 27
+  enemy ids; the weapon class, amount (15 to 100), difficulty and the `without_dying` extra come from a generator seeded by the
+  day. Locations are always `any` (story mission group ids are not recovered) and the melee variants are not generated (how
+  the script chooses them is not recovered). The original catalogue, its amounts and its reward tables are not known.
+- Not verified in the game: the type of `id` and the exact `expires_at` format the script wants (an ISO time, as the league
+  uses). The dashboard reports the rotation, lists served and rotations made; active, completed and claimed assignments are not
+  reported because the game never sends them.
+
+## Character integrity
+
+A character is **verified** (marked clean by the PC that watched it being made, no cheat since), **unknown** (every save from
+before the integrity record: nobody can vouch for it) or **modified** (a cheat or an editor touched it). The login carries the
+flags (`unx_characters.integrity`: 1 cheat, 2 editor, 4 unknown). Modified marks are only ever added; unknown is a lack of
+knowledge, so a later login that reports the character clean lifts it, and a verified character is never made unknown again by a
+PC that did not see it created (`mergeIntegrity` in `unx.js`).
+
+- The original screens cannot show who is verified, so they show only verified results. A modified character's results are
+  never stored for the rankings (its missions are counted in `stats_excluded`); an unknown character's missions and scores
+  are stored apart (`unx_runs`, `unx_scores`) and counted as unverified on the dashboard, but they are not in any league,
+  country total or board. An unknown character becomes verified only when a PC that watched it being created reports it clean;
+  its stored missions then count and, for the running round, the league membership is created at that login (`adopt`). The Worker policy `includeUnverified` (default false) lets a deployment show unknown characters in
+  the rankings; modified ones are excluded whatever it says.
+- Every figure is computed from the stored runs and scores joined with the character's integrity **as it is now**, so a
+  character marked modified after the fact disappears from the league standings (past rounds too), the country totals and
+  every board at once. Nothing is deleted and no promotion already granted is taken back.
+- A player who keeps `unx_statistics` off takes no part: their missions and scores are not stored for the rankings, and
+  anything stored before is hidden. Offline play, local trophies and ordinary multiplayer are not touched.
+- Limits of client-side tracking: the marks come from the player's own PC. A save edited outside the game, a modified
+  executable or a forged login defeats them, and the Worker cannot tell a lying client from an honest one; it only checks
+  ranges, identities and ownership.
+
+## Country selection
+
+The launcher's Online page (Settings tab) has a Country selector (the 60 countries of the original map, `src/net/countries.cpp`;
+"Not shared" by default) and a Share statistics switch, stored as `unx_country` and `unx_statistics`. The country is only
+what the player picked, never taken from the connection, and it is read as two lowercase letters whatever case the ini
+holds. Each mission keeps the country it was played under, so changing the country does not move earlier missions.
+
+How the game learns its own country (CONFIRMED in the executable and the scripts; it needs no mission, ranking entry or
+verified character):
+
+- `online_user_get_country` returns a 16-bit value the engine builds from the **`region` of the player's own NpWebApi
+  profile** (`GET /v1/users/<me>/profile`, a top-level `region` string): its first two characters, `x` `x` when it is
+  missing or shorter than two, **without any case change**.
+- The scripts turn the value back into a two-character string and use it as is: the Country screen's YOUR COUNTRY row finds the
+  country's entry by comparing that string with the report's `country`, looks the flag up by the same string in the game's flag
+  list and the name as `_<code>` in `strings_menu_country`, all lowercase codes. A country that is empty or not on the map
+  shows as `??(xx)`, no flag, an unknown rank (`?`) and 0 XP, which is the original look for a country without an entry.
+- The port answers the profile request with the account's country from the Worker (`src/runtime_webapi.cpp`): a `profile.get`
+  to the lobby on the request's own thread (3 s at most, never the render or game thread). The request comes after the
+  lobby sign-in, so the answer is the signed-in account's own. When the Worker does not answer, the last answer for this
+  account is used, else the launcher's copy. Before this was done the answer was an empty `region`, so the game always showed
+  `xx`.
+- The log says where the country came from and what the game gets (`UNX: country ... returned to the game as its profile
+  region`, `UNX: no country chosen`), and names a country that is not on the map.
+
+### The account profile (Worker)
+
+The Worker's `unx_players.country` is the player's country; the launcher and the game only read and propose it.
+
+- `profile.get` and `profile.set {country}` are lobby operations of a signed-in account; the `hello` answer carries
+  `profile: {country, chosen}` too. `country` is two lowercase letters or `''`; anything else is `bad_request`.
+- **Only an explicit choice changes or clears it** (`profile.set`, `chosen` becomes true). A UNX login never clears or changes
+  a country; it only fills the country of an account whose profile has never been chosen, which carries the launcher's earlier
+  choice over (a login with an empty country used to overwrite the stored one).
+- The launcher saves a change made on the Online page with `profile.set`, shows the country the Worker confirmed, and on every
+  sign-in takes the Worker's country into its own copy (`unx_country`). An account without a stored country takes the
+  launcher's copy once; one the player cleared stays cleared. Reinstalling with the same online account brings the country
+  back; the country is never taken from the IP address or the system language.
+- Missions keep the country of the profile when they were played (`unx_runs.country`), so a change moves nothing.
+- The game's reading of a mission is logged with its reason (`UNX: submitMissionEndStats -> ok (..); counted: league round N,
+  country br`, `not counted: the character is marked as modified`, `saved but not counted: the character is not verified...`,
+  `not counted: statistics are not shared`, `already counted (a resend)`).
+- The localized names exist in all three builds for the 60 codes (`tests/unx_static_tests.py`).
+
+## Score boards (NpScore)
+
+- The Leaderboard screen has 14 boards: `0..5` normal and `6..11` hardcore (solo with each of the three armors, then two,
+  three and four players), `12` and `13` Invasion. A run is recorded with the score and a compressed game-info blob
+  (country, armor, level, paragon level, version) that the screen expands to show each row. `all` and `friends` are the two
+  filters. The screen asks for the board's `entry_count` and `own_index`, then each row's rank, display rank, date, name,
+  game info and score.
+- **Request object (0x1c8 bytes per request, identical code in 1.06, 1.00 and KR):** type at +0x10 (0 record, 1 by player
+  id, 2 range, 3 friends, 4 game data), state at +0x14, request id at +0x18, start serial rank at +0x44, score at +0x50,
+  `tmpRank` at +0x58, rank array at +0xa8 (128 bytes per entry), player-rank array at +0x90 (136 bytes), game-info array at
+  +0xc0 (200 bytes), game info to record at +0xe8, total at +0xe0, friends hits at +0x1b0, last sort date at +0x1b8.
+- **Rank entry (128 bytes), as the game reads it:** online id `char[16]` at +0x00; serial rank `s32` at +0x5c; rank `s32` at
+  +0x60; score `s64` at +0x70; record date `u64` tick (microseconds since 0001-01-01) at +0x78. Nothing else is read, so
+  nothing else is written. A player-rank entry is a `s32` hasData, padding, then a rank entry at +8. Game info is a `u64`
+  size and up to 189 data bytes. Range uses `start + index` as the shown rank, friends and by-player use the serial rank.
+- **Call contract:** the wrappers call `RecordScore(req, board, score, comment=0, gameInfo, &tmpRank, 0, 0)`, `GetRankingByRange(req,
+  board, startSerial, ranks, size, 0, 0, infos, size, count, &lastSort, &total, 0)` (at most 100 entries), the friends call
+  with an option `{u64 0x18, &startSerial, &hits}`, `GetRankingByNpId` with 36-byte ids and `GetBoardInfo(req, board, info,
+  0)`.
+- **Completion contract** (the manager's update loop): `sceNpScorePollAsync(req, &result)` returns 0 when the request has
+  finished, with `result` its outcome; a positive value while it runs; a negative value is a failure. A negative `result` is
+  a failure except `0x80550812` (no such record: the original answer for an empty board, which this port returns for an empty
+  page) and, for a record, `0x80550815` (not a better score). A finished range or friends request returns its entry count.
+  Aborting or deleting a request waits for its Worker call and discards it.
+- The Worker keeps each player's best score per board (an assumption: the original board settings are not in the client;
+  `GetBoardInfo` answers rank limit 1000, keep best, highest first), ties share a rank, the friends filter is the lobby's
+  friends plus the player, and entries of players who keep statistics private or whose character is not verified are not
+  listed. The calls are made with the player's lobby account; nothing goes to Sony.
+- Not verified on 1.00 and KR: the request manager's poll loop and the result callback (the entry converter and the call
+  setup are byte-identical in all three builds, checked). The two game-data calls are not served.
+- Invasion: the mission screen's `INVASION: Allowed` is the original PvP setting, which this port only exposes. Only the two
+  Invasion leaderboards are served; nothing implements invasion matchmaking or the invader's session, and no log has shown one.
+
+## How the port serves it
+
+1. **Gate.** With Online play on, the lobby's `hello` offers `capabilities.unx`. Only then does `sceNpAuthPollAsync`
+   finish the game's authorization request (with a local marker, never a PSN credential); until then it stays pending, so
+   Online play off, an old lobby or no lobby never starts a login and no request is made. `unx_enabled = 0` in
+   `alienation.ini` (or `ALN_UNX=0`) turns the service off while multiplayer keeps working.
+2. **Virtual endpoint** (`src/runtime_unx.cpp`, only with Online play on). The original host names resolve to the
+   in-process address `127.65.76.79`; any other name, address or port is refused. The game's own Transmitter and
+   Receiver threads then talk to `unx::Session` over `sceNetSend`/`sceNetRecv`. Sends return at once; requests are
+   handled on a worker thread; a blocked read wakes on abort, shutdown or close. A Worker that cannot be reached ends the
+   connection, which the game's own login retry handles; the service comes back by itself when the lobby does.
+3. **Router** (`src/unx/unx_router.cpp`). `getServerIP` and the friend and block uploads are answered here, supported
+   requests (at most 16 KiB) go to the Worker as the lobby op `unx.request` {req, data, client, build}, every other
+   request the game knows is refused. A subscription to country reports makes the connection's worker thread push an event
+   now and every minute. The auth code,
+   issuer, session and account id are removed before forwarding.
+4. **Worker** (`server/lobby/src/unx.js` and `rankings.js`, tables `unx_players`, `unx_characters` (migration 7), the
+   ranking tables of migration 8 (`unx_league_groups`, `unx_league_members`, `unx_scores`, `unx_country_snapshots`,
+   `unx_counters`) and `unx_runs` of migration 9; nothing is altered or dropped. `unx_country_totals`,
+   `unx_country_players`, `unx_submissions` and the score column of `unx_league_members` are superseded and no longer
+   used). One player per lobby
+   account, one row per `(account, character id)`. Requests are limited per account and per address; a limited request
+   answers `bad_req` with `limited` and never closes the lobby socket that carries rooms and invitations.
+5. **Status box.** Unchanged: it shows Alienation PC's own online state (docs/ONLINE.md).
+
+## Privacy and country
+
+- A player's name, country, armor and levels are visible to others only with `unx_statistics = 1` (the default).
+- The country is exactly `unx_country` in `alienation.ini` (two letters) or `ALN_UNX_COUNTRY`; empty means none, shown as
+  `xx`. It is never taken from the game, the system or the IP address. The Worker keeps no address and no account id in
+  anything another player can read.
+
+## Character integrity
+
+Competitive services need to know that a character was not touched by cheats. The host keeps per-character marks in
+`<profile>/unx_integrity.json` (`src/unx/unx_integrity.cpp`, `src/runtime_integrity.cpp`):
+
+- A character is identified by the id string the game stores in its save slot (`<number>-<ISO time>-<online name>`),
+  never by the save as a whole, so one modified character does not invalidate the others.
+- After every save commit the host reads the save (CRC checked; anything it does not fully understand is refused) and
+  fingerprints each character slot. A cheat that took effect (the cheat hook fired) marks the characters whose slot
+  changed in that save, and characters created in that session. An unreadable save in a cheating session marks every
+  character this PC vouched for.
+- A character first seen being created while the PC watched, with no cheat, is **clean**. Every other character, such as
+  all saves from before this feature, is **unknown**: history is not proof. Cheat marks are only ever added.
+- "Watched" means the save was read at the mount of this process: its characters are the baseline, a save that does not exist
+  yet is an empty baseline, and a read that fails keeps the earlier baseline. The save format has two array tags (0x10 and
+  0x11); a save with a tag the parser does not know is not read at all, no character in it can be verified, and the log says
+  so once (`Integrity: the save cannot be read (...)`).
+- The log names a character by eight hex digits (`short_id`, an FNV-1a of the id, also computed by the Worker): `baseline of
+  this save`, `character X verified`, `character X marked modified`, `character X stays unknown`, `character X is sent to the
+  Worker as ...`, and the Worker's answer to the login (`UNX: login -> ok; character X is verified, so its missions count`).
+- The login carries the flags (`clean`, `cheat`, `unknown`); the Worker merges them (see above) and `competitive(flags)` is true only
+  for a character with no mark at all. Cheats are still locked off while Online play is on, and nothing here bans or
+  blocks offline play.
+- This is bookkeeping for future ranked services, not anti-cheat: a player who edits files outside the game defeats it.
+  The server can also not tell a lying client from an honest one; ranked services must keep validating their input
+  (ids, ranges, replays and clocks are checked in the Worker, never trusted from the client).
+
+## DLC and trophies (investigation)
+
+- No UNX request depends on paid DLC, and nothing here unlocks or checks DLC; the ownership model (docs/DLC.md) is
+  untouched. Players with different DLC meet online as before. The scripts say league promotions grant bullet colours
+  and weekly missions grant suit paints, items that are also sold as add-ons; those rewards are not served.
+- UNX-related trophies of the 1.06 set: 028 (20 assignments with one character), 031 (100 challenge events), 036 and 037
+  (weekly missions and modifiers). The Level Up and XP cheats can reach 008, 009-011, 026 and 032. The trophy
+  notification system is a separate phase; its integration point is `TrophyService::UnlockTrophy`
+  (`src/trophies/trophy_service.cpp`), which has only a notice queue today.
+
+## Settings
+
+| Key (`alienation.ini`) | Variable | Default | Meaning |
+|---|---|---|---|
+| `unx_enabled` | `ALN_UNX` | 1 | the original UNX services, effective with Online play on |
+| `unx_statistics` | - | 1 | other players may see this player's name, country, armor and levels |
+| `unx_country` | `ALN_UNX_COUNTRY` | empty | two letters the player chose |
+
+## Testing
+
+```
+cd server\lobby; node --test "test/*.test.js"          # Worker, including test/unx.test.js
+tools\test.ps1 -Build -Filter aln-unx-tests            # protocol, router, endpoint, saves, integrity
+tools\test.ps1 -Build -Filter unx_static               # key, ping frame, hashes against the three prepared builds
+tools\test.ps1 -Build -Filter aln-online-hle-tests     # the game's calls against a real lobby, UNX connection included
+```
+
+## Manual validation
+
+1. Deploy the Worker (below), set **Online play** On, start the game. The log shows `UNX: connection 1 ...` (load balancer),
+   `connection 2` (game server), `UNX: login -> ok`, and then the connection stays: no `connection 3` appears within a
+   minute.
+2. Use a **verified** character: create a new one in this session (an older save is unknown and is kept apart, see
+   Character integrity). Set the Country in the launcher's Online page first.
+3. Open RANKINGS > COUNTRY, ARK SHIP, INVASION and LEAGUES. Empty boards finish loading and show their empty state;
+   LEAGUES shows NO ACTIVE LEAGUE. The log shows `NpScore: score.range board N -> ok` lines for the boards.
+4. Finish one normal mission with at least one alien killed. `UNX: submitMissionEndStats -> ok` appears and LEAGUES shows you
+   alone with your XP; COUNTRY shows your country. A mission that failed to submit is resent with the same identity and
+   counts once. Finish an Ark Ship run: `NpScore: score.record board N -> ok`, and the board lists your score; Friends Only
+   lists you too.
+5. Turn Online play off: no `UNX:` or `NpScore:` line appears. Set `unx_enabled = 0`: multiplayer works, no `UNX:` line.
+
+## Deploying
+
+The schema migrations run by themselves on the first request after a deploy (`meta.schema` 6 to 9: new tables only, nothing
+altered). `ALN_RANKING_POLICY` (optional) overrides the league and ranking rules. Deploy the Worker before releasing a client that offers the service; an old Worker simply does not offer it.
+
+```
+cd server\lobby; node --test "test/*.test.js"
+.\tools\worker.ps1 -DryRun
+.\tools\worker.ps1
+```

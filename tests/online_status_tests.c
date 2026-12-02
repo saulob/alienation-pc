@@ -137,10 +137,13 @@ static void test_sites(void) {
     CHECK(online_status_stub_bytes() == 3 * guest_hook_stub_size());
 }
 
-/* The UNX Global Matrix login's authorization code is never issued: the status machine never dials the dead server. */
+/* The UNX login's authorization code stays pending until the lobby offers the service: the status machine never starts a
+ * login that cannot be served, and one that can be gets a local marker, never a PSN credential. */
 typedef int32_t (ABI *CreateFn)(const void *);
 typedef int32_t (ABI *CodeFn)(int32_t, const void *, char *, int32_t *);
 typedef int32_t (ABI *PollFn)(int32_t, int32_t *);
+static int g_unx_offered;
+static int unx_offered(void) { return g_unx_offered; }
 static void test_auth_code(void) {
     runtime_np_configure(1, 0x123456789ull, "Alpha", 0x7f000001u);
     const CreateFn create = (CreateFn)runtime_np_resolve("sceNpAuthCreateAsyncRequest");
@@ -152,8 +155,21 @@ static void test_auth_code(void) {
     char text[0x80] = "";
     int32_t issuer = 0, result = -1;
     CHECK(id > 0 && code(id, NULL, text, &issuer) == 0);
+    CHECK(!strcmp(text, "ALIENATIONPC"));
+    runtime_np_set_unx_ready(NULL);
     for (int i = 0; i < 3; ++i) CHECK(poll(id, &result) == 1);
+    runtime_np_set_unx_ready(unx_offered);
+    g_unx_offered = 0;
+    CHECK(poll(id, &result) == 1);
+    g_unx_offered = 1;
+    CHECK(poll(id, &result) == 0 && result == 0);
+    CHECK(poll(id, &result) == 0);
+    g_unx_offered = 0;
+    CHECK(poll(id, &result) == 0); /* a finished request stays finished when the service goes away */
+    const int32_t again = create(NULL);
+    CHECK(again > 0 && again != id && code(again, NULL, text, &issuer) == 0 && poll(again, &result) == 1);
     CHECK(!runtime_np_signed_in());
+    runtime_np_set_unx_ready(NULL);
     runtime_np_configure(0, 0, NULL, 0);
 }
 

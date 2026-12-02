@@ -47,6 +47,7 @@ void Sections() {
     CHECK(OnlinePageSections(false, OnlineTab::kSettings, 0, false) == std::vector<OnlineSection>{OnlineSection::kOnlinePlay});
     const auto settings = OnlinePageSections(true, OnlineTab::kSettings, 0, false);
     CHECK(settings == (std::vector<OnlineSection>{OnlineSection::kOnlinePlay, OnlineSection::kTabs, OnlineSection::kOnlineName,
+                                                      OnlineSection::kUnxCountry, OnlineSection::kUnxStatistics,
                                                   OnlineSection::kFriendCode, OnlineSection::kConnectionTest}));
     const auto friends = OnlinePageSections(true, OnlineTab::kFriends, 2, false);
     CHECK(friends.size() >= 4 && friends[2] == OnlineSection::kStatusLine);

@@ -6,12 +6,15 @@ import { PROTECTION, RateLimiter } from './abuse.js';
 import { ipGroup } from './edge.js';
 import { DUMP_FRAME, INCIDENT, INCIDENT_LIMITED, IncidentDesk, isMinidump, sessionEndOf, readClaim, readClaims, readFeedback, readIncident } from './incidents.js';
 import { CAPABILITIES, Relay } from './relay.js';
+import { Unx, UNX_CAPABILITY, UNX_MIGRATION, PROFILE_MIGRATION } from './unx.js';
+import { RANKINGS_MIGRATION, RUNS_MIGRATION, resolvePolicy } from './rankings.js';
+import { BOUNTIES_MIGRATION } from './bounties.js';
 import { Metrics, countryCode, platformBit, platformCategory, sampleBucket, versionCategory, SAMPLE_MS } from './metrics.js';
 import { sha256Hex, toHex } from './sha256.js';
 
 export const PROTOCOL = 1;
 // This service's own version, shown on the dashboard and in the hello answer; the protocol alone decides compatibility.
-export const BACKEND_VERSION = '1.1.0';
+export const BACKEND_VERSION = '1.2.0';
 // The only game this lobby serves; another game's client is refused at hello.
 export const GAME = 'Alienation';
 // A supported game build, "<title id>-<version>". Lockstep play needs the same executable, so only rooms of the same build
@@ -135,6 +138,11 @@ const MIGRATIONS = [
   [`ALTER TABLE members ADD COLUMN public_ip TEXT NOT NULL DEFAULT ''`],
   [`ALTER TABLE rooms ADD COLUMN platforms INTEGER NOT NULL DEFAULT 0`],
   [`ALTER TABLE rooms ADD COLUMN build TEXT NOT NULL DEFAULT ''`],
+  UNX_MIGRATION,
+  RANKINGS_MIGRATION,
+  RUNS_MIGRATION,
+  PROFILE_MIGRATION,
+  BOUNTIES_MIGRATION,
 ];
 
 // ---- input validation ----
@@ -259,7 +267,11 @@ export class Lobby {
     this.metrics = new Metrics(host.sql, () => host.now());
     this.incidents = new IncidentDesk(host.sql, this.meta('salt'));
     this.alarmAt = options.alarmAt ?? null;
+    this.unx = new Unx(host.sql, () => host.now(), resolvePolicy(options.rankingPolicy));
     this.guards = {
+      unxAccount: new RateLimiter(PROTECTION.unxAccount),
+      scoreAccount: new RateLimiter(PROTECTION.scoreAccount),
+      unxAddress: new RateLimiter(PROTECTION.unxAddress),
       hello: new RateLimiter(PROTECTION.hello),
       roomCreateAccount: new RateLimiter(PROTECTION.roomCreateAccount),
       roomCreateAddress: new RateLimiter(PROTECTION.roomCreateAddress),
@@ -632,7 +644,7 @@ export class Lobby {
   }
 
   metricsSummary() {
-    return { ...this.metrics.summary(this.liveMetrics()), backend: BACKEND_VERSION, proto: PROTOCOL };
+    return { ...this.metrics.summary(this.liveMetrics()), backend: BACKEND_VERSION, proto: PROTOCOL, rankings: { ...this.unx.rankings.summary(), assignments: this.unx.bounties.summary() } };
   }
 
   metricsHistory(days) {
@@ -1257,8 +1269,45 @@ const HANDLERS = {
     if (newSession) this.track(() => this.metrics.session(att));
     else if (presence) this.diagnose('hello_reconnect_deduped');
     this.diagnose('hello_accepted');
-    return { account, name, friend_code: formatFriendCode(row.code), ip: att.ip, time: now, capabilities: CAPABILITIES,
-      backend: BACKEND_VERSION };
+    return { account, name, friend_code: formatFriendCode(row.code), ip: att.ip, time: now,
+      capabilities: { ...CAPABILITIES, unx: UNX_CAPABILITY }, profile: this.unx.profile(account), backend: BACKEND_VERSION };
+  },
+
+  'profile.get'(att) {
+    return this.unx.profile(att.account);
+  },
+
+  'profile.set'(att, msg) {
+    if (!this.exempt(att)) {
+      const now = this.host.now();
+      if (!this.guards.unxAccount.allows(att.account, now)) fail('limit', 'too many profile changes');
+      this.guards.unxAccount.take(att.account, now);
+    }
+    const saved = this.unx.setCountry(att.account, msg.country);
+    if (!saved) fail('bad_request', 'country');
+    return saved;
+  },
+
+  // The original UNX services for the game's virtual endpoint (unx.js). Its own limits refuse quietly: a flood of UNX
+  // requests must never close the socket that carries rooms, friends and invitations.
+  'unx.request'(att, msg) {
+    if (typeof msg.req !== 'string' || msg.req.length > 40) fail('bad_request', 'req');
+    if (msg.data !== undefined && !isObject(msg.data)) fail('bad_request', 'data');
+    if (msg.client !== undefined && !isObject(msg.client)) fail('bad_request', 'client');
+    if (!this.exempt(att)) {
+      const now = this.host.now();
+      const group = ipGroup(att.ip);
+      const score = msg.req.startsWith('score.');
+      const account = score ? this.guards.scoreAccount : this.guards.unxAccount;
+      if (!account.allows(att.account, now) || !this.guards.unxAddress.allows(group, now)) {
+        this.diagnose('unx_limited');
+        return { status: 'bad_req', limited: true, retry_ms: Math.ceil(1000 / (score ? PROTECTION.scoreAccount : PROTECTION.unxAccount).perSecond) };
+      }
+      account.take(att.account, now);
+      this.guards.unxAddress.take(group, now);
+    }
+    this.diagnose('unx_request');
+    return this.unx.handle(att, msg);
   },
 
   worlds(att) {
