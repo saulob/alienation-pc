@@ -104,6 +104,10 @@ void TestAppImageDataFolder(const fs::path& temp) {
   SetEnv("ALN_PORTABLE_DIR", (temp / "portable").string());
   CHECK(Resolve(out));
   CHECK(Under(out.user_dir, temp / "portable"));
+  SetEnv("ALN_PORTABLE_DIR", "relative-portable");
+  CHECK(Resolve(out));
+  CHECK(fs::path(out.user_dir).is_absolute());
+  CHECK(Under(out.user_dir, fs::absolute("relative-portable")));
   UnsetEnv("ALN_PORTABLE_DIR");
 }
 

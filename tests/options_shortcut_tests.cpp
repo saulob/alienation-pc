@@ -291,7 +291,7 @@ void TestVisualDiagKey() {
     CHECK(aln::VisualDiagnosticsHelp(help).starts_with("Press PageDown during gameplay"));
     help.Set(aln::kVisualDiagKeyKey, "off");
     CHECK(aln::VisualDiagnosticsHelp(help).starts_with("The Visual Diagnostics keyboard shortcut is disabled."));
-    CHECK(Contains(aln::VisualDiagnosticsHelp(help), "Choose a key here to record"));
+    CHECK(Contains(aln::VisualDiagnosticsHelp(help), "Choose a key on the Controls page to record"));
 
     // In game: F1 opens the menu with any modifiers, as before; the diagnostics key alone toggles; never F1 or F2.
     for (unsigned mods : {unsigned(SDL_KMOD_NONE), unsigned(SDL_KMOD_LSHIFT), unsigned(SDL_KMOD_LCTRL)}) {

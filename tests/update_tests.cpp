@@ -2,9 +2,21 @@
 // Updater tests: semantic versions, release parsing, SHA-256, ZIP path safety, staging validation and rollback.
 // Run: aln-update-tests
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -321,6 +333,73 @@ void TestZipAndStaging() {
   const std::filesystem::path dot_staging = temp.path / "dot-staging";
   CHECK(ExtractZip(dot_archive, dot_staging, {}, error));
   CHECK(std::filesystem::exists(dot_staging / "alienation.exe"));
+}
+
+#ifdef _WIN32
+bool MakeDirectoryLink(const std::filesystem::path& link, const std::filesystem::path& target) {
+  std::filesystem::create_directory(link);
+  HANDLE handle = CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  struct {
+    DWORD tag;
+    WORD length, reserved, sub_offset, sub_length, print_offset, print_length;
+    wchar_t text[2048];
+  } data{};
+  const std::wstring print = std::filesystem::absolute(target).make_preferred().wstring();
+  const std::wstring sub = std::wstring(L"\\??\\") + print;
+  data.tag = IO_REPARSE_TAG_MOUNT_POINT;
+  data.sub_length = WORD(sub.size() * 2);
+  data.print_offset = WORD((sub.size() + 1) * 2);
+  data.print_length = WORD(print.size() * 2);
+  std::memcpy(data.text, sub.c_str(), (sub.size() + 1) * 2);
+  std::memcpy(reinterpret_cast<char*>(data.text) + data.print_offset, print.c_str(), (print.size() + 1) * 2);
+  data.length = WORD(8 + data.print_offset + data.print_length + 2);
+  DWORD done = 0;
+  const bool ok =
+      DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, &data, DWORD(8 + data.length), nullptr, 0, &done, nullptr);
+  CloseHandle(handle);
+  return ok;
+}
+#else
+bool MakeDirectoryLink(const std::filesystem::path& link, const std::filesystem::path& target) {
+  std::error_code ec;
+  std::filesystem::create_directory_symlink(target, link, ec);
+  return !ec;
+}
+#endif
+
+// A link planted in the staging folder, or a file already there, never receives a file of the archive.
+void TestLinkedStaging() {
+  std::printf("staging links and existing files\n");
+  TempDir temp;
+  std::string error;
+  std::error_code ec;
+  const std::filesystem::path elsewhere = temp.path / "elsewhere";
+  WriteFile(elsewhere / "sentinel.txt", "keep");
+  const std::filesystem::path archive = temp.path / "linked.zip";
+  WriteFile(archive, MakeZip({{"alienation.exe", "launcher"}, {"bin/payload.dll", "payload"}}));
+
+  const std::filesystem::path occupied = temp.path / "occupied";
+  WriteFile(occupied / "alienation.exe", "old");
+  CHECK(!ExtractZip(archive, occupied, {}, error));
+  CHECK(ReadFile(occupied / "alienation.exe") == "old");
+
+  const std::filesystem::path linked = temp.path / "linked";
+  std::filesystem::create_directories(linked);
+  if (!MakeDirectoryLink(linked / "bin", elsewhere)) {
+    std::puts("skipped: cannot create a staging link fixture");
+    return;
+  }
+  CHECK(!ExtractZip(archive, linked, {}, error));
+  CHECK(!std::filesystem::exists(elsewhere / "payload.dll"));
+  CHECK(ReadFile(elsewhere / "sentinel.txt") == "keep");
+  CHECK(!ValidateStaging(linked, {}, error));
+  CHECK(ListStagingFiles(linked, error).empty() && !error.empty());
+  CHECK(std::filesystem::remove(linked / "bin", ec));
+  CHECK(ReadFile(elsewhere / "sentinel.txt") == "keep");
 }
 
 std::filesystem::path MakeJob(UpdateJob& job, const std::filesystem::path& temp, const std::string& manifest_text) {
@@ -675,6 +754,7 @@ int main() {
   TestReleases();
   TestSha256();
   TestZipAndStaging();
+  TestLinkedStaging();
   TestJobs();
   TestManifest();
   TestSameVersionReplacement();

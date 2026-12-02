@@ -361,8 +361,13 @@ public:
         return out;
     }
     std::size_t DetailCapacity() const noexcept {
-        Storage* s = current_.load(std::memory_order_acquire);
-        return s ? s->capacity : 0;
+        Storage* s = Acquire(current_);
+        if (!s) {
+            return 0;
+        }
+        const std::size_t capacity = s->capacity;
+        Release(s);
+        return capacity;
     }
     /// Bytes the rings hold now.
     std::size_t Bytes() const noexcept {
@@ -415,6 +420,8 @@ public:
     void Shrink() {
         std::unique_ptr<Storage> large, important;
         {
+            // No Acquire can pass the pointer switch: one that did already holds a user, one that follows sees base_.
+            std::lock_guard acquire{acquire_mutex_};
             std::lock_guard lock{grow_mutex_};
             if (!large_) return;
             current_.store(&base_, std::memory_order_release);
@@ -423,6 +430,7 @@ public:
             large = std::move(large_);
             important = std::move(important_store_);
         }
+        // Writers in flight may still publish; they no longer take the old rings, and Release needs no lock.
         for (Storage* s : {large.get(), important.get()}) {
             while (s->users.load(std::memory_order_acquire) != 0) std::this_thread::yield();
         }
@@ -543,14 +551,13 @@ private:
         }
     }
 
-    static Storage* Acquire(const std::atomic<Storage*>& which) noexcept {
-        for (;;) {
-            Storage* s = which.load(std::memory_order_acquire);
-            if (!s) return nullptr;
+    Storage* Acquire(const std::atomic<Storage*>& which) const noexcept {
+        std::lock_guard lock{acquire_mutex_};
+        Storage* s = which.load(std::memory_order_acquire);
+        if (s) {
             s->users.fetch_add(1, std::memory_order_acq_rel);
-            if (which.load(std::memory_order_acquire) == s) return s;
-            s->users.fetch_sub(1, std::memory_order_release);
         }
+        return s;
     }
     static void Release(Storage* s) noexcept {
         s->users.fetch_sub(1, std::memory_order_release);
@@ -609,6 +616,7 @@ private:
     std::atomic<Storage*> current_{&base_};
     std::atomic<Storage*> important_{nullptr};
     std::unique_ptr<Storage> large_, important_store_;
+    mutable std::mutex acquire_mutex_;
     mutable std::mutex grow_mutex_;
     std::array<FrameSlot, SummaryFrames> frames_{};
     std::array<std::atomic<std::uint64_t>, KindCount> budget_dropped_{};

@@ -325,7 +325,7 @@ static void sample_host(int slot, PadData *d) {
     const bool *k=slot==0 && SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     load_button_maps();
     /* Player 1 asks for No Clip's manual ground reset; only the accepted LB + RB chord is kept from the game. */
-    if (slot==0) {
+    if (slot==0 && !slots[slot].hold_after_capture) {
         uint32_t lb_rb=0;
         if (g) {
             if (SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) lb_rb|=1u<<SDL_GAMEPAD_BUTTON_LEFT_SHOULDER;

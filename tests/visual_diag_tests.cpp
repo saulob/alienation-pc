@@ -1226,6 +1226,8 @@ void TestSources() {
           !Has(readback, "scheduler.Finish"));
     CHECK(!Has(readback, "&requests") && Has(readback, "item.size") &&
           Has(readback, "AlnDiag::CopyBytes(") && Has(readback, "gpu_written"));
+    CHECK(readback.find("item.staging.Invalidate();") != std::string::npos &&
+          readback.find("item.staging.Invalidate();") < readback.find("AlnDiag::CopyBytes("));
     CHECK(Has(readback, "NotGpuWritten") && Has(readback, "InvalidMapping"));
     CHECK(Has(readback, "ObtainBufferForDiagnostics(") && !Has(readback, "ObtainBuffer("));
     const std::string diagnostic_buffer =
@@ -1239,7 +1241,11 @@ void TestSources() {
     const std::string image_sample =
         Function(texture_source, "std::optional<TextureCache::PendingImageSample> TextureCache::SampleImage(");
     CHECK(Has(image_sample, "runtime.DownloadImage(") && !Has(image_sample, "scheduler.Finish") &&
-          Has(image_sample, "XXH3_64bits") && Has(image_sample, "FreeDeferred("));
+          Has(image_sample, "HashGuestMemory(") && Has(image_sample, "FreeDeferred("));
+    const std::string guest_hash = Function(texture_source, "static u64 HashGuestMemory(");
+    CHECK(Has(guest_hash, "CopySparseMemory(") && Has(guest_hash, "XXH3_64bits(bytes.data(), size)") &&
+          !Has(image_sample, "std::bit_cast<const u8*>"));
+    CHECK(image_sample.find("std::scoped_lock lock{mutex};") < image_sample.find("for (Image& image : slot_images)"));
     const std::string diag_source = ReadSource("gpu/shim/aln_visual_diag.h");
     CHECK(Has(diag_source, "VISUAL DIAGNOSTICS MARKER S%llu start"));
     CHECK(Has(diag_source, "VISUAL DIAGNOSTICS MARKER S%llu capture %llu begin"));

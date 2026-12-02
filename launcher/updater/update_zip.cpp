@@ -158,7 +158,8 @@ bool ExtractZip(const std::filesystem::path& archive, const std::filesystem::pat
     }
 
     const std::filesystem::path target = destination / PathFromUtf8(normalized);
-    if (!PathIsWithin(target, destination)) {
+    if (!PathIsWithin(target, destination) || HasReparseAncestor(target, destination) ||
+        std::filesystem::symlink_status(target, ec).type() != std::filesystem::file_type::not_found) {
       error = "The update archive contains a path outside the staging folder.";
       return false;
     }
@@ -245,7 +246,7 @@ bool ValidateStaging(const std::filesystem::path& staging, const std::vector<std
     if (ec) {
       break;
     }
-    if (std::filesystem::is_symlink(status)) {
+    if (std::filesystem::is_symlink(status) || HasReparseAncestor(it->path() / ".", staging)) {
       error = "The update staging folder contains a symbolic link.";
       return false;
     }
@@ -305,6 +306,7 @@ bool ValidateStaging(const std::filesystem::path& staging, const std::vector<std
 std::vector<std::string> ListStagingFiles(const std::filesystem::path& staging, std::string& error) {
   error.clear();
   std::vector<std::string> files;
+  if (!ValidateStaging(staging, {}, error)) return {};
   std::error_code ec;
   for (std::filesystem::recursive_directory_iterator it(staging, ec), end; !ec && it != end; it.increment(ec)) {
     const std::filesystem::file_status status = it->symlink_status(ec);

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <thread>
 #include <time.h>
 #ifdef _WIN32
@@ -986,15 +987,22 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
     const auto submitted = std::chrono::steady_clock::now();
-    // The GPU command thread, after the frame's commands: the guest frame boundary of the visual diagnostics.
-    AlnVisualDiag::history.EndFrame(index == -1);
-    AlnVisualDiag::Add(AlnVisualDiag::Count::GuestFrames);
-    // The game's own frame rate: a flip every flip_rate + 1 vblanks (30 FPS gameplay at 60 Hz is not a drop).
-    AlnPerf::monitor.OnFrame(
-        std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(submitted.time_since_epoch()).count()),
-        AlnVisualDiag::history.Frame() - 1,
-        double(EmulatorSettings.GetVblankFrequency()) / double(port->flip_rate + 1),
-        AlnPerf::FrameContext(), PerfMetrics());
+    const AlnPerf::Metrics metrics = PerfMetrics();
+    // EOP flips run on the IRQ handler and regular flips on the GPU command thread: one frame boundary at a time.
+    static std::mutex frame_boundary_mutex;
+    {
+        std::scoped_lock lock{frame_boundary_mutex};
+        AlnVisualDiag::history.EndFrame(index == -1);
+        AlnVisualDiag::Add(AlnVisualDiag::Count::GuestFrames);
+        // The monitor needs non-decreasing times: taken under the lock, not before it.
+        const auto boundary = std::chrono::steady_clock::now();
+        // The game's own frame rate: a flip every flip_rate + 1 vblanks (30 FPS gameplay at 60 Hz is not a drop).
+        AlnPerf::monitor.OnFrame(
+            std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(boundary.time_since_epoch()).count()),
+            AlnVisualDiag::history.Frame() - 1,
+            double(EmulatorSettings.GetVblankFrequency()) / double(port->flip_rate + 1),
+            AlnPerf::FrameContext(), metrics);
+    }
     VideoCore::PresentFrame* frame;
     if (index == -1) {
         frame = presenter->PrepareBlankFrame(false);

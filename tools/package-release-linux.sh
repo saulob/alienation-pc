@@ -39,9 +39,9 @@ rsync -rl --checksum --no-times --delete --chmod=D755,F644 \
 chmod +x "$mirror"/tools/*.sh "$mirror"/packaging/linux/*.sh "$mirror"/packaging/linux/AppRun
 
 cd "$mirror"
-((clean)) && rm -rf build/cmake/linux
 rm -rf dist
 args=()
+((clean)) && args+=(--clean)
 ((skip_build)) && args+=(--skip-build)
 bash tools/package-linux.sh "${args[@]}"
 

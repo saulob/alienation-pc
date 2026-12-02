@@ -278,12 +278,10 @@ BufferCache::DiagnosticReadbackCompletion BufferCache::DiagnosticReadback(
     }
     return [this, pending = std::move(pending), results = std::move(results)] {
         for (const Pending& item : pending) {
-            if (item.index >= results->size() || item.staging.mapped == nullptr ||
-                !AlnDiag::CopyBytes(item.staging.mapped, item.size, (*results)[item.index])) {
-                staging_pool.FreeDeferred(item.staging);
-                continue;
+            if (item.index < results->size() && item.staging.mapped != nullptr) {
+                item.staging.Invalidate();
+                AlnDiag::CopyBytes(item.staging.mapped, item.size, (*results)[item.index]);
             }
-            item.staging.Invalidate();
             staging_pool.FreeDeferred(item.staging);
         }
     };

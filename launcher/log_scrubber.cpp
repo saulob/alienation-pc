@@ -235,7 +235,7 @@ std::optional<size_t> NetworkPathEnd(std::string_view line, size_t at) {
     if (!line.substr(at).starts_with("\\\\")) return std::nullopt;
     const size_t server = SkipSeparators(line, at);
     if (server >= line.size() || !IsWord(line[server])) return std::nullopt;
-    if (at > 0 && (IsWord(line[at - 1]) || line[at - 1] == ':' || IsSeparator(line[at - 1]))) return std::nullopt;
+    if (at > 0 && (IsWord(line[at - 1]) || IsSeparator(line[at - 1]))) return std::nullopt;
     if (FollowsReplacedFolder(line, at)) return std::nullopt;
     const size_t host = NameEnd(line, server);
     if (host >= line.size() || !IsSeparator(line[host])) return host;
@@ -525,7 +525,7 @@ std::string MaskAddresses(std::string_view line) {
     for (size_t i = 0; i < line.size();) {
         const char previous = i > 0 ? line[i - 1] : ' ';
         const bool clear_start = !IsWord(previous) && previous != '.' && (IsHex(line[i]) || line[i] == ':');
-        if (clear_start && previous != ':') {
+        if (clear_start) {
             if (const size_t size = Ipv6Size(line.substr(i))) {
                 out += kIpv6;
                 i += size;

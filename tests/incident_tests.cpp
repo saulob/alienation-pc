@@ -281,6 +281,7 @@ void TestAddresses() {
     CHECK(Scrub("bind 0.0.0.0:3658 and 127.0.0.1") == "bind 0.0.0.0:3658 and 127.0.0.1");
 
     CHECK(Scrub("it sees 2001:db8:85a3::8a2e:370:7334") == "it sees <ipv6>");
+    CHECK(Scrub("relay addr:2001:db8::1") == "relay addr:<ipv6>");
     CHECK(Scrub("peer [2001:db8::1]:3658") == "peer [<ipv6>]:3658");
     CHECK(Scrub("lobby has 2804:14c:65:8ba2:1111:2222:3333:1122:3658)") == "lobby has <ipv6>:3658)");
     CHECK(Scrub("link fe80::1c2d:3eff:fe4a:5b6c%eth0 up") == "link <ipv6> up");
@@ -339,6 +340,7 @@ void TestLocalPaths() {
     CHECK(Scrub("{\"path\":\"D:\\\\Jogos\\\\Zefa\\\\ALN\\\\x.ini\"}") == "{\"path\":\"<install>\\\\x.ini\"}");
     CHECK(Scrub("{\"path\":\"\\\\\\\\FILESERVER\\\\ana\\\\a.log\"}") == "{\"path\":\"<network-path>\\\\a.log\"}");
     CHECK(Scrub("x>\\\\FILESERVER\\ana\\a.log") == "x><network-path>\\a.log");
+    CHECK(Scrub("path:\\\\FILESERVER\\ana\\a.log") == "path:<network-path>\\a.log");
     CHECK(Scrub("other C:\\Users\\Someone Else\\Documents\\a.txt") == "other <home>\\Documents\\a.txt");
     CHECK(Scrub("[run] \"D:\\Jogos\\Zefa\\ALN\\alienation.exe\"") == "[run] \"<install>\\alienation.exe\"");
     CHECK(Scrub("Launcher: game files in D:\\Jogos\\Zefa\\ALN\\game\\prepared\\v1.03: valid") ==
@@ -713,6 +715,11 @@ void TestTimelineMissingAndAbsent() {
         // An incident block cut off by a crash is kept with what it has, and said.
         const LogDiagnostics d = DiagnosticsOfText("PERFORMANCE INCIDENT BEGIN P1\nP1: severe stall at 1.0 s\nP1 before 5.0 s");
         CHECK(Has(d.performance, "P1: severe stall") && Has(d.performance, "was cut off"));
+        const std::string tail = "PERFORMANCE INCIDENT BEGIN P1\nP1: severe stall at 1.0 s\nError: crash\n";
+        const LogDiagnostics crash = DiagnosticsOfText(tail);
+        const std::string_view no_blocks[] = {std::string_view(), std::string_view()};
+        const std::string text = ComposeReportLog(tail, "", "", crash.performance, no_blocks, kMostLogBytes);
+        CHECK(text.ends_with("Error: crash\n"));
     }
 }
 
@@ -831,6 +838,12 @@ void TestReportExactByteBoundaries() {
 // Three-byte characters at the same limits: truncation starts on a line boundary and never
 // leaves half a character in the log text or in the legacy fallback.
 void TestReportUtf8Boundaries() {
+    const std::string dense = [] {
+        std::string text;
+        while (text.size() < 300) text += "\xE2\x82\xAC";
+        return text;
+    }();
+    CHECK(ValidUtf8(LastBytes(dense, 10)));
     const size_t sizes[] = {kMostLogBytes - 1, kMostLogBytes, kMostLogBytes + 1};
     for (const size_t size : sizes) {
         TempFolder temp;
@@ -848,6 +861,14 @@ void TestReportUtf8Boundaries() {
         const net::Json body = IncidentRequestBody(*package);
         CHECK(body["log_text"].as_string() == text);
         CHECK(body.dump().find("\xE2\x82\xAC") != std::string::npos);
+    }
+    {
+        TempFolder temp;
+        WriteLog(temp.path, LogName(1), kGameSession, 5);
+        ReportFacts facts = SampleFacts();
+        facts.operating_system = std::string(100, 'L') + " ";
+        const auto package = BuildIncidentPackage("Long OS", FindGameLogs(temp.path, {})[0], facts, {});
+        CHECK(package && package->Value("operating_system").size() == 64);
     }
 }
 

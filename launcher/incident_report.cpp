@@ -481,6 +481,10 @@ std::string LastBytes(std::string_view text, size_t most) {
     std::string_view tail = text.substr(text.size() - most);
     const size_t line = tail.find('\n');
     if (line != std::string_view::npos && line + 1 < tail.size()) tail.remove_prefix(line + 1);
+    // A byte cut must not leave the tail starting inside a multibyte sequence.
+    size_t skip = 0;
+    while (skip < tail.size() && (static_cast<unsigned char>(tail[skip]) & 0xC0) == 0x80) ++skip;
+    tail.remove_prefix(skip);
     return std::string(tail);
 }
 
@@ -786,7 +790,11 @@ std::string WithoutSummarizedLines(std::string_view text, bool timeline, bool pe
                    line.find("Visual diagnostics session, ") != std::string_view::npos;
         }
         if (performance) {
-            if (!WithoutPrefix(line, kIncidentBegin).empty()) in_incident = true;
+            // A block still open at the end of the log was cut off by a crash: its lines and the crash lines after it
+            // stay in the body; the performance section already names the incomplete block.
+            if (!WithoutPrefix(line, kIncidentBegin).empty()) {
+                in_incident = text.find(kIncidentEnd) != std::string_view::npos;
+            }
             drop = drop || in_incident || !WithoutPrefix(line, kIncidentOneLine).empty() ||
                    !WithoutPrefix(line, kStutters).empty() || !WithoutPrefix(line, kTransition).empty() ||
                    !WithoutPrefix(line, kRunTotals).empty() || !WithoutPrefix(line, kSoFar).empty() ||
@@ -958,7 +966,11 @@ std::optional<IncidentPackage> BuildIncidentPackage(std::string_view description
     const std::string session_summary =
         ScrubText(LastBlockOf(log.path, kVisualSummaryBegin, kVisualSummaryEnd), private_facts);
     const std::string_view blocks[] = {LastVisualDiagnostics(capture), LastVisualSummary(session_summary)};
-    const std::string log_start = ScrubText(ReadPart(log.path, 0, kLogStartBytes), private_facts);
+    std::string log_start = ScrubText(ReadPart(log.path, 0, kLogStartBytes), private_facts);
+    if (size > kLogStartBytes) {
+        const size_t line = log_start.rfind('\n');
+        log_start.resize(line == std::string::npos ? 0 : line + 1);
+    }
     const LogDiagnostics diagnostics = DiagnosticsOf(log.path);
     const std::string timeline = ScrubText(diagnostics.timeline, private_facts);
     const std::string performance = ScrubText(diagnostics.performance, private_facts);
@@ -971,7 +983,15 @@ std::optional<IncidentPackage> BuildIncidentPackage(std::string_view description
     summary.resize(BytesOfCharacters(summary, kMostDescriptionCharacters));
     if (summary.empty()) return std::nullopt;
 
-    const ReportFacts session = SessionReportFacts(facts, log);
+    ReportFacts session = SessionReportFacts(facts, log);
+    const size_t first = session.operating_system.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        session.operating_system.clear();
+    } else {
+        const size_t last = session.operating_system.find_last_not_of(" \t\r\n");
+        session.operating_system = session.operating_system.substr(first, last - first + 1);
+    }
+    session.operating_system.resize(BytesOfCharacters(session.operating_system, 64));
     std::string values[] = {std::move(summary), session.launcher_version, session.game_build, session.game_version,
                             session.cusa, session.operating_system, log.name, clipped ? "yes" : "no", std::move(text)};
     IncidentPackage package;

@@ -490,7 +490,10 @@ private:
                 Transition(f, "a video, an unfocused or minimized window, or closing");
                 window_from_ns_ = f.ns; // the windows would still hold the pause
             }
-            if (state_ != State::Idle) Feed(f, s, fps250, fps1);
+            if (state_ != State::Idle) {
+                incident_.live_stall = false; // this frame ended any stall
+                Feed(f, s, fps250, fps1);
+            }
             return;
         }
         const bool severe_drop = (fps250 >= 0 && slow250 >= 3 && fps250 < o_.severe * f.target) ||

@@ -489,6 +489,10 @@ void TestSources() {
     CHECK(Has(driver, "AlnPerf::monitor.OnFrame(") && Has(driver, "double(port->flip_rate + 1)") &&
           Has(driver, "runtime_file_perf(") && Has(driver, "runtime_savedata_perf(") &&
           Has(driver, "timed(C::pipeline_blocking"));
+    const size_t locked = driver.find("std::scoped_lock lock{frame_boundary_mutex};");
+    const size_t taken = driver.find("const auto boundary = std::chrono::steady_clock::now();");
+    CHECK(locked != std::string::npos && taken != std::string::npos && taken > locked &&
+          taken < driver.find("AlnPerf::monitor.OnFrame("));
     // The incident monitor reads the always-on submission counter, and Windows samples the GPU thread's CPU time.
     CHECK(Has(driver, "m[AlnPerf::Submissions] = load(visual[std::size_t(AlnVisualDiag::Count::Submissions)]);"));
     const std::string liverpool = ReadSource("gpu/shadps4/video_core/amdgpu/liverpool.cpp");

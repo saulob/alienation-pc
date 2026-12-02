@@ -24,6 +24,13 @@ def check(condition, name):
         raise AssertionError(name)
 
 
+def init_bare(directory, env):
+    # Ubuntu 20.04's Git 2.25 has no `init -b`, so the test branch is set after initialization.
+    subprocess.run(['git', 'init', '--bare', str(directory)], env=env, check=True, capture_output=True)
+    subprocess.run(['git', '--git-dir', str(directory), 'symbolic-ref', 'HEAD', 'refs/heads/test'],
+                   env=env, check=True, capture_output=True)
+
+
 with isolated_temp_directory(ROOT, 'tree-cleanup-tests') as fixture:
     nested = fixture / 'nested'
     nested.mkdir()
@@ -48,7 +55,7 @@ with isolated_temp_directory(ROOT, 'tree-cleanup-tests') as fixture:
     metadata = fixture / 'metadata'
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
     env.update(HOME=str(fixture), XDG_CONFIG_HOME=str(fixture), GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
-    subprocess.run(['git', 'init', '--bare', '-b', 'test', str(metadata)], env=env, check=True, capture_output=True)
+    init_bare(metadata, env)
     subprocess.run(['git', '--git-dir', str(metadata), 'hash-object', '-w', '--stdin'], input=b'object',
                    env=env, check=True, capture_output=True)
     objects = [p for p in (metadata / 'objects').rglob('*') if p.is_file()]
@@ -73,7 +80,7 @@ with isolated_temp_directory(ROOT, 'tree-snapshot-tests') as fixture:
     env.update(HOME=str(fixture), XDG_CONFIG_HOME=str(fixture), GIT_CONFIG_NOSYSTEM='1',
                GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS='0', GIT_CONFIG_COUNT='1',
                GIT_CONFIG_KEY_0='core.excludesfile', GIT_CONFIG_VALUE_0=str(ignore))
-    subprocess.run(['git', 'init', '--bare', '-b', 'test', str(metadata)], env=env, check=True, capture_output=True)
+    init_bare(metadata, env)
     env.update(GIT_DIR=str(metadata), GIT_WORK_TREE=str(work))
     with mock.patch.dict(os.environ, env, clear=True):
         def command(*args):
@@ -105,6 +112,37 @@ with isolated_temp_directory(ROOT, 'tree-snapshot-tests') as fixture:
         (work / 'z.txt').write_bytes(b'z')
         (work / 'a.txt').write_bytes(b'a')
         check(list(tree.snapshot(work)['files']) == ['a.txt', 'tracked.txt', 'z.txt'], 'ordering')
+        empty = work / 'empty-residue'
+        empty.mkdir()
+        with_empty = tree.snapshot(work)
+        check(tree.differences(with_empty, with_empty) == [], 'empty directory stable')
+        checked = subprocess.run([sys.executable, '-I', '-B', str(ROOT / 'tools' / 'tree_snapshot.py'), 'check', str(work)],
+                                 env=env, check=False, capture_output=True, text=True)
+        check(checked.returncode == 3 and 'empty directory: empty-residue' in checked.stdout,
+              'check does not report the empty directory')
+        empty.rmdir()
+        without_empty = tree.snapshot(work)
+        check('removed empty directory: empty-residue' in tree.differences(with_empty, without_empty),
+              'empty directory removal')
+        empty.mkdir()
+        check('added empty directory: empty-residue' in tree.differences(without_empty, tree.snapshot(work)),
+              'empty directory addition')
+        empty.rmdir()
+        cache = work / '__pycache__'
+        cache.mkdir()
+        (cache / 'stray.cpython-314.pyc').write_bytes(b'bytecode')
+        with_cache = tree.snapshot(work)
+        check('added bytecode: __pycache__' in tree.differences(without_empty, with_cache), 'bytecode directory')
+        check('added bytecode: __pycache__/stray.cpython-314.pyc' in tree.differences(without_empty, with_cache),
+              'bytecode file')
+        checked = subprocess.run([sys.executable, '-I', '-B', str(ROOT / 'tools' / 'tree_snapshot.py'), 'check', str(work)],
+                                 env=env, check=False, capture_output=True, text=True)
+        check(checked.returncode == 3 and 'bytecode: __pycache__' in checked.stdout,
+              'check does not report bytecode')
+        (cache / 'stray.cpython-314.pyc').unlink()
+        cache.rmdir()
+        check('removed bytecode: __pycache__' in tree.differences(with_cache, tree.snapshot(work)),
+              'bytecode removal')
         with mock.patch.object(Path, 'read_bytes', side_effect=PermissionError('unreadable')):
             try:
                 tree.snapshot(work)

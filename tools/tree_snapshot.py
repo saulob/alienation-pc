@@ -6,6 +6,38 @@ import stat
 import subprocess
 import sys
 
+# Generated output and repository configuration are not source changes. Build and game folders are ignored by Git but
+# can be large; the checks below still cover every directory that can hold source, tests or tooling.
+SKIP_ROOTS = {'.git', '.claude', '.venv', 'build', 'cache', 'dist', 'game', 'user', 'out', 'node_modules'}
+SKIP_ANYWHERE = {'.git', '.claude', '.venv', 'node_modules', '.wrangler'}
+
+
+def stray_entries(root):
+    empty_directories = []
+    bytecode = []
+    for base, directories, files in os.walk(root):
+        relative = os.path.relpath(base, root)
+        kept = []
+        for name in directories:
+            if name in SKIP_ANYWHERE or (relative == '.' and name in SKIP_ROOTS):
+                continue
+            path = os.path.join('' if relative == '.' else relative, name)
+            if name == '__pycache__':
+                bytecode.append(path.replace(os.sep, '/'))
+                for child in os.scandir(os.path.join(base, name)):
+                    if child.is_file() and child.name.endswith(('.pyc', '.pyo')):
+                        bytecode.append(os.path.join(path, child.name).replace(os.sep, '/'))
+                continue
+            kept.append(name)
+        directories[:] = kept
+        for name in files:
+            if name.endswith(('.pyc', '.pyo')):
+                path = os.path.join('' if relative == '.' else relative, name)
+                bytecode.append(path.replace(os.sep, '/'))
+        if relative != '.' and not directories and not files:
+            empty_directories.append(relative.replace(os.sep, '/'))
+    return sorted(set(empty_directories)), sorted(set(bytecode))
+
 
 def git(root, *args):
     env = os.environ.copy()
@@ -50,7 +82,10 @@ def snapshot(root):
         entry['worktree'] = {'type': kind, 'sha256': hashlib.sha256(data).hexdigest(),
                              'mode': stat.S_IMODE(info.st_mode)}
         entry['index'].sort()
+    empty_directories, bytecode = stray_entries(root)
     return {'files': {name: entries[name] for name in sorted(entries)},
+            'empty_directories': empty_directories,
+            'bytecode': bytecode,
             'warnings': sorted(set(w for w in (warning1, warning2) if w))}
 
 
@@ -67,6 +102,12 @@ def differences(before, after):
                 result.append(f'index changed: {path}')
             if a[path]['worktree'] != b[path]['worktree']:
                 result.append(f'worktree changed: {path}')
+    for label, key in (('empty directory', 'empty_directories'), ('bytecode', 'bytecode')):
+        old, new = set(before.get(key, [])), set(after.get(key, []))
+        for path in sorted(new - old):
+            result.append(f'added {label}: {path}')
+        for path in sorted(old - new):
+            result.append(f'removed {label}: {path}')
     return result
 
 
@@ -76,7 +117,16 @@ def describe_changes(label, before, after):
 
 
 def main():
-    if sys.argv[1] == 'snapshot':
+    if sys.argv[1] == 'check':
+        data = snapshot(Path(sys.argv[2]))
+        stray = [f'empty directory: {path}' for path in data['empty_directories']]
+        stray += [f'bytecode: {path}' for path in data['bytecode']]
+        for warning in data['warnings']:
+            print(f'git warning: {warning}')
+        if stray:
+            print('\n'.join(stray))
+            return 3
+    elif sys.argv[1] == 'snapshot':
         data = snapshot(Path(sys.argv[2]))
         Path(sys.argv[3]).write_text(json.dumps(data, ensure_ascii=True, indent=2) + '\n', encoding='utf-8')
         for warning in data['warnings']:

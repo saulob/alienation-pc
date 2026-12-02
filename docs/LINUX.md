@@ -192,9 +192,9 @@ robin-map, OpenSSL 3.5, SDL3 and FFmpeg).
 
 | Command | Result |
 | --- | --- |
-| `tools/build.sh` | fetches `gpu/deps.txt`, builds `build/cmake/linux/bin/alienation` (RelWithDebInfo, like Windows) |
+| `tools/build.sh` | fetches `gpu/deps.txt`, builds `build/cmake/linux/bin/alienation` (RelWithDebInfo, like Windows); `--config Release` builds `build/cmake/linux-release/bin/alienation` |
 | `tools/build.sh --test` | the Linux test gate: every portable suite, a check that every test target is run, the Python suites (`.venv` with Python 3.10+), the lobby tests and the online HLE test on a loopback lobby (Node.js 22.13+), `git diff --check` in a checkout, and the platform parity summary; non-zero on any failure or missing dependency |
-| `tools/package-linux.sh` | `dist/AlienationPC-v<version>-x86_64.AppImage` and `.sha256`; debug symbols in `dist/<name>-symbols/`, not packaged |
+| `tools/package-linux.sh` | builds Release in `build/cmake/linux-release`, refuses a RelWithDebInfo or stale build, then writes `dist/AlienationPC-v<version>-x86_64.AppImage` and `.sha256`; debug symbols in `dist/<name>-symbols/`, not packaged |
 | `packaging/linux/smoke-test.sh FILE` | starts the AppImage's launcher on a virtual display three ways (extracted, `--appimage-extract-and-run`, the file itself) and checks it stays open and keeps its data beside the file |
 | `tools\package-release.ps1` (Windows) | the Windows ZIP and the AppImage in one run; the AppImage is built in the WSL2 distribution `AlnFocalBuild` (`-WslDistro` picks another Ubuntu 20.04 one) |
 

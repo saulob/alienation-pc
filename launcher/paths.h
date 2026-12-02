@@ -28,7 +28,8 @@ struct Paths {
 
 // Explicit paths win; ALN_GAME_BUILD replaces the active build. The rest are next to the executable: game\prepared\<build>, game\image\<build>, user and logs; or,
 // for an executable in build\cmake\<toolchain>\bin, the repository's game\prepared\<build>, build\image\<build>, user
-// and build\logs. <build> is the active build's folder (ActiveBuildPaths).
+// and build\logs. <build> is the active build's folder (ActiveBuildPaths). Every returned path is absolute and
+// lexically normalized; an explicit relative path is resolved against the current working directory.
 Paths ResolvePaths(const PathRequest& request, const std::filesystem::path& exe_dir);
 
 // The game\prepared and game\image folders ResolvePaths uses for this folder.

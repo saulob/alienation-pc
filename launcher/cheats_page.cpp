@@ -13,7 +13,10 @@ namespace aln {
 std::string CheatRowHelp(const cheats::CheatInfo& cheat) {
     std::string help = Tr(cheat.help);
     if (!cheats::Persisted(cheat.cheat)) {
-        help += ". ";
+        if (help.empty() || (help.back() != '.' && help.back() != '?' && help.back() != '!')) {
+            help += '.';
+        }
+        help += ' ';
         help += Tr(cheats::kSessionOnlyNote);
     }
     return help;

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Builds alienation on Linux x86_64 incrementally (Clang, CMake + Ninja): the Linux counterpart of tools/build.ps1.
-# The one build configuration, RelWithDebInfo, is what is tested and what an AppImage contains.
+# RelWithDebInfo is the development and test configuration; the official packagers build Release.
 #
-#   tools/build.sh            build build/cmake/linux/bin/alienation
-#   tools/build.sh --clean    delete build/cmake/linux first
+#   tools/build.sh            build build/cmake/linux/bin/alienation (RelWithDebInfo)
+#   tools/build.sh --config Release   build build/cmake/linux-release/bin/alienation
+#   tools/build.sh --clean    delete the selected build directory first
 #   tools/build.sh --test     also build and run the portable focused tests (the Linux counterpart of tools/test.ps1)
 #   tools/build.sh --run [args...]   start the loader that was just built (arguments after --run go to it)
 #
@@ -12,23 +13,28 @@
 # --run the session log build/logs/alienation_NNN.log, which holds the [build] section and then the game's [run] lines.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
-build_dir=$root/build/cmake/linux
 config=RelWithDebInfo
 clean=0 test=0 run=0
 loader_args=()
 while (($#)); do
     case $1 in
+        --config) config=${2:?--config needs RelWithDebInfo or Release}; shift ;;
         --clean) clean=1 ;;
         --test) test=1 ;;
         --run) run=1; shift; loader_args=("$@"); break ;;
-        -h|--help) sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
     shift
 done
-
 step() { printf '\n==> %s\n' "$*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
+
+case $config in
+    RelWithDebInfo) build_dir=$root/build/cmake/linux ;;
+    Release) build_dir=$root/build/cmake/linux-release ;;
+    *) die "Unknown configuration: $config" ;;
+esac
 
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || die 'This script builds for Linux x86_64 only (Windows: tools\build.ps1).'
 source "$root/tools/_test_temp.sh"
@@ -149,10 +155,12 @@ while read -r path url commit; do
     printf '%s' "$expected" > "$dir/.aln_commit"
 done < "$root/gpu/deps.txt"
 
-((clean)) && { step 'Cleaning build/cmake/linux'; rm -rf "$build_dir"; }
+((clean)) && { step "Cleaning $build_dir"; rm -rf "$build_dir"; }
 if ! grep -qs "CMAKE_BUILD_TYPE:STRING=$config" "$build_dir/CMakeCache.txt" || [[ ! -f $build_dir/build.ninja ]]; then
     step 'Configuring'
-    cmake -S "$root" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=$config \
+    fresh=()
+    [[ -f $build_dir/CMakeCache.txt ]] && fresh=(--fresh)
+    cmake -S "$root" -B "$build_dir" -G Ninja "${fresh[@]}" -DCMAKE_BUILD_TYPE=$config \
         -DCMAKE_C_COMPILER="$cc" -DCMAKE_CXX_COMPILER="$cxx"
 fi
 step 'Building'
@@ -167,12 +175,16 @@ loader=$build_dir/bin/alienation
 [[ -x $loader ]] || die "Missing $loader"
 
 # The portable Python suites of tools/test.ps1; they need the project .venv (cryptography, pillow, numpy).
-python_tests=(tests/game_profile_tests.py tests/feature_parity_tests.py tests/cheat_parity_tests.py tests/release_contract_tests.py tests/recomplauncher_manifest_tests.py tests/patch_site_tests.py tests/display_aspect_tests.py tests/controller_prompts_static_tests.py tests/prompt_language_tests.py tests/python_bytecode_tests.py tests/tree_snapshot_tests.py)
+python_tests=(tests/game_profile_tests.py tests/feature_parity_tests.py tests/cheat_parity_tests.py tests/release_contract_tests.py tests/release_config_tests.py tests/recomplauncher_manifest_tests.py tests/patch_site_tests.py tests/display_aspect_tests.py tests/controller_prompts_static_tests.py tests/prompt_language_tests.py tests/python_bytecode_tests.py tests/tree_snapshot_tests.py)
 prompt_test=tools/prompts/verify_prompts.py
 if ((test)); then
     # Every suite runs even after one fails; a missing dependency fails its suites by name.
     test_dir=$(new_test_temp_directory "$root" aln-test) || die 'Could not create an isolated test directory'
     export TMPDIR=$test_dir TMP=$test_dir TEMP=$test_dir
+    if ! python3 -I -B "$root/tools/tree_snapshot.py" check "$root" >"$test_dir/residue.log" 2>&1; then
+        cat "$test_dir/residue.log" >&2
+        die 'Unexpected repository residue was found and was NOT deleted'
+    fi
     if [[ -n ${ALN_TEST_PACKAGES:-} ]]; then
         ALN_TEST_PACKAGES=$(realpath -e -- "$ALN_TEST_PACKAGES") || die 'Missing test package directory'
         export ALN_TEST_PACKAGES
@@ -229,6 +241,10 @@ if ((test)); then
     if [[ -n $unlisted ]]; then echo "Not run by tools/build.sh --test: $unlisted"; failed+=(coverage); else passed+=(coverage); fi
 
     venv_python=${ALN_TEST_PYTHON:-$root/.venv/bin/python}
+    # A checkout on a Windows drive has no .venv; packaging/linux/test-deps.sh builds it in the WSL mirror instead.
+    if [[ -z ${ALN_TEST_PYTHON:-} && ! -x $venv_python ]]; then
+        venv_python=${ALN_WSL_BUILD_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/alienation-pc-build}/.venv/bin/python
+    fi
     if [[ ! -x $venv_python ]]; then
         for t in "${python_tests[@]}" "$prompt_test"; do missing "$t" 'the project .venv: python3 -m venv .venv && .venv/bin/pip install cryptography pillow numpy'; done
     elif ! "$venv_python" -I -B -c 'import cryptography, PIL, numpy'; then

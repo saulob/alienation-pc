@@ -69,6 +69,8 @@ std::string ArgumentsText(const std::vector<std::string>& arguments) {
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+  // It runs from a temporary folder and imports only Windows: later DLL loads come from System32 alone.
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
   int argument_count = 0;
   wchar_t** arguments = CommandLineToArgvW(GetCommandLineW(), &argument_count);
   if (!arguments) {

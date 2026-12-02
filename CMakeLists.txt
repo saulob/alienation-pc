@@ -19,13 +19,21 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
-# Repository paths in __FILE__ and std::source_location stay out of the binary; debug info keeps them.
+# Repository paths in __FILE__ and std::source_location stay out of the binary; development debug info keeps them.
 add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fmacro-prefix-map=${CMAKE_SOURCE_DIR}/=>")
+# Release is the code the tests and manual play run: RelWithDebInfo's -O2 -g, which packaging strips into the symbols
+# folder. Its debug paths are fixed so the same sources link to the same bytes in any checkout and build folder.
+set(CMAKE_C_FLAGS_RELEASE "-O2 -g -DNDEBUG" CACHE STRING "Release C flags" FORCE)
+set(CMAKE_CXX_FLAGS_RELEASE "-O2 -g -DNDEBUG" CACHE STRING "Release C++ flags" FORCE)
+add_compile_options("$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:-fdebug-prefix-map=${CMAKE_SOURCE_DIR}=/aln/src>"
+                    "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:-fdebug-prefix-map=${CMAKE_BINARY_DIR}=/aln/build>")
 if (NOT WIN32)
     # Non-PIE: the heap handed to the guest (thread handles, TLS) must stay below 1 TiB (loader.c).
     set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fno-pie>")
     add_link_options(-no-pie)
+else()
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fstack-protector-strong>")
 endif()
 
 if (NOT PROJECT_VERSION MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)")
@@ -133,6 +141,14 @@ if (WIN32)
     target_compile_options(aln-memory-windows-tests PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(aln-memory-windows-tests PRIVATE onecore -pthread)
     target_link_options(aln-memory-windows-tests PRIVATE -Wl,--disable-high-entropy-va)
+    # Executable memory and DLL search hardening (tools/test.ps1); not part of the default build.
+    add_executable(aln-windows-hardening-tests EXCLUDE_FROM_ALL tests/windows_hardening_tests.cpp gpu/shim/aln_dual_code.cpp)
+    target_include_directories(aln-windows-hardening-tests PRIVATE gpu/shim gpu/third_party/xbyak)
+    target_compile_definitions(aln-windows-hardening-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+    target_compile_definitions(aln-windows-hardening-tests PRIVATE _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000007)
+    set_target_properties(aln-windows-hardening-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_options(aln-windows-hardening-tests PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(aln-windows-hardening-tests PRIVATE onecore)
     # Relink when the application icon, the manifest or the version changes.
     set_source_files_properties(src/alienation.rc PROPERTIES OBJECT_DEPENDS
         "${CMAKE_SOURCE_DIR}/packaging/icons/app-icon.ico;${CMAKE_SOURCE_DIR}/src/alienation.manifest;${CMAKE_BINARY_DIR}/generated/aln_version.h")
@@ -159,6 +175,13 @@ if (WIN32)
     target_link_options(alienation PRIVATE -Wl,--disable-high-entropy-va "SHELL:-Xlinker --stack -Xlinker 16777216,16777216"
         -Wl,--no-insert-timestamp)
     target_link_libraries(alienation PRIVATE aln_launcher alngpu SDL3::SDL3 Freetype::Freetype ZLIB::ZLIB onecore bcrypt ws2_32 -pthread)
+    # Windows Release: ThinLTO across the program and the project libraries it links, the LTO backend at the same -O2
+    # as the compile (the level the tests run). The Release program is a different layout from the development
+    # build's; VirusTotal's ML engine flagged the non-LTO layout of 0.2.2. trg-updater has its own sources, no LTO.
+    foreach(lto_target alienation alngpu aln_launcher aln_launcher_core trg_core trg_launcher aln_imgui_sdl)
+        target_compile_options(${lto_target} PRIVATE "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:-flto=thin>")
+    endforeach()
+    target_link_options(alienation PRIVATE "$<$<CONFIG:Release>:-flto=thin;-Wl,--lto-O2;-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto-cache>")
 else()
     # -rdynamic: fault reports name host symbols (dladdr).
     target_link_options(alienation PRIVATE -rdynamic)

@@ -521,6 +521,10 @@ static const char *command_line(int argc, char **argv) {
 #endif
 }
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    /* The current directory leaves the DLL search path: every DLL the game ships lies beside it. */
+    SetDllDirectoryW(L"");
+#endif
     setvbuf(stdout, NULL, _IONBF, 0);
     /* tools\build.ps1: the launcher's boot image builder on a prepared game folder, without starting anything. */
     if (argc == 4 && !strcmp(argv[1], "--prepare-image")) {

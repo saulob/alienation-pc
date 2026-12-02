@@ -201,11 +201,38 @@ bool ValidateInstalledAddonDir(const fs::path& dir, std::string_view title_id, A
     return !walk_ec;
 }
 
+bool RemoveReparsePoint(const fs::path& path, std::error_code& ec) {
+#ifdef _WIN32
+    if (RemoveDirectoryW(path.c_str()) || DeleteFileW(path.c_str())) {
+        return true;
+    }
+    ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+    return false;
+#else
+    return fs::remove(path, ec);
+#endif
+}
+
+// A reparse point is removed itself, never followed: libc++'s remove_all recurses into a Windows junction.
+bool RemoveAddonTree(const fs::path& path, std::error_code& ec) {
+    ec.clear();
+#ifdef _WIN32
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return RemoveReparsePoint(path, ec);
+    }
+#endif
+    if (fs::is_symlink(fs::symlink_status(path, ec))) {
+        return RemoveReparsePoint(path, ec);
+    }
+    fs::remove_all(path, ec);
+    return !ec;
+}
+
 std::string RemoveDirectoryWithRetry(const fs::path& directory) {
     for (int attempt = 0; attempt < 10; ++attempt) {
         std::error_code ec;
-        fs::remove_all(directory, ec);
-        if (!ec) {
+        if (RemoveAddonTree(directory, ec)) {
             return {};
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -221,8 +248,7 @@ std::string CleanupAddonStaging(const fs::path& directory) {
     }
     for (int attempt = 0; attempt < 10; ++attempt) {
         std::error_code ec;
-        fs::remove_all(directory, ec);
-        if (!ec) {
+        if (RemoveAddonTree(directory, ec)) {
             return {};
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -232,11 +258,15 @@ std::string CleanupAddonStaging(const fs::path& directory) {
 }
 
 fs::path AddonRoot(const GameRoots& roots, std::string_view title_id) {
-    if (!IsSafeTitleId(title_id) || roots.prepared.empty() || !roots.prepared.is_absolute()) {
+    if (!IsSafeTitleId(title_id) || roots.prepared.empty()) {
         return {};
     }
     std::error_code ec;
-    const fs::path game = fs::weakly_canonical(roots.prepared.parent_path(), ec);
+    const fs::path absolute = fs::weakly_canonical(fs::absolute(roots.prepared, ec), ec);
+    if (ec || absolute.empty() || absolute == absolute.root_path()) {
+        return {};
+    }
+    const fs::path game = fs::weakly_canonical(absolute.parent_path(), ec);
     return ec || game.empty() || game == game.root_path() ? fs::path() : game / "addcont" / std::string(title_id);
 }
 

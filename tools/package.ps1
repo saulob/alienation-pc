@@ -3,17 +3,17 @@
   Packages the tested build as dist\AlienationPC-v<version>-windows-x64 (folder, ZIP and .zip.sha256). Local only:
   nothing is published, tagged or uploaded.
 .DESCRIPTION
-  Builds with tools\build.ps1 (the one RelWithDebInfo configuration) unless -SkipBuild, then stages alienation.exe
-  and trg-updater.exe without their debug information, the MSYS2 DLLs it loads (found by walking its imports), README.txt, LICENSE.txt,
-  the licence texts and recomplauncher.json. The debug information goes to
-  dist\<name>-symbols\, which is not packaged.
+  Builds Release with tools\build.ps1 -Config Release unless -SkipBuild, checks the actual CMake cache, compiler commands
+  and pending work, then stages alienation.exe and trg-updater.exe without their debug information, the MSYS2 DLLs it
+  loads (found by walking its imports), README.txt, LICENSE.txt, the licence texts and recomplauncher.json. The debug
+  information goes to dist\<name>-symbols\, which is not packaged.
   The staging folder is checked by tools\check-release-folder.ps1 before the ZIP is written, and the finished ZIP and
   its .zip.sha256 are checked again through an extraction into a temporary folder. The version is the project VERSION in
-  CMakeLists.txt.
+  CMakeLists.txt. A RelWithDebInfo, stale or incomplete build is refused before anything is staged.
 .PARAMETER SkipBuild
-  Packages the existing build\cmake\clang64\bin\alienation.exe and trg-updater.exe.
+  Packages the existing build\cmake\clang64-release Release build; refuses another configuration or pending work.
 .PARAMETER Clean
-  Passes -Clean to tools\build.ps1.
+  Passes -Clean to tools\build.ps1 (deletes build\cmake\clang64-release first).
 .PARAMETER VerifyOnly
   Only checks an existing staged folder or ZIP with tools\check-release-folder.ps1, then exits.
 .EXAMPLE
@@ -44,8 +44,10 @@ if ($VerifyOnly) {
     if (-not (Invoke-ReleaseCheck $VerifyOnly)) { exit 1 }
     return
 }
-$loader = Join-Path $root 'build\cmake\clang64\bin\alienation.exe'
-$updater = Join-Path $root 'build\cmake\clang64\bin\trg-updater.exe'
+$config = 'Release'
+$buildDir = Get-BuildConfigDirectory $config
+$loader = Join-Path $buildDir 'bin\alienation.exe'
+$updater = Join-Path $buildDir 'bin\trg-updater.exe'
 $tc = Resolve-Toolchain 'auto'
 $bin = $tc.Bin
 $prefix = Split-Path $bin -Parent
@@ -77,6 +79,11 @@ $BuiltInLicenses = [ordered]@{
     'miniz'         = 'gpu\third_party\miniz\LICENSE'
     'nanosvg'       = 'launcher\third_party\nanosvg\LICENSE.txt'
     'xbyak'         = 'gpu\third_party\xbyak\COPYRIGHT'
+    'boost'         = 'packaging\licenses\boost\LICENSE'
+    'robin-map'     = 'packaging\licenses\robin-map\LICENSE'
+    'VulkanMemoryAllocator' = 'packaging\licenses\VulkanMemoryAllocator\LICENSE'
+    'vulkan-headers' = 'packaging\licenses\vulkan-headers\LICENSE'
+    'compiler-rt'   = 'packaging\licenses\compiler-rt\LICENSE'
 }
 # MSYS2 packages compiled in as headers or static libraries.
 $StaticPackages = @('fmt', 'boost', 'robin-map', 'vulkan-memory-allocator', 'vulkan-headers', 'compiler-rt')
@@ -118,12 +125,16 @@ $symbols = Join-Path $dist "$name-symbols"
 $zip = Join-Path $dist "$name.zip"
 $shaFile = Join-Path $dist "$name.zip.sha256"
 
-Write-Step "Alienation PC $version - Windows release package (local only)"
+Write-Step "Alienation PC $version - Windows release package (Release, local only)"
 if (-not $SkipBuild) {
-    $build = @{}
+    $build = @{ Config = $config }
     if ($Clean) { $build.Clean = $true }
     & (Join-Path $PSScriptRoot 'build.ps1') @build
     if ($LASTEXITCODE -ne 0) { Stop-Tool 'Build failed' }
+}
+$releaseProblems = @(Get-ReleaseBuildProblems $buildDir 'alienation.exe')
+if ($releaseProblems.Count) {
+    Stop-Tool ("the official package requires a completed Release build: " + ($releaseProblems -join '; '))
 }
 if (-not (Test-Path -LiteralPath $loader)) { Stop-Tool "Missing $loader (run without -SkipBuild)" }
 if (-not (Test-Path -LiteralPath $updater)) { Stop-Tool "Missing $updater (run without -SkipBuild)" }
@@ -147,12 +158,15 @@ function Test-ReleaseProgram([string]$Path) {
     return $null
 }
 
-Write-Step 'Staging alienation.exe without debug information or symbols'
+Write-Step 'Staging alienation.exe without debug information, symbols or debug link'
 $debugFile = Join-Path $symbols 'alienation.debug'
 & $objcopy --only-keep-debug $loader $debugFile
 if ($LASTEXITCODE -ne 0) { Stop-Tool 'llvm-objcopy --only-keep-debug failed' }
-& $objcopy --strip-all "--add-gnu-debuglink=$debugFile" $loader (Join-Path $stage 'alienation.exe')
+# No debug link: its section name needs a COFF string table, which would sit after the last section. The symbols
+# folder belongs to this version and the linker's build id stays in the program; nothing reads the debug link.
+& $objcopy --strip-all $loader (Join-Path $stage 'alienation.exe')
 if ($LASTEXITCODE -ne 0) { Stop-Tool 'llvm-objcopy --strip-all failed' }
+foreach ($problem in Get-PeDebugMetadataProblems (Join-Path $stage 'alienation.exe')) { Stop-Tool $problem }
 
 Write-Step 'Staging trg-updater.exe without debug information or symbols'
 $updaterDebug = Join-Path $symbols 'trg-updater.debug'
@@ -194,7 +208,9 @@ Copy-Item -LiteralPath (Join-Path $root 'LICENSE') (Join-Path $stage 'LICENSE.tx
 Copy-Item -LiteralPath (Join-Path $root 'packaging\licenses\THIRD-PARTY-LICENSES.txt') $licenses
 foreach ($component in $BuiltInLicenses.Keys) {
     $source = Join-Path $root $BuiltInLicenses[$component]
-    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { Stop-Tool "Missing licence file: $source" }
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or (Get-Item -LiteralPath $source).Length -eq 0) {
+        Stop-Tool "Missing or empty licence file: $source"
+    }
     New-Item -ItemType Directory -Force (Join-Path $licenses $component) | Out-Null
     Copy-Item -LiteralPath $source (Join-Path $licenses $component)
 }
@@ -206,8 +222,11 @@ foreach ($short in @($owners.Keys) + $StaticPackages) {
     foreach ($file in $info.Licenses) {
         $relative = $file.Substring($file.IndexOf('/share/licenses/') + '/share/licenses/'.Length).Replace('/', '\')
         $target = Join-Path $licenses $relative
-        New-Item -ItemType Directory -Force (Split-Path $target -Parent) | Out-Null
-        Copy-Item -LiteralPath (Join-Path $prefix ($file.Substring($file.IndexOf('/share/licenses/') + 1))) $target
+        # The repository's reviewed copy already has the full text for the compiled-in components.
+        if (-not (Test-Path -LiteralPath $target)) {
+            New-Item -ItemType Directory -Force (Split-Path $target -Parent) | Out-Null
+            Copy-Item -LiteralPath (Join-Path $prefix ($file.Substring($file.IndexOf('/share/licenses/') + 1))) $target
+        }
     }
     $use = if ($owners.Contains($short)) { $owners[$short] -join ', ' } else { 'compiled in' }
     $manifest.Add('')

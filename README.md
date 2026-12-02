@@ -18,7 +18,7 @@
 
 ## Status
 
-- **v0.2.1 is the current release** (see [docs/releases/v0.2.1.md](docs/releases/v0.2.1.md)); v0.1.0 was the first public release.
+- **v0.2.2 is the current release** (see [docs/releases/v0.2.2.md](docs/releases/v0.2.2.md)); v0.1.0 was the first public release.
 - **Windows is the primary tested platform.** The Linux x86_64 AppImage and Steam Deck support are **experimental**: they are checked headlessly, but have not been tested on Steam Deck hardware.
 - **Vulkan is the only supported release renderer.**
 - **Online 2-player** gameplay has been tested by hand. **3 and 4-player** online protocol and session paths are validated headlessly and have had less manual gameplay testing.
@@ -219,6 +219,7 @@ the Controls page, and the F1 Options menu has the same page. The cheats are:
 - Damage Multiplier (Off / 2x / 4x / 6x / 10x / 100x)
 - No Clip (Off / On): Player 1 walks through walls and obstacles without falling; chosen for one session (launcher
   or in game), never saved
+- Stealth Mode (Off / On): local players are ignored by enemy sight and targeting
 
 All settings are **Off** by default. The launcher saves the settings, not the actions; F10 changes last only for the
 running session. They are
@@ -226,8 +227,8 @@ meant for offline and local play: **Online Play** (the launcher switch or `ALN_O
 then only says so.
 
 **Status:** every row hooks the game's own scripts on all three builds, verified against the game files. All but
-Add XP Multiplier (+1x) are confirmed in play; No Clip so far only on Windows with CUSA00062 1.06. Details:
-[docs/CHEATS.md](docs/CHEATS.md).
+Add XP Multiplier (+1x) and Stealth Mode are confirmed in play; No Clip and Stealth Mode so far only on Windows with
+CUSA00062 1.06. Details: [docs/CHEATS.md](docs/CHEATS.md).
 
 ## Bug Report
 
@@ -291,7 +292,7 @@ The executable is `build\cmake\clang64\bin\alienation.exe`. Start it yourself; t
 
 ## Building (Linux) and packaging
 
-`tools/build.sh` builds on Linux x86_64 with Clang, CMake and Ninja; `tools/build.sh --test` is the Linux test gate (every portable suite, the Python and lobby suites, the platform parity summary). `tools\package.ps1` makes the Windows ZIP, `tools/package-linux.sh` the AppImage (built on Ubuntu 20.04), and `tools\package-release.ps1` both in one run through WSL2. Nothing is published by these scripts. See [docs/LINUX.md](docs/LINUX.md).
+`tools/build.sh` builds on Linux x86_64 with Clang, CMake and Ninja; `tools/build.sh --test` is the Linux test gate (every portable suite, the Python and lobby suites, the platform parity summary). Development builds are `RelWithDebInfo`; the official packagers build `Release` and refuse a stale or differently configured build. `tools\package.ps1` makes the Windows ZIP, `tools/package-linux.sh` the AppImage (built on Ubuntu 20.04), and `tools\package-release.ps1` both in one run through WSL2. Nothing is published by these scripts. See [docs/LINUX.md](docs/LINUX.md).
 
 ## Layout
 

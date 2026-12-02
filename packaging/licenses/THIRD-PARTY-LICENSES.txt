@@ -3,8 +3,10 @@ below) GPL-2.0-only, so the program is distributed under GPL-2.0 (LICENSE.txt); 
 https://github.com/saulob/alienation-pc. The loader, runtime and video core lineage is listed in
 docs/REFERENCES.md and gpu/VENDOR.txt of the source.
 
-In the release package, the licence texts named below are in licenses\<folder>\, and licenses\MSYS2-PACKAGES.txt
-lists the exact version and source package of every DLL that ships next to alienation.exe.
+In the Windows package, the licence texts named below are in licenses\<folder>\, and licenses\MSYS2-PACKAGES.txt
+lists the exact version and source package of every MSYS2 dependency that ships next to alienation.exe or is compiled
+into it. In the Linux AppImage they are in usr/share/licenses/AlienationPC/<folder>/, and SYSTEM-PACKAGES.txt beside
+this file lists the same for its bundled libraries and compiled-in headers.
 
 
 ========================================================================
@@ -57,11 +59,12 @@ nanosvg                     zlib. Copyright (c) 2013-14 Mikko Mononen.          
                             nsvgParseFromFile, marked in nanosvg.h.
 xbyak                       BSD-3-Clause. Copyright (c) 2007 MITSUNARI Shigeo.                   licenses\xbyak
 fmt                         MIT                                                                  licenses\fmt
-Boost (headers)             BSL-1.0                                                              licenses\boost
-tsl robin-map               MIT                                                                  licenses\robin-map
-Vulkan Memory Allocator     MIT                                                                  licenses\VulkanMemoryAllocator
-Vulkan headers              Apache-2.0 OR MIT                                                    licenses\vulkan-headers
-LLVM compiler-rt builtins   Apache-2.0 WITH LLVM-exception                                       licenses\compiler-rt
+Boost (headers)             BSL-1.0. The full licence text is in this folder.                     licenses\boost
+tsl robin-map               MIT. The full licence text is in this folder.                         licenses\robin-map
+Vulkan Memory Allocator     MIT. The full licence text is in this folder.                         licenses\VulkanMemoryAllocator
+Vulkan headers              Apache-2.0 OR MIT. The Khronos notice and the full Apache-2.0 text
+                            are in this folder.                                                  licenses\vulkan-headers
+LLVM compiler-rt builtins   Apache-2.0 WITH LLVM-exception. The full text is in this folder.      licenses\compiler-rt
 
 TRG Launcher 1.1.0 (https://github.com/TekRantGaming/trg-launcher, b384a28c712c9320eea8f9d50639dec49981b6c1)
   MIT License. Copyright (c) 2026 TekRantGaming.

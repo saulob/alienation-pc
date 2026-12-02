@@ -140,7 +140,10 @@ Add-Exes $s @(
 )
 
 $s = 'Memory'
-Add-Exes $s @(, @('aln-memory-windows-tests', 'Windows guest memory: SEC_RESERVE, commit, 1455 fallback, aliases, protections, GPU tracking, rollback, multi-process', 200))
+Add-Exes $s @(
+    , @('aln-memory-windows-tests', 'Windows guest memory: SEC_RESERVE, commit, 1455 fallback, aliases, protections, GPU tracking, rollback, multi-process', 200)
+    , @('aln-windows-hardening-tests', 'Windows hardening: SRT walker code written through a read-write view and run from a read-execute view of the same pages (never both, fault patches through the writable alias, Xbyak''s own RWX buffer no longer used), the walker views are made with the guest memory''s section calls, the game takes the current directory out of the DLL search path and the update helper loads later DLLs from System32 only, the game''s manifest declares asInvoker, stack protection in the Windows build')
+)
 
 $s = 'Graphics patches'
 Add-Exes $s @(
@@ -269,11 +272,13 @@ if (Get-WranglerScript) {
 $s = 'Packaging and install'
 Add-Suite $s 'exe' 'aln-game-install-tests' 'Install game and Reinstall game (PKG, external extracted folder, game\extracted and game\prepared sources) and Install update: EUR base and 1.06, complete package, ASIA/KR base, refusals, staging/backup/image/ancestor overlap and unsafe destination paths; ALN-R8P4L: version management (a ready complete 1.06 behind an active 1.00 is activated by Install update, replaced only when confirmed, switching versions copies nothing, Remove update only with a ready base, interrupted swaps put back, locked files, DLC follows the active version, saves and DLC kept); ALN-ISSUE15: synthetic fixtures shared with RecompLauncher setup (tests\install_fixtures.h)' @{ Packages = $true }
 Add-Suite $s 'exe' 'aln-build-diagnostics-tests' 'unsupported builds (D10B7C): identification, SELF/ELF layout, modules and the in-memory image, production locators and verifiers on synthetic images, stream.dat blocks and bytecode, safe reads (links, traversal, limits, cancel), the report through Bug Report, refusal without writing; the prepared builds and real packages as positive controls' @{ Packages = $true }
-Add-Suite $s 'exe' 'aln-update-tests' 'updater (no network); address policy: hosts, ports, user info and dot segments that would leave the release prefix; ALN-ISSUE15: recomplauncher.json accepted at the release root only, the repository manifest staged unchanged, installed with saves and settings kept'
+Add-Suite $s 'exe' 'aln-update-tests' 'updater (no network); a link planted in the staging folder, or a file already in it, never receives an archive file and fails the staging checks; address policy: hosts, ports, user info and dot segments that would leave the release prefix; ALN-ISSUE15: recomplauncher.json accepted at the release root only, the repository manifest staged unchanged, installed with saves and settings kept'
 Add-Suite $s 'exe' 'aln-update-network-tests' 'Q8M4Z launcher responsiveness: the stale update workspace cleanup runs off the caller''s thread (a slow one never delays the controller built before the launcher''s first frame), is joined and stopped with the controller (nothing removed after it is destroyed) and an exception in it ends nothing and still removes only stale trg-update-* folders of an isolated temporary root; updater on a loopback server: no release yet (404), failures, stalls, redirects, retries, production address and asset names; transient and final statuses without automatic retry, Content-Length (exact, missing, short, chunked, cut) and byte limits, silent and dripping servers against the total timeout, cancel and controller teardown mid-transfer, .part never replacing the previous file, caller headers kept from other origins, large redirect bodies; Linux: curl ignores .curlrc, curl exit 0 without an HTTP status refused, poll() errors and interruptions with curl killed and reaped, private workspace'
 Add-Suite $s 'exe' 'aln-update-helper-tests' 'update helper'
-Add-Suite $s 'python' 'tests\release_contract_tests.py' 'one version source, updater address and asset names, desktop entry, AppStream metadata, packager lists, LGPL FFmpeg pin, release notes (ALN-ISSUE15: packagers changed)'
-Add-Suite $s 'script' 'tools\test-release-check.ps1' 'release checker: a clean folder and ZIP pass; game data, player data, logs, updater leftovers, debug markers and local paths are refused; ALN-ISSUE15: recomplauncher.json required at the root (folder and ZIP), the repository copy byte for byte, format 1, no other JSON' @{ Host = $hostExe }
+Add-Suite $s 'python' 'tests\release_contract_tests.py' 'one version source, updater address and asset names, desktop entry, AppStream metadata, packager lists and compiled-in licence texts, LGPL FFmpeg pin, release notes (ALN-ISSUE15: packagers changed)'
+Add-Suite $s 'python' 'tests\release_config_tests.py' 'official packagers build Release and keep the RelWithDebInfo development default; CMakeLists.txt sets Release to the tested -O2 -g -DNDEBUG with fixed debug paths and never -O3; the Release gate rejects the wrong configuration, another optimization level, no -g, unfixed debug paths and pending work (the shell gate is exercised on Linux)'
+Add-Suite $s 'script' 'tests\release_config_tests.ps1' 'the Release packaging gate: the CMake cache, compiler/linker commands and pending work decide; RelWithDebInfo, stale builds, -O3 or another optimization level, a build without -g or without fixed debug paths, and Windows compile commands without -fstack-protector-strong are refused; the release check''s PE protections (ASLR, DEP, high-entropy ASLR where required, GUI subsystem, asInvoker in the game''s manifest, no writable and executable section) and the game staged without a debug link, debug sections, COFF string table or data after its sections' @{ Host = $hostExe }
+Add-Suite $s 'script' 'tools\test-release-check.ps1' 'release checker: a clean folder and ZIP pass; game data, player data, logs, updater leftovers, missing licence files, debug markers and local paths are refused; ALN-ISSUE15: recomplauncher.json required at the root (folder and ZIP), the repository copy byte for byte, format 1, no other JSON' @{ Host = $hostExe }
 Add-Suite $s 'script' 'tests\release_inputs_tests.ps1' 'reviewed AppImage runtime: the pinned runtime from the cache or an import, never another file; same pins and patch as the sibling ports' @{ Host = $hostExe }
 
 $s = 'RecompLauncher'
@@ -850,6 +855,11 @@ Write-Host "Working tree snapshots: $($diagnostics.Path)"
 
 try {
     foreach ($name in $environment.Keys) { [Environment]::SetEnvironmentVariable($name, $environment[$name]) }
+    $residue = Invoke-TreeSnapshot @('check', $root)
+    if ($residue.Code -ne 0) {
+        $script:TreeStopped = $true
+        throw ("Unexpected repository residue was found and was NOT deleted:`n" + ($residue.Lines -join "`n"))
+    }
     $snapshot = Invoke-TreeSnapshot @('snapshot', $root, $script:TreeBefore)
     if ($snapshot.Code -ne 0) { $script:TreeStopped = $true; throw "Cannot capture initial working tree: $($snapshot.Lines -join ' ')" }
     $snapshot.Lines | ForEach-Object { Write-Host $_ }
@@ -967,6 +977,7 @@ try {
     if (-not $script:Finished) { Write-Host 'Run stopped before the last suite finished; its process was ended and no summary is written.' -ForegroundColor Yellow }
     foreach ($name in $environment.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name]) }
     if (-not $script:TreeStopped) { Remove-TestTempDirectory $fixture }
+    Remove-TestTempDirectory $diagnostics
 }
 
 # ---------------------------------------------------------------------------------------------------------------------

@@ -179,6 +179,9 @@ private:
         std::size_t page_index{cpu_address >> TRACKER_HIGHER_PAGE_BITS};
         u64 page_offset{cpu_address & TRACKER_HIGHER_PAGE_MASK};
         while (remaining_size > 0) {
+            if (page_index >= NUM_HIGH_PAGES) {
+                return false;
+            }
             const std::size_t copy_amount{
                 std::min<std::size_t>(TRACKER_HIGHER_PAGE_SIZE - page_offset, remaining_size)};
             auto* manager{top_tier[page_index]};

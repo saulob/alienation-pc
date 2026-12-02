@@ -310,8 +310,15 @@ std::optional<TextureCache::PendingDownload> TextureCache::RecordImageDownload(I
     return PendingDownload{image.info.guest_address, download_size, download};
 }
 
+// Guest memory of an image another thread may unmap meanwhile: unmapped holes read as zero, never fault.
+static u64 HashGuestMemory(VAddr address, u32 size) {
+    std::vector<u8> bytes(size);
+    Core::Memory::Instance()->CopySparseMemory(address, bytes.data(), size);
+    return XXH3_64bits(bytes.data(), size);
+}
+
 std::optional<TextureCache::PendingImageSample> TextureCache::SampleImage(u64 uid) {
-    // GPU command thread only: the slot vector is not mutated while this runs, and the sample is bounded to one copy.
+    std::scoped_lock lock{mutex};
     Image* source = nullptr;
     for (Image& image : slot_images) {
         if (image.image_uid == uid) {
@@ -352,7 +359,7 @@ std::optional<TextureCache::PendingImageSample> TextureCache::SampleImage(u64 ui
         return PendingImageSample{out, {}};
     }
     out->download_bytes = download_size;
-    out->guest_hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address), download_size);
+    out->guest_hash = HashGuestMemory(image.info.guest_address, download_size);
     const auto staging = runtime.GetStagingPool().Request(download_size, MemoryType::HostCached, 16, true);
     const vk::BufferImageCopy region = {
         .bufferOffset = staging.offset,
@@ -382,8 +389,7 @@ std::optional<TextureCache::PendingImageSample> TextureCache::SampleImage(u64 ui
                                   std::memcpy(out->gpu_words.data(), staging.mapped,
                                               std::min<std::size_t>(download_size, sizeof(out->gpu_words)));
                                   out->guest_stable =
-                                      XXH3_64bits(std::bit_cast<const u8*>(guest_address), download_size) ==
-                                      out->guest_hash;
+                                      HashGuestMemory(guest_address, download_size) == out->guest_hash;
                                   runtime.GetStagingPool().FreeDeferred(staging);
                               }};
 }

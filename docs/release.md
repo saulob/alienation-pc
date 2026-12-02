@@ -11,8 +11,9 @@ read it. Nothing is published, tagged or uploaded by these tools.
     pwsh -NoProfile -ExecutionPolicy Bypass -File tools\package.ps1 -SkipBuild            # package the existing build
     pwsh -NoProfile -ExecutionPolicy Bypass -File tools\package.ps1 -VerifyOnly dist\<name>.zip
 
-`tools\package.ps1` builds with `tools\build.ps1` (the one `RelWithDebInfo` configuration: it is what is tested, and the
-debug information is split off), stages the allowlisted files into `dist\AlienationPC-v<version>-windows-x64\`, runs
+`tools\package.ps1` builds with `tools\build.ps1 -Config Release` into `build\cmake\clang64-release` (development and
+test builds stay `RelWithDebInfo`), checks the CMake cache, the actual compiler commands and that Ninja has no pending
+work, then stages the allowlisted files into `dist\AlienationPC-v<version>-windows-x64\`, runs
 `tools\check-release-folder.ps1` on it, writes `AlienationPC-v<version>-windows-x64.zip` and `.zip.sha256` next to it, then
 extracts the ZIP into a temporary folder and checks it again.
 
@@ -24,6 +25,7 @@ caches, dumps, symbols, RenderDoc or Vulkan layers, updater workspaces or `trg-u
 `DEBUG_SAULO` text. The checker also refuses a DLL that nothing imports, ANGLE (`libEGL.dll`, `libGLESv2.dll`: nothing in the release loads them), an `alienation.exe` whose
 version differs from the folder name, and a `trg-updater.exe` that imports anything but Windows.
 
+A `RelWithDebInfo`, stale or incomplete build is refused before anything is staged, on both platforms.
 `recomplauncher.json` (Issue #15) is the one JSON file a release may hold, only at its root, next to `alienation.exe`.
 From v0.2.1 every Windows ZIP and every AppImage carries it, and the checkers refuse a release whose copy is missing or
 differs from the repository's `recomplauncher.json` by a single byte. See [RecompLauncher](#recomplauncher) below.
@@ -82,10 +84,10 @@ nothing changes.
 
 Updating from older releases:
 
-| Installed | Built-in updater with the v0.2.1 ZIP |
+| Installed | Built-in updater with the v0.2.2 ZIP |
 | --- | --- |
 | v0.2.0 | installs it; `recomplauncher.json` is the one JSON file it accepts, at the release root |
-| v0.1.0, v0.1.1 | refuses it with "The update archive contains a protected path: AlienationPC-v0.2.1-windows-x64/recomplauncher.json." The refusal happens while unpacking into its staging folder, so the installed game, settings and saves are untouched. These players download the ZIP once by hand and extract it over their folder (the release notes must say so); the updater they get then accepts later releases. |
+| v0.1.0, v0.1.1 | refuses it with "The update archive contains a protected path: AlienationPC-v0.2.2-windows-x64/recomplauncher.json." The refusal happens while unpacking into its staging folder, so the installed game, settings and saves are untouched. These players download the ZIP once by hand and extract it over their folder (the release notes must say so); the updater they get then accepts later releases. |
 | AppImage, any version | installs it; the AppImage is replaced as one file |
 
 There is no safer layout. Those updaters refuse every `.json` file (`kProtectedExtensions`) and download only the exact

@@ -285,6 +285,7 @@ WINDOWS_ONLY_SUITES = {
     'aln-crash-guard-tests': 'the loader\'s POSIX fault handler; no Windows crash guard on Linux',
     'aln-log-tests': 'runtime_log_posix.c; the Windows test covers closed standard handles',
     'aln-update-helper-tests': 'the AppImage replaces itself without trg-updater.exe (aln-update-tests)',
+    'aln-windows-hardening-tests': 'none: section views, the DLL search path and trg-updater.exe are Windows only',
 }
 LINUX_ONLY_SUITES = ('aln-runtime-tests', 'aln-sigpipe-tests')
 # Linux has no Windows API for these; everything else must be offered on Linux too.

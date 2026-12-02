@@ -2,10 +2,13 @@
 # Packages the tested Linux build as dist/AlienationPC-v<version>-x86_64.AppImage (and its .sha256). Local
 # only: nothing is published, tagged or uploaded. The Linux counterpart of tools/package.ps1.
 #
-#   tools/package-linux.sh              build with tools/build.sh, then package
-#   tools/package-linux.sh --skip-build package the existing build/cmake/linux/bin/alienation
+#   tools/package-linux.sh              build Release with tools/build.sh, then package
+#   tools/package-linux.sh --clean      delete build/cmake/linux-release first, then build and package
+#   tools/package-linux.sh --skip-build package the existing Release build/cmake/linux-release/bin/alienation
 #   tools/package-linux.sh --out-dir DIR  write the AppImage, .sha256 and symbols to DIR instead of dist/
 #   tools/package-linux.sh --verify DIR check an existing AppDir
+#
+# The official AppImage is always Release. A RelWithDebInfo or stale build is refused before anything is staged.
 #
 # Needs patchelf, binutils, curl, git and dpkg (Debian/Ubuntu: licence texts come from the packages of the bundled
 # libraries). Build on Ubuntu 20.04 (packaging/linux/ci-deps.sh): the glibc of the build host is the oldest one the
@@ -13,17 +16,22 @@
 # The patched AppImage runtime is built by tools/build-appimage-runtime.sh, which needs root or sudo (docs/LINUX.md).
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
-skip_build=0 verify_dir= out_dir=
+skip_build=0 clean=0 verify_dir= out_dir=
 while (($#)); do
     case $1 in
         --skip-build) skip_build=1 ;;
+        --clean) clean=1 ;;
         --out-dir) out_dir=${2:?--out-dir needs a folder}; shift ;;
         --verify) verify_dir=$(cd -- "${2:?--verify needs a folder}" && pwd) || exit 2; shift ;;
-        -h|--help) sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
     shift
 done
+if ((skip_build && clean)); then
+    echo 'ERROR: --clean and --skip-build cannot be used together' >&2
+    exit 2
+fi
 if [[ -n $out_dir ]]; then
     mkdir -p -- "$out_dir" && out_dir=$(cd -- "$out_dir" && pwd) || exit 2
 fi
@@ -106,6 +114,10 @@ check_appdir() { # dir [the AppImage file, whose runtime is an ELF too]
                 usr/share/icons/hicolor/256x256/apps/alienation-pc.png usr/bin/alienation \
                 usr/bin/assets/launcher/header-art.png usr/bin/assets/launcher/sponsor-heart.png \
                 usr/share/licenses/AlienationPC/THIRD-PARTY-LICENSES.txt \
+                usr/share/licenses/AlienationPC/boost/LICENSE usr/share/licenses/AlienationPC/robin-map/LICENSE \
+                usr/share/licenses/AlienationPC/VulkanMemoryAllocator/LICENSE \
+                usr/share/licenses/AlienationPC/vulkan-headers/LICENSE \
+                usr/share/licenses/AlienationPC/compiler-rt/LICENSE \
                 usr/share/licenses/AlienationPC/NotoSansTC/LICENSE-NotoSansTC.txt usr/share/doc/AlienationPC/README.txt; do
         [[ -e $dir/$leaf ]] || problem "missing: $leaf"
     done
@@ -176,15 +188,21 @@ version=$(sed -nE 's/^project\(alienation_pc VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/
 release_date=${ALN_RELEASE_DATE:-$(date -u +%Y-%m-%d)}
 [[ $release_date =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "ALN_RELEASE_DATE is not YYYY-MM-DD: $release_date"
 name=AlienationPC-v$version-x86_64
-loader=$root/build/cmake/linux/bin/alienation
+build_dir=$root/build/cmake/linux-release
+loader=$build_dir/bin/alienation
 dist=${out_dir:-$root/dist}
 work=$root/build/appimage
 appdir=$work/AppDir
 symbols=$dist/$name-symbols
 
-step "Alienation PC $version - Linux AppImage (local only)"
-((skip_build)) || "$root/tools/build.sh"
+step "Alienation PC $version - Linux AppImage (Release, local only)"
+if ((!skip_build)); then
+    build_args=(--config Release)
+    ((clean)) && build_args+=(--clean)
+    "$root/tools/build.sh" "${build_args[@]}"
+fi
 [[ -x $loader ]] || die "Missing $loader (run without --skip-build)"
+bash "$root/tools/check-release-build.sh" "$build_dir" "$loader"
 
 rm -rf "$appdir"
 mkdir -p "$dist" "$symbols" "$appdir/usr/bin" "$appdir/usr/lib/compat" "$appdir/usr/share/licenses/AlienationPC" \
@@ -270,9 +288,13 @@ declare -A built_in=(
     [NotoSans]=third_party/fonts/LICENSE-NotoSans.txt [NotoSansTC]=third_party/fonts/LICENSE-NotoSansTC.txt
     [imgui]=gpu/third_party/imgui/LICENSE.txt [magic_enum]=gpu/third_party/magic_enum/LICENSE
     [miniz]=gpu/third_party/miniz/LICENSE [nanosvg]=launcher/third_party/nanosvg/LICENSE.txt
-    [xbyak]=gpu/third_party/xbyak/COPYRIGHT)
+    [xbyak]=gpu/third_party/xbyak/COPYRIGHT
+    [boost]=packaging/licenses/boost/LICENSE [robin-map]=packaging/licenses/robin-map/LICENSE
+    [VulkanMemoryAllocator]=packaging/licenses/VulkanMemoryAllocator/LICENSE
+    [vulkan-headers]=packaging/licenses/vulkan-headers/LICENSE
+    [compiler-rt]=packaging/licenses/compiler-rt/LICENSE)
 for component in "${!built_in[@]}"; do
-    [[ -f ${built_in[$component]} ]] || die "Missing licence file: ${built_in[$component]}"
+    [[ -s ${built_in[$component]} ]] || die "Missing or empty licence file: ${built_in[$component]}"
     mkdir -p "$licenses/$component"
     install -m644 "${built_in[$component]}" "$licenses/$component/"
 done
@@ -285,6 +307,13 @@ manifest=$licenses/SYSTEM-PACKAGES.txt
 {
     echo "Libraries bundled in the AppImage, with the Ubuntu packages or sources they come from and their licence texts."
     echo "Libraries and drivers the player's system provides (glibc, Vulkan, X11/Wayland, audio) are not bundled."
+    echo
+    echo "Compiled in (headers or runtime, no shared library):"
+    echo "  boost 1.83.0 (BSL-1.0) boost/"
+    echo "  tsl robin-map 1.2.1 (MIT) robin-map/"
+    echo "  Vulkan Memory Allocator 3.4.0 (MIT) VulkanMemoryAllocator/"
+    echo "  Vulkan headers 1.4.350.1 (Apache-2.0 OR MIT) vulkan-headers/"
+    echo "  LLVM compiler-rt builtins from the Clang 20 toolchain (Apache-2.0 WITH LLVM-exception) compiler-rt/"
 } > "$manifest"
 for lib in $(cd "$appdir/usr/lib" && ls -- *.so* compat/*.so* 2>/dev/null | sed 's|.*/||' | sort -u); do
     path=${owners[$lib]:-}

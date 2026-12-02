@@ -126,6 +126,201 @@ function Invoke-Native([string]$File, [string[]]$Arguments = @()) {
     finally { $ErrorActionPreference = $previous }
 }
 
+# The development build and the official package build never share a directory or a CMake cache.
+function Get-BuildConfigDirectory([string]$Configuration) {
+    switch ($Configuration) {
+        'Release' { return (Join-Path $script:RepoRoot 'build\cmake\clang64-release') }
+        'RelWithDebInfo' { return (Join-Path $script:RepoRoot 'build\cmake\clang64') }
+        default { throw "Unsupported build configuration: $Configuration" }
+    }
+}
+
+# Problems that make a build directory unusable for an official package. The cache, the commands Ninja would run and the
+# pending-work plan are all checked: stripping alone cannot turn another configuration or optimization level into Release.
+function Get-ReleaseBuildProblems([string]$BuildDirectory, [string]$BinaryName = 'alienation.exe') {
+    $problems = New-Object System.Collections.Generic.List[string]
+    $cache = Join-Path $BuildDirectory 'CMakeCache.txt'
+    $manifest = Join-Path $BuildDirectory 'build.ninja'
+    if (-not (Test-Path -LiteralPath $cache -PathType Leaf)) {
+        $problems.Add("no CMake cache in $BuildDirectory (build Release first)")
+        return $problems.ToArray()
+    }
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+        $problems.Add("no build.ninja in $BuildDirectory (build Release first)")
+        return $problems.ToArray()
+    }
+    $typeLine = Select-String -LiteralPath $cache -Pattern '^CMAKE_BUILD_TYPE:STRING=(.+)$' | Select-Object -First 1
+    $type = if ($typeLine) { $typeLine.Matches[0].Groups[1].Value.Trim() } else { '' }
+    if ($type -ne 'Release') {
+        $problems.Add("CMAKE_BUILD_TYPE is '$type', not 'Release'")
+    }
+    foreach ($name in 'CMAKE_C_FLAGS_RELEASE', 'CMAKE_CXX_FLAGS_RELEASE') {
+        $line = Select-String -LiteralPath $cache -Pattern ('^' + [regex]::Escape($name) + ':STRING=(.+)$') | Select-Object -First 1
+        $flags = if ($line) { $line.Matches[0].Groups[1].Value } else { '' }
+        if ($flags -notmatch '(^|\s)-O2(\s|$)') { $problems.Add("$name has no -O2") }
+        if ($flags -match '(^|\s)-O(0|1|3|s|z|fast)(\s|$)') { $problems.Add("$name sets another optimization level than -O2") }
+        if ($flags -notmatch '(^|\s)-g(\s|$)') { $problems.Add("$name has no -g (the symbols folder would hold no debug information)") }
+        if ($flags -notmatch '(^|\s)-DNDEBUG(\s|$)') { $problems.Add("$name has no -DNDEBUG") }
+    }
+    $ninja = Get-Command ninja -ErrorAction SilentlyContinue
+    if (-not $ninja) {
+        $problems.Add('ninja was not found')
+        return $problems.ToArray()
+    }
+    $ninjaPath = $ninja.Source
+    $targets = & $ninjaPath -C $BuildDirectory -t targets all 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0 -and $targets -match '(?m)^build\.ninja:') {
+        & $ninjaPath -C $BuildDirectory build.ninja 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            $problems.Add('the build manifest could not be brought up to date')
+            return $problems.ToArray()
+        }
+    }
+    $gateTargets = @('alienation')
+    if ($env:OS -eq 'Windows_NT' -and $targets -match '(?m)^trg-updater:') {
+        $gateTargets += 'trg-updater'
+    }
+    $commands = & $ninjaPath -C $BuildDirectory -t commands @gateTargets 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        $problems.Add('the Release compile and link commands could not be read')
+    } else {
+        $lines = @($commands -split "`r?`n")
+        $compiles = @($lines | Where-Object { $_ -match '\s-c\s' })
+        if (-not $compiles.Count) {
+            $problems.Add('no compile command was found for the Release targets')
+        } else {
+            $missingO2 = @($compiles | Where-Object { $_ -notmatch '(^|\s)-O2(\s|$)' })
+            if ($missingO2.Count) { $problems.Add("$($missingO2.Count) of $($compiles.Count) compile commands lack -O2") }
+            $otherOpt = @($compiles | Where-Object { $_ -match '(^|\s)-O(0|1|3|s|z|fast)(\s|$)' })
+            if ($otherOpt.Count) { $problems.Add("$($otherOpt.Count) of $($compiles.Count) compile commands use another optimization level than -O2") }
+            $missingNdebug = @($compiles | Where-Object { $_ -notmatch '(^|\s)-DNDEBUG(\s|$)' })
+            if ($missingNdebug.Count) { $problems.Add("$($missingNdebug.Count) of $($compiles.Count) compile commands lack -DNDEBUG") }
+            $missingDebug = @($compiles | Where-Object { $_ -notmatch '(^|\s)-g(\s|$)' })
+            if ($missingDebug.Count) { $problems.Add("$($missingDebug.Count) of $($compiles.Count) compile commands lack -g") }
+            $missingPrefix = @($compiles | Where-Object { $_ -notmatch '(^|\s)-fdebug-prefix-map=' })
+            if ($missingPrefix.Count) { $problems.Add("$($missingPrefix.Count) of $($compiles.Count) compile commands lack -fdebug-prefix-map") }
+            if ($env:OS -eq 'Windows_NT') {
+                $unprotected = @($compiles | Where-Object { $_ -notmatch '(^|\s)-fstack-protector-strong(\s|$)' })
+                if ($unprotected.Count) {
+                    $problems.Add("$($unprotected.Count) of $($compiles.Count) Windows compile commands lack -fstack-protector-strong")
+                }
+            }
+        }
+        if ($env:OS -eq 'Windows_NT') {
+            $links = @($lines | Where-Object { $_ -notmatch '\s-c\s' -and $_ -match 'bin[\\/](alienation|trg-updater)' })
+            $stamped = @($links | Where-Object { $_ -notmatch '--no-insert-timestamp' })
+            if (-not $links.Count -or $stamped.Count) {
+                $problems.Add('a Windows link command has no --no-insert-timestamp')
+            }
+        }
+    }
+    $plan = [IO.Path]::GetTempFileName()
+    try {
+        Copy-Item -LiteralPath $manifest -Destination $plan -Force
+        $dry = & $ninjaPath -C $BuildDirectory -f $plan -n @gateTargets 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) {
+            $problems.Add('the pending-work plan could not be read')
+        } elseif ($dry -match '(?m)^\s*\[[0-9]+/[0-9]+\]') {
+            $problems.Add('the build has pending work; package only after a completed build')
+        }
+    } finally {
+        Remove-Item -LiteralPath $plan -Force -ErrorAction SilentlyContinue
+    }
+    $binary = Join-Path $BuildDirectory ('bin\' + $BinaryName)
+    if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
+        $problems.Add("missing $binary")
+    }
+    if ($gateTargets -contains 'trg-updater') {
+        $updaterBin = Join-Path $BuildDirectory 'bin\trg-updater.exe'
+        if (-not (Test-Path -LiteralPath $updaterBin -PathType Leaf) -and
+            -not (Test-Path -LiteralPath (Join-Path $BuildDirectory 'bin\trg-updater') -PathType Leaf)) {
+            $problems.Add("missing $updaterBin")
+        }
+    }
+    return $problems.ToArray()
+}
+
+function Get-PeProtectionProblems([string]$Path, [switch]$RequireHighEntropy, [switch]$RequireAsInvoker) {
+    $name = Split-Path $Path -Leaf
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $pe = if ($bytes.Length -ge 0x40) { [BitConverter]::ToInt32($bytes, 0x3c) } else { -1 }
+    if ($pe -le 0 -or $pe + 24 -gt $bytes.Length -or [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550) {
+        return @("${name}: not a PE file")
+    }
+    $optional = $pe + 24
+    $sectionTable = $optional + [BitConverter]::ToUInt16($bytes, $pe + 20)
+    $sectionCount = [BitConverter]::ToUInt16($bytes, $pe + 6)
+    if ($optional + 72 -gt $bytes.Length -or [BitConverter]::ToUInt16($bytes, $optional) -ne 0x20B -or
+        $sectionTable + 40 * $sectionCount -gt $bytes.Length) {
+        return @("${name}: not a complete PE32+ header")
+    }
+    $problems = New-Object System.Collections.Generic.List[string]
+    $characteristics = [BitConverter]::ToUInt16($bytes, $optional + 70)
+    if (-not ($characteristics -band 0x40)) { $problems.Add("${name}: ASLR (DYNAMIC_BASE) is off") }
+    if (-not ($characteristics -band 0x100)) { $problems.Add("${name}: DEP (NX_COMPAT) is off") }
+    if ($RequireHighEntropy -and -not ($characteristics -band 0x20)) { $problems.Add("${name}: high-entropy ASLR is off") }
+    $subsystem = [BitConverter]::ToUInt16($bytes, $optional + 68)
+    if ($subsystem -ne 2) { $problems.Add("${name}: not a Windows GUI program (PE subsystem ${subsystem}): it would open a console window") }
+    if ($RequireAsInvoker -and -not [Text.Encoding]::ASCII.GetString($bytes).Contains('requestedExecutionLevel level="asInvoker" uiAccess="false"')) {
+        $problems.Add("${name}: its manifest does not declare requestedExecutionLevel asInvoker")
+    }
+    for ($i = 0; $i -lt $sectionCount; $i++) {
+        $at = $sectionTable + 40 * $i
+        $flags = [BitConverter]::ToUInt32($bytes, $at + 36)
+        if (($flags -band 0x20000000L) -and ($flags -band 0x80000000L)) {
+            $section = [Text.Encoding]::ASCII.GetString($bytes, $at, 8).TrimEnd([char]0)
+            $problems.Add("${name}: section $section is writable and executable")
+        }
+    }
+    return $problems.ToArray()
+}
+
+# alienation.exe ships with no debug link or other debug section, no long section name, no COFF symbol or string table
+# and nothing after its last section (an Authenticode signature excepted). Its build id (the .buildid section and the
+# CodeView debug directory lld writes for a program linked with DWARF) stays: it names the matching symbols.
+function Get-PeDebugMetadataProblems([string]$Path) {
+    $name = Split-Path $Path -Leaf
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $pe = if ($bytes.Length -ge 0x40) { [BitConverter]::ToInt32($bytes, 0x3c) } else { -1 }
+    if ($pe -le 0 -or $pe + 24 -gt $bytes.Length -or [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550) {
+        return @("${name}: not a PE file")
+    }
+    $optional = $pe + 24
+    $sectionTable = $optional + [BitConverter]::ToUInt16($bytes, $pe + 20)
+    $sectionCount = [BitConverter]::ToUInt16($bytes, $pe + 6)
+    if ($optional + 112 -gt $bytes.Length -or [BitConverter]::ToUInt16($bytes, $optional) -ne 0x20B -or
+        $sectionTable + 40 * $sectionCount -gt $bytes.Length) {
+        return @("${name}: not a complete PE32+ header")
+    }
+    $problems = New-Object System.Collections.Generic.List[string]
+    # Data directory [4] is the certificate table, the one that holds a file offset.
+    $directories = [BitConverter]::ToUInt32($bytes, $optional + 108)
+    $certificateOffset = 0; $certificateSize = 0
+    if ($directories -gt 4 -and $optional + 152 -le $bytes.Length) {
+        $certificateOffset = [BitConverter]::ToUInt32($bytes, $optional + 144)
+        $certificateSize = [BitConverter]::ToUInt32($bytes, $optional + 148)
+    }
+    if ([BitConverter]::ToUInt32($bytes, $pe + 12) -ne 0) { $problems.Add("${name}: it has a COFF symbol or string table") }
+    $end = [int64]$sectionTable + 40 * $sectionCount
+    for ($i = 0; $i -lt $sectionCount; $i++) {
+        $at = $sectionTable + 40 * $i
+        $section = [Text.Encoding]::ASCII.GetString($bytes, $at, 8).TrimEnd([char]0)
+        # A '/n' name is a long name kept in the COFF string table (.gnu_debuglink, .debug_info, ...).
+        if ($section.StartsWith('/') -or $section.StartsWith('.debug') -or $section.StartsWith('.gnu_deb')) {
+            $problems.Add("${name}: it has the debug section $section")
+        }
+        $raw = [BitConverter]::ToUInt32($bytes, $at + 16)
+        if ($raw) { $end = [Math]::Max($end, [int64][BitConverter]::ToUInt32($bytes, $at + 20) + $raw) }
+    }
+    # A signature is the only data that may follow the sections, from the next 8-byte boundary to the end of the file.
+    if ($certificateSize -and [int64]$certificateOffset -ge $end -and [int64]$certificateOffset - $end -lt 8 -and
+        [int64]$certificateOffset + $certificateSize -eq $bytes.Length) {
+        $end = $bytes.Length
+    }
+    if ($bytes.Length -gt $end) { $problems.Add("${name}: it has $($bytes.Length - $end) bytes after its last section") }
+    return $problems.ToArray()
+}
+
 function Get-VenvPython {
     $path = Join-Path $script:RepoRoot '.venv\Scripts\python.exe'
     if (Test-Path -LiteralPath $path) { return $path }

@@ -28,7 +28,7 @@ $RecompManifest = 'recomplauncher.json'
 $AssetFiles = @('assets\launcher\header-art.png', 'assets\launcher\sponsor-heart.png')
 $RequiredLicenses = @('licenses\THIRD-PARTY-LICENSES.txt', 'licenses\MSYS2-PACKAGES.txt', 'licenses\NotoSansTC\LICENSE-NotoSansTC.txt')
 # The licence folders of what alienation.exe has compiled in or loads.
-$RequiredLicenseFolders = @('VulkanMemoryAllocator', 'xxhash')
+$RequiredLicenseFolders = @('VulkanMemoryAllocator', 'vulkan-headers', 'boost', 'robin-map', 'compiler-rt', 'xxhash')
 # Names that mean game data, a package, player data, caches, logs or build output; the same list as tools/package-linux.sh.
 $ForbiddenNames = @('game', 'user', 'user_data', 'user_data.migrating', 'logs', 'cache', 'build', 'prepared', 'extracted', 'image',
     'trophy', 'sce_sys', 'sce_module', 'online-instances', 'eboot.bin', 'param.sfo', 'alienation.ini', 'boot.bin', 'content.bin',
@@ -94,7 +94,14 @@ function Test-BinaryContent([string]$Base, $Problems) {
             if (-not $dlls.Contains($name)) { $Problems.Add("missing DLL: $name, needed by $(Split-Path $binary -Leaf)") }
         }
     }
+    if (Test-Path -LiteralPath $exe -PathType Leaf) {
+        # High-entropy ASLR stays off for the game: the PS4 address range it reserves must stay free.
+        foreach ($problem in Get-PeProtectionProblems $exe -RequireAsInvoker) { $Problems.Add($problem) }
+        # The game ships without a debug link, debug sections, symbols or data after its sections (docs/RELEASE_SECURITY.md).
+        foreach ($problem in Get-PeDebugMetadataProblems $exe) { $Problems.Add($problem) }
+    }
     if (Test-Path -LiteralPath $updaterExe -PathType Leaf) {
+        foreach ($problem in Get-PeProtectionProblems $updaterExe -RequireHighEntropy) { $Problems.Add($problem) }
         foreach ($import in Get-Imports $updaterExe $objdump) {
             if ($import.ToLowerInvariant() -notin $HelperSystemDlls -and $import -notmatch '^api-ms-win-') {
                 $Problems.Add("trg-updater.exe imports $import, which is not part of Windows")

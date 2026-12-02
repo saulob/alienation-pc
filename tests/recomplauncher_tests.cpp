@@ -160,9 +160,35 @@ void TestResolvedFolders(const fs::path& scratch) {
     CHECK(DefaultGameRoots(data).prepared == data / "game" / "prepared");
     CHECK(DefaultGameRoots(data).image == data / "game" / "image");
     CHECK(!fs::exists(data / "user") && !fs::exists(data / "game"));
-    // Explicit folders still win, as for any start.
-    const AlnPathRequest explicit_user{nullptr, nullptr, nullptr, "elsewhere-user", nullptr};
-    CHECK(aln_resolve_paths(&explicit_user, &out) == 1 && std::string(out.user_dir) == "elsewhere-user");
+    // Explicit paths still win, and every resolved path is absolute and lexically normalized.
+    const std::string relative_user = "elsewhere-user";
+    const AlnPathRequest explicit_user{nullptr, nullptr, nullptr, relative_user.c_str(), nullptr};
+    CHECK(aln_resolve_paths(&explicit_user, &out) == 1);
+    CHECK(PathFromUtf8(out.user_dir) == fs::absolute(relative_user).lexically_normal());
+    CHECK(PathFromUtf8(out.user_dir).is_absolute());
+
+    const fs::path absolute_user = scratch / "absolute-user";
+    const fs::path absolute_logs = scratch / "absolute-logs";
+    const std::string absolute_user_text = absolute_user.string();
+    const std::string absolute_logs_text = absolute_logs.string();
+    const AlnPathRequest explicit_absolute{nullptr, nullptr, nullptr, absolute_user_text.c_str(),
+                                           absolute_logs_text.c_str()};
+    CHECK(aln_resolve_paths(&explicit_absolute, &out) == 1);
+    CHECK(PathFromUtf8(out.user_dir) == absolute_user.lexically_normal());
+    CHECK(PathFromUtf8(out.logs_dir) == absolute_logs.lexically_normal());
+
+    const std::string relative_app0 = "elsewhere-app0";
+    const AlnPathRequest explicit_relative_app0{nullptr, nullptr, relative_app0.c_str(), nullptr, nullptr};
+    CHECK(aln_resolve_paths(&explicit_relative_app0, &out) == 1);
+    CHECK(PathFromUtf8(out.app0) == fs::absolute(relative_app0).lexically_normal());
+    CHECK(PathFromUtf8(out.app0).is_absolute());
+    CHECK(PathFromUtf8(out.image_dir).is_absolute());
+
+    const fs::path absolute_app0 = scratch / "absolute-app0";
+    const std::string absolute_app0_text = absolute_app0.string();
+    const AlnPathRequest explicit_absolute_app0{nullptr, nullptr, absolute_app0_text.c_str(), nullptr, nullptr};
+    CHECK(aln_resolve_paths(&explicit_absolute_app0, &out) == 1);
+    CHECK(PathFromUtf8(out.app0) == absolute_app0.lexically_normal());
 
     // A folder RecompLauncher names but that cannot be used stops the start; no other folder is used instead.
     SetEnv("RECOMPLAUNCHER_DATA", scratch / "absent");

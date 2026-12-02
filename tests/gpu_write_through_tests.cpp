@@ -870,6 +870,9 @@ void TestSources() {
     CHECK(Has(upload, "UploadCopies(arena, copies, size)"));
     CHECK(Has(upload, "FollowMigration(arena, device_addr, size, first_block, last_block)"));
 
+    const size_t index_guard = tracker.find("if (page_index >= NUM_HIGH_PAGES) {");
+    CHECK(index_guard != std::string::npos && index_guard < tracker.find("auto* manager{top_tier[page_index]};"));
+
     const std::string mark = Function(tracker, "std::vector<GuestWriteThrough::Run> MarkGuestWrite(");
     CHECK(Has(mark, "std::scoped_lock lk{manager->lock};"));
     CHECK(Has(mark, "ChangeRegionState<Type::CPU, true>(run.addr, run.size)"));

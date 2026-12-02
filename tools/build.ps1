@@ -4,8 +4,8 @@
 .DESCRIPTION
   Reuses what is current and updates only what is stale: the video core dependencies (gpu\deps.txt), the pinned ANGLE
   runtime (gpu\angle-runtime.txt, cached in cache\deps), the CMake configuration and the boot image of every
-  installed build (build\image\<TITLE_ID>-<version>). Every DLL the game loads ends up beside it. The one build configuration,
-  RelWithDebInfo (-O2 -g -DNDEBUG), is what is tested and what a package must contain; nothing else is built.
+  installed build (build\image\<TITLE_ID>-<version>). Every DLL the game loads ends up beside it. Development and test
+  builds are RelWithDebInfo (-O2 -g -DNDEBUG); only the official packagers build Release (the same -O2 -g -DNDEBUG, in a folder of its own).
   The game is installed from the launcher (Play page, Install game...), as in a release.
   Every run writes one new log (never overwritten, kept when the build fails): build\logs\build\build_NNN.log, or with
   -Run the session log build\logs\alienation_NNN.log, which holds the [build] section and then the game's [run] lines.
@@ -13,7 +13,10 @@
   Launches the loader that was just built and stays attached until the game is closed. The launcher opens first
   when its rules say so (docs\LAUNCHER.md). The game continues this invocation's session log.
 .PARAMETER Clean
-  Deletes build\cmake first (the installed game, the boot image and the logs are kept).
+  Deletes the selected build directory first (the installed game, the boot image and the logs are kept).
+.PARAMETER Config
+  RelWithDebInfo (default, the development and test build) or Release (used by the official packagers). Release builds in
+  build\cmake\clang64-release, so a development binary is never packaged by accident.
 .PARAMETER CheckImports
   Diagnostic: with -Run, lists the PS4 imports the runtime lacks instead of running the game.
 .PARAMETER TimeoutSeconds
@@ -29,14 +32,15 @@ param(
     [switch]$Run,
     [switch]$Clean,
     [switch]$CheckImports,
+    [ValidateSet('RelWithDebInfo', 'Release')][string]$Config = 'RelWithDebInfo',
     [int]$TimeoutSeconds = 0,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$LoaderArgs = @()
 )
 
 . (Join-Path $PSScriptRoot '_common.ps1')
-$config = 'RelWithDebInfo'
+$config = $Config
 $root = $script:RepoRoot
-$buildDir = Join-Path $root 'build\cmake\clang64'
+$buildDir = Get-BuildConfigDirectory $config
 $loader = Join-Path $buildDir 'bin\alienation.exe'
 $markerName = '.aln_view.json'
 $loadExecExit = 30 # sceSystemServiceLoadExec ended the process
@@ -97,17 +101,18 @@ Write-Step 'FFmpeg (gpu\ffmpeg.txt)'
 $ffmpeg = (Sync-FFmpeg).Replace('\', '/')
 
 if ($Clean -and (Test-Path -LiteralPath $buildDir)) {
-    Write-Step 'Cleaning build\cmake'
+    Write-Step "Cleaning $buildDir"
     Remove-Item -LiteralPath $buildDir -Recurse -Force
 }
 $cache = Join-Path $buildDir 'CMakeCache.txt'
-$configured = (Test-Path -LiteralPath (Join-Path $buildDir 'build.ninja')) -and (Test-Path -LiteralPath $cache) -and
+$cacheExists = Test-Path -LiteralPath $cache
+$configured = (Test-Path -LiteralPath (Join-Path $buildDir 'build.ninja')) -and $cacheExists -and
     (Select-String -Path $cache -SimpleMatch "CMAKE_BUILD_TYPE:STRING=$config" -Quiet)
-# Another FFmpeg prefix needs a fresh configuration: pkg-config results stay cached otherwise.
+# Another configuration or FFmpeg prefix needs a fresh cache: compiler flags and pkg-config results would otherwise stay.
 $sameFFmpeg = $configured -and (Select-String -Path $cache -SimpleMatch "ALN_FFMPEG_PREFIX:PATH=$ffmpeg" -Quiet)
 if (-not $configured -or -not $sameFFmpeg) {
     Write-Step 'Configuring'
-    $fresh = if ($configured) { @('--fresh') } else { @() }
+    $fresh = if ($cacheExists) { @('--fresh') } else { @() }
     Invoke-Native cmake (@('-S', $root, '-B', $buildDir, '-G', 'Ninja') + $fresh + @("-DCMAKE_BUILD_TYPE=$config",
         '-DCMAKE_C_COMPILER=clang', "-DALN_FFMPEG_PREFIX=$ffmpeg"))
     if ($LASTEXITCODE -ne 0) { Stop-Tool 'CMake configuration failed' }

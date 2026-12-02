@@ -100,13 +100,15 @@ bool IsReplaceable(const fs::path& dir, const char* own_file) {
     return fs::is_directory(dir, ec) && (fs::is_empty(dir, ec) || fs::exists(dir / own_file, ec));
 }
 
+bool RemoveOwnedTree(const fs::path& path, std::error_code& ec);
+
 class StagingGuard {
 public:
     explicit StagingGuard(fs::path dir) : dir_(std::move(dir)) {}
     ~StagingGuard() {
         if (armed_) {
             std::error_code ec;
-            fs::remove_all(dir_, ec);
+            RemoveOwnedTree(dir_, ec);
         }
     }
     void Release() { armed_ = false; }
@@ -132,6 +134,28 @@ bool IsLinkOrJunction(const fs::path& path) {
 #else
     return false;
 #endif
+}
+
+bool RemoveReparsePoint(const fs::path& path, std::error_code& ec) {
+#ifdef _WIN32
+    if (RemoveDirectoryW(path.c_str()) || DeleteFileW(path.c_str())) {
+        return true;
+    }
+    ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+    return false;
+#else
+    return fs::remove(path, ec);
+#endif
+}
+
+// A reparse point is removed itself, never followed: libc++'s remove_all recurses into a Windows junction.
+bool RemoveOwnedTree(const fs::path& path, std::error_code& ec) {
+    ec.clear();
+    if (IsLinkOrJunction(path)) {
+        return RemoveReparsePoint(path, ec);
+    }
+    fs::remove_all(path, ec);
+    return !ec;
 }
 
 bool HasLinkedComponent(const fs::path& path) {
@@ -432,8 +456,7 @@ InstallResult PrepareStaging(const Layout& layout, uint64_t needed) {
                        "needs " + std::to_string(needed) + " bytes, " + std::to_string(space.available) + " available");
     }
     for (const fs::path& dir : {layout.app0_stage, layout.image_stage}) {
-        fs::remove_all(dir, ec);
-        if (ec || fs::exists(dir, ec)) {
+        if (!RemoveOwnedTree(dir, ec) || fs::exists(dir, ec)) {
             return Failure(InstallStatus::kWriteFailed, "cannot clear " + Utf8(dir));
         }
     }
@@ -491,8 +514,9 @@ InstallResult Activate(const Layout& layout, StagingGuard& app0_guard, StagingGu
     if ((!had_app0 && fs::exists(layout.app0_backup, ec)) || (!had_image && fs::exists(layout.image_backup, ec))) {
         return Failure(InstallStatus::kWriteFailed, "an interrupted installation left its backup next to " + Utf8(app0));
     }
-    fs::remove_all(layout.app0_backup, ec);
-    fs::remove_all(layout.image_backup, ec);
+    if (!RemoveOwnedTree(layout.app0_backup, ec) || !RemoveOwnedTree(layout.image_backup, ec)) {
+        return Failure(InstallStatus::kWriteFailed, "cannot clear the previous backup");
+    }
     if (had_app0 && !RenameWithRetry(app0, layout.app0_backup)) {
         return Failure(InstallStatus::kWriteFailed, "cannot move aside " + Utf8(app0));
     }
@@ -523,8 +547,8 @@ InstallResult Activate(const Layout& layout, StagingGuard& app0_guard, StagingGu
     if (image_guard) {
         image_guard->Release();
     }
-    fs::remove_all(layout.app0_backup, ec);
-    fs::remove_all(layout.image_backup, ec);
+    RemoveOwnedTree(layout.app0_backup, ec);
+    RemoveOwnedTree(layout.image_backup, ec);
     return {};
 }
 
@@ -613,6 +637,9 @@ const GameBuild* ActiveValidBuild(const GameRoots& roots, std::span<const GameBu
 // Makes a complete build the newest prepared one, which is how ActiveBuildPaths picks the active build. Only the small
 // marker is written.
 bool ActivatePrepared(const fs::path& app0) {
+    if (IsLinkOrJunction(app0)) {
+        return false;
+    }
     std::error_code ec;
     fs::last_write_time(app0 / kPreparedMarker, fs::file_time_type::clock::now(), ec);
     return !ec;
@@ -852,15 +879,17 @@ InstallResult InstallUpdatePackage(const fs::path& source, Package& package, con
 
     const fs::path update_dir = WithSuffix(layout.app0, ".install-update");
     std::error_code ec;
-    fs::remove_all(update_dir, ec);
+    if (!RemoveOwnedTree(update_dir, ec)) {
+        return Failure(InstallStatus::kWriteFailed, "cannot clear " + Utf8(update_dir));
+    }
     phase("Unpacking the update...");
     if (const PackageResult extracted = package.Extract(update_dir, hooks.progress); !extracted.ok()) {
-        fs::remove_all(update_dir, ec);
+        RemoveOwnedTree(update_dir, ec);
         return Failure(FromPackage(extracted.code), extracted.detail);
     }
     phase("Copying the game files...");
     InstallResult staged = StageUpdate(base.app0, update_dir, layout.app0_stage);
-    fs::remove_all(update_dir, ec);
+    RemoveOwnedTree(update_dir, ec);
     if (!staged.ok()) {
         return staged;
     }
@@ -941,8 +970,7 @@ bool RemoveAside(const fs::path& aside, std::string& detail) {
     if (!fs::exists(aside, ec)) {
         return true;
     }
-    fs::remove_all(aside, ec);
-    if (ec) {
+    if (!RemoveOwnedTree(aside, ec)) {
         detail += (detail.empty() ? "" : "; ") + Utf8(aside) + " left for later: " + ec.message();
         return false;
     }
@@ -1086,7 +1114,7 @@ bool RecoverActivation(const Layout& layout) {
     if (swap_unfinished) {
         if (exists(layout.app0_backup)) {
             if (exists(layout.app0)) {
-                fs::remove_all(layout.app0_stage, ec);
+                RemoveOwnedTree(layout.app0_stage, ec);
                 restored = RenameWithRetry(layout.app0, layout.app0_stage);
             }
             restored = restored && RenameWithRetry(layout.app0_backup, layout.app0);
@@ -1096,13 +1124,13 @@ bool RecoverActivation(const Layout& layout) {
         }
     }
     if (restored && exists(layout.app0) && exists(layout.image)) {
-        fs::remove_all(layout.app0_backup, ec);
-        fs::remove_all(layout.image_backup, ec);
+        RemoveOwnedTree(layout.app0_backup, ec);
+        RemoveOwnedTree(layout.image_backup, ec);
     }
     if (restored) {
         for (const fs::path& leftover :
              {layout.app0_stage, layout.image_stage, WithSuffix(layout.app0, ".install-update")}) {
-            fs::remove_all(leftover, ec);
+            RemoveOwnedTree(leftover, ec);
         }
     }
     for (const fs::path& left : {layout.app0_backup, layout.image_backup, layout.app0_stage, layout.image_stage}) {
@@ -1239,6 +1267,10 @@ InstallResult InstallFromPackage(const fs::path& package_file, const GameRoots& 
     if (std::optional<InstallResult> refused = RefuseForAction(roots, hooks, builds, build, identity.layer > 0)) {
         return recognized(*refused);
     }
+    const Layout layout(BuildPaths(roots, build));
+    if (!OwnedFolders(roots, build, layout)) {
+        return recognized(Failure(InstallStatus::kForeignFolder, Utf8(layout.app0) + " or " + Utf8(layout.image)));
+    }
     if (std::optional<InstallResult> reused = ReuseInstalledBuild(roots, builds, build, hooks)) {
         return recognized(*reused);
     }
@@ -1247,10 +1279,6 @@ InstallResult InstallFromPackage(const fs::path& package_file, const GameRoots& 
         if (std::optional<InstallResult> foreign = RejectForeignExecutable(source, package, loaded, identity, builds, hooks)) {
             return recognized(*foreign);
         }
-    }
-    const Layout layout(BuildPaths(roots, build));
-    if (!OwnedFolders(roots, build, layout)) {
-        return recognized(Failure(InstallStatus::kForeignFolder, Utf8(layout.app0) + " or " + Utf8(layout.image)));
     }
     if (identity.layer > 0) {
         return recognized(InstallUpdatePackage(source, package, loaded, layout, roots, hooks, builds, build));
@@ -1290,12 +1318,14 @@ InstallResult InstallFromFolder(const fs::path& source_dir, const GameRoots& roo
         refused->complete_package = check.alias != nullptr;
         return *refused;
     }
+    const Layout layout(BuildPaths(roots, build));
+    if (!OwnedFolders(roots, build, layout)) {
+        return Failure(InstallStatus::kForeignFolder, Utf8(layout.app0) + " or " + Utf8(layout.image));
+    }
     if (std::optional<InstallResult> reused = ReuseInstalledBuild(roots, builds, build, hooks)) {
         return *reused;
     }
-    const Layout layout(BuildPaths(roots, build));
-    if (!OwnedFolders(roots, build, layout) || !IsReplaceable(layout.app0, kPreparedMarker) ||
-        !IsReplaceable(layout.image, "boot.bin")) {
+    if (!IsReplaceable(layout.app0, kPreparedMarker) || !IsReplaceable(layout.image, "boot.bin")) {
         return Failure(InstallStatus::kForeignFolder, Utf8(layout.app0) + " or " + Utf8(layout.image));
     }
 

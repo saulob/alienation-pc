@@ -50,7 +50,8 @@ typedef struct {
     char error[512]; /* why the paths cannot be used, when it is known (ALN_GAME_BUILD) */
 } AlnPaths;
 
-/* 0 when the executable's folder is unknown, a path does not fit or ALN_GAME_BUILD cannot be used. */
+/* Every returned path is absolute and lexically normalized; a relative explicit path is resolved against the current
+ * directory. 0 when the executable's folder is unknown, a path does not fit or ALN_GAME_BUILD cannot be used. */
 int aln_resolve_paths(const AlnPathRequest *request, AlnPaths *paths);
 
 /* The folder holding this run's log: the log_file's parent when one is given, else logs_dir. 0 when

@@ -107,6 +107,7 @@ void ResetKeys(trg::SettingsStore& settings) {
     for (int action = 0; action < ALN_KEY_COUNT; ++action) {
         settings.Set(aln_key_actions[action].ini_key, DefaultKeyName(static_cast<AlnKeyAction>(action)));
     }
+    settings.Set(ALN_VISUAL_DIAG_KEY_KEY, ALN_VISUAL_DIAG_KEY_DEFAULT);
 }
 
 bool PadRecordingActive() {
@@ -152,8 +153,8 @@ std::vector<VisualDiagKeyChoice> VisualDiagKeyChoices(const trg::SettingsStore& 
 std::string VisualDiagnosticsHelp(const trg::SettingsStore& settings) {
     const int key = SavedVisualDiagKey(settings);
     if (key == 0) {
-        return Tr("The Visual Diagnostics keyboard shortcut is disabled. Choose a key here to record additional "
-                  "rendering information while you play: the first press starts recording and captures, the second "
+        return Tr("The Visual Diagnostics keyboard shortcut is disabled. Choose a key on the Controls page to record "
+                  "additional rendering information while you play: the first press starts recording and captures, the second "
                   "stops it and writes the session summary. You can submit the log through Bug Report; nothing is sent "
                   "automatically.");
     }

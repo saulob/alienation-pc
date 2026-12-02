@@ -76,6 +76,16 @@ Paths ResolvePaths(const PathRequest& request, const fs::path& exe_dir) {
     paths.app0 = OrDefault(request.app0, active.app0);
     paths.user_dir = OrDefault(request.user_dir, defaults.user_dir);
     paths.logs_dir = OrDefault(request.logs_dir, defaults.logs_dir);
+    // Paths are compared and passed to the installer as absolute: relative explicit paths and ALN_PORTABLE_DIR are
+    // resolved against the current directory here.
+    for (fs::path* path : {&paths.boot, &paths.content_profile, &paths.image_dir, &paths.app0, &paths.user_dir,
+                           &paths.logs_dir}) {
+        std::error_code ec;
+        const fs::path absolute = fs::absolute(*path, ec);
+        if (!ec) {
+            *path = absolute.lexically_normal();
+        }
+    }
     return paths;
 }
 

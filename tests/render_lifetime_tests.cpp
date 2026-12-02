@@ -1080,6 +1080,10 @@ void RestoredSrtWalkersAreFaultHandled() {
     const u8 walker[] = {0x48, 0x8B, 0x7F, 0x10, 0x45, 0x8B, 0x57, 0x08, 0xC3}; // mov rdi,[rdi+16]; mov r10d,[rdi+8]
     const auto restored = reinterpret_cast<u8*>(Shader::RegisterWalkerCode(walker, sizeof(walker)));
     auto* signals = Core::Signals::Instance();
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION code{};
+    CHECK(VirtualQuery(restored, &code, sizeof(code)) && code.Protect == PAGE_EXECUTE_READ);
+#endif
 
     FaultContext first{restored};
     CHECK(signals->DispatchAccessViolation(first.Get(), reinterpret_cast<void*>(0x10)));
@@ -1088,6 +1092,9 @@ void RestoredSrtWalkersAreFaultHandled() {
     CHECK(signals->DispatchAccessViolation(second.Get(), reinterpret_cast<void*>(0x8)));
     CHECK(restored[4] == 0x45 && restored[5] == 0x31 && restored[6] == 0xD2 && restored[7] == 0x90);
     CHECK(restored[8] == 0xC3);
+#ifdef _WIN32
+    CHECK(VirtualQuery(restored, &code, sizeof(code)) && code.Protect == PAGE_EXECUTE_READ);
+#endif
 
     const u8 outside[] = {0x48, 0x8B, 0x7F, 0x10};
     FaultContext elsewhere{outside};

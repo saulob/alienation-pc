@@ -433,9 +433,10 @@ public:
             const Vec3 at{reset_at_.x, p.at.y, reset_at_.z};
             height_ = p.at.y;
             good_ = at;
-            safe_ = at;
-            has_safe_ = true;
-            unsupported_ = has_candidate_ = false;
+            // The probe hit is only a placement; the next free step confirms the body holds it before it becomes safe.
+            has_candidate_ = true;
+            candidate_ = at;
+            unsupported_ = false;
             sag_since_ms_ = sag_check_ms_ = behind_since_ms_ = -1;
             g.set_height = true;
             g.height = height_;

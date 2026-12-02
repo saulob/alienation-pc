@@ -1266,8 +1266,6 @@ void TestUnsafeDestinationPaths(const fs::path& scratch) {
         {{}, valid_image},
         {valid_prepared, {}},
         {fs::path("."), valid_image},
-        {fs::path("relative-prepared"), valid_image},
-        {valid_prepared, fs::path("relative-image")},
         {scratch.root_path(), valid_image},
         {valid_prepared, scratch.root_path()},
         {valid_prepared, valid_prepared},
@@ -1283,6 +1281,23 @@ void TestUnsafeDestinationPaths(const fs::path& scratch) {
         CHECK(ActivateInstalledBuild(bad, base, builds).status == InstallStatus::kForeignFolder);
         CHECK(RemoveInstalledUpdate(bad, update, builds).status == RemoveStatus::kForeignFolder);
     }
+
+    // Relative roots resolve against the process working directory, so that directory is an isolated fixture and any
+    // folder a refused install created would be caught here instead of landing in the repository.
+    const fs::path relative_cwd = root / "relative-cwd";
+    fs::create_directories(relative_cwd);
+    const fs::path previous_cwd = fs::current_path();
+    fs::current_path(relative_cwd);
+    for (const GameRoots& bad : {GameRoots{fs::path("relative-prepared"), valid_image},
+                                 GameRoots{valid_prepared, fs::path("relative-image")}}) {
+        CHECK(InstallFromFolder(source_dir, bad, {}, builds).status == InstallStatus::kForeignFolder);
+        CHECK(InstallFromPackage(source_pkg, bad, {}, builds).status == InstallStatus::kForeignFolder);
+        CHECK(ActivateInstalledBuild(bad, base, builds).status == InstallStatus::kForeignFolder);
+        CHECK(RemoveInstalledUpdate(bad, update, builds).status == RemoveStatus::kForeignFolder);
+    }
+    CHECK(!fs::exists(relative_cwd / "relative-prepared"));
+    CHECK(!fs::exists(relative_cwd / "relative-image"));
+    fs::current_path(previous_cwd);
     std::error_code ec;
     const fs::path linked_parent = root / "linked-parent";
 #ifdef _WIN32
@@ -1308,6 +1323,47 @@ void TestUnsafeDestinationPaths(const fs::path& scratch) {
 #endif
     } else {
         std::puts("skipped: cannot create an installer ancestor symlink fixture");
+    }
+    // A reparse point where the installer stages or backs up is unlinked, never followed: its target survives.
+    const fs::path junction_dest = root / "junction-dest";
+    const GameRoots junction_roots{junction_dest / "prepared", junction_dest / "image"};
+    WritePrepared(junction_roots, base);
+    const fs::path junction_build = junction_roots.prepared / PathFromUtf8(base.folder);
+    const fs::path junction_stage =
+        fs::path(junction_build.native() + PathFromUtf8(".install-temp").native());
+    const fs::path junction_backup =
+        fs::path(junction_build.native() + PathFromUtf8(".install-backup").native());
+    const fs::path junction_target = root / "junction-target";
+    Write(junction_target / "sentinel.bin", "keep");
+    bool staged_link = false;
+#ifdef _WIN32
+    staged_link = CreateJunction(junction_stage, junction_target) &&
+                  CreateJunction(junction_backup, junction_target);
+#else
+    fs::create_directory_symlink(junction_target, junction_stage, ec);
+    staged_link = !ec;
+    if (staged_link) {
+        fs::create_directory_symlink(junction_target, junction_backup, ec);
+        staged_link = !ec;
+    }
+#endif
+    if (staged_link) {
+        CHECK(FinishInterruptedInstalls(junction_roots, builds));
+        CHECK(!fs::exists(junction_stage) && !fs::exists(junction_backup));
+        CHECK(fs::is_regular_file(junction_target / "sentinel.bin"));
+#ifdef _WIN32
+        CHECK(CreateJunction(junction_stage, junction_target));
+#else
+        fs::create_directory_symlink(junction_target, junction_stage, ec);
+        CHECK(!ec);
+#endif
+        InstallHooks repair;
+        repair.replace_active = true;
+        CHECK(InstallFromFolder(source_dir, junction_roots, repair, builds).status == InstallStatus::kPrepareFailed);
+        CHECK(!fs::exists(junction_stage) && !fs::exists(junction_backup));
+        CHECK(fs::is_regular_file(junction_target / "sentinel.bin"));
+    } else {
+        std::puts("skipped: cannot create an installer staging junction fixture");
     }
     CHECK(!fs::exists(valid_prepared) && !fs::exists(valid_image) && !fs::exists(nested_image));
     AssertIsolatedTestPath(fake_repo);

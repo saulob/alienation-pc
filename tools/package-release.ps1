@@ -4,7 +4,8 @@
   Local only: nothing is published, tagged or uploaded.
 .DESCRIPTION
   Runs tools\package.ps1 for Windows, then tools\package-release-linux.sh through wsl.exe for the AppImage (the Linux
-  packaging itself is tools\package-linux.sh). Both run even if the first fails, so one run shows every problem, and the
+  packaging itself is tools\package-linux.sh). Both packagers build Release and refuse a RelWithDebInfo or stale build.
+  Both run even if the first fails, so one run shows every problem, and the
   release counts as prepared only when both artifacts exist and their .sha256 files match. The version is
   the project VERSION in CMakeLists.txt, the only place it is written.
 

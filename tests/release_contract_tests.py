@@ -157,12 +157,48 @@ def check_packagers():
     third = read('packaging/licenses/THIRD-PARTY-LICENSES.txt')
     for component in ('shadPS4', 'AnyPS5', 'sirit', 'SPIRV-Headers', 'SMAA', 'FidelityFX', 'Dear ImGui', 'miniz',
                       'nanosvg', 'xbyak', 'TRG Launcher', 'SDL3', 'Zydis', 'xxHash', 'OpenSSL', 'FFmpeg', 'Noto Sans',
-                      'DejaVu', 'libstdc++'):
+                      'DejaVu', 'libstdc++', 'Boost', 'robin-map', 'Vulkan Memory Allocator', 'Vulkan headers',
+                      'compiler-rt'):
         check(component in third, f'THIRD-PARTY-LICENSES.txt does not list {component}')
+
+    compiled_in = {'boost': ('Boost Software License - Version 1.0',),
+                   'robin-map': ('MIT License', 'Thibaut Goetghebuer-Planchon'),
+                   'VulkanMemoryAllocator': ('Advanced Micro Devices', 'Permission is hereby granted'),
+                   'vulkan-headers': ('Khronos', 'Apache License', 'Version 2.0'),
+                   'compiler-rt': ('Apache License', 'LLVM Exceptions')}
+    check(compiled_in.keys() <= built_windows and compiled_in.keys() <= built_linux,
+          'a packager does not stage the compiled-in header licences')
+    required_folders = re.search(r'\$RequiredLicenseFolders = @\((.*?)\)', checker, re.S).group(1)
+    for component, markers in compiled_in.items():
+        path = ROOT / 'packaging' / 'licenses' / component / 'LICENSE'
+        check(path.is_file() and path.stat().st_size != 0, f'missing licence text: {path.relative_to(ROOT)}')
+        text = path.read_text(encoding='utf-8') if path.is_file() else ''
+        for marker in markers:
+            check(marker in text, f'{path.relative_to(ROOT)} lacks {marker!r}')
+        check(f"'{component}'" in required_folders, f'the Windows checker does not require licenses\\{component}')
+        check(f'usr/share/licenses/AlienationPC/{component}/LICENSE' in linux,
+              f'the AppImage checker does not require {component}/LICENSE')
+    for text in ('boost 1.83.0', 'robin-map 1.2.1', 'Vulkan Memory Allocator 3.4.0',
+                 'Vulkan headers 1.4.350.1', 'Clang 20'):
+        check(text in linux, f'the Linux licence manifest does not name {text}')
+    ci_deps = read('packaging/linux/ci-deps.sh')
+    for text in ('BOOST_VERSION=1.83.0', 'VMA_VERSION=v3.4.0', 'robin-map.git v1.2.1',
+                 'Vulkan-Headers.git vulkan-sdk-1.4.350.1'):
+        check(text in ci_deps, f'packaging/linux/ci-deps.sh no longer pins {text}')
     check('ANGLE' not in third and 'Sync-AngleRuntime' not in windows and 'Get-AngleDlls' not in checker,
           'the packages ship or credit ANGLE')
-    check('RelWithDebInfo' in read('tools/build.ps1') and '--strip-all' in windows and '--strip-debug' in linux,
-          'the packages do not strip the debug information of the tested build')
+    build_windows = read('tools/build.ps1')
+    build_linux = read('tools/build.sh')
+    check("$Config = 'RelWithDebInfo'" in build_windows and 'config=RelWithDebInfo' in build_linux,
+          'the development build no longer defaults to RelWithDebInfo')
+    check("$config = 'Release'" in windows and 'Get-ReleaseBuildProblems' in windows and 'Get-BuildConfigDirectory $config' in windows,
+          'tools/package.ps1 does not build and verify Release')
+    check('--config Release' in linux and 'check-release-build.sh' in linux and 'build/cmake/linux-release' in linux,
+          'tools/package-linux.sh does not build and verify Release')
+    check('--clean' in read('tools/package-release-linux.sh') and 'rm -rf build/cmake/linux' not in read('tools/package-release-linux.sh'),
+          'tools/package-release-linux.sh removes a build directory outside the packager')
+    check('--strip-all' in windows and '--strip-debug' in linux,
+          'the packages do not strip the debug information of the Release build')
     for script in ('tools/package.ps1', 'tools/package-release.ps1', 'tools/package-linux.sh', 'tools/package-release-linux.sh'):
         text = read(script)
         check(not re.search(r'build\.sh[^\n]*\s--run\b', text) and not re.search(r'build\.ps1[^\n]*\s-Run\b', text) and
@@ -301,9 +337,17 @@ def check_release_programs():
           'trg-updater.exe is linked with a PE time stamp')
     check('-Wl,--no-insert-timestamp' not in cmake[:cmake.index('add_executable(alienation ')],
           'the time stamp option reaches targets other than the Windows programs')
+    check(windows is not None and '-flto=thin' in windows.group(1) and '--lto-O2' in windows.group(1) and
+          '-Wl,--lto-O3' not in windows.group(1) and 'trg-updater' not in windows.group(1).split('foreach(lto_target')[-1].split(')')[0],
+          'alienation.exe Release is not linked with ThinLTO at -O2, or the update helper is in the LTO target list')
     package = read('tools/package.ps1')
-    check(package.count('& $objcopy --strip-all "--add-gnu-debuglink=') == 2 and '--strip-debug' not in package,
-          'tools/package.ps1 stages a program with its symbol table')
+    check("& $objcopy --strip-all $loader (Join-Path $stage 'alienation.exe')" in package and
+          package.count('& $objcopy --strip-all "--add-gnu-debuglink=') == 1 and '--strip-debug' not in package,
+          'tools/package.ps1 stages alienation.exe with a debug link, or a program with its symbol table')
+    check("Get-PeDebugMetadataProblems (Join-Path $stage 'alienation.exe')" in package,
+          'tools/package.ps1 does not refuse an alienation.exe that still has debug metadata')
+    check('Get-PeDebugMetadataProblems $exe' in read('tools/check-release-folder.ps1'),
+          'tools/check-release-folder.ps1 does not check alienation.exe for debug metadata')
     check('function Test-ReleaseProgram' in package and "Test-ReleaseProgram (Join-Path $stage $program)" in package and
           'the PE header has a link time stamp' in package and 'it still has a COFF symbol table' in package,
           'tools/package.ps1 does not refuse a stamped or unstripped program')
@@ -311,7 +355,7 @@ def check_release_programs():
           'tools/package.ps1 does not print the hashes of both programs')
     security = read('docs/RELEASE_SECURITY.md')
     for name in ('AlienationPC-v<version>-windows-x64.zip', '`alienation.exe`', '`trg-updater.exe`',
-                 'AlienationPC-v<version>-x86_64.AppImage', '--no-insert-timestamp', '--strip-all'):
+                 'AlienationPC-v<version>-x86_64.AppImage', '--no-insert-timestamp', '--strip-all', 'no debug link'):
         check(name in security, f'docs/RELEASE_SECURITY.md does not name {name}')
     check(re.search(r'\bpack(ing|er)?\b.*obfuscat', security, re.S) is not None,
           'docs/RELEASE_SECURITY.md does not rule out packing and obfuscation')
