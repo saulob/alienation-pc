@@ -68,6 +68,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     EndRendering();
     is_rendering = true;
     render_state = new_state;
+    SyncReusedAttachments();
 
     std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
     for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
@@ -186,6 +187,30 @@ void Scheduler::FailForeignRecording(u32 tid, std::source_location origin) {
                  tid, name, owner, owner_name, origin.file_name(), origin.line());
     ASSERT_MSG(false, "Cross-thread Vulkan recording");
     std::abort();
+}
+
+void Scheduler::SyncReusedAttachments() {
+    std::array<AttachmentUse, 9> uses{};
+    const u32 num_color = render_state.num_color_attachments;
+    for (u32 i = 0; i < num_color; ++i) {
+        uses[i] = {render_state.color_attachments[i].image_view, true};
+    }
+    const auto& db = render_state.depth_stencil_attachment;
+    if (db.has_depth || db.has_stencil) {
+        const bool read_only = db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+                               db.image_layout == vk::ImageLayout::eDepthReadOnlyOptimal ||
+                               db.image_layout == vk::ImageLayout::eStencilReadOnlyOptimal;
+        uses[num_color] = {db.image_view, !read_only};
+    }
+    if (!attachment_reuse.BeginInstance(std::span{uses}.first(num_color + 1))) {
+        return;
+    }
+    Record([](vk::CommandBuffer cmdbuf) {
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &AttachmentReuse::Barrier,
+        });
+    });
 }
 
 void Scheduler::EndRendering() {

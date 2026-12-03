@@ -432,9 +432,63 @@ void HeavySceneRecordingBenchmark() {
     }
 }
 
+vk::ImageView View(uintptr_t handle) {
+    return vk::ImageView{reinterpret_cast<VkImageView>(handle)};
+}
+
+// GPU-E6B831: an attachment written in one rendering instance and used again by a later one gets
+// one attachment-stage barrier; unrelated instances and read-only reuse of fresh views get none.
+void AttachmentReusedByALaterInstanceIsSynchronized() {
+    using Vulkan::AttachmentReuse;
+    using Vulkan::AttachmentUse;
+    AttachmentReuse reuse;
+    const AttachmentUse scene[] = {{View(1), true}, {View(2), true}};
+    const AttachmentUse bloom[] = {{View(3), true}};
+    const AttachmentUse scene_again[] = {{View(1), true}, {View(4), true}};
+    const AttachmentUse depth_read_only[] = {{View(5), false}};
+
+    CHECK(!reuse.BeginInstance(scene));
+    CHECK(!reuse.BeginInstance(bloom));
+    CHECK(reuse.BeginInstance(scene_again)); // view 1 written by the first instance
+    CHECK(!reuse.BeginInstance(bloom));      // the barrier covered the earlier bloom write
+    CHECK(reuse.BeginInstance(bloom));       // but not the one after it
+    CHECK(!reuse.BeginInstance(depth_read_only));
+    CHECK(!reuse.BeginInstance(depth_read_only)); // read-only use writes nothing to order
+
+    const AttachmentUse depth_write[] = {{View(6), true}};
+    const AttachmentUse depth_test_only[] = {{View(6), false}};
+    CHECK(!reuse.BeginInstance(depth_write));
+    CHECK(reuse.BeginInstance(depth_test_only)); // read after write still needs the barrier
+
+    const AttachmentUse no_depth[] = {{View(7), true}, {vk::ImageView{}, true}};
+    CHECK(!reuse.BeginInstance(no_depth));
+    CHECK(!reuse.BeginInstance(std::span<const AttachmentUse>{no_depth}.last(1)));
+
+    constexpr auto stages = AttachmentReuse::Stages;
+    CHECK(AttachmentReuse::Barrier.srcStageMask == stages && AttachmentReuse::Barrier.dstStageMask == stages);
+    CHECK(!(AttachmentReuse::Barrier.dstStageMask & vk::PipelineStageFlagBits2::eAllCommands));
+}
+
+void AttachmentReuseOverflowStaysConservative() {
+    using Vulkan::AttachmentUse;
+    Vulkan::AttachmentReuse reuse;
+    for (uintptr_t i = 1; i <= 33; ++i) { // 32 tracked views, the 33rd overflows
+        const AttachmentUse use[] = {{View(i), true}};
+        CHECK(!reuse.BeginInstance(use));
+    }
+    const AttachmentUse fresh[] = {{View(100), true}};
+    CHECK(reuse.BeginInstance(fresh)); // untracked writes exist: synchronize
+    CHECK(!reuse.BeginInstance(std::span<const AttachmentUse>{fresh}.first(0)));
+    const AttachmentUse tracked_before_overflow[] = {{View(1), true}};
+    CHECK(!reuse.BeginInstance(tracked_before_overflow)); // the barrier covered it
+    CHECK(!reuse.BeginInstance(std::span<const AttachmentUse>{}));
+}
+
 } // namespace
 
 int main() {
+    AttachmentReusedByALaterInstanceIsSynchronized();
+    AttachmentReuseOverflowStaysConservative();
     CommandsRunInRecordedOrder();
     CapturesLiveUntilTheCommandRuns();
     DataSharesTheChunkWithItsCommand();

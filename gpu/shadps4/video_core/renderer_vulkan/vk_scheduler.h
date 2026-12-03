@@ -21,6 +21,7 @@
 #include "aln_toggles.h"
 #include "common/assert.h"
 #include "common/gpu_trace.h"
+#include "video_core/renderer_vulkan/vk_attachment_reuse.h"
 #include "video_core/renderer_vulkan/vk_bound_state.h"
 #include "video_core/renderer_vulkan/vk_recording_state.h"
 #include "common/interval_set.h"
@@ -724,6 +725,10 @@ public:
     /// Ends current rendering scope.
     void EndRendering();
 
+private:
+    void SyncReusedAttachments();
+
+public:
     /// Sets a function to be called on every scheduler submission.
     void SetSubmitCallback(SubmitFunc&& on_submit) {
         this->on_submit = std::move(on_submit);
@@ -1001,6 +1006,7 @@ private:
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
     bool is_rendering = false;
+    AttachmentReuse attachment_reuse;
     RenderingScope replay_rendering;
     // aln: threaded recording
     std::unique_ptr<RecordChunk> record_chunk;

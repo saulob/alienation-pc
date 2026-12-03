@@ -177,8 +177,9 @@ enum class Kind : std::uint8_t {
     Pass,             ///< a: color 0 address, b: PackImage of color 0, c: depth address; detail: PassFlags
     BufferWrite,      ///< a: shader hash, b: address, c: size; a buffer bound for writing (session only)
     FrameEnd,         ///< a: the guest frame that ended; detail 1: a blank flip
+    PassShaders,      ///< a: vs hash, b: ps hash, c: color 0 address; the first draw of a pass state (follows its Pass)
 };
-inline constexpr int KindCount = 11;
+inline constexpr int KindCount = 12;
 
 enum class Check : std::uint8_t { PartialPage, OnePage, Rewritten };
 enum PassFlags : std::uint8_t { PassFeedbackLoop = 1, PassGeneralLayout = 2, PassClear = 4, PassColors = 0xF0 };
@@ -1933,6 +1934,7 @@ inline const char* KindName(Kind kind) {
     case Kind::Pass: return "passes";
     case Kind::BufferWrite: return "written buffer bindings";
     case Kind::FrameEnd: return "frame ends";
+    case Kind::PassShaders: return "pass shaders";
     }
     return "?";
 }
@@ -2048,7 +2050,7 @@ inline void AddOrdinary(BlockWriter& w, const std::vector<Event>& events, std::u
     // GDS fills and copies repeat with the same arguments every frame: least interesting first to go.
     std::stable_sort(distinct.begin(), distinct.end(), [](const Distinct& a, const Distinct& b) {
         const auto rank = [](Kind k) {
-            return k == Kind::IndirectDraw || k == Kind::IndirectDispatch ? 0 : k == Kind::GdsDispatch ? 1 : k == Kind::Pass ? 2 : 3;
+            return k == Kind::IndirectDraw || k == Kind::IndirectDispatch ? 0 : k == Kind::GdsDispatch ? 1 : k == Kind::Pass || k == Kind::PassShaders ? 2 : 3;
         };
         return rank(a.e.kind) < rank(b.e.kind);
     });
@@ -2078,6 +2080,9 @@ inline void AddOrdinary(BlockWriter& w, const std::vector<Event>& events, std::u
             line = Format("%s pass color %s %s (+%u more), depth %s%s%s", frames.c_str(), Hex(e.a).c_str(), ImageText(e.b).c_str(),
                           unsigned((e.detail & PassColors) >> 4), Hex(e.c).c_str(), (e.detail & PassClear) ? ", clear" : "",
                           (e.detail & PassFeedbackLoop) ? ", feedback loop" : "");
+            break;
+        case Kind::PassShaders:
+            line = Format("%s pass shaders vs %#010llx ps %#010llx, color %s", frames.c_str(), U(e.a), U(e.b), Hex(e.c).c_str());
             break;
         default: continue;
         }

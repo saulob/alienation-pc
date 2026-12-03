@@ -1112,6 +1112,33 @@ void TestDiagnosticCopyBounds() {
     CHECK(AlnDiag::CopyBytes(nullptr, 0, destination));
 }
 
+// ALN-GPU-A8F429: a capture names the shaders that start each pass, so the post-processing and composite passes can be
+// told apart from the scene without a corrupted frame's pixels.
+void TestPassShadersInCapture() {
+    for (int i = 0; i < Diag::KindCount; ++i) CHECK(std::string(Diag::KindName(Diag::Kind(i))) != "?");
+
+    Diag::History h;
+    h.Record(Diag::Kind::Pass, 0, 0x1077660000, Diag::PackImage(97, 1600, 900), 0x1080000000);
+    h.Record(Diag::Kind::PassShaders, 0, 0xa24eeb20, 0xeac28fcc, 0x1077660000);
+    h.Record(Diag::Kind::Pass, 0, 0x1077660000, Diag::PackImage(97, 1600, 900), 0x1080000000);
+    h.Record(Diag::Kind::PassShaders, 0, 0xa24eeb20, 0xeac28fcc, 0x1077660000);
+    h.Record(Diag::Kind::Pass, 0, 0x10a0000000, Diag::PackImage(44, 1600, 900), 0);
+    h.Record(Diag::Kind::PassShaders, 0, 0x11111111, 0xbeef0001, 0x10a0000000);
+    const std::vector<Diag::Event> events = h.Read(0);
+    std::size_t shaders = 0;
+    for (const auto& e : events) shaders += e.kind == Diag::Kind::PassShaders;
+    CHECK(shaders == 3);
+
+    Diag::BlockWriter w;
+    Diag::AddOrdinary(w, events, 0, ~0ull);
+    const auto lines = w.Finish(Diag::BlockBegin, Diag::BlockEnd);
+    std::string text;
+    for (const auto& line : lines) text += line + "\n";
+    CHECK(text.find("pass shaders vs 0xa24eeb20 ps 0xeac28fcc, color 0x1077660000 x2") != std::string::npos);
+    CHECK(text.find("pass shaders vs 0x11111111 ps 0xbeef0001, color 0x10a0000000") != std::string::npos);
+    CHECK(text.find("pass color 0x1077660000 fmt 97 R16G16B16A16Sfloat 1600x900") != std::string::npos);
+}
+
 void TestNonzeroDwordsBounded() {
     std::vector<std::uint32_t> dwords(4096, 1);
     const auto values = Diag::NonzeroDwords(dwords.data(), dwords.size());
@@ -1264,6 +1291,8 @@ void TestSources() {
     // Passes are recorded while a session or a capture runs; the game's close ends a session.
     CHECK(Has(Function(raster, "RenderState Rasterizer::BeginRenderingFull("), "if (AlnVisualDiag::RecordingPasses()) {"));
     CHECK(Has(Function(raster, "void Rasterizer::RecordPass("), "Count::SessionPasses"));
+    CHECK(Has(Function(raster, "void Rasterizer::RecordPass("), "AlnVisualDiag::Kind::PassShaders"));
+    CHECK(Has(Function(raster, "RenderState Rasterizer::BeginRenderingFull("), "RecordPass(pipeline, state,"));
     CHECK(Has(driver, "AlnVisualDiag::session.Stop(now, true)"));
     // The indicator: drawn with the frame counter on the foreground list, on both renderers' shared frame.
     const std::string overlay = ReadSource("gpu/shim/aln_overlay.cpp");
@@ -1786,6 +1815,7 @@ int main() {
     TestResourceSamples();
     TestDependencyWindowFallback();
     TestNonzeroDwordsBounded();
+    TestPassShadersInCapture();
     TestStartupLine();
     TestTimelineFormat();
     TestTimelineCompaction();

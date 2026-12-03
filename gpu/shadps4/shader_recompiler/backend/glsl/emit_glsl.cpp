@@ -862,6 +862,7 @@ private:
         case Opcode::Void:
         case Opcode::Prologue:
         case Opcode::Barrier:
+        case Opcode::SubgroupBarrier:
         case Opcode::WorkgroupMemoryBarrier:
         case Opcode::DeviceMemoryBarrier:
             break;

@@ -3247,12 +3247,13 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
     }
     if (AlnVisualDiag::RecordingPasses()) {
-        RecordPass(state, general_feedback_loop);
+        RecordPass(pipeline, state, general_feedback_loop);
     }
     return state;
 }
 
-void Rasterizer::RecordPass(const RenderState& state, bool general_feedback_loop) {
+void Rasterizer::RecordPass(const GraphicsPipeline* pipeline, const RenderState& state,
+                            bool general_feedback_loop) {
     u32 colors = 0;
     VAddr color_address = 0;
     u64 color_image = 0;
@@ -3272,6 +3273,11 @@ void Rasterizer::RecordPass(const RenderState& state, bool general_feedback_loop
                         (general_feedback_loop ? AlnVisualDiag::PassGeneralLayout : 0) |
                         (clears ? AlnVisualDiag::PassClear : 0) | (std::min(colors ? colors - 1 : 0, 15u) << 4));
     AlnVisualDiag::Record(AlnVisualDiag::Kind::Pass, flags, color_address, color_image, depth_address);
+    const auto stages = pipeline->GetStages();
+    const auto* vs = stages[u32(Shader::SwStage::Vertex)];
+    const auto* ps = stages[u32(Shader::SwStage::Fragment)];
+    AlnVisualDiag::Record(AlnVisualDiag::Kind::PassShaders, 0, vs ? vs->pgm_hash : 0, ps ? ps->pgm_hash : 0,
+                          color_address);
     if (AlnVisualDiag::session.Active()) {
         using AlnVisualDiag::Count;
         AlnVisualDiag::Add(Count::SessionPasses);
@@ -3307,8 +3313,15 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
         regs.depth_buffer, regs.depth_view, regs.depth_control,
         regs.depth_htile_data_base.GetAddress(), DbExtent(), true);
 
-    auto& read_image = texture_cache.GetImage(texture_cache.FindImage(read_desc));
-    auto& write_image = texture_cache.GetImage(texture_cache.FindImage(write_desc));
+    const auto read_id = texture_cache.FindImage(read_desc);
+    const auto write_id = texture_cache.FindImage(write_desc);
+    // The copy destination is never bound as a target, so its own stencil plane is linked here.
+    if (regs.depth_buffer.StencilWriteAddress() != regs.depth_buffer.StencilAddress()) {
+        texture_cache.AssociateStencil(write_id, write_desc.info);
+    }
+    // Image inserts can move every image: take the references last.
+    auto& read_image = texture_cache.GetImage(read_id);
+    auto& write_image = texture_cache.GetImage(write_id);
 
     VideoCore::SubresourceRange sub_range;
     sub_range.base.layer = Regs().depth_view.slice_start;

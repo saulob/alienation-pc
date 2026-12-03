@@ -161,7 +161,7 @@ private:
     void SampleGds(AlnVisualDiag::GdsSample& sample, bool final, bool detailed,
                    const std::vector<AlnVisualDiag::Event>& events, std::uint64_t first_frame,
                    std::uint64_t last_frame);
-    void RecordPass(const RenderState& state, bool general_feedback_loop);
+    void RecordPass(const GraphicsPipeline* pipeline, const RenderState& state, bool general_feedback_loop);
     void NoteImageUses();
     std::vector<std::string> VisualDiagHeader() const;
 
