@@ -12,6 +12,7 @@
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/texture_cache/aliasing.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
 
@@ -299,10 +300,13 @@ void Runtime::CopyAliasImage(VideoCore::Image* src, VideoCore::Image* dst,
     SetBackingSamples(dst, dst->info.num_samples);
     scheduler.EndRendering();
     const TransferMark mark{*this, "image alias copy", *dst};
-    const u32 layers = std::min(src->info.resources.layers, dst->info.resources.layers);
+    const auto copy = VideoCore::MakeAliasCopyRegion(src->info, dst->info,
+                                                     {extent.width, extent.height, extent.depth});
     const vk::ImageCopy region{
-        .srcSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = layers},
-        .dstSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = layers},
+        .srcSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .layerCount = copy.src_layers},
+        .dstSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .layerCount = copy.dst_layers},
         .extent = extent,
     };
     bool needs_flush =

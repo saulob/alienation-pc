@@ -14,6 +14,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
+#include "video_core/texture_cache/image_reuse.h"
 
 #include <vk_mem_alloc.h>
 
@@ -281,8 +282,8 @@ Image::Image(const ImageInfo& info_)
 
 Image::~Image() = default;
 
-DepthLink ResolveDepthLink(const Image& image, const Image* depth,
-                           const SubresourceRange& view_range) {
+DepthLink ResolveDepthLink(const Image& image, const Image* depth, const SubresourceRange& view_range,
+                           AmdGpu::ImageType view_type) {
     if (!image.depth_id) {
         return DepthLink::None;
     }
@@ -292,8 +293,10 @@ DepthLink ResolveDepthLink(const Image& image, const Image* depth,
     }
     // The link is made by address alone: an image there that is not the stencil plane (memory
     // reused for other layers or levels) keeps its own subresources.
-    return RangeWithin(view_range, depth->info.resources) ? DepthLink::Redirect
-                                                          : DepthLink::OwnImage;
+    return RangeWithin(view_range, depth->info.resources) &&
+                   IsViewTypeCompatible(view_type, depth->info.type)
+               ? DepthLink::Redirect
+               : DepthLink::OwnImage;
 }
 
 ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_samples) {

@@ -380,6 +380,7 @@ struct BarrierImage {
 
     BarrierImage(u32 levels, u32 layers, vk::ImageAspectFlags aspect) {
         VideoCore::ImageInfo info{};
+        info.type = AmdGpu::ImageType::Color2D;
         info.resources = {levels, layers};
         image = std::make_unique<Image>(info);
         image->aspect_mask = aspect;
@@ -565,8 +566,9 @@ struct LinkedDepthPair {
         found.image->AssociateDepth(VideoCore::ImageId{3}, kDepthUid);
     }
 
-    DepthLink Resolve(const SubresourceRange& range) const {
-        return ResolveDepthLink(*found.image, depth.image.get(), range);
+    DepthLink Resolve(const SubresourceRange& range,
+                      AmdGpu::ImageType view_type = AmdGpu::ImageType::Color2D) const {
+        return ResolveDepthLink(*found.image, depth.image.get(), range, view_type);
     }
 };
 
@@ -595,6 +597,24 @@ void DepthRedirectNeedsTheViewRange() {
     CHECK(array.Resolve({{1, 1}, {0xFFFFFFFFu, 0xFFFFFFFFu}}) == DepthLink::OwnImage);
 }
 
+// A stencil binding is redirected only to a depth-stencil image that Vulkan allows the binding's view
+// type on: a 2D image takes the 2D and 2D-array views of a stencil T#, never a 3D or 1D one.
+void DepthRedirectNeedsACompatibleViewType() {
+    LinkedDepthPair pair{{1, 6}, {1, 6}};
+    const SubresourceRange all{{0, 0}, {1, 6}};
+    CHECK(pair.Resolve(all, AmdGpu::ImageType::Color2D) == DepthLink::Redirect);
+    CHECK(pair.Resolve(all, AmdGpu::ImageType::Color2DArray) == DepthLink::Redirect);
+    CHECK(pair.Resolve(all, AmdGpu::ImageType::Color3D) == DepthLink::OwnImage);
+    CHECK(pair.Resolve(all, AmdGpu::ImageType::Color1D) == DepthLink::OwnImage);
+    CHECK(pair.Resolve(all, AmdGpu::ImageType::Color1DArray) == DepthLink::OwnImage);
+    CHECK(pair.Resolve(all, AmdGpu::ImageType::Invalid) == DepthLink::OwnImage);
+    CHECK(pair.Resolve({{0, 0}, {1, 7}}, AmdGpu::ImageType::Color2DArray) == DepthLink::OwnImage);
+    pair.depth.image->info.type = AmdGpu::ImageType::Color3D;
+    CHECK(pair.Resolve(all, AmdGpu::ImageType::Color2D) == DepthLink::Redirect);
+    pair.depth.image->info.type = AmdGpu::ImageType::Color1D;
+    CHECK(pair.Resolve(all, AmdGpu::ImageType::Color2D) == DepthLink::OwnImage);
+}
+
 void DepthLinkLifetime() {
     BarrierImage plain{1, 16, kColor};
     CHECK(ResolveDepthLink(*plain.image, nullptr, kReportRange) == DepthLink::None);
@@ -616,14 +636,14 @@ void DepthRedirectChecksTheViewRange() {
     const std::string find = ReadSource("gpu/shadps4/video_core/texture_cache/texture_cache.cpp");
     const std::string rasterizer = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp");
     CHECK(!cache.empty() && !find.empty() && !rasterizer.empty());
-    CHECK(cache.find("ImageId GetAssociatedDepth(Image& image, const SubresourceRange& view_range) {") !=
-          std::string::npos);
-    CHECK(Count(cache, "switch (ResolveDepthLink(image, depth, view_range)) {") == 1);
+    CHECK(cache.find("ImageId GetAssociatedDepth(Image& image, const SubresourceRange& view_range,\n"
+                     "                               AmdGpu::ImageType view_type) {") != std::string::npos);
+    CHECK(Count(cache, "switch (ResolveDepthLink(image, depth, view_range, view_type)) {") == 1);
     CHECK(Count(rasterizer, "LinkedDepth(*image") == 3);
-    CHECK(Count(rasterizer, "LinkedDepth(*image, entry.found_desc.view_info.range)") == 1);
-    CHECK(Count(rasterizer, "LinkedDepth(*image, desc_entry.found_desc.view_info.range)") == 1);
-    CHECK(Count(rasterizer, "LinkedDepth(*image, desc.view_info.range)") == 1);
-    CHECK(Count(rasterizer, "GetAssociatedDepth(image, view_range)") == 1);
+    CHECK(Count(rasterizer, "LinkedDepth(*image, entry.found_desc.view_info)") == 1);
+    CHECK(Count(rasterizer, "LinkedDepth(*image, desc_entry.found_desc.view_info)") == 1);
+    CHECK(Count(rasterizer, "LinkedDepth(*image, desc.view_info)") == 1);
+    CHECK(Count(rasterizer, "GetAssociatedDepth(image, view.range, view.type)") == 1);
     CHECK(find.find("} else if (!CoversResources(image_resolved.info.resources, info.resources)) {") !=
           std::string::npos);
 }
@@ -1343,6 +1363,7 @@ int main(int argc, char** argv) {
     ReportBindingStaysInBounds();
     ReportTransitionAsserts(argv[0], output("transition.txt"));
     DepthRedirectNeedsTheViewRange();
+    DepthRedirectNeedsACompatibleViewType();
     DepthLinkLifetime();
     DepthRedirectChecksTheViewRange();
     ReportCopyStaysInsideBothImages();

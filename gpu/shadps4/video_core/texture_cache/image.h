@@ -265,8 +265,20 @@ enum class DepthLink : u8 {
     OwnImage, ///< the link stays, but this view is not of the stencil plane
 };
 
-/// `depth`: the image in the linked slot, when that slot is allocated.
-DepthLink ResolveDepthLink(const Image& image, const Image* depth,
-                           const SubresourceRange& view_range);
+/// `depth`: the image in the linked slot, when that slot is allocated. The view must be of a type
+/// Vulkan allows on the depth image as well as inside its levels and layers.
+DepthLink ResolveDepthLink(const Image& image, const Image* depth, const SubresourceRange& view_range,
+                           AmdGpu::ImageType view_type = AmdGpu::ImageType::Color2D);
+
+/// Whether a texture binding may use the image as it is: clean, not aliased, tracked over all its bytes, touched
+/// in this GC period and, when the guest rewrites it without faults, verified by content in this period.
+inline bool IsImageCurrent(const Image& image, u64 gc_tick) {
+    const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
+                          .load(std::memory_order_acquire);
+    constexpr u32 Mask = ImageFlagBits::Dirty | ImageFlagBits::Registered | ImageFlagBits::Aliased;
+    return (flags & Mask) == ImageFlagBits::Registered && image.track_addr == image.guest_begin &&
+           image.track_addr_end == image.guest_end && image.lru_touched_tick == gc_tick &&
+           (!image.cpu_rewritten || image.rewrite_tick == gc_tick);
+}
 
 } // namespace VideoCore

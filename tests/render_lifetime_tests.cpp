@@ -26,12 +26,17 @@
 
 #include "aln_log_repeat.h"
 #include "common/lru_cache.h"
+#include "common/slot_vector.h"
 #include "core/signals.h"
 #include "shader_recompiler/ir/passes/srt.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#include "video_core/texture_cache/aliasing.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/image_gc.h"
+#include "video_core/texture_cache/image_info.h"
+#include "video_core/texture_cache/image_reuse.h"
+#include "video_core/texture_cache/recheck_range.h"
 
 #include <vk_mem_alloc.h>
 
@@ -1585,6 +1590,445 @@ void BelowPressureFloorPreventsChurnOnEightGibBudget() {
     CHECK(s_evict > 500 && s_peak < budget);
 }
 
+using AmdGpu::ImageType;
+
+struct SlotImage {
+    explicit SlotImage(u64 uid, ImageType image_type) : image_uid{uid}, type{image_type} {}
+    u64 image_uid;
+    ImageType type;
+};
+
+// ALN-9GRNM5: a 3D view of a 2D image is not a Vulkan view; the 2D view of a volume is.
+void ViewTypesFollowVulkansRules() {
+    const ImageType all[] = {ImageType::Color1D, ImageType::Color1DArray, ImageType::Color2D,
+                             ImageType::Color2DArray, ImageType::Color2DMsaa, ImageType::Color2DMsaaArray,
+                             ImageType::Color3D};
+    for (const ImageType view : all) {
+        CHECK(IsViewTypeCompatible(view, view == ImageType::Color1DArray ? ImageType::Color1D
+                                         : view == ImageType::Color2DArray || view == ImageType::Color2DMsaa ||
+                                                 view == ImageType::Color2DMsaaArray
+                                             ? ImageType::Color2D
+                                             : view));
+    }
+    CHECK(!IsViewTypeCompatible(ImageType::Color3D, ImageType::Color2D));
+    CHECK(!IsViewTypeCompatible(ImageType::Color3D, ImageType::Color1D));
+    CHECK(!IsViewTypeCompatible(ImageType::Color2D, ImageType::Color1D));
+    CHECK(!IsViewTypeCompatible(ImageType::Color1D, ImageType::Color2D));
+    CHECK(IsViewTypeCompatible(ImageType::Color2D, ImageType::Color3D));
+    CHECK(IsViewTypeCompatible(ImageType::Color2DArray, ImageType::Color3D));
+    CHECK(!IsViewTypeCompatible(ImageType::Invalid, ImageType::Color2D));
+    CHECK(!IsViewTypeCompatible(ImageType::Cube, ImageType::Color2DArray));
+}
+
+// The lookup's old rule: any image of the same bytes served a single texel, whatever its type.
+bool LegacyExactTypeMatch(ImageType requested, ImageType cached, const Extent3D& size) {
+    return requested == cached || size == Extent3D{1, 1, 1};
+}
+
+void SingleTexelDoesNotBorrowAnImageTypeVulkanRejects() {
+    const Extent3D texel{1, 1, 1};
+    const Extent3D flat{4, 4, 1};
+    const Extent3D volume{4, 4, 4};
+    CHECK(LegacyExactTypeMatch(ImageType::Color3D, ImageType::Color2D, texel));
+    CHECK(!IsExactTypeMatch(ImageType::Color3D, ImageType::Color2D, texel));
+    CHECK(!IsExactTypeMatch(ImageType::Color1D, ImageType::Color2D, texel));
+    CHECK(!IsExactTypeMatch(ImageType::Color2D, ImageType::Color1D, texel));
+    CHECK(IsExactTypeMatch(ImageType::Color2D, ImageType::Color3D, texel));
+    CHECK(IsExactTypeMatch(ImageType::Color3D, ImageType::Color3D, texel));
+    CHECK(IsExactTypeMatch(ImageType::Color2D, ImageType::Color2D, flat));
+    CHECK(!IsExactTypeMatch(ImageType::Color3D, ImageType::Color2D, volume));
+    CHECK(!IsExactTypeMatch(ImageType::Color2D, ImageType::Color3D, flat));
+}
+
+// A guest address reused by a pool: every request type against every cached type, and a request
+// is served by a cached image only when Vulkan has the requested view of it.
+void ReusedAddressServesOnlyCompatibleRequests() {
+    const ImageType types[] = {ImageType::Color1D, ImageType::Color2D, ImageType::Color3D};
+    const Extent3D sizes[] = {{1, 1, 1}, {8, 8, 1}, {8, 8, 8}};
+    int served = 0;
+    for (const ImageType requested : types) {
+        for (const ImageType cached : types) {
+            for (const Extent3D& size : sizes) {
+                if (IsExactTypeMatch(requested, cached, size)) {
+                    ++served;
+                    CHECK(requested == cached || IsViewTypeCompatible(requested, cached));
+                }
+            }
+        }
+    }
+    CHECK(served == 9 + 1);
+}
+
+// Slots are handed out last-freed first: a remembered id alone names whatever image lives there.
+void RememberedImagesAreNamedBySlotAndUid() {
+    Common::SlotVector<SlotImage> slots;
+    u64 next_uid = 0;
+    const Common::SlotId first = slots.insert(++next_uid, ImageType::Color3D);
+    const u64 first_uid = slots[first].image_uid;
+    CHECK(IsLiveImage(slots, first, first_uid));
+    CHECK(!IsLiveImage(slots, Common::SlotId{}, 0));
+
+    slots.erase(first);
+    CHECK(!IsLiveImage(slots, first, first_uid));
+
+    const Common::SlotId second = slots.insert(++next_uid, ImageType::Color2D);
+    CHECK(second == first);
+    CHECK(!IsLiveImage(slots, first, first_uid));
+    CHECK(IsLiveImage(slots, second, slots[second].image_uid));
+}
+
+struct LookupEntry {
+    Common::SlotId id;
+    u64 uid;
+};
+
+bool LegacyLookupServes(const Common::SlotVector<SlotImage>& slots, const LookupEntry& entry) {
+    return entry.id && slots.is_allocated(entry.id);
+}
+
+void FreedAndReusedSlotsNeverServeAStaleLookup() {
+    Common::SlotVector<SlotImage> slots;
+    u64 next_uid = 0;
+    int legacy_wrong = 0;
+    int wrong = 0;
+    for (int round = 0; round < 2000; ++round) {
+        const Common::SlotId volume = slots.insert(++next_uid, ImageType::Color3D);
+        const LookupEntry entry{volume, slots[volume].image_uid};
+        slots.erase(volume);
+        const Common::SlotId flat = slots.insert(++next_uid, ImageType::Color2D);
+        CHECK(flat == volume);
+        legacy_wrong += LegacyLookupServes(slots, entry) && slots[entry.id].type != ImageType::Color3D;
+        wrong += IsLiveImage(slots, entry.id, entry.uid);
+        slots.erase(flat);
+    }
+    CHECK(legacy_wrong == 2000);
+    CHECK(wrong == 0);
+}
+
+void DestructionKeepsOtherImagesLive() {
+    Common::SlotVector<SlotImage> slots;
+    u64 next_uid = 0;
+    std::vector<LookupEntry> entries;
+    for (int i = 0; i < 64; ++i) {
+        const Common::SlotId id = slots.insert(++next_uid, i % 2 ? ImageType::Color3D : ImageType::Color2D);
+        entries.push_back({id, slots[id].image_uid});
+    }
+    for (size_t i = 0; i < entries.size(); i += 3) {
+        slots.erase(entries[i].id);
+    }
+    for (size_t i = 0; i < entries.size(); ++i) {
+        CHECK(IsLiveImage(slots, entries[i].id, entries[i].uid) == (i % 3 != 0));
+    }
+    for (size_t i = 0; i < entries.size(); i += 3) {
+        slots.insert(++next_uid, ImageType::Color2D);
+    }
+    for (size_t i = 0; i < entries.size(); ++i) {
+        CHECK(IsLiveImage(slots, entries[i].id, entries[i].uid) == (i % 3 != 0));
+    }
+}
+
+ViewTarget Target(ImageType dimension, u32 levels, u32 layers, u32 depth, bool array_flag,
+                  bool view_flag = false) {
+    return {.dimension = dimension,
+            .levels = levels,
+            .layers = layers,
+            .depth = depth,
+            .create_2d_array_compatible = array_flag,
+            .create_2d_view_compatible = view_flag};
+}
+
+ViewRequest Request(ImageType type, u32 base_level, u32 levels, u32 base_layer, u32 layers) {
+    return {type, base_level, levels, base_layer, layers};
+}
+
+constexpr auto ShaderUse = ViewUse::Shader;
+constexpr auto TargetUse = ViewUse::Attachment;
+
+void ViewsFollowTheImagesCreationAndTheDevice() {
+    const ViewTarget volume = Target(ImageType::Color3D, 4, 1, 16, true, true);
+    const ViewTarget array_only = Target(ImageType::Color3D, 4, 1, 16, true, false);
+    const ViewTarget bare = Target(ImageType::Color3D, 4, 1, 16, false, false);
+    const ViewTarget flat = Target(ImageType::Color2D, 5, 6, 1, false);
+
+    CHECK(ValidateView(Request(ImageType::Color3D, 0, 4, 0, 1), volume, true) == ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color3D, 0, 4, 1, 1), volume, true) == ViewVerdict::LayerRange);
+    CHECK(ValidateView(Request(ImageType::Color3D, 0, 5, 0, 1), volume, true) == ViewVerdict::LevelRange);
+    CHECK(ValidateView(Request(ImageType::Color3D, 0, 1, 0, 1), flat, true) == ViewVerdict::WrongDimension);
+
+    // A shader samples a slice of a volume as a 2D view, which needs the 2D-view create flag and
+    // the device features; the slice and level are checked against the volume's depth at that level.
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 15, 1), volume, true, ShaderUse) == ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2D, 2, 1, 3, 1), volume, true, ShaderUse) == ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2D, 2, 1, 4, 1), volume, true, ShaderUse) == ViewVerdict::LayerRange);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 2, 0, 1), volume, true, ShaderUse) == ViewVerdict::LevelRange);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 1), volume, false, ShaderUse) ==
+          ViewVerdict::MissingDeviceFeature);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 1), array_only, true, ShaderUse) ==
+          ViewVerdict::MissingDeviceFeature);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 1), bare, true, ShaderUse) ==
+          ViewVerdict::MissingCreateFlag);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 0, 1, 0, 4), volume, true, ShaderUse) ==
+          ViewVerdict::ArrayViewOfVolume);
+
+    // A render target writes the slices of a volume through a 2D or 2D-array view: it needs only
+    // the 2D-array-compatible create flag, one level and slices inside the volume.
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 0, 1, 0, 16), array_only, false, TargetUse) ==
+          ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 1, 1, 2, 6), array_only, false, TargetUse) ==
+          ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 1, 1, 2, 7), array_only, false, TargetUse) ==
+          ViewVerdict::LayerRange);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 0, 2, 0, 4), array_only, false, TargetUse) ==
+          ViewVerdict::LevelRange);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 7, 1), array_only, false, TargetUse) ==
+          ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 0, 1, 0, 4), bare, false, TargetUse) ==
+          ViewVerdict::MissingCreateFlag);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 1), bare, false, TargetUse) ==
+          ViewVerdict::MissingCreateFlag);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 1),
+                       Target(ImageType::Color3D, 4, 1, 16, false, true), false, TargetUse) ==
+          ViewVerdict::Valid);
+
+    CHECK(ValidateView(Request(ImageType::Color2D, 4, 1, 0, 1), flat, true) == ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2D, 5, 1, 0, 1), flat, true) == ViewVerdict::LevelRange);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 0, 5, 2, 4), flat, true) == ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 0, 5, 3, 4), flat, true) == ViewVerdict::LayerRange);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 0, 0, 1), flat, true) == ViewVerdict::LevelRange);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 0), flat, true) == ViewVerdict::LayerRange);
+    CHECK(ValidateView(Request(ImageType::Color2DMsaa, 0, 1, 0, 1), flat, true) == ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color1D, 0, 1, 0, 1), flat, true) == ViewVerdict::WrongDimension);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 0, 5, 2, 4), flat, false, TargetUse) ==
+          ViewVerdict::Valid);
+}
+
+// Every combination of view type, image dimension, create flags, device support and use: a view
+// is accepted only when all of Vulkan's conditions hold.
+void ViewMatrixAcceptsOnlyWhatVulkanAllows() {
+    const ImageType types[] = {ImageType::Color1D, ImageType::Color1DArray, ImageType::Color2D,
+                               ImageType::Color2DArray, ImageType::Color2DMsaa, ImageType::Color3D};
+    const ImageType dimensions[] = {ImageType::Color1D, ImageType::Color2D, ImageType::Color3D};
+    int accepted = 0;
+    for (const ImageType type : types) {
+        for (const ImageType dimension : dimensions) {
+            for (const bool array_flag : {false, true}) {
+                for (const bool view_flag : {false, true}) {
+                    for (const bool feature : {false, true}) {
+                        for (const ViewUse use : {ShaderUse, TargetUse}) {
+                            const bool volume = dimension == ImageType::Color3D;
+                            const ViewTarget image = Target(dimension, 3, volume ? 1 : 2, volume ? 8 : 1,
+                                                            array_flag, view_flag);
+                            const auto verdict =
+                                ValidateView(Request(type, 0, 1, 0, 1), image, feature, use);
+                            const bool of_volume = volume && type != ImageType::Color3D;
+                            const bool array = IsArrayViewType(type);
+                            const bool created =
+                                !of_volume || (array ? array_flag : (array_flag || view_flag));
+                            const bool bound = !of_volume || use == TargetUse ||
+                                               (!array && view_flag && feature);
+                            const bool allowed = IsViewTypeCompatible(type, dimension) && created && bound;
+                            CHECK((verdict == ViewVerdict::Valid) == allowed);
+                            accepted += verdict == ViewVerdict::Valid;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Of the 16 flag, feature and use combinations: always valid are 1D and 1D-array views of 1D (2 types),
+    // 2D, 2D-array and MSAA views of 2D (3) and the 3D view of a volume (1); a 2D or MSAA view of a volume
+    // needs a target with either flag (6) or a shader with the view flag and feature (2); a 2D-array view
+    // of a volume needs a target with the array flag (4).
+    CHECK(accepted == 32 + 48 + 16 + 2 * (6 + 2) + 4);
+}
+
+// The dimension-only rule the cache used to apply accepted a 2D view of a volume whatever the image
+// was created with and the device enables.
+void DimensionOnlyRuleWasNotEnough() {
+    const ViewTarget bare = Target(ImageType::Color3D, 1, 1, 4, false);
+    CHECK(IsViewTypeCompatible(ImageType::Color2D, ImageType::Color3D));
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 1), bare, true) != ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 1), Target(ImageType::Color3D, 1, 1, 4, true, true),
+                       false) != ViewVerdict::Valid);
+}
+
+ImageInfo AliasInfo(ImageType type, u32 width, u32 height, u32 depth, u32 layers) {
+    ImageInfo info{};
+    info.type = type;
+    info.guest_address = 0x4000;
+    info.guest_size = 0x10000;
+    info.pixel_format = vk::Format::eR8G8B8A8Unorm;
+    info.size = {width, height, depth};
+    info.resources = {1, layers};
+    info.num_bits = 32;
+    info.pitch = width;
+    info.tile_mode = AmdGpu::TileMode::Thin1DThin;
+    info.array_mode = AmdGpu::ArrayMode::Array1DTiledThin1;
+    return info;
+}
+
+bool LegacyAliasNeedsEqualTypes(const ImageInfo& a, const ImageInfo& b) {
+    return a.type == b.type;
+}
+
+void SliceLayoutsAliasAcrossDimensions() {
+    const ImageInfo flat = AliasInfo(ImageType::Color2D, 64, 64, 1, 8);
+    const ImageInfo volume = AliasInfo(ImageType::Color3D, 64, 64, 8, 1);
+    CHECK(!LegacyAliasNeedsEqualTypes(flat, volume));
+    const auto to_volume = GetAliasCopyExtent(flat, volume);
+    const auto to_flat = GetAliasCopyExtent(volume, flat);
+    CHECK(to_volume && to_flat);
+    if (to_volume && to_flat) {
+        CHECK(to_volume->width == 64 && to_volume->height == 64 && to_volume->depth == 8);
+        CHECK(to_flat->width == 64 && to_flat->height == 64 && to_flat->depth == 8);
+        const auto up = MakeAliasCopyRegion(flat, volume, *to_volume);
+        CHECK(up.src_layers == 8 && up.dst_layers == 1 && up.extent.depth == 8);
+        const auto down = MakeAliasCopyRegion(volume, flat, *to_flat);
+        CHECK(down.src_layers == 1 && down.dst_layers == 8 && down.extent.depth == 8);
+    }
+    const auto same = MakeAliasCopyRegion(flat, AliasInfo(ImageType::Color2D, 64, 64, 1, 4),
+                                          {64, 64, 1});
+    CHECK(same.src_layers == 4 && same.dst_layers == 4);
+    const auto same_volume = GetAliasCopyExtent(volume, AliasInfo(ImageType::Color3D, 64, 64, 8, 1));
+    CHECK(same_volume && same_volume->depth == 8);
+}
+
+void MemoryLaidOutDifferentlyDoesNotAlias() {
+    const ImageInfo flat = AliasInfo(ImageType::Color2D, 64, 64, 1, 8);
+    ImageInfo volume = AliasInfo(ImageType::Color3D, 64, 64, 8, 1);
+    CHECK(GetAliasCopyExtent(flat, volume));
+
+    ImageInfo other = volume;
+    other.guest_size = 0x20000;
+    CHECK(!GetAliasCopyExtent(flat, other) && !GetAliasCopyExtent(other, flat));
+    other = volume;
+    other.size.depth = 7;
+    CHECK(!GetAliasCopyExtent(flat, other));
+    other = volume;
+    other.tile_mode = AmdGpu::TileMode::Thin2DThin;
+    CHECK(!GetAliasCopyExtent(flat, other));
+    other = volume;
+    other.array_mode = AmdGpu::ArrayMode::Array2DTiledThin1;
+    CHECK(!GetAliasCopyExtent(flat, other));
+    other = volume;
+    other.pixel_format = vk::Format::eR16G16Sfloat;
+    CHECK(!GetAliasCopyExtent(flat, other));
+    other = volume;
+    other.resources.levels = 2;
+    CHECK(!GetAliasCopyExtent(flat, other));
+    other = volume;
+    other.size.width = 32;
+    CHECK(!GetAliasCopyExtent(flat, other));
+    other = volume;
+    other.pitch = 128;
+    CHECK(!GetAliasCopyExtent(flat, other));
+    ImageInfo cube = flat;
+    cube.resources.layers = 6;
+    CHECK(!GetAliasCopyExtent(cube, volume));
+    CHECK(!GetAliasCopyExtent(AliasInfo(ImageType::Color1D, 64, 1, 1, 1), flat));
+}
+
+// Allocate, free and request images of both dimensions over one address, as a pool does: a lookup
+// only ever picks a live image the request can use, never one from a freed slot.
+void RepeatedOverlappingAllocationsOnlyServeUsableImages() {
+    Common::SlotVector<SlotImage> slots;
+    u64 next_uid = 0;
+    std::vector<LookupEntry> live;
+    std::mt19937_64 random{9};
+    int served = 0;
+    for (int round = 0; round < 4000; ++round) {
+        const ImageType type = random() & 1 ? ImageType::Color3D : ImageType::Color2D;
+        if (live.size() > 12 || (random() % 3 == 0 && !live.empty())) {
+            const size_t victim = random() % live.size();
+            slots.erase(live[victim].id);
+            live.erase(live.begin() + victim);
+        } else {
+            const Common::SlotId id = slots.insert(++next_uid, type);
+            live.push_back({id, slots[id].image_uid});
+        }
+        const ImageType requested = random() & 1 ? ImageType::Color3D : ImageType::Color2D;
+        const Extent3D size{1, 1, 1};
+        for (const LookupEntry& entry : live) {
+            CHECK(IsLiveImage(slots, entry.id, entry.uid));
+            const ImageType cached = slots[entry.id].type;
+            if (IsExactTypeMatch(requested, cached, size)) {
+                ++served;
+                const ViewTarget image = Target(cached, 1, 1, 1, cached == ImageType::Color3D);
+                CHECK(ValidateView(Request(requested, 0, 1, 0, 1), image, true, TargetUse) ==
+                      ViewVerdict::Valid);
+            }
+        }
+    }
+    CHECK(served > 0);
+}
+
+// The first IsUpToDate: it ignored the content check of an image the guest rewrites without faults.
+bool LegacyIsUpToDate(const Image& image, u64 gc_tick) {
+    constexpr u32 Mask = ImageFlagBits::Dirty | ImageFlagBits::Registered | ImageFlagBits::Aliased;
+    return (u32(image.flags) & Mask) == ImageFlagBits::Registered && image.track_addr == image.guest_begin &&
+           image.track_addr_end == image.guest_end && image.lru_touched_tick == gc_tick;
+}
+
+void RewrittenTablesAreVerifiedByEveryBindingPath() {
+    ImageInfo info{};
+    info.guest_address = 0x11280c8100;
+    info.guest_size = 2048;
+    Image image{info};
+    constexpr u64 tick = 40;
+    image.flags = ImageFlagBits::Registered;
+    image.track_addr = image.guest_begin;
+    image.track_addr_end = image.guest_end;
+    image.lru_touched_tick = tick;
+    CHECK(IsImageCurrent(image, tick) && LegacyIsUpToDate(image, tick));
+
+    image.cpu_rewritten = true;
+    image.rewrite_tick = tick - 1;
+    CHECK(LegacyIsUpToDate(image, tick));
+    CHECK(!IsImageCurrent(image, tick));
+    image.rewrite_tick = tick;
+    CHECK(IsImageCurrent(image, tick));
+    CHECK(!IsImageCurrent(image, tick + 1));
+
+    image.cpu_rewritten = false;
+    for (const ImageFlagBits dirty : {ImageFlagBits::MaybeCpuDirty, ImageFlagBits::CpuDirty, ImageFlagBits::GpuDirty,
+                                      ImageFlagBits::Aliased}) {
+        image.flags = ImageFlagBits::Registered | dirty;
+        CHECK(!IsImageCurrent(image, tick));
+    }
+    image.flags = ImageFlagBits::Empty;
+    CHECK(!IsImageCurrent(image, tick));
+    image.flags = ImageFlagBits::Registered;
+    image.track_addr_end = image.guest_end - 4096;
+    CHECK(!IsImageCurrent(image, tick));
+    image.track_addr_end = image.guest_end;
+    image.track_addr = 0;
+    CHECK(!IsImageCurrent(image, tick));
+    image.track_addr = image.guest_begin;
+    image.lru_touched_tick = tick - 1;
+    CHECK(!IsImageCurrent(image, tick));
+}
+
+// The v0.2.2 tables of alienation_305: 2048 bytes at offset 0x100 of a page the guest also writes elsewhere. A write
+// next to the image unprotects the page, so the page's snapshot must cover every byte of the image; an image across
+// a page boundary keeps its own part of each page.
+void SharedPageImagesAreRecheckedWhole() {
+    constexpr VAddr page = 0x11280c8000;
+    constexpr VAddr next = page + 4096;
+    const RecheckRange head = HeadRecheckRange(page + 0x100, page + 0x900, next);
+    const RecheckRange tail = TailRecheckRange(page + 0x100, page + 0x900, page);
+    CHECK((head == RecheckRange{page + 0x100, page + 0x900}));
+    CHECK((tail == RecheckRange{page + 0x100, page + 0x900}));
+    CHECK(!head.Empty() && !tail.Empty());
+
+    const RecheckRange across_head = HeadRecheckRange(page + 0xC00, next + 0x400, next);
+    const RecheckRange across_tail = TailRecheckRange(page + 0xC00, next + 0x400, next);
+    CHECK((across_head == RecheckRange{page + 0xC00, next}));
+    CHECK((across_tail == RecheckRange{next, next + 0x400}));
+
+    const RecheckRange page_aligned_end = TailRecheckRange(page + 0x100, next, next);
+    CHECK(page_aligned_end.Empty());
+}
+
 int main() {
     AgesShrinkWithPressure();
     NonPressuredPassesWaitBetweenCollections();
@@ -1623,6 +2067,20 @@ int main() {
     SustainedCriticalPressurePreventsThrashing();
     PendingReleaseAndBudgetChangesStayBounded();
     BelowPressureFloorPreventsChurnOnEightGibBudget();
+    ViewTypesFollowVulkansRules();
+    SingleTexelDoesNotBorrowAnImageTypeVulkanRejects();
+    ReusedAddressServesOnlyCompatibleRequests();
+    RememberedImagesAreNamedBySlotAndUid();
+    FreedAndReusedSlotsNeverServeAStaleLookup();
+    DestructionKeepsOtherImagesLive();
+    ViewsFollowTheImagesCreationAndTheDevice();
+    ViewMatrixAcceptsOnlyWhatVulkanAllows();
+    DimensionOnlyRuleWasNotEnough();
+    SliceLayoutsAliasAcrossDimensions();
+    MemoryLaidOutDifferentlyDoesNotAlias();
+    RepeatedOverlappingAllocationsOnlyServeUsableImages();
+    RewrittenTablesAreVerifiedByEveryBindingPath();
+    SharedPageImagesAreRecheckedWhole();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

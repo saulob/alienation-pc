@@ -26,6 +26,7 @@
 #include "video_core/texture_cache/aliasing.h"
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/image_gc.h"
+#include "video_core/texture_cache/image_reuse.h"
 #include "video_core/texture_cache/recheck_range.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
@@ -443,7 +444,8 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
 // where they are the same memory.
 static bool Covers(const Extent3D& extent, const ImageInfo& info) {
     return extent.width == info.size.width && extent.height == info.size.height &&
-           extent.depth == info.size.depth;
+           (extent.depth == info.size.depth ||
+            (info.type == AmdGpu::ImageType::Color2D && extent.depth == info.resources.layers));
 }
 
 static bool CanAlias(const Image& lhs, const Image& rhs) {
@@ -824,6 +826,13 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             return {ExpandImage(image_info, cache_image_id), -1, -1};
         }
 
+        // The address now holds a resource of another dimensionality: no view of the cached image
+        // can stand for the requested one. The cached image stays for the collector, which writes
+        // back or drops what only the GPU holds.
+        if (!IsViewTypeCompatible(image_info.type, cache_image.info.type)) {
+            return {merged_image_id, -1, -1};
+        }
+
         const bool pow2_padding_only =
             image_info.props.is_pow2 != cache_image.info.props.is_pow2 &&
             image_info.tile_mode == cache_image.info.tile_mode &&
@@ -1039,6 +1048,23 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     return new_image_id;
 }
 
+static ViewUse UseOfDesc(const TextureCache::ImageDesc& desc) {
+    return desc.type == TextureCache::BindingType::Texture ||
+                   desc.type == TextureCache::BindingType::Storage
+               ? ViewUse::Shader
+               : ViewUse::Attachment;
+}
+
+static ImageViewInfo ViewOfSubresource(ImageViewInfo view, int mip, int slice) {
+    if (mip > 0) {
+        view.range.base.level = mip;
+    }
+    if (slice > 0) {
+        view.range.base.layer = slice;
+    }
+    return view;
+}
+
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.info;
     ASSERT(info.guest_address != 0);
@@ -1056,6 +1082,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     // resolved overlaps (views into other images) only until any image registration changes.
     const auto still_exact = [&] {
         if (cached.view_mip >= 0 || cached.view_slice >= 0 || !cached.image_id) {
+            return false;
+        }
+        if (!IsLiveImage(cached.image_id, cached.image_uid)) {
             return false;
         }
         const Image& image = slot_images[cached.image_id];
@@ -1102,7 +1131,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             continue;
         }
         if (!IsVulkanFormatCompatible(cache_image.info.pixel_format, info.pixel_format) ||
-            (cache_image.info.type != info.type && info.size != Extent3D{1, 1, 1})) {
+            !IsExactTypeMatch(info.type, cache_image.info.type, info.size)) {
             continue;
         }
         if (exact_fmt && info.pixel_format != cache_image.info.pixel_format) {
@@ -1135,10 +1164,17 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         if (exact_fmt && info.pixel_format != image_resolved.info.pixel_format) {
             // Cannot reuse this image as we need the exact requested format.
             image_id = {};
+            view_mip = view_slice = -1;
+        } else if (ValidateImageView(instance, ViewOfSubresource(desc.view_info, view_mip, view_slice),
+                                     image_resolved, UseOfDesc(desc)) != ViewVerdict::Valid) {
+            // Vulkan has no such view of this image: a new one is created beside it.
+            image_id = {};
+            view_mip = view_slice = -1;
         } else if (!CoversResources(image_resolved.info.resources, info.resources)) {
             // The image was clearly picked up wrong.
             FreeImage(image_id);
             image_id = {};
+            view_mip = view_slice = -1;
             LOG_WARNING(Render_Vulkan, "Image overlap resolve failed");
         }
     }
@@ -1177,6 +1213,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         .layers = info.resources.layers,
         .generation = registry_generation.load(std::memory_order_relaxed),
         .image_id = image_id,
+        .image_uid = image.image_uid,
         .view_mip = view_mip,
         .view_slice = view_slice,
     };
