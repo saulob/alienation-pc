@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Guest memcpy, memmove and memset into pages that hold GPU-modified data. Always: a write replacing every GPU-modified
-// page its fault would download skips that download. Issue #13 experiment (launcher Graphics, gpu_write_through): other
+// page its fault would download skips that download. Developer experiment (ALN_DEV_GPU_WRITE_THROUGH=1): other
 // writes put their bytes in guest memory and upload exactly those bytes to the arena. Free of Vulkan, tested headless.
 #pragma once
 

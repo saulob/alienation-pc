@@ -1643,21 +1643,22 @@ void TestUnlockUnxAssignmentsEarly(const fs::path& source) {
     {
         LauncherSettings settings(file);
         CHECK(!settings.GetBool(kUnlockUnxAssignmentsEarlyKey, false));
-        CHECK(settings.Get(kUnlockUnxAssignmentsEarlyKey, "?") == "0");
+        CHECK(settings.Get(kUnlockUnxAssignmentsEarlyKey, "?") == "?");
         settings.Set(kUnlockUnxAssignmentsEarlyKey, "1");
+        CHECK(settings.Get(kUnlockUnxAssignmentsEarlyKey, "?") == "1");
         CHECK(settings.Save());
     }
     CHECK(ReadAll(file).find("unlock_unx_assignments_early") != std::string::npos);
     CHECK(aln_unlock_unx_assignments_early(path.c_str()) == 1);
     LauncherSettings reopened(file);
     CHECK(reopened.GetBool(kUnlockUnxAssignmentsEarlyKey, false));
-    CHECK(SettingsSummary(reopened, nullptr, nullptr).find("Unlock UNX Assignments Early On") != std::string::npos);
+    CHECK(SettingsSummary(reopened, nullptr, nullptr).find("Unlock UNX Assignments Early on") != std::string::npos);
 
     reopened.ResetToDefaults();
     CHECK(!reopened.GetBool(kUnlockUnxAssignmentsEarlyKey, true));
     CHECK(reopened.Save());
     CHECK(aln_unlock_unx_assignments_early(path.c_str()) == 0);
-    CHECK(SettingsSummary(LauncherSettings(file), nullptr, nullptr).find("Unlock UNX Assignments Early Off") != std::string::npos);
+    CHECK(SettingsSummary(LauncherSettings(file), nullptr, nullptr).find("Unlock UNX Assignments Early off") != std::string::npos);
 
     for (const char* value : {"yes", "true", "on"}) {
         std::ofstream(file, std::ios::binary | std::ios::trunc) << "unlock_unx_assignments_early = " << value << "\n";

@@ -180,7 +180,7 @@ target_link_libraries(aln-gameplay-frame-rate-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-gameplay-frame-rate-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-gameplay-frame-rate-tests PRIVATE -Wall -Wextra -Werror)
 
-# Issue #13: the launcher's GPU Write-Through choice as the video core reads it at start (tools/test.ps1).
+# GPU Write-Through is no launcher setting: old files stay off, only the developer switch turns it on (tools/test.ps1).
 add_executable(aln-gpu-write-through-settings-tests EXCLUDE_FROM_ALL ../tests/gpu_write_through_settings_tests.cpp
     ${PROJECT_SOURCE_DIR}/gpu/shim/aln_settings.cpp)
 target_include_directories(aln-gpu-write-through-settings-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/shim

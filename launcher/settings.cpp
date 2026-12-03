@@ -44,7 +44,6 @@ constexpr ManagedSetting kBaseSettings[] = {
     {kGraphicsCardKey, ""},
     {kAntiAliasingKey, "0"},
     {kAnisotropyKey, "0"},
-    {kGpuWriteThroughKey, "0"},
     {kFrameRateKey, "60"},
     {kGameplayFrameRateKey, kDefaultGameplayFrameRate},
     {kShowFpsTitleKey, "0"},
@@ -89,7 +88,8 @@ void RemoveObsoleteSettings(const std::filesystem::path& file) {
         std::ifstream in(file, std::ios::binary);
         for (std::string line; std::getline(in, line);) {
             std::string key, value;
-            if (trg::ParseSettingLine(line, false, key, value) && key == kObsoleteRendererKey) {
+            if (trg::ParseSettingLine(line, false, key, value) &&
+                (key == kObsoleteRendererKey || key == kObsoleteGpuWriteThroughKey)) {
                 found = true;
                 continue;
             }

@@ -12,6 +12,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -94,8 +95,6 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.frame_rate = AlnFramePacing::ParseFrameRate(value);
     } else if (key == "gameplay_frame_rate") {
         v.gameplay_frame_rate = value == "60" ? 60 : 30;
-    } else if (key == "gpu_write_through") {
-        v.gpu_write_through = ParseBool(value, false);
     } else if (key == aln_key_actions[ALN_KEY_HOTKEY_WINDOW_MODE].ini_key) {
         if (const int scancode = aln_key_from_name(value.c_str()); scancode != 0) {
             v.window_mode_key = scancode;
@@ -239,8 +238,14 @@ bool Read(const std::string& path, Values& values) {
     return true;
 }
 
+bool DevGpuWriteThrough() {
+    const char* value = std::getenv("ALN_DEV_GPU_WRITE_THROUGH");
+    return value && std::string_view{value} == "1";
+}
+
 void Load(const std::string& path) {
     auto& v = Get();
+    v.gpu_write_through = DevGpuWriteThrough();
     {
         std::scoped_lock lock{file_mutex};
         file_path = PathFromUtf8(path);
