@@ -27,6 +27,7 @@
 #include "ultrawide_camera.h"
 #include "ultrawide_screen.h"
 #include "ultrawide_script.h"
+#include "unx_assignments_script.h"
 
 namespace aln::features {
 namespace {
@@ -98,6 +99,7 @@ public:
         OnlineStatusScript();
         CheatScriptSites();
         StoreShortcut();
+        UnxAssignments();
         UltrawideScript();
         LocalCoop();
         DataBlocks("True Ultrawide: menu screen", "aln_ultrawide_menu_screen_install (launcher/ultrawide_screen.cpp)",
@@ -1156,6 +1158,39 @@ private:
                     result == STORE_SHORTCUT_REMOVED  ? "removed on a copy"
                     : result == STORE_SHORTCUT_ABSENT ? "neither its table nor this bytecode has a store shortcut"
                                                       : why);
+        }
+    }
+
+    void UnxAssignments() {
+        Feature& f = Add("Unlock UNX Assignments Early", Truth::kScriptSite);
+        f.supported = SupportedBy(in_.builds, [](const GameBuild& b) { return unx_assignments_script_build(BuildKey(b).c_str()) != nullptr; });
+        f.source = "kBuilds (launcher/unx_assignments_script.c)";
+        f.production = "unx_assignments_script_patch (launcher/unx_assignments_script.c), on a scratch copy";
+        if (!ScriptFeature(f)) {
+            return;
+        }
+        std::vector<std::pair<std::string, uint32_t>> bounties, requests;
+        for (const GameBuild& build : in_.builds) {
+            if (const UnxAssignmentsBuild* table = unx_assignments_script_build(BuildKey(build).c_str())) {
+                bounties.emplace_back(Short(build), table->bounties);
+                requests.emplace_back(Short(build), table->get_bounties);
+            }
+        }
+        bool strings = true;
+        f.evidence.push_back(StringAnchor("Bounties", bounties, strings));
+        f.evidence.push_back(StringAnchor("getBounties", requests, strings));
+        f.discovery = strings ? Discovery::kPartial : Discovery::kMissing;
+        f.located = Verdict::kNotAnalyzable;
+        f.located_detail = "the world level checks are windows at offsets of the build's table";
+        for (const GameBuild& build : in_.builds) {
+            if (!unx_assignments_script_build(BuildKey(build).c_str())) {
+                Profile(f, build, Verdict::kNotApplicable, "no entry in its table");
+                continue;
+            }
+            Bytes copy = Copy(in_.bytecode->size);
+            const char* why = "";
+            const bool patched = unx_assignments_script_patch(copy.data(), in_.bytecode->size, BuildKey(build).c_str(), &why) != 0;
+            Profile(f, build, patched ? Verdict::kAccepted : Verdict::kRejected, patched ? "lowered on a copy" : why);
         }
     }
 

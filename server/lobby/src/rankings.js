@@ -47,7 +47,7 @@ const UNKNOWN_MARK = 4;
 
 export const COUNTERS = ['login_ok', 'login_refused', 'request_error', 'stats_accepted', 'stats_unverified', 'stats_private',
   'stats_rejected', 'stats_duplicate', 'stats_excluded', 'score_recorded', 'score_unverified', 'score_private',
-  'score_rejected', 'score_duplicate', 'score_excluded', 'score_read', 'league_joined', 'bounties_served', 'bounties_rotated'];
+  'score_rejected', 'score_duplicate', 'score_excluded', 'score_read', 'league_joined', 'bounties_served', 'bounties_rotated', 'bounties_repaired'];
 
 export const RANKINGS_MIGRATION = [
   `CREATE TABLE IF NOT EXISTS unx_league_groups (id INTEGER PRIMARY KEY AUTOINCREMENT, round INTEGER NOT NULL,

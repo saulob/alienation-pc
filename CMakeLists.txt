@@ -87,7 +87,7 @@ find_package(ZLIB REQUIRED)
 # The original UNX Global Matrix protocol and the per-character integrity bookkeeping (docs/UNX.md); pure C++, no game
 # or window.
 add_library(aln_unx STATIC src/unx/aes256.cpp src/unx/unx_value.cpp src/unx/unx_session.cpp src/unx/unx_router.cpp
-    src/unx/unx_integrity.cpp src/score/np_score.cpp)
+    src/unx/unx_integrity.cpp src/unx/save_preview.cpp src/score/np_score.cpp)
 target_include_directories(aln_unx PUBLIC src)
 set_target_properties(aln_unx PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln_unx PRIVATE -Wall -Wextra)
@@ -263,6 +263,15 @@ target_compile_options(aln-exit-game-menu-tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aln-exit-game-menu-tests PRIVATE ZLIB::ZLIB)
 
 # The PlayStation Store shortcut removal on each prepared build's real bytecode (tools/test.ps1); not part of the default build.
+add_executable(aln-unx-assignments-tests EXCLUDE_FROM_ALL tests/unx_assignments_script_tests.cpp launcher/unx_assignments_script.c
+    launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c launcher/store_shortcut_script.c
+    src/script_hook.cpp src/guest_hook.c src/runtime_cheats.cpp)
+set_target_properties(aln-unx-assignments-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-unx-assignments-tests PRIVATE src launcher)
+target_compile_definitions(aln-unx-assignments-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_options(aln-unx-assignments-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-unx-assignments-tests PRIVATE ZLIB::ZLIB)
+
 add_executable(aln-store-shortcut-tests EXCLUDE_FROM_ALL tests/store_shortcut_tests.c launcher/store_shortcut_script.c
     launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c)
 target_include_directories(aln-store-shortcut-tests PRIVATE launcher src)

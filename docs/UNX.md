@@ -135,28 +135,128 @@ rule: its original definition is not in the client. `previous_stats` is the newe
 The original "UNX ASSIGNMENTS" (the scripts call them bounties) need only one request. Recovered from the scripts of
 1.06 (the 1.00 and KR tables carry the same names):
 
-- The game asks `getBounties` after `Connected`; the answer's `result` is a list. The server can also push the event
-  `bountiesUpdated` with a list; the Worker does not push.
+- The game asks `getBounties` after `Connected` and at the end of a mission; the answer's `result` is a list. The server can
+  also push the event `bountiesUpdated` (see Daily refresh below).
 - Each entry the screen reads: `id` (kept and handed back when the player claims it), `slot` (the list is sorted by it, then
   the field is deleted), `difficulty` and `difficulty_cap_max` (their ratio, clamped to 0.2..1, scales the rewards), `expires_at`
   (an RTC time: the countdown "New assignments available in approximately ..." is the time to the earliest) and `spec`:
   `command` (`defeat`), `objective` (`any` or an enemy id of the screen's icon list), `weapon` (`any`, `primary`, `secondary`,
-  `heavy`, or the names `boomerang`, `mine`, `grenade`), `location` (`any` or a story mission group id), `amount` and
-  optionally `extra` (`without_dying`: dying resets it).
+  `heavy`, `melee`, or the names `boomerang`, `mine`, `grenade`), `location` (`any` or a story mission group id), `amount` and
+  `extra`. **`extra` is required**: the screen builds its description with an unguarded read of it and the progress tracking
+  reads it for every kill, so an entry without it shows its artwork but no description, objective, reward or Accept action and
+  would never count (a missing field aborts the script handler silently). `without_dying` resets the progress when the player
+  dies; any other string means no extra, and a JSON `null` anywhere makes the port refuse the whole answer.
 - **Rewards are made by the game**, not sent: for each entry it adds `rewards` of one `metal0`..`metal4` item and one
   `core1_3`..`core4_3`-style item, with values from the difficulty ratio and the armour's upgrade level.
 - Taking, abandoning, progress, completion and claiming are the game's own messages (`take_bounty`, `cancel_bounty`,
   `claim_bounty`, `bounty_ingame_update`) on its save (`stats.bounties_claimed`); no request carries them, so the Worker cannot
   see or store them. The "Complete 20 assignments" trophy counts the save's own `bounties_claimed`. The unlock (World Level) and
-  the three active assignments are checked by the scripts; the Worker does not gate them.
+  the number of active assignments (`take` refuses at five) are checked by the scripts; the Worker does not gate them. The
+  screen has three Active and three Available slots: of the six served entries, `new_bounties` drops the ones the character
+  already took (its `used` list) and only the first three of the rest are shown, so the others appear as the player takes some.
 - Replacement policy (`server/lobby/src/bounties.js`): six assignments per UTC day, the same for every player, made once,
-  kept in `unx_bounty_rotations` and expiring at the next UTC midnight. Even slots are "any enemy", odd slots name one of the 27
-  enemy ids; the weapon class, amount (15 to 100), difficulty and the `without_dying` extra come from a generator seeded by the
-  day. Locations are always `any` (story mission group ids are not recovered) and the melee variants are not generated (how
-  the script chooses them is not recovered). The original catalogue, its amounts and its reward tables are not known.
-- Not verified in the game: the type of `id` and the exact `expires_at` format the script wants (an ISO time, as the league
-  uses). The dashboard reports the rotation, lists served and rotations made; active, completed and claimed assignments are not
-  reported because the game never sends them.
+  kept in `unx_bounty_rotations` and expiring at the next UTC midnight. The catalogue is a list of verified templates, an
+  objective and weapon pair each, not independent values: `any` enemy or one of six enemies a character meets in its first
+  missions (`bombcorn`, `bombcorn_volatile`, `popcorn_insect`, `creeper`, `scout`, `shooter`), with weapon `any`, `primary`
+  (bullets), `secondary` (fuel cells) or `melee`, an amount from the template's own list (5 to 100) and the extra `none` or
+  `without_dying` (up to 40 kills). Every pair has its text in the scripts (`defeat_any_aliens` or `defeat_named_aliens`, with
+  `_melee` or `_weapon`) and its own progress test. Even slots are "any enemy", odd slots name an enemy, three different ones a
+  day, and the six templates of a day are distinct. Locations are always `any`; a location needs the player to select that story
+  mission, and which missions a character has unlocked is not known to the Worker. `heavy` (rockets), `grenade`, `boomerang` and
+  `mine` are valid in the scripts but not offered, because when a character first owns them is not in the scripts; arch_vile
+  and brute2 have boss texts, alien_spawner is a hazard, popcorn_insect_phasing has no plural name, and the other 17 enemies
+  have an unknown first mission. The original catalogue, its amounts and its reward tables are not known.
+- Catalogue versions: `CATALOGUE_VERSION` is stored with each rotation. A rotation of an older version, or one with an entry
+  the checker refuses, is checked again when it is next served: every valid entry stays as issued (same id, same definition),
+  each invalid one is made again for its own slot under the same id `<day>-<slot>`, and the row is saved, so a deployment fixes
+  the current day at once and never changes what a player took (a taken id is in the character's `used` list and is not offered
+  twice). The `getBounties` note lists the rotation, the catalogue version and, per slot, objective/weapon/location, amount and
+  extra with the validation result, plus the slots replaced and why; the game's log prints it once per connection.
+- Checked in the scripts of all three builds: `id` is only compared for equality (a string is fine); `expires_at` must be an
+  RFC 3339 string, because the countdown passes it to `rtc_seconds_until`, which parses it with `sceRtcParseRFC3339` (the
+  Worker's `2026-12-03T00:00:00.000Z` is accepted by the port's own parser); `difficulty_cap_max` must not be zero; nothing
+  caps the rewards by world level. A new list never touches the assignments a character has taken: `new_bounties` rewrites
+  only the available list. Claiming adds items or resources and `stats.bounties_claimed`; it grants no experience and the
+  scripts do not submit a ranking score for it. The dashboard reports the rotation, lists served and rotations made; active,
+  completed and claimed assignments are not reported because the game never sends them.
+
+## Unlock UNX Assignments Early
+
+BATTLES > UNX ASSIGNMENTS (the Assignments tab) exists only from world level 1, which a character reaches by finishing the
+campaign once (World Level 2) or by starting with the Veteran Heroes Pack. The launcher's Gameplay setting **Unlock UNX
+Assignments Early** (`unlock_unx_assignments_early`, Off by default) lowers exactly those world level checks in the game's own
+scripts when the game starts. It is a supported quality-of-life setting, not a cheat: it never marks a character, changes no
+save, character level, world level, experience or item, and it adds no content.
+
+The checks are `character.world_level` compared with a constant (`launcher/unx_assignments_script.c`; the offsets are the
+`int8` operand byte, from the code base):
+
+| Check | What it decides | Original | With the setting |
+|---|---|---|---|
+| main screens | the Missions group gets the Assignments tab | `world_level < 1` hides it | `< 0`, never true |
+| Assignments entry (1.06 only) | "player world level too low to access bounties" | `world_level < 1` | `< 0`, never true |
+| network machine | `getBounties` is requested after Connected | only if `world_level > 0` | `> -1`, always |
+| network machine | a pushed `bountiesUpdated` is handled | only if `world_level > 0` | `> -1`, always |
+
+Everything else that reads the world level (enemy modifiers, Veteran Heroes, rooms, the Player screen, mission end) uses its own
+copy of the getter and is not touched. 1.00 EU and 1.00 KR have the main screens, `getBounties` and `bountiesUpdated` checks; 1.06
+has all four. The patch verifies each site (a window unique in the build's code, the compare opcodes, the jump targets and the
+`Bounties`, `getBounties`, `new_bounties` and error string constants) before it writes the three or four bytes; any difference keeps the game's
+own requirement and the game log says so (`UNX Assignments: early unlock ...`). The assignments still come from the Worker, so
+Online play must be On and the account signed in; with it Off the screen has nothing to show.
+
+Not changed: taking, abandoning, progress, completion and claiming stay the game's own handlers on its save, with at most the
+game's own limit of active assignments; rewards are earned by killing the objective. Character integrity (below) is untouched:
+the setting is not a cheat, so it adds no mark and no "unknown", and a character that is verified stays eligible for rankings.
+
+## Daily refresh (`bountiesUpdated`)
+
+Recovered from the network machine of all three builds (`tests/unx_static_tests.py` finds it independently of the port's tables):
+
+- The event is `{event: "bountiesUpdated", data: <list>}`. `data` is the list itself, in the shape of the answer to `getBounties`
+  (read with `getq`, accepted only if it is a list); the game does not ask again. After the world level check it takes the same
+  path as that answer: rewards are made for each entry, then the `new_bounties` message goes to the Data machine, which replaces
+  the character's `available` list, keeps the `used` ids that are still in the new list, remembers the old ids as
+  `previously_available` (the NEW marks) and sends `new_bounties_available` to the screens. `current` (active, completed and
+  unclaimed assignments) is never touched, so an assignment of an earlier rotation stays completable and claimable.
+- The countdown on the screen is the time to the earliest `expires_at` of `available`, shown in days, hours or minutes (never
+  seconds), so a new list resets it.
+- The Worker cannot push on its own: the port holds the game's connection. When the game's own `getBounties` answered, the router
+  remembers the boundary (`expires_at`, as a distance from the Worker's `now`, so the player's clock is never used), asks the
+  Worker again 300 ms after it, and delivers a different list as the event over the same connection (`src/unx/bounty_refresh.h`,
+  `RefreshAssignments` in `src/runtime_unx.cpp`). A list the game already has is ignored and asked again after 1, 2, 4, 8, 16
+  and 32 seconds, a Worker that does not answer the same way, then nothing until the game asks itself (a reconnect, the end of a
+  mission); no connection is ended for it. A connection opened after the boundary, or a game started after it, just gets the new
+  rotation from its own `getBounties`. There is no polling: one timer per connection, one request per boundary. The refresh
+  logs `UNX: assignments refresh scheduled in N s`, `assignment rotation boundary reached`, `bountiesUpdated sent` or
+  `ignored` and the retry lines once per event. An older Worker that sends no `now` never schedules a refresh.
+- The world level check in front of the event is lowered together with the others by Unlock UNX Assignments Early, so a character
+  that unlocked the screen early also gets the refresh; without the setting a world level 0 character never asked for the list
+  and never receives the event.
+
+### Pushed lists in 1.06
+
+The 1.06 network machine hands a pushed `bountiesUpdated` list to the Data machine with `var .user; get .idx`, but no script sets or
+tests a `user` variable and the executable holds no such name, so the read fails, the VM ends the handler silently and the list is
+dropped (1.00 and KR send no user; the `getBounties` answer path reads `var .user_idx`). `unx_assignments_event_patch`
+(`ALN_SCRIPT_UNX_EVENT`, checked by a unique window) makes 1.06 read `var .user_idx` too. With it the pushed list reaches the Data
+machine, the screen rebuilds its grid with the original NEW marks and the countdown takes the new deadline (seen in the game with a
+temporary test rotation, since removed).
+
+A save keeps the `available`, `previously_available` and `used` lists, so saves written while that test existed may hold its
+entries (ids `t9dddddd-d`, or a table with the field `0x50524556`). When a save folder is mounted `src/unx/save_preview.cpp` removes
+them from any list: the rest is copied byte for byte, the file keeps its size, its checksum is made again, a file the walker does not
+fully understand is never touched, and the first change keeps a copy as `savedata.dat.aln-preview-backup` (the only way back from
+a wrong edit of a file the game owns). The log says `Save: N preview assignment entries removed`; a clean save is not written.
+
+### Connection lifetime
+
+Connections of the game end after 40 to 120 s in several logs. The game's script has no inactivity or response timeout in its
+connected state (`RESPONSE_TIMEOUT` is used only while finding the game server and logging in), so only the engine's Janitor,
+Receiver or Pinger threads can mark the socket dead, and the port ends a connection only after a Worker failure or a bad frame, which
+it logs. The cause is not established. Every shutdown or abort the game makes logs `UNX: the game shut down connection N after X ms:
+Y ms since it last wrote, Z ms since the port last wrote, R requests, P pings`, which separates an inactivity limit from a fixed age.
+Rotation refresh does not depend on a connection staying open: each connection schedules its own refresh from its own `getBounties`.
 
 ## Character integrity
 

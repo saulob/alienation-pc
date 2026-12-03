@@ -2,6 +2,7 @@
 // virtual endpoint on a fake lobby, and the per-character integrity marks on synthetic and real saves.
 #include <zlib.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -18,6 +19,8 @@
 #include "runtime_online.h"
 #include "runtime_unx.h"
 #include "unx/aes256.h"
+#include "unx/bounty_refresh.h"
+#include "unx/save_preview.h"
 #include "unx/unx_integrity.h"
 #include "unx/unx_router.h"
 #include "unx/unx_session.h"
@@ -46,6 +49,7 @@ std::atomic<int> g_worker_delay_ms{0};
 std::atomic<bool> g_worker_reachable{true};
 std::mutex g_seen_mutex;
 std::vector<net::Json> g_seen;
+std::string g_bounties_json; // when set, the fake Worker answers getBounties with it
 
 online::Settings g_settings;
 
@@ -63,6 +67,13 @@ bool lobby_call(const std::string& op, net::Json body, net::Json* reply, std::st
         g_seen.push_back(body);
     }
     if (!g_worker_reachable) return *code = "timeout", false;
+    if (body["req"].as_string() == "getBounties") {
+        std::lock_guard<std::mutex> lock(g_seen_mutex);
+        if (!g_bounties_json.empty()) {
+            *reply = *net::Json::parse(g_bounties_json);
+            return *code = "ok", true;
+        }
+    }
     net::Json answer = net::Json::Object();
     answer.set("status", "ok");
     net::Json result = net::Json::Object();
@@ -598,6 +609,168 @@ void TestEndpoint() {
     online::unx_close(fd);
 }
 
+// ---- assignments: the rotation boundary refresh (docs/UNX.md, Assignments) ----
+// The Worker's getBounties answer: six entries named `<prefix>-<slot>` that expire at `expires`, and its own clock `now`.
+std::string BountyAnswer(const char* prefix, const char* expires, int64_t now) {
+    std::string entries;
+    for (int slot = 0; slot < 6; ++slot) {
+        if (slot) entries += ",";
+        entries += std::string(R"({"id":")") + prefix + "-" + std::to_string(slot) + R"(","slot":)" + std::to_string(slot) +
+                   R"(,"difficulty":3,"difficulty_cap_max":10,"expires_at":")" + expires +
+                   R"(","spec":{"command":"defeat","objective":"any","weapon":"primary","location":"any","amount":20,"extra":"none"}})";
+    }
+    return R"({"status":"ok","now":)" + std::to_string(now) + R"(,"result":[)" + entries + "]}";
+}
+
+constexpr int64_t kDay3 = 1796256000000; // 2026-12-03T00:00:00Z
+
+void TestBountyClockAndSchedule() {
+    CHECK(parse_utc_ms("1970-01-01T00:00:00.000Z") == 0);
+    CHECK(parse_utc_ms("2026-12-03T00:00:00.000Z") == kDay3);
+    CHECK(parse_utc_ms("2027-03-01T12:34:56.789Z") == 1803904496789);
+    CHECK(parse_utc_ms("2024-02-29T23:59:59.000Z") == 1709251199000);
+    CHECK(parse_utc_ms("2026-12-03T00:00:00Z") == kDay3 && parse_utc_ms("2026-12-03T00:00:00.5Z") == kDay3 + 500);
+    CHECK(parse_utc_ms("") == -1 && parse_utc_ms("2026-12-03") == -1 && parse_utc_ms("2026-12-03T00:00:00.000+01:00") == -1 &&
+          parse_utc_ms("2026-13-03T00:00:00.000Z") == -1);
+
+    BountyRefresh refresh;
+    CHECK(!refresh.known() && !refresh.due(1'000'000) && !refresh.waiting());
+    refresh.AskNow(5);
+    CHECK(!refresh.known()); // nothing to ask for before the game has a list
+    refresh.Learn("a", 1000, 5000);
+    CHECK(refresh.known() && refresh.waiting() && refresh.due_at() == 1000 + 5000 + BountyRefresh::kBoundarySlackMs);
+    CHECK(!refresh.due(6000) && refresh.due(6300));
+
+    // a list the game has is no news: asked again after 1, 2, 4, 8, 16, 32 seconds, then never until the game's own request
+    int64_t now = 6300;
+    for (int attempt = 1; attempt <= BountyRefresh::kMaxAttempts; ++attempt) {
+        CHECK(refresh.Offer(true, "a", now, 5000) == BountyRefresh::Outcome::kDuplicate && refresh.attempts() == attempt);
+        const int64_t delay = int64_t(1000) << (attempt - 1);
+        CHECK(refresh.due_at() == now + delay && !refresh.due(now) && refresh.due(now + delay));
+        now += delay;
+    }
+    CHECK(refresh.Offer(false, "", now, 0) == BountyRefresh::Outcome::kFailed && !refresh.waiting() && !refresh.due(now + 1'000'000));
+    refresh.Learn("a", now, 100);
+    CHECK(refresh.waiting() && refresh.attempts() == 0);
+
+    // a new list is delivered once and schedules the next boundary
+    CHECK(refresh.Offer(true, "b", now + 500, 86'400'000) == BountyRefresh::Outcome::kDelivered && refresh.signature() == "b");
+    CHECK(refresh.due_at() == now + 500 + 86'400'000 + BountyRefresh::kBoundarySlackMs && refresh.attempts() == 0);
+    CHECK(refresh.Offer(true, "b", now + 600, 86'400'000) == BountyRefresh::Outcome::kDuplicate);
+    refresh.AskNow(now + 700);
+    CHECK(refresh.due(now + 700) && refresh.attempts() == 0);
+}
+
+void TestBountyRouter() {
+    FakeBackend backend;
+    backend.reply.reachable = true;
+    Router router(backend.fn());
+    CHECK(!router.wants_bounties() && !router.bounties_due());
+
+    backend.reply.body = *net::Json::parse(BountyAnswer("a", "2026-12-03T00:00:01.700Z", kDay3 + 1000));
+    CHECK(router.handle(Request("getBounties", 1))->find(H("status"))->text == "ok");
+    const int64_t until = router.bounties_due_at() - Router::now_ms();
+    CHECK(router.wants_bounties() && !router.bounties_due() && until > 700 && until <= 1000);
+
+    // the Worker has not moved on: nothing is delivered and it is asked again soon
+    BountyRefresh::Outcome outcome = BountyRefresh::Outcome::kDelivered;
+    router.ask_bounties_now();
+    CHECK(router.bounties_due() && !router.bounties_event(&outcome) && outcome == BountyRefresh::Outcome::kDuplicate);
+    CHECK(backend.last["req"].as_string() == "getBounties" && router.bounties_attempts() == 1 && !router.bounties_due());
+
+    // the next rotation: the original event, its list is the Worker's list, the next boundary a day away
+    backend.reply.body = *net::Json::parse(BountyAnswer("b", "2026-12-04T00:00:00.000Z", kDay3 + 2000));
+    router.ask_bounties_now();
+    const auto event = router.bounties_event(&outcome);
+    CHECK(event && outcome == BountyRefresh::Outcome::kDelivered && event->find(H("event"))->text == "bountiesUpdated");
+    const Value* list = event ? event->find(H("data")) : nullptr;
+    CHECK(list && list->tag == Tag::kList && list->list.size() == 6 && list->list[0].find(H("id"))->text == "b-0" &&
+          list->list[5].find(H("slot"))->integer == 5 && list->list[0].find(H("spec"))->find(H("extra"))->text == "none");
+    CHECK(list && list->list[0].find(H("expires_at"))->text == "2026-12-04T00:00:00.000Z");
+    const int64_t day = router.bounties_due_at() - Router::now_ms();
+    CHECK(!router.bounties_due() && router.bounties_attempts() == 0 && day > 86'390'000 && day < 86'401'000);
+
+    // a replacement connection starts with nothing pending: its refresh is scheduled by its own getBounties only
+    Router replacement(backend.fn());
+    CHECK(!replacement.wants_bounties() && !replacement.bounties_due());
+    backend.reply.body = *net::Json::parse(BountyAnswer("c", "2026-12-05T00:00:00.000Z", kDay3 + 60000));
+    replacement.handle(Request("getBounties", 1));
+    CHECK(replacement.wants_bounties() && replacement.bounties_due_at() - Router::now_ms() > 86'000'000);
+    // a boundary already passed when a connection learns its list is asked again at once
+    backend.reply.body = *net::Json::parse(BountyAnswer("c", "2026-12-03T00:00:00.000Z", kDay3 + 60000));
+    Router late(backend.fn());
+    late.handle(Request("getBounties", 1));
+    CHECK(late.wants_bounties() && late.bounties_due_at() - Router::now_ms() <= BountyRefresh::kBoundarySlackMs);
+    CHECK(router.pings() == 0 && router.requests() >= 1);
+    router.handle(Request("ping", 0));
+    CHECK(router.pings() == 1);
+
+    // the game asking itself (a reconnect, the end of a mission) moves the schedule to the list it got
+    backend.reply.body = *net::Json::parse(BountyAnswer("c", "2026-12-05T00:00:00.000Z", kDay3 + 3000));
+    router.handle(Request("getBounties", 2));
+    CHECK(router.bounties_due_at() - Router::now_ms() > 2 * 86'390'000 - 3000);
+    router.ask_bounties_now();
+    CHECK(!router.bounties_event(&outcome) && outcome == BountyRefresh::Outcome::kDuplicate);
+
+    // a Worker that does not answer costs the connection nothing; an answer without its clock never schedules anything
+    backend.reply.reachable = false;
+    router.ask_bounties_now();
+    CHECK(!router.bounties_event(&outcome) && outcome == BountyRefresh::Outcome::kFailed && !router.lost());
+    backend.reply.reachable = true;
+    backend.reply.body = *net::Json::parse(R"({"status":"ok","result":[{"id":"x","expires_at":"2026-12-04T00:00:00.000Z"}]})");
+    Router old_worker(backend.fn());
+    old_worker.handle(Request("getBounties", 1));
+    CHECK(!old_worker.wants_bounties());
+    backend.reply.body = *net::Json::parse(R"({"status":"bad_req"})");
+    router.ask_bounties_now();
+    CHECK(!router.bounties_event(&outcome) && outcome == BountyRefresh::Outcome::kFailed);
+}
+
+// The same over the virtual endpoint: the game never asks again, and the new rotation reaches it as the original event.
+void TestBountyEndpoint() {
+    g_ready = true;
+    const uint8_t nonce[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    ClientCodec* client = nullptr;
+    std::unique_ptr<ClientCodec> holder;
+    {
+        std::lock_guard<std::mutex> lock(g_seen_mutex);
+        g_bounties_json = BountyAnswer("a", "2026-12-03T00:00:01.300Z", kDay3 + 1000);
+    }
+    const int32_t fd = Connected(nonce, client, holder);
+    CHECK(fd > 0);
+    if (fd < 0) return;
+    const auto first = Exchange(fd, *client, Request("getBounties", 1));
+    CHECK(first && first->find(H("result")) && first->find(H("result"))->list.size() == 6 &&
+          first->find(H("result"))->list[0].find(H("id"))->text == "a-0");
+    {
+        std::lock_guard<std::mutex> lock(g_seen_mutex);
+        g_bounties_json = BountyAnswer("b", "2026-12-04T00:00:00.000Z", kDay3 + 2000);
+    }
+
+    const int32_t on = 1;
+    online::unx_setsockopt(fd, 0xffff, 0x1200, &on, 4);
+    Bytes frame;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    uint8_t byte;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const int64_t got = online::unx_recv(fd, &byte, 1);
+        if (got == 1) frame.push_back(byte);
+        else std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (frame.size() >= 4 && frame.size() == 4 + (size_t(frame[0]) << 24 | size_t(frame[1]) << 16 | size_t(frame[2]) << 8 | frame[3])) break;
+    }
+    auto messages = client->read(frame.data(), frame.size());
+    CHECK(messages.size() == 1 && messages[0].find(H("event")) && messages[0].find(H("event"))->text == "bountiesUpdated");
+    const Value* list = messages.empty() ? nullptr : messages[0].find(H("data"));
+    CHECK(list && list->list.size() == 6 && list->list[0].find(H("id"))->text == "b-0");
+
+    // no second event for a list the game has, and the connection is still the game's
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(online::unx_recv(fd, &byte, 1) < 0);
+    online::unx_close(fd);
+    std::lock_guard<std::mutex> lock(g_seen_mutex);
+    g_bounties_json.clear();
+}
+
 // ---- saves and integrity ----
 void Put32(Bytes& b, uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i))); }
 void Put16(Bytes& b, uint16_t v) { b.push_back(uint8_t(v)); b.push_back(uint8_t(v >> 8)); }
@@ -707,6 +880,79 @@ void TestShortId() {
 }
 
 // What the tracker tells the log, and the lifecycle of a character made in a save this PC watched.
+// ---- a development preview never stays in a save ----
+Bytes Wrap(const Bytes& payload, size_t padding) {
+    Bytes file = {'A', 'Y', 'E', '!'};
+    Put32(file, 0), Put32(file, 0x14), Put32(file, uint32_t(payload.size() + 1)), Put32(file, 0x401);
+    file.push_back(0x01);
+    file.insert(file.end(), payload.begin(), payload.end());
+    const uint32_t crc = uint32_t(crc32(0, file.data() + 8, uInt(file.size() - 8)));
+    std::memcpy(file.data() + 4, &crc, 4);
+    file.resize(file.size() + padding, 0);
+    return file;
+}
+
+Bytes Assignment(const std::string& id, bool marked) {
+    Bytes b;
+    b.push_back(0x12);
+    Put16(b, marked ? 3 : 2);
+    Put32(b, 0xecad18b7), PutString(b, id);
+    Put32(b, 0xa40511d0), b.push_back(0x03), Put32(b, 20);
+    if (marked) Put32(b, 0x50524556), b.push_back(0x02), b.push_back(0xff);
+    return b;
+}
+
+void TestPreviewStrip() {
+    Bytes payload;
+    payload.push_back(0x12);
+    Put16(payload, 3);
+    Put32(payload, 0x11111111), payload.push_back(0x10), Put16(payload, 4);
+    for (const Bytes& e : {Assignment("20790-0", false), Assignment("t900001-3", false), Assignment("20790-1", false), Assignment("20790-2", true)})
+        payload.insert(payload.end(), e.begin(), e.end());
+    Put32(payload, 0x22222222), payload.push_back(0x11), Put16(payload, 4);
+    for (const char* id : {"20790-0", "t900002-0", "20790-5", "t900002-5"}) PutString(payload, id);
+    Put32(payload, 0x33333333), payload.push_back(0x03), Put32(payload, 7);
+
+    const Bytes clean = Wrap(payload, 200);
+    const auto stripped = strip_preview_assignments(clean.data(), clean.size());
+    CHECK(stripped && stripped->removed == 4 && stripped->bytes.size() == clean.size());
+    if (!stripped) return;
+    const auto again = strip_preview_assignments(stripped->bytes.data(), stripped->bytes.size());
+    CHECK(again && again->removed == 0 && again->bytes == stripped->bytes);
+    const std::string text(stripped->bytes.begin(), stripped->bytes.end());
+    CHECK(text.find("t9000") == std::string::npos && text.find("20790-0") != std::string::npos && text.find("20790-1") != std::string::npos &&
+          text.find("20790-5") != std::string::npos && text.find("20790-2") == std::string::npos);
+    CHECK(stripped->bytes[21 + 3 + 4 + 1] == 2);  // the list of four assignments is a list of two now
+    CHECK(stripped->bytes.size() == clean.size() && std::all_of(stripped->bytes.end() - 100, stripped->bytes.end(), [](uint8_t v) { return v == 0; }));
+
+    Bytes none = payload;
+    none.clear();
+    none.push_back(0x12);
+    Put16(none, 1);
+    Put32(none, 0x11111111), none.push_back(0x10), Put16(none, 1);
+    const Bytes real = Assignment("20790-0", false);
+    none.insert(none.end(), real.begin(), real.end());
+    const Bytes genuine = Wrap(none, 50);
+    const auto same = strip_preview_assignments(genuine.data(), genuine.size());
+    CHECK(same && same->removed == 0 && same->bytes == genuine);
+
+    Bytes broken = clean;
+    broken[30] ^= 0x01;
+    CHECK(!strip_preview_assignments(broken.data(), broken.size()));
+    Bytes odd = Wrap([&] { Bytes b = payload; b[3 + 4] = 0x7e; return b; }(), 0);
+    CHECK(!strip_preview_assignments(odd.data(), odd.size()));
+    CHECK(!strip_preview_assignments(clean.data(), 10) && !strip_preview_assignments(nullptr, 0));
+
+    const fs::path real_save = fs::path(ALN_SOURCE_DIR) / "user" / "savedata" / "1" / "CUSA00062" / "savedata" / "savedata.dat";
+    std::error_code ec;
+    if (fs::is_regular_file(real_save, ec)) {
+        std::ifstream in(real_save, std::ios::binary);
+        const Bytes file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const auto result = strip_preview_assignments(file.data(), file.size());
+        CHECK(result && result->removed == 0 && result->bytes == file);
+    }
+}
+
 void TestIntegrityLifecycle(const fs::path& scratch) {
     std::vector<std::string> lines;
     auto said = [&](const char* text) {
@@ -920,6 +1166,9 @@ int main() {
     TestRouter();
     TestRankingRequests();
     TestEndpoint();
+    TestBountyClockAndSchedule();
+    TestBountyRouter();
+    TestBountyEndpoint();
 
     std::error_code ec;
     const fs::path scratch = fs::temp_directory_path() / ("aln-unx-tests-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -931,6 +1180,7 @@ int main() {
     TestSave(scratch);
     TestMixedLists();
     TestShortId();
+    TestPreviewStrip();
     TestIntegrity(scratch);
     TestIntegrityLifecycle(scratch);
     if (InsideTemp(scratch)) fs::remove_all(scratch, ec);

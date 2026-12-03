@@ -238,6 +238,8 @@ void runtime_savedata_configure(const char *title);
 void runtime_integrity_configure(const char *user_dir);
 /* Called with the host directory of a save after it was mounted and after the game's commit of it succeeded. */
 void runtime_savedata_set_listener(void (*mounted)(const char *host), void (*committed)(const char *host));
+/* Called with a save folder when it is mounted, before the game reads it; nonzero means the folder was changed. */
+void runtime_savedata_set_normalizer(int (*normalize)(const char *dir));
 uintptr_t runtime_savedata_resolve(const char *name);
 void runtime_savedata_report(void);
 /* Tests only: a controlled clock (NULL restores the host clock) and a callback as each save phase begins. */

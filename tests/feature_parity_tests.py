@@ -87,7 +87,7 @@ def check_guest_patches():
     tables = {name: table_keys(name) for name in ('src/skip_intro.c', 'src/exit_game.c', 'launcher/exit_game_script.c',
                                                   'launcher/controller_prompts_data.c',
                                                   'launcher/controller_prompts_glyphs_data.c', 'launcher/menu_buttons.c',
-                                                  'src/online_status.c')}
+                                                  'src/online_status.c', 'launcher/unx_assignments_script.c')}
     prompts, glyphs = read('launcher/controller_prompts_data.c'), read('launcher/controller_prompts_glyphs_data.c')
     for key in keys():
         resolution_name, frame_rate = builds[key]
@@ -107,6 +107,7 @@ def check_guest_patches():
                             glyphs.count(f'{{"{key}",') == int(atlases.group(1)),
             'Asian Menu Buttons': key in tables['launcher/menu_buttons.c'],
             'Online status': key in tables['src/online_status.c'],
+            'Unlock UNX Assignments Early': key in tables['launcher/unx_assignments_script.c'],
         }
         for feature, present in evidence.items():
             state = parity.PARITY[key][feature][0]
@@ -463,7 +464,8 @@ def check_cheats_and_options():
         check((parity.PARITY[key]['Store shortcut removal'][0] == parity.SUPPORTED) == removable,
               f'{key} Store shortcut removal: the table and launcher/store_shortcut_script.c disagree')
     check(registered('cheat_parity_tests.py'), 'the permanent cheat parity gate is not run by tools/test.ps1')
-    for target in ('aln-cheats-tests', 'aln-script-hook-tests', 'aln-options-shortcut-tests', 'aln-store-shortcut-tests'):
+    for target in ('aln-cheats-tests', 'aln-script-hook-tests', 'aln-options-shortcut-tests', 'aln-store-shortcut-tests',
+                   'aln-unx-assignments-tests'):
         check(registered(target), f'{target} is not run by tools/test.ps1')
     check("Args = @('--noclip')" in read('tools/test.ps1'), 'tools/test.ps1 does not run the No Clip scenarios')
     check("Args = @('--stealth')" in read('tools/test.ps1') and '--stealth' in read('tools/build.sh'),

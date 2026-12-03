@@ -35,6 +35,7 @@
 #include <imgui_internal.h>
 
 #include "aln_displays.h"
+#include "aln_launcher.h"
 #include "cheats_page.h"
 #include "graphics_cards.h"
 #include "settings.h"
@@ -42,6 +43,7 @@
 #include "launcher_quit.h"
 #include "options.h"
 #include "placement.h"
+#include "play_gate.h"
 #include "settings.h"
 #include "text_field.h"
 #include "trg/launcher.h"
@@ -1630,6 +1632,102 @@ const char* ImGuiTestEngine_FindItemDebugLabel(ImGuiContext*, ImGuiID) { return 
 namespace {
 } // namespace
 
+void TestUnlockUnxAssignmentsEarly(const fs::path& source) {
+    TempFolder temp;
+    const fs::path file = temp.path / "alienation.ini";
+    const std::string path = file.string();
+
+    CHECK(std::string(kUnlockUnxAssignmentsEarlyKey) == "unlock_unx_assignments_early");
+    CHECK(aln_unlock_unx_assignments_early(nullptr) == 0 && aln_unlock_unx_assignments_early("") == 0 &&
+          aln_unlock_unx_assignments_early(path.c_str()) == 0);
+    {
+        LauncherSettings settings(file);
+        CHECK(!settings.GetBool(kUnlockUnxAssignmentsEarlyKey, false));
+        CHECK(settings.Get(kUnlockUnxAssignmentsEarlyKey, "?") == "0");
+        settings.Set(kUnlockUnxAssignmentsEarlyKey, "1");
+        CHECK(settings.Save());
+    }
+    CHECK(ReadAll(file).find("unlock_unx_assignments_early") != std::string::npos);
+    CHECK(aln_unlock_unx_assignments_early(path.c_str()) == 1);
+    LauncherSettings reopened(file);
+    CHECK(reopened.GetBool(kUnlockUnxAssignmentsEarlyKey, false));
+    CHECK(SettingsSummary(reopened, nullptr, nullptr).find("Unlock UNX Assignments Early On") != std::string::npos);
+
+    reopened.ResetToDefaults();
+    CHECK(!reopened.GetBool(kUnlockUnxAssignmentsEarlyKey, true));
+    CHECK(reopened.Save());
+    CHECK(aln_unlock_unx_assignments_early(path.c_str()) == 0);
+    CHECK(SettingsSummary(LauncherSettings(file), nullptr, nullptr).find("Unlock UNX Assignments Early Off") != std::string::npos);
+
+    for (const char* value : {"yes", "true", "on"}) {
+        std::ofstream(file, std::ios::binary | std::ios::trunc) << "unlock_unx_assignments_early = " << value << "\n";
+        CHECK(aln_unlock_unx_assignments_early(path.c_str()) == LauncherSettings(file).GetBool(kUnlockUnxAssignmentsEarlyKey, false));
+    }
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << "unlock_unx_assignments_early = maybe\n";
+    CHECK(aln_unlock_unx_assignments_early(path.c_str()) == 0);
+
+    const std::string app = ReadAll(source / "launcher" / "launcher.cpp");
+    const std::string gameplay = Between(app, "void PageGameplay(trg::Ui& ui) {", "void PageCheats(trg::Ui& ui) {");
+    CHECK(gameplay.find("ui.Toggle(\"Unlock UNX Assignments Early\", kUnlockUnxAssignmentsHelp, kUnlockUnxAssignmentsEarlyKey, false, "
+                        "\"Off\", \"On\");") != std::string::npos);
+    CHECK(app.find("\"Access UNX Assignments without completing the campaign or reaching World Level 2\"") != std::string::npos);
+    const std::string cheats = Between(app, "void PageCheats(trg::Ui& ui) {", "void PageOnline(");
+    CHECK(cheats.find("Assignments") == std::string::npos);
+}
+
+void TestPlayLifecycle(const fs::path& source) {
+    int saves = 0;
+    PlayGate gate;
+    CHECK(gate.Request(false, true, [&] { return ++saves > 0; }) == PlayRequest::kStarting && saves == 1);
+    CHECK(gate.starting());
+    CHECK(gate.Request(false, true, [&] { return ++saves > 0; }) == PlayRequest::kBusy && saves == 1);
+
+    PlayGate refused;
+    CHECK(refused.Request(true, true, [&] { return ++saves > 0; }) == PlayRequest::kBusy && !refused.starting());
+    CHECK(refused.Request(false, false, [&] { return ++saves > 0; }) == PlayRequest::kFilesNotReady && saves == 1);
+    CHECK(refused.Request(false, true, [] { return false; }) == PlayRequest::kSaveFailed && !refused.starting());
+    CHECK(refused.Request(false, true, [&] { return ++saves > 0; }) == PlayRequest::kStarting && saves == 2);
+    refused.Cancel();
+    CHECK(!refused.starting());
+
+    // The frame that accepted PLAY can take seconds; the message still gets its full time on screen afterwards.
+    PlayFeedback feedback(0.4);
+    double now = 10.0;
+    CHECK(!feedback.Elapsed(now));
+    now += 3.2;
+    CHECK(!feedback.Elapsed(now));
+    feedback.MessageDrawn();
+    int presented = 0;
+    for (; !feedback.Elapsed(now) && presented < 1000; ++presented) {
+        now += 1.0 / 60.0;
+        feedback.MessageDrawn();
+    }
+    CHECK(presented >= 24 && presented <= 26);
+    feedback.Reset();
+    CHECK(!feedback.Elapsed(now + 5.0));
+
+    PlayFeedback instant(0.0);
+    CHECK(!instant.Elapsed(1.0));
+    instant.MessageDrawn();
+    CHECK(instant.Elapsed(1.0));
+
+    const std::string app = ReadAll(source / "launcher" / "launcher.cpp");
+    const std::string frame = Between(app, "Outcome Frame() {", "std::filesystem::path InstallDir() const {");
+    CHECK(InOrder(frame, {"play_feedback_.Elapsed(ImGui::GetTime())", "StartGameProcess(config_, settings_, error)",
+                          "play_.Cancel();", "play_feedback_.Reset();", "launcher_->SetStatus(Tr(\"Could not start the game. \")",
+                          "RequestPlay();", "DrawStartingMessage();", "play_feedback_.MessageDrawn();",
+                          "return Outcome::kRunning;"}));
+    CHECK(Count(app, "DrawStartingMessage();") == 1);
+    const std::string request = Between(app, "void RequestPlay() {", "bool GraphicsUsable() {");
+    CHECK(InOrder(request, {"if (play_.starting()) {", "Recheck();", "play_.Request(", "launcher_->Save()", "case PlayRequest::kStarting:",
+                            "play_feedback_.Reset();", "case PlayRequest::kSaveFailed:", "could not save the settings"}));
+    CHECK(Count(request, "launcher_->Save()") == 1);
+    // Accept and play from an invitation goes through the same gate.
+    const std::string invitation = Between(app, "online_page_->TakePlayRequest()", "void PageOnline(");
+    CHECK(invitation.find("RequestPlay();") != std::string::npos && invitation.find("Save()") == std::string::npos);
+    CHECK(app.find("c.save_on_play = false;") != std::string::npos);
+}
+
 int main() {
     const fs::path source(ALN_SOURCE_DIR);
     SetLobby(kClosedLobby);
@@ -1642,6 +1740,8 @@ int main() {
     TestHeldEscapeIsOnePress();
     TestEscapeClosesOnlyThePopup();
     TestQuitPolicy(source);
+    TestPlayLifecycle(source);
+    TestUnlockUnxAssignmentsEarly(source);
     TestStartupOrder(source);
     TestSidebarScrollRange();
     TestSidebarScrollFrames();

@@ -1,5 +1,7 @@
 #include "unx/unx_router.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 
@@ -92,11 +94,53 @@ bool is_original_host(const std::string& host) {
     return false;
 }
 
+namespace {
+
+struct BountyList {
+    bool valid = false;
+    std::string signature;
+    int64_t until_ms = 0; // from the Worker's own "now" to the earliest expires_at
+};
+
+// The Worker's getBounties answer: what identifies the list, and how far its rotation boundary is.
+std::string describe_bounties(const net::Json& result) {
+    std::string text, earliest;
+    for (const net::Json& entry : result.items()) {
+        text += (text.empty() ? "" : ",") + entry["id"].as_string();
+        const std::string& at = entry["expires_at"].as_string();
+        if (earliest.empty() || at < earliest) earliest = at;
+    }
+    return text + " expiring " + earliest;
+}
+
+BountyList read_bounty_list(const net::Json& body) {
+    BountyList list;
+    const net::Json& result = body["result"];
+    if (!result.is_array() || result.size() == 0) return list;
+    int64_t earliest = INT64_MAX;
+    for (const net::Json& entry : result.items()) {
+        const int64_t at = parse_utc_ms(entry["expires_at"].as_string());
+        if (at >= 0) earliest = std::min(earliest, at);
+        list.signature += entry["id"].as_string() + "@" + entry["expires_at"].as_string() + ";";
+    }
+    const int64_t server_now = body["now"].as_int(-1);
+    list.valid = earliest != INT64_MAX && server_now >= 0;
+    if (list.valid) list.until_ms = earliest - server_now;
+    return list;
+}
+
+} // namespace
+
+int64_t Router::now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 std::optional<Value> Router::handle(const Value& request) {
     const Value* req_value = request.find(*name_hash("req"));
     if (!req_value || req_value->tag != Tag::kString) return Status("bad_req");
     const std::string& req = req_value->text;
-    if (req == "ping") return std::nullopt;
+    ++requests_;
+    if (req == "ping") return ++pings_, std::nullopt;
     // Friends and blocks stay with the lobby and nothing served uses the game's list, so it is read and dropped here: a
     // long list never travels to the Worker.
     if (req == "submitFriends" || req == "submitBlockedUsers") return Status("ok");
@@ -139,6 +183,7 @@ std::optional<Value> Router::handle(const Value& request) {
     }
     body.set("client", std::move(client));
     if (body.dump().size() > kMaxForwarded) return Status("bad_req");
+    const int64_t began = now_ms();
     const BackendReply answer = backend_(body);
     if (!answer.reachable) {
         lost_ = true;
@@ -148,6 +193,10 @@ std::optional<Value> Router::handle(const Value& request) {
     if (status == "ok") {
         if (req == "subscribeToCountryStatsReports") subscribed_ = true, report_due_ = true;
         if (req == "unsubscribeFromCountryStatsReports") subscribed_ = false;
+        if (req == "getBounties") {
+            const BountyList list = read_bounty_list(answer.body);
+            if (list.valid) bounties_.Learn(list.signature, began, list.until_ms), summary_ = describe_bounties(answer.body["result"]);
+        }
     }
     Value reply = Status(status == "ok" ? "ok" : "bad_req");
     if (status == "ok" && answer.body.has("result")) {
@@ -172,6 +221,25 @@ std::optional<Value> Router::country_report() {
     if (answer.body["status"].as_string() != "ok" || !from_json(answer.body["result"], data)) return std::nullopt;
     Value event = Value::Table();
     event.set(*name_hash("event"), Value::String("countryStatsReport"));
+    event.set(*name_hash("data"), std::move(data));
+    return event;
+}
+
+std::optional<Value> Router::bounties_event(BountyRefresh::Outcome* outcome) {
+    net::Json body = net::Json::Object();
+    body.set("req", "getBounties");
+    const int64_t began = now_ms();
+    const BackendReply answer = backend_(body);
+    BountyList list;
+    Value data;
+    const bool answered = answer.reachable && answer.body["status"].as_string() == "ok" &&
+                          (list = read_bounty_list(answer.body)).valid && from_json(answer.body["result"], data);
+    *outcome = bounties_.Offer(answered, list.signature, began, list.until_ms);
+    if (*outcome != BountyRefresh::Outcome::kDelivered) return std::nullopt;
+    before_ = summary_;
+    after_ = summary_ = describe_bounties(answer.body["result"]);
+    Value event = Value::Table();
+    event.set(*name_hash("event"), Value::String("bountiesUpdated"));
     event.set(*name_hash("data"), std::move(data));
     return event;
 }

@@ -8,6 +8,7 @@
 #include <string>
 
 #include "net/json.h"
+#include "unx/bounty_refresh.h"
 #include "unx/unx_value.h"
 
 namespace aln::unx {
@@ -47,18 +48,37 @@ public:
     std::optional<Value> handle(const Value& request);
     // The backend was unreachable: the owner closes the connection so the game's own reconnect logic starts over.
     bool lost() const { return lost_; }
+    int pings() const { return pings_; }
+    int requests() const { return requests_; }
     // The game asked for country statistics reports: the owner pushes one right after the answer and then every minute.
     bool wants_reports() const { return subscribed_; }
     bool report_due() const { return report_due_; }
     // One `countryStatsReport` event from the Worker; nothing while the game is not subscribed or the Worker cannot answer.
     std::optional<Value> country_report();
 
+    // The game has a list of assignments: the owner asks the Worker again once its rotation boundary has passed and
+    // pushes the answer as the original `bountiesUpdated` event (bounty_refresh.h). Nothing while the game never asked.
+    bool wants_bounties() const { return bounties_.waiting(); }
+    bool bounties_due() const { return bounties_.due(now_ms()); }
+    int64_t bounties_due_at() const { return bounties_.due_at(); }
+    int bounties_attempts() const { return bounties_.attempts(); }
+    void ask_bounties_now() { bounties_.AskNow(now_ms()); }
+    // The event, or nothing for a list the game already has or a Worker that did not answer; `outcome` says which.
+    std::optional<Value> bounties_event(BountyRefresh::Outcome* outcome);
+    // The ids in list order and the earliest deadline of the list the game had and of the one the last event sent.
+    const std::string& bounties_before() const { return before_; }
+    const std::string& bounties_after() const { return after_; }
+    static int64_t now_ms();
+
 private:
     Backend backend_;
     ClientFacts facts_;
     bool lost_ = false;
+    int pings_ = 0, requests_ = 0;
     bool subscribed_ = false;
     bool report_due_ = false;
+    BountyRefresh bounties_;
+    std::string summary_, before_, after_;
 };
 
 // Requests the Worker implements and requests the game knows but this port does not.

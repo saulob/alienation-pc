@@ -10,6 +10,7 @@
 #include "runtime.h"
 #include "runtime_unx.h"
 #include "unx/cheat_listener.h"
+#include "unx/save_preview.h"
 #include "unx/unx_integrity.h"
 
 namespace {
@@ -55,6 +56,39 @@ void CheatApplied() {
     }
 }
 
+// Saves written while the retired assignment preview existed may hold its entries (unx/save_preview.h); they are removed when the
+// folder is mounted, once, with a copy of the original beside it.
+int NormalizeSave(const char* dir) {
+    if (!dir) return 0;
+    const std::filesystem::path file = std::filesystem::path(dir) / "savedata.dat";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec) || std::filesystem::file_size(file, ec) > kMaxSave) return 0;
+    std::ifstream in(file, std::ios::binary);
+    std::ostringstream text;
+    text << in.rdbuf();
+    const std::string bytes = text.str();
+    const auto stripped = aln::unx::strip_preview_assignments(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+    if (!stripped || stripped->removed == 0) return 0;
+    const std::filesystem::path temp = file.string() + ".aln-tmp", backup = file.string() + ".aln-preview-backup";
+    if (!std::filesystem::exists(backup, ec)) std::filesystem::copy_file(file, backup, ec);
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(stripped->bytes.data()), std::streamsize(stripped->bytes.size()));
+        if (!out) {
+            out.close();
+            std::filesystem::remove(temp, ec);
+            return 0;
+        }
+    }
+    std::filesystem::rename(temp, file, ec);
+    if (ec) {
+        std::filesystem::remove(temp, ec);
+        return 0;
+    }
+    std::printf("Save: %d preview assignment entries removed from %s\n", stripped->removed, file.string().c_str());
+    return 1;
+}
+
 void SaveMounted(const char* host) {
     if (aln::unx::SessionTracker* tracker = Tracker()) {
         std::string problem;
@@ -90,6 +124,7 @@ extern "C" void runtime_integrity_configure(const char* user_dir) {
     g_tracker = std::make_unique<aln::unx::SessionTracker>(*g_store, [](const std::string& line) { std::printf("%s\n", line.c_str()); });
     aln::unx::set_cheat_listener(CheatApplied);
     runtime_savedata_set_listener(SaveMounted, SaveCommitted);
+    runtime_savedata_set_normalizer(NormalizeSave);
     aln::online::unx_set_integrity_source(FlagsOf);
     if (!g_store->writable()) std::printf("Integrity: unx_integrity.json cannot be read by this version; it is left alone\n");
 }

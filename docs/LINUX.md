@@ -24,6 +24,7 @@ under SteamOS; it has not been tested on Steam Deck hardware.
 | Cheats (offline and local play) | SUPPORTED | SUPPORTED | SUPPORTED | all | the same script traps; Online Play turns every cheat Off |
 | No Clip | SUPPORTED | SUPPORTED | SUPPORTED | all | the same script traps and pad layer; manual ground reset (LB + RB or Home) headless-verified on every platform; crossing confirmed in game on Windows CUSA00062 1.06 only |
 | Stealth Mode | SUPPORTED | SUPPORTED | SUPPORTED | all | the same script traps; CUSA00062 1.06 confirmed in game on Windows, 1.00 and ASIA/KR headless only |
+| Unlock UNX Assignments Early | SUPPORTED | SUPPORTED | SUPPORTED | all | the same script patch |
 | Options menu controller shortcut | SUPPORTED | SUPPORTED | SUPPORTED | all | the same SDL controller layer |
 | Complete package form | SUPPORTED | SUPPORTED | SUPPORTED | all | runs as CUSA00062 1.06; an update over it is refused |
 | Online Play | SUPPORTED | SUPPORTED | SUPPORTED | all | one lobby protocol and online version on every platform |

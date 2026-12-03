@@ -454,7 +454,7 @@ static void install_ultrawide_layout(const char *app0, const char *build_key, co
 /* Each script patch goes in with its hooks: the bytecode is patched only when the hooked code is the known one. */
 static void install_scripts(const char *app0, const char *build_key, uint8_t *code, uint64_t size, uint8_t *exit_stubs,
                             size_t exit_stubs_size, uint8_t *status_stubs, size_t status_stubs_size,
-                            uint8_t *cheat_stubs, size_t cheat_stubs_size) {
+                            uint8_t *cheat_stubs, size_t cheat_stubs_size, int unx_assignments_early) {
     const ExitGameSite *site = exit_game_site(build_key);
     const char *why = "";
     int wanted = 0;
@@ -468,10 +468,19 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
     const int ultrawide = ultrawide_key && aln_ultrawide_active(render_target.width, render_target.height);
     if (ultrawide) wanted |= ALN_SCRIPT_ULTRAWIDE;
     video_side_fill_enable(ultrawide);
-    wanted |= ALN_SCRIPT_STORE_SHORTCUT;
+    wanted |= ALN_SCRIPT_STORE_SHORTCUT | ALN_SCRIPT_UNX_EVENT;
+    if (unx_assignments_early) wanted |= ALN_SCRIPT_UNX_ASSIGNMENTS;
     AlnScriptPatches patches;
     aln_script_stream_install(app0, build_key, wanted, &patches);
     printf("Store shortcut: %s\n", patches.store_shortcut);
+    printf("UNX Assignments event: %s%s\n", patches.applied & ALN_SCRIPT_UNX_EVENT ? "" : "unavailable: ", patches.unx_event);
+    if (!unx_assignments_early)
+        printf("UNX Assignments: early unlock off; the game's own World Level 2 requirement is kept\n");
+    else if (patches.applied & ALN_SCRIPT_UNX_ASSIGNMENTS)
+        printf("UNX Assignments: early unlock on, original world level checks located and lowered: %s\n", patches.unx_assignments);
+    else
+        printf("UNX Assignments: early unlock on but not applied: %s; the game's own World Level 2 requirement is kept\n",
+               patches.unx_assignments);
     if (ultrawide) install_ultrawide_layout(app0, build_key, &patches);
     if (wanted & ALN_SCRIPT_CHEATS) {
         runtime_cheats_set_supported(patches.cheat_mask & script_owner_cheats());
@@ -1005,7 +1014,10 @@ int main(int argc, char **argv) {
     if (known_build)
         install_scripts(app0,build_key,image,size,image+round_page(size)+skip_intro_bytes,exit_game_bytes,
                         image+round_page(size)+skip_intro_bytes+exit_game_bytes,status_bytes,
-                        image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes,cheat_bytes);
+                        image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes,cheat_bytes,
+                        aln_unlock_unx_assignments_early(settings_file));
+    else if (aln_unlock_unx_assignments_early(settings_file))
+        puts("UNX Assignments: early unlock on but not applied: not a supported build; the game's own World Level 2 requirement is kept");
     if (ultrawide_camera_bytes)
         ultrawide_camera_install(image,size,build_key,aln_ultrawide_fov_multiplier(render_target.width,render_target.height),
                                  image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes,

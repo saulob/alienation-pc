@@ -100,7 +100,7 @@ export class Unx {
     this.sql = sql;
     this.now = now;
     this.rankings = new Rankings(sql, now, policy);
-    this.bounties = new Bounties(sql, now, (name) => this.rankings.count(name));
+    this.bounties = new Bounties(sql, now, (name, by) => this.rankings.count(name, by));
   }
 
   // att: the lobby socket's attachment (account decided by hello); msg: {req, data, client}

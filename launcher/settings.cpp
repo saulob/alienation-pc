@@ -51,6 +51,7 @@ constexpr ManagedSetting kBaseSettings[] = {
     {kShowResolutionTitleKey, "0"},
     {kShowFrameCounterKey, "0"},
     {kSkipIntroKey, "0"},
+    {kUnlockUnxAssignmentsEarlyKey, "0"},
     {kAsianMenuButtonsKey, "0"},
     {kControllerOptionsMenuKey, "l3+r3"},
     {kVisualDiagKeyKey, ALN_VISUAL_DIAG_KEY_DEFAULT},
@@ -391,6 +392,15 @@ extern "C" int aln_skip_intro(const char* settings_file) {
     return settings.GetBool(kSkipIntroKey, false) ? 1 : 0;
 }
 
+extern "C" int aln_unlock_unx_assignments_early(const char* settings_file) {
+    using namespace aln;
+    if (!settings_file || !*settings_file) {
+        return 0;
+    }
+    const LauncherSettings settings(PathFromUtf8(settings_file));
+    return settings.GetBool(kUnlockUnxAssignmentsEarlyKey, false) ? 1 : 0;
+}
+
 extern "C" int aln_gameplay_frame_rate(const char* settings_file) {
     using namespace aln;
     if (!settings_file || !*settings_file) {
@@ -480,7 +490,8 @@ std::string SettingsSummary(const LauncherSettings& settings, const GameBuild* b
 
     line(std::string("Overlay programs ") +
          (kSeparateGameProcessAvailable ? OnOff(settings.GetBool(kAllowOverlayProgramsKey, false)) : "unsupported"));
-    line(std::string("Skip Intro ") + OnOff(settings.GetBool(kSkipIntroKey, false)) + ", Asian Menu Buttons " +
+    line(std::string("Skip Intro ") + OnOff(settings.GetBool(kSkipIntroKey, false)) + ", Unlock UNX Assignments Early " +
+         OnOff(settings.GetBool(kUnlockUnxAssignmentsEarlyKey, false)) + ", Asian Menu Buttons " +
          OnOff(settings.GetBool(kAsianMenuButtonsKey, false)) + ", Options menu shortcut " +
          settings.Get(kControllerOptionsMenuKey, aln_options_shortcut(ALN_OPTIONS_SHORTCUT_DEFAULT)->key) +
          ", Visual Diagnostics key " + settings.Get(kVisualDiagKeyKey, ALN_VISUAL_DIAG_KEY_DEFAULT));

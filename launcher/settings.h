@@ -60,6 +60,8 @@ inline constexpr char kShowResolutionTitleKey[] = "show_resolution_title";
 inline constexpr char kShowFrameCounterKey[] = "show_fps";
 // Skips the intro video; the title screen follows (src/skip_intro.h). Read when the game starts.
 inline constexpr char kSkipIntroKey[] = "skip_intro";
+// Shows UNX ASSIGNMENTS before World Level 2 (launcher/unx_assignments_script.h). Not a cheat. Read when the game starts.
+inline constexpr char kUnlockUnxAssignmentsEarlyKey[] = "unlock_unx_assignments_early";
 // On: Circle confirms and Cross cancels in the menus, as in the Asian release (launcher/aln_menu_buttons.h).
 inline constexpr char kAsianMenuButtonsKey[] = "asian_menu_buttons";
 // The controller shortcut of the in-game Options menu (src/aln_options_shortcut.h). Read when the game starts.

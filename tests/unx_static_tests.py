@@ -22,6 +22,7 @@ BLOCKS = {
     'CUSA04430-1.00': (0x489456c0, 0x293956),
 }
 failures = 0
+OP_GET, OP_GETQ, OP_STRING, OP_EQ, OP_JUMP_IF_FALSE = 0x11, 0x12, 0x08, 0x2c, 0x1d
 
 
 def check(condition, text):
@@ -52,7 +53,201 @@ def string_table(block):
     return table
 
 
+def string_index(block, text):
+    base = struct.unpack_from('<I', block, 0x20)[0]
+    count = struct.unpack_from('<I', block, 0x24)[0]
+    found = []
+    for i in range(count):
+        off = struct.unpack_from('<I', block, base + 8 * i + 4)[0]
+        if block[off:block.index(b'\0', off)] == text:
+            found.append(i)
+    return found
+
+
+def assignment_gates(block):
+    """UNX-C7E591: the world level compares in front of the Assignments tab, its entry and its getBounties request, found from
+    the strings they lead to, without the port's own table: {role: [(code offset of the int8 op, operand, compare op)]}."""
+    code_base = struct.unpack_from('<I', block, 0x14)[0]
+    code = block[code_base:code_base + struct.unpack_from('<I', block, 0x18)[0]]
+    bounties, request = string_index(block, b'Bounties')[0], string_index(block, b'getBounties')[0]
+    too_low = (string_index(block, b'player world level too low to access bounties') or [None])[0]
+    pushed = string_index(block, b'new_bounties')[0]
+
+    def pushes(at, length, index):
+        return index is not None and any(code[a] == 8 and code[a + 1:a + 3] == struct.pack('<H', index) for a in range(at, at + length))
+
+    level = b'\x11' + struct.pack('<I', next(iter(string_table(block)['world_level'])))
+
+    def reads_world_level(at):
+        if code[at - len(level):at] == level:
+            return True
+        call = code.find(b'	' + struct.pack('<I', at - 2), max(0, at - 4000), at + 4000)
+        if call < 0 or code[call + 5] != 0x1b:
+            return False
+        function = struct.unpack_from('<I', code, call + 6)[0]
+        return level in code[function:function + 100]
+
+    found = {'menu': [], 'network': [], 'entry': [], 'push': []}
+    for at in range(len(code) - 13):
+        if code[at] != 6 or code[at + 2] not in (0x31, 0x2f) or code[at + 3] != 0x1d or code[at + 8] != 0x1b or not reads_world_level(at):
+            continue
+        on_false, on_true = struct.unpack_from('<I', code, at + 4)[0], struct.unpack_from('<I', code, at + 9)[0]
+        hit = (code[at + 1], code[at + 2])
+        if on_true < len(code) - 8 and pushes(on_true, 6, request):
+            found['network'].append((at,) + hit)
+        elif on_true < len(code) - 80 and code[at + 2] == 0x2f and pushes(on_true, 60, pushed):
+            found['push'].append((at,) + hit)
+        elif on_true < len(code) - 8 and pushes(on_true, 6, too_low):
+            found['entry'].append((at,) + hit)
+        elif on_false < len(code) - 200 and code[at + 2] == 0x31 and pushes(on_false, 160, bounties):
+            found['menu'].append((at,) + hit)
+    return found
+
+
+def check_assignment_gates(build, block):
+    source = (ROOT / 'launcher' / 'unx_assignments_script.c').read_text(encoding='utf8')
+    row = re.search(r'\{"' + re.escape(build) + r'", (0x[0-9a-f]+)u, (0x[0-9a-f]+)u, \d+, \d+, \d+, \d+, (\d),\s*\{(.*?)\n     \}\}', source, re.S)
+    check(row is not None, f'{build}: launcher/unx_assignments_script.c has a row')
+    if row is None:
+        return
+    check(struct.unpack_from('<I', block, 0x14)[0] == int(row.group(1), 16) and struct.unpack_from('<I', block, 0x18)[0] == int(row.group(2), 16),
+          f'{build}: the row names the block\'s code base and size')
+    table = {'MENU': [], 'NETWORK': [], 'ENTRY': [], 'PUSH': []}
+    for role, offset, window in re.findall(r'\{UNX_GATE_(\w+), (0x[0-9a-f]+)u, "([0-9a-f]+)"\}', row.group(4)):
+        table[role].append(int(offset, 16))
+    check(sum(len(v) for v in table.values()) == int(row.group(3)), f'{build}: the row counts its gates')
+    found = assignment_gates(block)
+    for role, key in (('MENU', 'menu'), ('NETWORK', 'network'), ('ENTRY', 'entry'), ('PUSH', 'push')):
+        check([f[0] for f in found[key]] == table[role], f'{build}: the {key} gate the strings lead to is the table\'s ({found[key]} vs {table[role]})')
+    for at, operand, compare in found['menu'] + found['entry']:
+        check((operand, compare) == (1, 0x31), f'{build}: the Assignments tab and entry need world level 1 (`level < 1` hides them)')
+    for at, operand, compare in found['network']:
+        check((operand, compare) == (0, 0x2f), f'{build}: getBounties is only requested above world level 0')
+    for at, operand, compare in found['push']:
+        check((operand, compare) == (0, 0x2f), f'{build}: bountiesUpdated is only handled above world level 0')
+    check(len(found['push']) == 1, f'{build}: exactly one world level check in front of the bountiesUpdated message')
+    check(not found['entry'] or build == 'CUSA00062-1.06', f'{build}: only 1.06 checks the level at the Assignments entry')
+
+
+def check_bounties_updated_event(build, block, table):
+    """UNX-6E2B91: the original `bountiesUpdated` event is {event, data}: the network machine compares `.event` with the name,
+    reads `.data` (getq, tested with is_list), and hands that list to the same new_bounties message as the answer to
+    getBounties, so the Worker's list is the event's data as it is, behind the one world level check the port lowers."""
+    code_base = struct.unpack_from('<I', block, 0x14)[0]
+    code = block[code_base:code_base + struct.unpack_from('<I', block, 0x18)[0]]
+    event, data = struct.pack('<I', next(iter(table['event']))), struct.pack('<I', next(iter(table['data'])))
+    names = string_index(block, b'bountiesUpdated')
+    check(len(names) == 1, f'{build}: one bountiesUpdated constant')
+    read_event = bytes([OP_GET]) + event + bytes([OP_STRING]) + struct.pack('<H', names[0])
+    compare = read_event + bytes([OP_EQ, OP_JUMP_IF_FALSE])
+    sites = [i for i in range(len(code)) if code.startswith(compare, i)]
+    check(len(sites) == 1, f'{build}: the machine compares .event with bountiesUpdated once ({len(sites)})')
+    for at in sites:
+        on_equal = struct.unpack_from('<I', code, at + len(compare) + 5)[0]
+        check(code.find(bytes([OP_GETQ]) + data, on_equal, on_equal + 24) >= 0, f'{build}: bountiesUpdated reads .data with getq')
+    check(code.count(read_event) == 1, f'{build}: nothing else reads the event name')
+
+
+def check_event_user_read(build, block, eboot):
+    """UNX-D9F682: past its world level check, the 1.06 bountiesUpdated handler reads `var .user` (then `.idx`) for the
+    new_bounties message. No script sets or tests a `user` variable and the executable holds no such name hash, so the read fails
+    and the VM ends the handler: the list never reaches the Data machine. The getBounties answer path reads `var .user_idx`;
+    1.00 and KR send no user at all. launcher/unx_assignments_script.c names the read for 1.06 only."""
+    code_base = struct.unpack_from('<I', block, 0x14)[0]
+    code = block[code_base:code_base + struct.unpack_from('<I', block, 0x18)[0]]
+    user, user_idx = struct.pack('<I', 0x87ad402e), struct.pack('<I', 0x5b5eb3f3)
+    push = assignment_gates(block)['push']
+    check(len(push) == 1, f'{build}: one bountiesUpdated world level check')
+    if not push:
+        return
+    at = push[0][0]
+    on_true = struct.unpack_from('<I', code, at + 9)[0]
+    path = code[on_true:on_true + 0x60]
+    reads_user = path.find(bytes([0x17]) + user)
+    check((reads_user >= 0) == (build == 'CUSA00062-1.06'), f'{build}: the event path reads `var .user` only in 1.06')
+    for op in (0x16, 0x18, 0x19, 0x1a):
+        check(code.count(bytes([op]) + user) == 0, f'{build}: no script tests, sets or clears a `user` variable')
+    check(user not in eboot, f'{build}: the executable provides no `user` variable')
+    check(build != 'CUSA00062-1.06' or code.count(bytes([0x17]) + user_idx) > 10, f'{build}: `user_idx` is a machine variable the scripts read')
+    source = (ROOT / 'launcher' / 'unx_assignments_script.c').read_text(encoding='utf8')
+    row = re.search(r'\{"' + re.escape(build) + r'", 0x[0-9a-f]+u, 0x[0-9a-f]+u, (0x[0-9a-f]+u|0), ', source)
+    check(row is not None, f'{build}: the event table has a row')
+    if row and reads_user >= 0:
+        check(int(row.group(1).rstrip('u'), 16) == on_true + reads_user, f'{build}: the table names the read the gate leads to')
+    elif row:
+        check(row.group(1) == '0', f'{build}: nothing to fix in the event path')
+
+
+def check_assignment_vocabulary(build, table, block):
+    """The Worker only offers what the build's Assignments screen can describe and track (docs/UNX.md, Assignments): every
+    objective and weapon pair of its catalogue has a description text, a HUD text and a progress test, and the screen reads
+    `extra` without a guard, so no entry may lack it."""
+    source = (ROOT / 'server' / 'lobby' / 'src' / 'bounties.js').read_text(encoding='utf8')
+
+    def offered(name):
+        return re.findall(r"'([a-z_0-9]+)'", re.search(r'export const ' + name + r' = \[(.*?)\];', source, re.S).group(1))
+
+    enemies, weapons, extras = offered('ENEMIES'), offered('WEAPON_CLASSES'), offered('EXTRAS')
+    check(len(enemies) >= 4 and len(set(enemies)) == len(enemies), f'{build}: the offered enemies are a real list')
+    for enemy in enemies:
+        check(f'name_{enemy}' in table and f'plural_name_{enemy}' in table, f'{build}: the screen names and pluralises "{enemy}"')
+    check(weapons == ['any', 'primary', 'secondary', 'melee'], f'{build}: the offered weapons are the four a new character has')
+    for weapon in weapons:
+        check(weapon in table, f'{build}: the screen knows the weapon "{weapon}"')
+        check(weapon in ('any', 'melee') or f'weapon_{weapon}' in table, f'{build}: the screen names the weapon class "{weapon}"')
+    for group in ('any', 'named'):
+        for suffix in ('', '_melee', '_weapon'):
+            for key in (f'defeat_{group}_aliens{suffix}', f'hud_defeat_{group}_aliens{suffix}'):
+                check(key in table, f'{build}: the screen has the text "{key}" for {group} enemies')
+    check('without_dying' in table and 'defeat' in table and 'extra_without_dying' in table, f'{build}: the screen knows the extra and the command')
+    check(extras[0] != 'without_dying' and 'without_dying' in extras and len(extras) == 2, f'{build}: the catalogue has a no-extra value and without_dying')
+    extra = struct.pack('<I', next(iter(table['extra'])))
+    code_base = struct.unpack_from('<I', block, 0x14)[0]
+    code = block[code_base:code_base + struct.unpack_from('<I', block, 0x18)[0]]
+    check(code.count(b'\x11' + extra) >= 3, f'{build}: the screen and the progress tracking read `extra` (get)')
+    for guarded in (0x10, 0x12, 0x16, 0x18):
+        check(code.count(bytes([guarded]) + extra) == 0, f'{build}: nothing guards `extra`, so an entry without it aborts the handler')
+
+
+def check_no_temporary_debug():
+    """UNX-F6B382: the F8 assignment test is gone: no hotkey, no preview state, no test rotation, no marker, no instrumentation."""
+    marker = 'DEBUG_' + 'SAULO'
+    words = (marker, 'ALN_' + marker, 'ALN_DEBUG_ASSIGNMENTS', 'unx_debug_arm', 'preview_guard', 'testRotation', 'debugAssignments')
+    folders = ('src', 'launcher', 'server/lobby/src', 'server/lobby/local', 'tools')
+    for folder in folders:
+        for path in sorted((ROOT / folder).rglob('*')):
+            if not path.is_file() or path.suffix not in ('.c', '.cpp', '.h', '.inc', '.js', '.ps1', '.sh', '.txt', '.cmake') or path.name in ('test.ps1', 'check-release-folder.ps1', 'test-release-check.ps1', 'package-linux.sh'):
+                continue
+            text = path.read_text(encoding='utf8', errors='replace')
+            for word in words:
+                check(word not in text, f'{path.relative_to(ROOT).as_posix()} still has {word}')
+    for name in ('CMakeLists.txt', 'launcher/CMakeLists.txt'):
+        check('ALN_' + marker not in (ROOT / name).read_text(encoding='utf8'), f'{name} defines no development macro')
+    check('SCANCODE_F8' not in (ROOT / 'src' / 'runtime_pad.c').read_text(encoding='utf8'), 'the pad code has no F8 hotkey')
+
+
+def check_unlock_is_no_cheat():
+    """UNX-C7E591: Unlock UNX Assignments Early is a setting, not a cheat: the integrity bookkeeping, the cheat list and the
+    session cheat arguments never see it, and its patch module cannot touch a save."""
+    unrelated = ['src/unx/unx_integrity.cpp', 'src/unx/unx_integrity.h', 'src/unx/cheat_listener.h', 'src/runtime_integrity.cpp',
+                 'src/aln_cheats.h', 'launcher/cheats_page.cpp', 'launcher/cheats_page.h']
+    for relative in unrelated:
+        path = ROOT / relative
+        if path.is_file():
+            text = path.read_text(encoding='utf8').lower()
+            check('unx_assignments' not in text and 'unlock_unx' not in text, f'{relative} must not know the early Assignments unlock')
+    module = (ROOT / 'launcher' / 'unx_assignments_script.c').read_text(encoding='utf8')
+    for forbidden in ('fopen', 'savedata', 'stdio', 'integrity', 'cheat', 'fwrite', 'remove('):
+        check(forbidden not in module, f'launcher/unx_assignments_script.c mentions {forbidden}')
+    stream = (ROOT / 'launcher' / 'exit_game_stream.cpp').read_text(encoding='utf8')
+    check('unx_assignments_script_patch(bytecode.data(), site->dsize' in stream, 'the stream patch runs on the inflated bytecode only')
+    settings = (ROOT / 'launcher' / 'settings.cpp').read_text(encoding='utf8')
+    check('{kUnlockUnxAssignmentsEarlyKey, "0"}' in settings, 'the early unlock is Off by default')
+
+
 def main():
+    check_unlock_is_no_cheat()
+    check_no_temporary_debug()
     ours = names()
     check(len(ours) >= 30 and len(set(ours.values())) == len(ours), 'the names table is large and has no duplicate hash')
     seen = 0
@@ -71,7 +266,11 @@ def main():
             f.seek(offset + 0x28)
             block = zlib.decompress(f.read(zsize))
         check(struct.unpack_from('<I', block, 0)[0] == 0x214e0403, f'{build}: the Stated block is where the table says')
+        check_assignment_gates(build, block)
         table = string_table(block)
+        check_bounties_updated_event(build, block, table)
+        check_event_user_read(build, block, data)
+        check_assignment_vocabulary(build, table, block)
         for name, h in ours.items():
             check(h in table.get(name, set()), f'{build}: hash of "{name}" is {h:#010x}')
         countries = map_countries()

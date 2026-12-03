@@ -42,6 +42,7 @@ Release notes, including known issues: [docs/releases](docs/releases).
 - **Vulkan**, **SMAA**, **FSR 1** with **RCAS**, **anisotropic filtering** and **VSync**. See [Graphics and display](#graphics-and-display)
 - **Xbox prompts**, **PlayStation and Xbox controllers** and **keyboard**
 - **Skip Intro**, and **Exit Game** as the last row of the Options and Select Campaign menus, in the game's language
+- **Unlock UNX Assignments Early**: an optional Gameplay setting, off by default, that shows BATTLES > UNX ASSIGNMENTS before World Level 2. It is not a cheat: it only lowers the game's own world level checks for that screen, never changes a save and never marks a character as modified. The assignments themselves need **Online play** On. See [UNX Global Matrix](docs/UNX.md#unlock-unx-assignments-early)
 - **Trophies**, local and offline on this PC, on the launcher's Trophies page
 - **Portable saves**: the game, saves, settings and logs stay beside the program
 - **Built-in updater** that offers new releases from this repository and never touches the game, saves or settings

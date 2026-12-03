@@ -161,6 +161,8 @@ constexpr char kShowResolutionTitleHelp[] =
 constexpr char kFrameCounterHelp[] =
     "Shows the game's frame rate and frame time in a corner of the game, and the presented rate when it differs.";
 constexpr char kSkipIntroHelp[] = "Skip startup videos and go directly to the title screen";
+constexpr char kUnlockUnxAssignmentsHelp[] =
+    "Access UNX Assignments without completing the campaign or reaching World Level 2";
 constexpr char kAsianMenuButtonsHelp[] =
     "Off: %s confirms and %s cancels in menus. On: %s confirms and %s cancels, as in the Asian release. Gameplay "
     "controls do not change. Applies at the next game start.";
@@ -469,7 +471,7 @@ private:
         KeepCheatsOffOnline();
         NormalizeGraphicsCard();
         NormalizeGraphicsSettings();
-        if (play_.starting() && ImGui::GetTime() - play_started_ >= kPlayFeedbackSeconds) {
+        if (play_.starting() && play_feedback_.Elapsed(ImGui::GetTime())) {
             if (!SeparateGameProcess(config_, settings_)) {
                 return Outcome::kPlay;
             }
@@ -481,6 +483,7 @@ private:
                 return Outcome::kPlay;
             }
             play_.Cancel();
+            play_feedback_.Reset();
             launcher_->SetStatus(Tr("Could not start the game. ") + TrValue(error), 10.0);
         }
         ImGuiIO& io = ImGui::GetIO();
@@ -508,9 +511,6 @@ private:
                 StartInstall(Utf8(*picked), browsing_for_);
             }
         }
-        if (play_.starting()) {
-            DrawStartingMessage();
-        }
         problem_.Draw(fonts_, LauncherTheme());
         switch (result) {
         case trg::Result::kPlay:
@@ -523,6 +523,10 @@ private:
             break;
         case trg::Result::kNone:
             break;
+        }
+        if (play_.starting()) {
+            DrawStartingMessage();
+            play_feedback_.MessageDrawn();
         }
         return Outcome::kRunning;
     }
@@ -592,7 +596,7 @@ private:
         }
         switch (play_.Request(install_.running(), files_ == GameFileState::kValid, [this] { return launcher_->Save(); })) {
         case PlayRequest::kStarting:
-            play_started_ = ImGui::GetTime();
+            play_feedback_.Reset();
             launcher_->SetStatus("", 0.0);
             Log("settings saved, starting the game");
             break;
@@ -1607,6 +1611,7 @@ private:
         ui.Toggle("Render resolution in title", kShowResolutionTitleHelp, kShowResolutionTitleKey, false, "Off", "On");
         ui.Toggle("Frame counter", kFrameCounterHelp, kShowFrameCounterKey, false, "Hidden", "Shown");
         ui.Toggle("Skip Intro", kSkipIntroHelp, kSkipIntroKey, false, "Off", "On");
+        ui.Toggle("Unlock UNX Assignments Early", kUnlockUnxAssignmentsHelp, kUnlockUnxAssignmentsEarlyKey, false, "Off", "On");
         if (kSeparateGameProcessAvailable) {
             ui.Toggle("Allow overlay programs", kAllowOverlayProgramsHelp, kAllowOverlayProgramsKey, false, "Off", "On");
         }
@@ -1857,7 +1862,7 @@ private:
     PlayGate play_;
     ProblemDialog problem_;
     PlacementTracker placement_;
-    double play_started_ = 0.0;
+    PlayFeedback play_feedback_{kPlayFeedbackSeconds};
     enum class InstallJobKind { kGame, kDlcSingle, kDlcFolder };
     InstallJobKind install_job_ = InstallJobKind::kGame;
     std::shared_ptr<InstallResult> outcome_;

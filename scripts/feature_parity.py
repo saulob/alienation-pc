@@ -39,6 +39,7 @@ GUEST_PATCHES = {
     'True Ultrawide': 'resolution',
     'GPU heap scaling': 'heap',
     'Skip Intro': 'src/skip_intro.c',
+    'Unlock UNX Assignments Early': 'launcher/unx_assignments_script.c',
     'Exit Game: Options': 'src/exit_game.c launcher/exit_game_script.c',
     'Exit Game: Select Campaign': 'src/exit_game.c launcher/exit_game_script.c',
     'Xbox prompts': 'launcher/controller_prompts_data.c launcher/controller_prompts_glyphs_data.c',
@@ -52,7 +53,7 @@ FEATURES = (
     'Exit Game: Select Campaign', '60 FPS', 'Frame rate', 'Render Resolution', 'Aspect Ratio', 'True Ultrawide', 'GPU heap scaling',
     'SMAA', 'FSR', 'Texture filtering', 'Online', 'Friends', 'Online status', 'Matching2', 'P2P',
     'Sessions and invitations', 'Local co-op', 'Voice-Over Language text fix',
-    'Install Game', 'Install Update', 'Remove Update', 'DLC', 'Store shortcut removal',
+    'Install Game', 'Install Update', 'Remove Update', 'DLC', 'Store shortcut removal', 'Unlock UNX Assignments Early',
     'Infinite Health', 'Infinite Ammo', 'Infinite Rush', 'Fast Cooldowns', 'Add 10 Ability Points',
     'Level Up (+1 Level)', 'Add XP Multiplier (+1x)', 'Damage Multiplier', 'Movement Speed', 'No Clip', 'Stealth Mode',
     'Options menu shortcut', 'Build diagnostics', 'Bug reports',
@@ -83,6 +84,9 @@ _NO_LOCAL_COOP = ('the menus have no local co-op join, and the executable lacks 
 _TEXT_FIX_NONE = (UNAVAILABLE, STATIC, 'nothing to fix: this build\'s Voice-Over Language names are right')
 _STORE_NONE = (UNAVAILABLE, STATIC, 'nothing to remove: this build\'s UPGRADES screen has no Store shortcut; '
                'tests/store_shortcut_tests.c')
+
+_UNX_ASSIGNMENTS = ('not a cheat: lowers the world level constants of the Assignments tab, its getBounties request and, on 1.06, its '
+                    'entry check; no save or character is touched; needs Online On; tests/unx_assignments_script_tests.cpp')
 
 _CHEAT = ('script sites checked on the real bytecode by tests/patch_site_tests.py, handlers run by '
           'tests/script_hook_tests.cpp; Off under Online Play')
@@ -143,6 +147,7 @@ def _common(save, prompts, languages, menu_buttons, install_update, remove_updat
         'Remove Update': remove_update,
         'DLC': dlc,
         'Store shortcut removal': store,
+        'Unlock UNX Assignments Early': (SUPPORTED, HEADLESS, _UNX_ASSIGNMENTS),
         **_cheats(noclip),
         'Options menu shortcut': (SUPPORTED, HEADLESS, 'L3 + R3, Back + D-pad Up, L1 + D-pad Up, R1 + D-pad Up or Off; '
                                   'tests/options_shortcut_tests.cpp'),
@@ -252,6 +257,7 @@ PLATFORM_FEATURES = {
                 'headless-verified on every platform; crossing confirmed in game on Windows CUSA00062 1.06 only'),
     'Stealth Mode': (_S, _S, _S, 'Stealth Mode', 'the same script traps; CUSA00062 1.06 confirmed in game on Windows, '
                      '1.00 and ASIA/KR headless only'),
+    'Unlock UNX Assignments Early': (_S, _S, _S, 'Unlock UNX Assignments Early', 'the same script patch'),
     'Options menu controller shortcut': (_S, _S, _S, 'Options menu shortcut', 'the same SDL controller layer'),
     'Complete package form': (_S, _S, _S, ALL_BUILDS, 'runs as CUSA00062 1.06; an update over it is refused'),
     'Online Play': (_S, _S, _S, 'Online', 'one lobby protocol and online version on every platform'),

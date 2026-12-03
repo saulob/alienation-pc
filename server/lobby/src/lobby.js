@@ -8,7 +8,7 @@ import { DUMP_FRAME, INCIDENT, INCIDENT_LIMITED, IncidentDesk, isMinidump, sessi
 import { CAPABILITIES, Relay } from './relay.js';
 import { Unx, UNX_CAPABILITY, UNX_MIGRATION, PROFILE_MIGRATION } from './unx.js';
 import { RANKINGS_MIGRATION, RUNS_MIGRATION, resolvePolicy } from './rankings.js';
-import { BOUNTIES_MIGRATION } from './bounties.js';
+import { BOUNTIES_MIGRATION, BOUNTIES_CATALOGUE_MIGRATION } from './bounties.js';
 import { Metrics, countryCode, platformBit, platformCategory, sampleBucket, versionCategory, SAMPLE_MS } from './metrics.js';
 import { sha256Hex, toHex } from './sha256.js';
 
@@ -143,6 +143,8 @@ const MIGRATIONS = [
   RUNS_MIGRATION,
   PROFILE_MIGRATION,
   BOUNTIES_MIGRATION,
+  BOUNTIES_CATALOGUE_MIGRATION,
+  [], // step 13 is kept empty so the numbers of later steps stay as deployed
 ];
 
 // ---- input validation ----

@@ -45,6 +45,8 @@ struct Conn {
     size_t queued = 0;
     bool connected = false, ended = false, aborted = false, nonblocking = false, closed = false;
     uint64_t number = 0, received = 0, sent = 0;
+    int64_t logged_due = INT64_MIN;
+    std::chrono::steady_clock::time_point last_in, last_out;
     std::chrono::steady_clock::time_point opened;
     std::unique_ptr<unx::Session> session;
     std::unique_ptr<unx::Router> router;
@@ -97,6 +99,7 @@ unx::BackendReply AskWorker(const net::Json& request) {
 
 void Finish(const std::shared_ptr<Conn>& c, std::vector<uint8_t>& out) {
     c->rx.insert(c->rx.end(), out.begin(), out.end());
+    if (!out.empty()) c->last_out = std::chrono::steady_clock::now();
     if (!c->ended && (c->session->failed() || c->router->lost())) {
         c->ended = true;
         std::printf("UNX: connection %llu ended by the server side: %s\n", (unsigned long long)c->number,
@@ -105,13 +108,72 @@ void Finish(const std::shared_ptr<Conn>& c, std::vector<uint8_t>& out) {
     c->cv.notify_all();
 }
 
+// The game's own getBounties gave it a list; once that list's rotation boundary has passed the Worker is asked again and
+// a new list reaches the game as the original bountiesUpdated event. Called with the connection locked.
+void RefreshAssignments(const std::shared_ptr<Conn>& c, std::unique_lock<std::mutex>& lock) {
+    if (!c->router->wants_bounties()) return;
+    if (!c->router->bounties_due()) {
+        const int64_t due_at = c->router->bounties_due_at();
+        if (c->router->bounties_attempts() == 0 && c->logged_due != due_at) {
+            c->logged_due = due_at;
+            std::printf("UNX: assignments refresh scheduled in %lld s (connection %llu)\n",
+                        (long long)((due_at - c->router->now_ms() + 500) / 1000), (unsigned long long)c->number);
+        }
+        return;
+    }
+    const int attempt = c->router->bounties_attempts();
+    if (attempt == 0) {
+        std::printf("UNX: assignment rotation boundary reached (connection %llu)\n", (unsigned long long)c->number);
+    }
+    lock.unlock();
+    unx::BountyRefresh::Outcome outcome = unx::BountyRefresh::Outcome::kFailed;
+    const auto event = c->router->bounties_event(&outcome);
+    std::vector<uint8_t> out;
+    if (event) out = c->session->push(*event);
+    lock.lock();
+    if (c->closed) return;
+    switch (outcome) {
+    case unx::BountyRefresh::Outcome::kDelivered:
+        std::printf("UNX: bountiesUpdated sent over connection %llu (%zu bytes): before %s; after %s\n", (unsigned long long)c->number,
+                    out.size(), c->router->bounties_before().c_str(), c->router->bounties_after().c_str());
+        break;
+    case unx::BountyRefresh::Outcome::kDuplicate:
+        std::printf("UNX: bountiesUpdated ignored, the Worker has the same assignments; %s\n",
+                    c->router->wants_bounties() ? "asking again" : "no more attempts until the game asks itself");
+        break;
+    case unx::BountyRefresh::Outcome::kFailed:
+        std::printf("UNX: assignments refresh failed (the Worker did not answer); %s\n",
+                    c->router->wants_bounties() ? "retrying" : "no more attempts until the game asks itself");
+        break;
+    }
+    Finish(c, out);
+}
+
+// Who ended a connection and how long each side had been quiet: the game's own shutdown (its Janitor or script) is the only
+// way a connection ends that nothing here reports.
+void LogGameEnd(const Conn& c, const char* how) {
+    if (!c.connected || c.ended) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto ms = [&](std::chrono::steady_clock::time_point at) {
+        return at.time_since_epoch().count() ? long(std::chrono::duration_cast<std::chrono::milliseconds>(now - at).count()) : -1L;
+    };
+    std::printf("UNX: the game %s connection %llu after %ld ms: %ld ms since it last wrote, %ld ms since the port last wrote, %d requests, %d pings\n",
+                how, (unsigned long long)c.number, ms(c.opened), ms(c.last_in), ms(c.last_out), c.router ? c.router->requests() : 0,
+                c.router ? c.router->pings() : 0);
+}
+
 void Work(std::shared_ptr<Conn> c) {
     using Clock = std::chrono::steady_clock;
     constexpr auto kReportEvery = std::chrono::seconds(60);
     std::unique_lock<std::mutex> lock(c->m);
     auto next_report = Clock::time_point::max();
     for (;;) {
-        c->cv.wait_for(lock, std::chrono::seconds(1), [&] { return c->closed || !c->work.empty(); });
+        auto wait = std::chrono::milliseconds(1000);
+        if (!c->ended && c->router->wants_bounties()) {
+            const int64_t left = c->router->bounties_due_at() - unx::Router::now_ms();
+            wait = std::chrono::milliseconds(std::clamp<int64_t>(left, 20, 1000));
+        }
+        c->cv.wait_for(lock, wait, [&] { return c->closed || !c->work.empty(); });
         if (c->closed) return;
         if (!c->work.empty()) {
             std::vector<uint8_t> in = std::move(c->work.front());
@@ -123,19 +185,22 @@ void Work(std::shared_ptr<Conn> c) {
             if (c->closed) return;
             Finish(c, out);
         }
-        if (c->ended || !c->router->wants_reports()) {
+        if (c->ended) {
             next_report = Clock::time_point::max();
             continue;
         }
-        const auto now = Clock::now();
-        if (!c->router->report_due() && now < next_report) continue;
-        lock.unlock();
-        std::vector<uint8_t> out;
-        if (const auto event = c->router->country_report()) out = c->session->push(*event);
-        lock.lock();
-        if (c->closed) return;
-        next_report = now + kReportEvery;
-        Finish(c, out);
+        if (!c->router->wants_reports()) {
+            next_report = Clock::time_point::max();
+        } else if (const auto now = Clock::now(); c->router->report_due() || now >= next_report) {
+            lock.unlock();
+            std::vector<uint8_t> out;
+            if (const auto event = c->router->country_report()) out = c->session->push(*event);
+            lock.lock();
+            if (c->closed) return;
+            next_report = now + kReportEvery;
+            Finish(c, out);
+        }
+        if (!c->ended) RefreshAssignments(c, lock);
     }
 }
 
@@ -207,6 +272,7 @@ int64_t unx_send(int32_t fd, const void* data, uint64_t size) {
     if (c->queued + size > kMaxQueued) return kEAgain;
     if (size) {
         c->received += size;
+        c->last_in = std::chrono::steady_clock::now();
         const auto* bytes = static_cast<const uint8_t*>(data);
         c->work.emplace_back(bytes, bytes + size);
         c->queued += size_t(size);
@@ -266,6 +332,7 @@ int32_t unx_abort(int32_t fd) {
     const auto c = Find(fd);
     if (!c) return kEBadF;
     std::lock_guard<std::mutex> lock(c->m);
+    LogGameEnd(*c, "aborted");
     c->aborted = true;
     c->cv.notify_all();
     return 0;
@@ -275,6 +342,7 @@ int32_t unx_shutdown(int32_t fd) {
     const auto c = Find(fd);
     if (!c) return kEBadF;
     std::lock_guard<std::mutex> lock(c->m);
+    LogGameEnd(*c, "shut down");
     c->ended = true;
     c->cv.notify_all();
     return 0;
@@ -300,6 +368,7 @@ int32_t unx_close(int32_t fd) {
     Shutdown(c);
     return 0;
 }
+
 
 ALN_SYSV int32_t unx_resolve_ntoa(int32_t resolver, const char* host, uint8_t* address, int32_t timeout, int32_t retry,
                                   int32_t flags) {

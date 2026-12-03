@@ -154,6 +154,8 @@ static uint64_t phases_ms(const SaveTiming *t, int from, int to) {
     return sum;
 }
 
+static int (*normalizer)(const char *dir);
+void runtime_savedata_set_normalizer(int (*normalize)(const char *dir)) { normalizer=normalize; }
 static void (*mounted_listener)(const char *host);
 static void (*committed_listener)(const char *host);
 void runtime_savedata_set_listener(void (*mounted)(const char *host), void (*committed)(const char *host)) {
@@ -423,6 +425,7 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64
         pthread_mutex_unlock(&lock);
         return mount_failed(why,ERR_INTERNAL,"cannot prepare it for writing",e);
     }
+    if (normalizer) normalizer(writable ? work : host);
     enter(w,-1);
     slots[slot].used=1;
     slots[slot].writable=writable;
