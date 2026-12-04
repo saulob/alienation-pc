@@ -161,6 +161,18 @@ export class Rankings {
       WHERE p.account = ?`, account) ?? null;
   }
 
+  // What the launcher's Rankings page shows about the account's own eligibility, read from the same rows the rankings use.
+  // The character is never named: only its integrity state, as the game reports it at login.
+  standing(account) {
+    const profile = this.profile(account);
+    if (!profile) return { known: false, participating: false, counted: false, integrity: 'none' };
+    const state = integrityState(profile.integrity);
+    const participating = profile.statistics === 1;
+    const counted = participating && (state === 'verified' || (this.policy.includeUnverified && state === 'unknown'));
+    return { known: true, participating, counted, integrity: profile.character ? state : 'none', country: profile.country,
+      player_id: profile.player_id };
+  }
+
   // SQL for "this row's character counts publicly": the player shares statistics and the character is verified (or, by
   // policy, merely not modified). `c` is the unx_characters row, `p` the unx_players row.
   counted() {

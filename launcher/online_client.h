@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -44,7 +45,15 @@ public:
         size_t rooms_total = 0, rooms_incompatible = 0;
         bool rooms_fetched = false;
         std::string rooms_problem;
+        // The lobby's UNX version from its greeting: 0 for a lobby that does not serve the original rankings.
+        int unx_version = 0;
+        // The player's name and the lobby's clock from its greeting; the clock was read when `server_time_local` (the
+        // clock passed to Update) said so.
+        std::string name;
+        int64_t server_time_ms = 0;
+        double server_time_local = 0;
     };
+    using Reply = std::function<void(const net::LobbyMessage& message)>;
 
     static constexpr double kNameSettleSeconds = 1.5;
     static constexpr double kRetrySeconds = 20.0;
@@ -89,16 +98,22 @@ public:
     // Every frame the list is on screen: nothing reads it otherwise.
     void WatchLobby(double now) { lobby_watched_at_ = now; }
 
+    // A read for another page (Rankings). False when there is no link; otherwise `reply` runs once from Update, with the
+    // answer or with net::kLinkLost when the link stops first.
+    bool Call(const std::string& op, net::Json body, Reply reply);
+
     const State& state() const { return state_; }
 
 private:
     enum class Purpose {
         kFriends, kRequests, kAdd, kChange, kLobbyPublish, kLobbyList, kLobbyAdd, kLobbyChange, kRooms, kInvites,
-        kInviteAccept, kInviteDecline, kProfile
+        kInviteAccept, kInviteDecline, kProfile, kStatistics
     };
 
     void Start(const net::OnlineConfig& config, const std::string& game, const std::string& name, double now);
     void SyncRooms(double now);
+    void TrackStatistics(bool wanted);
+    void SyncStatistics(double now);
     void Stop();
     void Fetch(double now);
     void SyncLobby(bool visible, double now);
@@ -127,7 +142,12 @@ private:
     double lobby_retry_at_ = 0;
     double lobby_watched_at_ = -1e9;
     int profile_epochs_ = 0;
+    // Share statistics: a change made while the launcher runs goes to the account at once, so the game need not sign in.
+    std::optional<bool> statistics_seen_;
+    bool statistics_dirty_ = false, statistics_busy_ = false, statistics_failed_ = false, statistics_sent_ = false;
+    double statistics_retry_at_ = 0;
     std::map<uint32_t, Purpose> pending_;
+    std::map<uint32_t, Reply> calls_;
     std::map<uint32_t, SquadInvitation> accepting_;
     std::optional<PendingJoin> join_;
     State state_;

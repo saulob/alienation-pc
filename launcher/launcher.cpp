@@ -50,10 +50,12 @@
 #include "log_scrubber.h"
 #include "options.h"
 #include "package_browser.h"
+#include "country_flags.h"
 #include "page_icons.h"
 #include "placement.h"
 #include "play_gate.h"
 #include "online_page.h"
+#include "rankings_page.h"
 #include "online_settings.h"
 #include "online_view.h"
 #include "problem_dialog.h"
@@ -349,6 +351,14 @@ public:
         steps.Done("dlc", SDL_GetTicks());
         trophy_page_ = std::make_unique<TrophyPage>(host_, UserDir());
         online_page_ = std::make_unique<OnlinePage>(UserDir());
+        rankings_page_ = std::make_unique<RankingsPage>(RankingsHooks{
+            [this] { return online_page_ ? &online_page_->Client() : nullptr; },
+            [this](const std::string& code, int height) { return FlagTexture(code, height); },
+            [this] { return online_page_ ? online_page_->Build() : std::string(); },
+            [this] {
+                const auto online = std::find(std::begin(kPageOrder), std::end(kPageOrder), PageId::kOnline);
+                if (launcher_) launcher_->GoToPage(static_cast<int>(online - std::begin(kPageOrder)));
+            }});
         incident_page_ = std::make_unique<IncidentPage>(IncidentPlaces());
         {
             net::OnlineConfig online = ReadOnlineConfig(settings_.file());
@@ -453,6 +463,7 @@ public:
         launcher_.reset();
         dlc_page_.reset();
         trophy_page_.reset();
+        rankings_page_.reset();
         online_page_.reset();
         host_.Close();
         Log(outcome == Outcome::kPlay ? "closed, starting the game" : "closed");
@@ -789,6 +800,15 @@ private:
         return header_art_;
     }
 
+    ImTextureID FlagTexture(const std::string& code, int height) {
+        const auto [flag, is_new] = flag_textures_.try_emplace({code, height});
+        if (is_new) {
+            const FlagImage image = RenderCountryFlag(code, height);
+            if (!image.rgba.empty()) flag->second = host_.CreateTexture(image.rgba.data(), image.width, image.height);
+        }
+        return flag->second;
+    }
+
     ImTextureID PageIconTexture(PageId page, int pixels) {
         const auto [icon, is_new] = page_icons_.try_emplace({page, pixels});
         if (is_new) {
@@ -828,6 +848,9 @@ private:
             return {name, "Online co-op over the Internet: connection status, friends, invitations and public rooms.",
                     [this](trg::Ui& ui) { PageOnline(ui); }, nullptr,
                     [this] { return online_page_ ? static_cast<int>(online_page_->PendingRequests()) : 0; }};
+        case PageId::kRankings:
+            return {name, "Country, Ark Ship, Invasion and league rankings, and your own records.",
+                    [this](trg::Ui& ui) { PageRankings(ui); }, nullptr, nullptr};
         case PageId::kTrophies:
             return {name, "Your trophies on this PC.", [this](trg::Ui& ui) { PageTrophies(ui); }, nullptr, nullptr};
         case PageId::kBugReport:
@@ -1735,6 +1758,8 @@ private:
 
     void PageOnline(trg::Ui& ui) { online_page_->Draw(ui); }
 
+    void PageRankings(trg::Ui& ui) { rankings_page_->Draw(ui); }
+
     void PageTrophies(trg::Ui& ui) {
         trophy_page_->SetGame(files_ == GameFileState::kValid ? paths_.app0 : std::filesystem::path());
         trophy_page_->Draw(ui);
@@ -1842,6 +1867,7 @@ private:
     int header_art_height_ = 0;
     float header_art_aspect_ = kHeaderArtAspect;
     std::map<std::pair<PageId, int>, ImTextureID> page_icons_;
+    std::map<std::pair<std::string, int>, ImTextureID> flag_textures_;
     std::vector<Display> displays_;
     std::vector<std::string> gpu_names_;
     GraphicsCards cards_;
@@ -1853,6 +1879,7 @@ private:
     std::unique_ptr<DlcPage> dlc_page_;
     std::unique_ptr<TrophyPage> trophy_page_;
     std::unique_ptr<OnlinePage> online_page_;
+    std::unique_ptr<RankingsPage> rankings_page_;
     std::unique_ptr<IncidentPage> incident_page_;
     PlayAttemptDetector play_attempts_;
     PlayGate play_;

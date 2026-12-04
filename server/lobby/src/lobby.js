@@ -1285,9 +1285,25 @@ const HANDLERS = {
       if (!this.guards.unxAccount.allows(att.account, now)) fail('limit', 'too many profile changes');
       this.guards.unxAccount.take(att.account, now);
     }
-    const saved = this.unx.setCountry(att.account, msg.country);
-    if (!saved) fail('bad_request', 'country');
+    if (msg.statistics !== undefined && typeof msg.statistics !== 'boolean') fail('bad_request', 'statistics');
+    if (msg.country === undefined && msg.statistics === undefined) fail('bad_request', 'country');
+    let saved = {};
+    if (msg.country !== undefined) {
+      saved = this.unx.setCountry(att.account, msg.country);
+      if (!saved) fail('bad_request', 'country');
+    }
+    if (typeof msg.statistics === 'boolean') saved = { ...saved, ...this.unx.setStatistics(att.account, msg.statistics) };
     return saved;
+  },
+
+  // The launcher's Rankings page: the account's own ranking eligibility (rankings.js standing). Read-only.
+  'rankings.me'(att) {
+    if (!this.exempt(att)) {
+      const now = this.host.now();
+      if (!this.guards.unxAccount.allows(att.account, now)) fail('limit', 'too many requests');
+      this.guards.unxAccount.take(att.account, now);
+    }
+    return this.unx.rankings.standing(att.account);
   },
 
   // The original UNX services for the game's virtual endpoint (unx.js). Its own limits refuse quietly: a flood of UNX

@@ -65,3 +65,23 @@ test('accounts are isolated and a malformed country is refused', () => {
   assert.equal(a.call('profile.get').country, 'br');
   assert.equal(env.connect('198.51.100.7').call('profile.get').code, 'no_session');
 });
+
+test('the launcher changes Share statistics only for a registered player and never creates one', () => {
+  const env = makeLobby();
+  const c = env.connect('198.51.100.5');
+  c.hello({ name: 'Alpha' });
+  const unknown = c.call('profile.set', { statistics: false });
+  assert.equal(unknown.code, 'ok');
+  assert.equal(unknown.stored, false);
+  assert.equal(c.call('rankings.me').known, false, 'no row was created');
+  c.call('profile.set', { country: 'br' });
+  c.call('unx.request', login('br'));
+  const off = c.call('profile.set', { statistics: false });
+  assert.deepEqual([off.statistics, off.stored], [false, true]);
+  assert.equal(c.call('rankings.me').participating, false);
+  assert.equal(c.call('profile.get').country, 'br', 'the country is untouched');
+  assert.equal(c.call('profile.set', { statistics: true }).stored, true);
+  assert.equal(c.call('rankings.me').participating, true);
+  assert.equal(c.call('profile.set', { statistics: 'no' }).code, 'bad_request');
+  assert.equal(c.call('profile.set', {}).code, 'bad_request');
+});

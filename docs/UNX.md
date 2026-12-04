@@ -440,9 +440,68 @@ Competitive services need to know that a character was not touched by cheats. Th
 ```
 cd server\lobby; node --test "test/*.test.js"          # Worker, including test/unx.test.js
 tools\test.ps1 -Build -Filter aln-unx-tests            # protocol, router, endpoint, saves, integrity
+tools\test.ps1 -Build -Filter aln-rankings-tests       # launcher Rankings page model and request cache
 tools\test.ps1 -Build -Filter unx_static               # key, ping frame, hashes against the three prepared builds
 tools\test.ps1 -Build -Filter aln-online-hle-tests     # the game's calls against a real lobby, UNX connection included
 ```
+
+## Rankings page
+
+The launcher's Rankings page (`launcher/rankings_page.cpp`, model and request cache in `launcher/rankings_model.cpp`) shows
+the in-game ranking screens from the same Worker data. It adds no service, table or calculation: every ranking read is the
+game's own `unx.request` over the launcher's existing lobby link (`countryStatsReport`, `getCurrentLeagueGroupData`,
+`score.range`, `score.board`), so the same filters give the same rows. Nothing it sends can change a score, a league or
+a character's integrity; `score.record`, `submitMissionEndStats`, `login` and `joinLeague` are never sent by the launcher.
+
+- **Layout**: the page follows the Sons of Sparta Leaderboards page (summary cards, pill tabs with Updated and Refresh on their
+  row, compact filter combos in one row, medal and star rows, Show Me, a pager) in Alienation's own theme. The cards use answers the
+  page already reads (`countryStatsReport`, `getCurrentLeagueGroupData`, `rankings.me`): there is no online-player count or total
+  of ranked players in those answers, so no such card exists. On the Leagues tab the standings take 70 % and the ladder 30 % from a
+  content width of 600 logical pixels, and the ladder moves above the standings below it. `aln-launcher-ui-tests` draws the real page
+  headless at 900x560 and 1280x720 and at 100 %, 150 % and 225 % from canned answers and checks the geometry; the visual result is
+  judged by hand.
+- **Original strings** (from the 1.06 Leaderboard screen script; `menu__leaderboard__table0_name` to `table5_name`): the six
+  squad types are "1 Bio-specialist", "1 Tank", "1 Saboteur", "2 Players", "3 Players", "4 Players"; the two Invasion
+  tables (`..._invasion`) are "Invasion" and "Defense". The game mode is Normal or Hardcore; the filters are SQUAD TYPE (TYPE
+  for Invasion), GAME MODE and FRIENDS ONLY, and the player's own row is YOUR CURRENT RANKING. The score column heading is
+  "ROUNDS CLEARED" and the Ark Ship board title "MOTHERSHIP ROUNDS CLEARED"; the launcher's column heading is "Score", as in the
+  original screen. A board is `squad type + 6` in Hardcore; the
+  order of the three armors inside it is checked in the scripts of all three builds: the score submit code adds 6 when the mission is
+  not `normal` to the squad index (one player: `health_regen` 0, `shield_armor` 1, any other armor 2; two players 3; three 4;
+  four 5), the Leaderboard screen shows table name `TABLE%d_NAME` for the board modulo 6 and switches mode by 6, and cycles the
+  Invasion boards over 12 and 13 (`wrap_range_closed`, names Invasion and Defense). The 1.06 scripts hold no Invasion score submit.
+- **Leagues**: the nine tiers are `tier_index` 0 to 8 (a promotion adds 1, a new player starts at 0). The league texts are
+  localization strings looked up by key, not script literals: the Stated block only holds the defaults "TIER0" to "TIER8", and
+  the English localization block of each build (a RAWD block of `stream.dat`: CUSA00062 1.06 at 0x3cac1840, CUSA04430 1.00 at
+  0x3c09dfc0) holds the real ones, sorted by key. The 18 keys sorting between `menu__league__submit_failed` and
+  `menu__league__tier_title_finished_suffix` are `tier0`, `tier0_title` to `tier8`, `tier8_title`, and the 18 entries between
+  "Failed to submit mission results to the game server." and "FINAL RESULTS" alternate name and "NAME LEAGUE":
+  1.06 Bronze, Silver, Gold, Platinum, Diamond, Warrior, Expert, Master, Elite; the Asian build Recruit, Trainee, Grunt, Fighter,
+  Soldier, Warrior, Expert, Master, Elite; CUSA00062 1.00 has none (no leagues). "STAYING IN %s" takes the `_title` text
+  ("STAYING IN BRONZE LEAGUE"). The key hash is not recomputed: the mapping rests on the key order of the table, checked by
+  `tests/ranking_resource_tests.py`. Rewards are computed by the game and are not shown. The league emblem
+  (`LEAGUE_RANK_ICON_%d` is formatted and passed to a generated HUD mesh) was not traced to a texture, so none is shown.
+- **Flags**: the 61 countries of the game's map have a flag from the MIT-licensed flag-icons set (`assets/launcher/flags`, notice in
+  `packaging/licenses/THIRD-PARTY-LICENSES.txt`), embedded in the launcher and drawn at the needed size; the game's own flag
+  artwork is not used or shipped. Ten files had `<use>` elements the launcher's SVG rasterizer does not draw; `tools/flatten-flag-svgs.py`
+  resolves them (artwork unchanged), and `aln-launcher-ui-tests` samples the decoded pixels of the Chinese, Indian, Argentine, New
+  Zealand, Portuguese and Japanese flags. A code with no flag shows its two-letter code. League emblems are not shown.
+- **Own standing**: the lobby operation `rankings.me` (read-only, one account's own state) answers `{known, participating,
+  counted, integrity, country, player_id}` from the same rows the rankings use. `integrity` is verified, unknown, modified
+  or none; the character is never named. A Worker without it answers `bad_request` and the page says the service does not
+  offer it yet; the other tabs are unaffected. No schema change.
+- **Participation**: the existing Online page switch "Share statistics" (`unx_statistics`, the game's login `statistics` flag)
+  already means other players may see the player's name, country, armor and level, and the Worker already kept such a player
+  out of every ranking before the page existed; no meaning was added. Off hides the player's rows from every board and league
+  table (stored rows are kept and return when it is on). The game sends it at login; a launcher that is online also sends a
+  change at once with `profile.set {statistics}`, which updates only an account the game has already registered, never
+  creates one, and is never sent at start-up, only when the switch changes. An older Worker answers `bad_request` and the
+  game's next login applies it.
+- **Requests**: one at a time, only for the visible tab, answers kept by request key for 60 s, a timeout of 15 s, one automatic
+  retry, the Worker's own pause honoured. A late answer fills only its own key, so it can never show on another tab or
+  filter. Opening the page or pressing Refresh reads again; nothing polls.
+- **Countdown**: the Worker's clock from the lobby greeting plus the launcher's monotonic clock; the league is read again
+  when the round ends (at most every 15 s).
 
 ## Manual validation
 

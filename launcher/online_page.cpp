@@ -219,7 +219,8 @@ constexpr char kCountryHelp[] =
     "The country your finished missions count for on the original Country ranking. It is only what you choose here, never "
     "taken from your connection. Not shared: your missions count for no country.";
 constexpr char kStatisticsHelp[] =
-    "Lets other players see your name, country, armor and level in the original UNX screens. Off keeps them private.";
+    "Lets other players see your name, country, armor and level in the original UNX screens, and counts your results in the "
+    "Rankings. Off keeps them private and out of every ranking; nothing is deleted.";
 
 std::vector<trg::Option> CountryOptions() {
     std::vector<trg::Option> options{{"", "Not shared"}};

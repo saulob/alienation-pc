@@ -191,6 +191,13 @@ export class Unx {
     return { country };
   }
 
+  // The launcher's Share statistics switch, for a player the game has already registered; it never creates a row.
+  setStatistics(account, wanted) {
+    const known = this.sql.get('SELECT 1 AS found FROM unx_players WHERE account = ? AND logins > 0', account);
+    if (known) this.sql.run('UPDATE unx_players SET statistics = ? WHERE account = ?', wanted ? 1 : 0, account);
+    return { statistics: wanted, stored: Boolean(known) };
+  }
+
   refused() {
     this.rankings.count('login_refused');
     return refuse();

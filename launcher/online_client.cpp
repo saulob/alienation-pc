@@ -44,6 +44,7 @@ void Erase(std::vector<OnlinePlayer>& players, const std::string& account) {
 
 void OnlineClient::Update(bool on, const net::OnlineConfig& config, const std::string& game, const std::string& build,
                           double now) {
+    TrackStatistics(config.unx_statistics);
     if (!on) {
         if (link_ || state_.link != Link::kOff) {
             Stop();
@@ -80,6 +81,23 @@ void OnlineClient::Update(bool on, const net::OnlineConfig& config, const std::s
     }
     SyncLobby(config.lobby_visible, now);
     SyncRooms(now);
+    SyncStatistics(now);
+}
+
+void OnlineClient::TrackStatistics(bool wanted) {
+    if (statistics_seen_ && *statistics_seen_ != wanted) {
+        statistics_dirty_ = true;
+        statistics_failed_ = false;
+    }
+    statistics_seen_ = wanted;
+}
+
+void OnlineClient::SyncStatistics(double now) {
+    if (!statistics_dirty_ || statistics_busy_ || statistics_failed_ || state_.link != Link::kUp || now < statistics_retry_at_) return;
+    statistics_sent_ = *statistics_seen_;
+    net::Json body = net::Json::Object();
+    body.set("statistics", statistics_sent_);
+    statistics_busy_ = Send("profile.set", std::move(body), Purpose::kStatistics) != 0;
 }
 
 void OnlineClient::SyncRooms(double now) {
@@ -124,6 +142,15 @@ void OnlineClient::Stop() {
     // A link still connecting finishes its connect timeout before it stops: not on the UI thread.
     if (link_) std::thread([link = std::shared_ptr<net::LobbyLink>(std::move(link_))] { link->stop(); }).detach();
     pending_.clear();
+    std::map<uint32_t, Reply> calls;
+    calls.swap(calls_);
+    for (auto& [seq, reply] : calls) {
+        net::LobbyMessage lost;
+        lost.kind = net::LobbyMessage::Kind::kResponse;
+        lost.seq = seq;
+        lost.code = net::kLinkLost;
+        reply(lost);
+    }
     state_.profile_known = state_.profile_saving = state_.profile_failed = false;
     state_.profile_country.clear();
     accepting_.clear();
@@ -132,6 +159,7 @@ void OnlineClient::Stop() {
     lobby_refresh_.Reset();
     lobby_rev_.clear();
     rooms_busy_ = false;
+    statistics_busy_ = false;
     rooms_at_ = 0;
     rooms_rev_.clear();
     state_.rooms.clear();
@@ -197,6 +225,10 @@ void OnlineClient::Handle(const net::LobbyMessage& message, double now) {
         if (message.kind == Kind::kBack) link_->release_held();
         state_.link = Link::kUp;
         state_.friend_code = message.body["friend_code"].as_string();
+        state_.unx_version = int(message.body["capabilities"]["unx"]["version"].as_int());
+        state_.name = message.body["name"].as_string();
+        state_.server_time_ms = message.body["time"].as_int();
+        state_.server_time_local = now;
         if (message.body["profile"].is_object()) {
             state_.profile_country = message.body["profile"]["country"].as_string();
             state_.profile_chosen = message.body["profile"]["chosen"].as_bool();
@@ -230,6 +262,12 @@ void OnlineClient::Handle(const net::LobbyMessage& message, double now) {
         }
         break;
     case Kind::kResponse:
+        if (const auto call = calls_.find(message.seq); call != calls_.end()) {
+            const Reply reply = std::move(call->second);
+            calls_.erase(call);
+            reply(message);
+            break;
+        }
         if (const auto it = pending_.find(message.seq); it != pending_.end()) {
             const Purpose purpose = it->second;
             pending_.erase(it);
@@ -250,6 +288,18 @@ void OnlineClient::Answer(Purpose purpose, const net::LobbyMessage& message, dou
             state_.profile_chosen = true;
         } else {
             std::printf("Online: the country could not be saved to the profile (%s)\n", message.code.c_str());
+        }
+        break;
+    case Purpose::kStatistics:
+        statistics_busy_ = false;
+        if (ok) {
+            if (statistics_seen_ == statistics_sent_) statistics_dirty_ = false;
+        } else if (message.code == "limit") {
+            statistics_retry_at_ = now + kRetrySeconds;
+        } else if (message.code != net::kLinkLost) {
+            statistics_failed_ = true;
+            std::printf("Online: Share statistics could not be sent to the service (%s); the game sends it at its next sign-in\n",
+                        message.code.c_str());
         }
         break;
     case Purpose::kFriends:
@@ -382,6 +432,12 @@ void OnlineClient::LobbyAnswer(Purpose purpose, const net::LobbyMessage& message
         break;
     default: break;
     }
+}
+
+bool OnlineClient::Call(const std::string& op, net::Json body, Reply reply) {
+    if (!link_ || state_.link != Link::kUp) return false;
+    calls_[link_->request(op, std::move(body))] = std::move(reply);
+    return true;
 }
 
 void OnlineClient::AddFriend(const std::string& code) {

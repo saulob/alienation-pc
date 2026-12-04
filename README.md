@@ -43,6 +43,7 @@ Release notes, including known issues: [docs/releases](docs/releases).
 - **Xbox prompts**, **PlayStation and Xbox controllers** and **keyboard**
 - **Skip Intro**, and **Exit Game** as the last row of the Options and Select Campaign menus, in the game's language
 - **Unlock UNX Assignments Early**: an optional Gameplay setting, off by default, that shows BATTLES > UNX ASSIGNMENTS before World Level 2. It is not a cheat: it only lowers the game's own world level checks for that screen, never changes a save and never marks a character as modified. The assignments themselves need **Online play** On. See [UNX Global Matrix](docs/UNX.md#unlock-unx-assignments-early)
+- **Rankings**, on the launcher's Rankings page: the Country, Ark Ship, Invasion and League rankings of the original game, read from the same online service the game uses (see [Rankings](#rankings))
 - **Trophies**, local and offline on this PC, on the launcher's Trophies page
 - **Portable saves**: the game, saves, settings and logs stay beside the program
 - **Built-in updater** that offers new releases from this repository and never touches the game, saves or settings
@@ -188,9 +189,25 @@ How it works:
 
 In game, the squad menus offer Create Squad, Join Squad, Friends only, Invite only and Invite friends.
 
-**Testing notes:** online 2-player games have been played by hand. Squads of 3 and 4 players are verified headlessly (protocol, rooms, invitations, relay) and have had less manual gameplay testing. Leaderboards, weekly missions, leagues and the UNX Global Matrix features are unavailable. Technical details and known limits: [docs/ONLINE.md](docs/ONLINE.md).
+**Testing notes:** online 2-player games have been played by hand. Squads of 3 and 4 players are verified headlessly (protocol, rooms, invitations, relay) and have had less manual gameplay testing. Weekly missions (TSS) and the UNX online and global missions are unavailable. Technical details and known limits: [docs/ONLINE.md](docs/ONLINE.md).
 
 <img width="1344" height="795" alt="2026-11-13_18-06" src="https://github.com/user-attachments/assets/d945d243-91bb-44ab-b114-f2f52b2ac0e3" />
+
+## Rankings
+
+The launcher's **Rankings** page (below **Online**) shows the original game's rankings. It reads the same online service and the same data as the in-game RANKINGS screens, so equal filters give equal results in both. It needs **Online play** On: with it Off, nothing is sent and no account is registered.
+
+Above the tabs, summary cards show **Ranked Countries**, your **Country Rank**, your **Current League** and your **League Rank**; a card the service has not answered is left out, never shown as zero. The tabs, the time of the last update and **Refresh** share one row. Ranking tables mark places 1 to 3 with gold, silver and bronze medals, your own row with a star, and use **Show Me** to jump to your entry. Every ranking lists only verified characters (**Clean Play Only**).
+
+- **Country**: a **Your Country / Region** card, then Rank, flag, country or region name and Average XP. Your country is the one saved on the Online page; it is never guessed. The average is per ranked player over all counted missions; no weekly period applies.
+- **Ark Ship**: a compact filter row (**Squad Type**: 1 Bio-specialist, 1 Tank, 1 Saboteur, 2, 3 and 4 Players; **Normal** or **Hardcore**; **Global** or **Friends Only**), cards for your rank, score, date and the number of ranked players on that board, then Rank, Player, Score and Date. The original board title is "Mothership rounds cleared"; the column is Score.
+- **Invasion**: the same layout for the two Invasion boards (**Invasion** and **Defense**) with **Global** or **Friends Only**. Invasion (player versus player) gameplay is not available in Alienation PC yet, so these boards stay empty until it is restored; they will fill from the same service without a launcher change.
+- **Leagues**: cards for your current league, your rank, the round countdown and your zone, the group's table with its Promotion, Staying and Relegation zones, and a compact league ladder beside it (a row above it when the page is narrow) with yours highlighted, higher leagues first. The nine tiers carry the game's own names for the game version the launcher is set to: Bronze, Silver, Gold, Platinum, Diamond, Warrior, Expert, Master and Elite for 1.06, and Recruit, Trainee, Grunt, Fighter, Soldier, Warrior, Expert, Master and Elite for the Asian build; a version without leagues shows Tier 0 to Tier 8. Names are the English ones. Promotion rewards are applied by the game itself, and league emblems are game artwork that is not shipped or shown.
+- **My Records**: your online name, country and character status (verified, not verified or modified), cards for your country ranking, current league, league position and score, the Ark Ship and Invasion boards you are ranked on, ranking eligibility and Share statistics, and the Ark Ship and Invasion results the service holds for you. Alienation keeps no separate local ranking records.
+
+Refresh: the page reads the service when it opens and when a filter changes, and the **Refresh** button reads it again; there is no background polling. Pages show 20 entries. An empty board shows an empty state; a board is valid when nobody has ranked on it yet. The league countdown uses the service's clock and runs locally; the league is read again when its round ends.
+
+Who is ranked: only a character the game saw being created (verified) while **Share statistics** (Online page) is On. Older saves, characters touched by a cheat or an editor, and players who keep statistics private are saved but never ranked. Turning **Share statistics** off hides your entries from everyone's boards without deleting anything; turning it on again shows them again. While the launcher is online, a change is sent to the service at once; otherwise it reaches it when the game next signs in. The page only reads: it can never submit a score or change eligibility. Other players see your online name, country, rank and score, never your friend code, account token or saves. Details: [docs/UNX.md](docs/UNX.md#rankings-page).
 
 ## Controllers
 

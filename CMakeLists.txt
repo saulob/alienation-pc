@@ -754,6 +754,13 @@ set_target_properties(aln-online-view-tests PROPERTIES CXX_STANDARD 20 CXX_STAND
 target_compile_options(aln-online-view-tests PRIVATE -Wall -Wextra)
 target_link_libraries(aln-online-view-tests PRIVATE aln_net)
 
+# The launcher's Rankings page model (boards, requests, answers, countdown, request cache); no window.
+add_executable(aln-rankings-tests EXCLUDE_FROM_ALL tests/rankings_tests.cpp launcher/rankings_model.cpp)
+target_include_directories(aln-rankings-tests PRIVATE launcher src)
+set_target_properties(aln-rankings-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-rankings-tests PRIVATE -Wall -Wextra)
+target_link_libraries(aln-rankings-tests PRIVATE aln_net)
+
 foreach(target IN ITEMS aln-paths-tests aln-online-hle-tests aln-trophy-tests
                         aln-update-network-tests aln-incident-upload-tests aln-opengl-backend-tests
                         aln-update-helper-tests aln-local-pad-tests aln-content-tests

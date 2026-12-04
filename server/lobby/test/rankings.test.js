@@ -495,3 +495,46 @@ test('a league member row carries what the original row renderer reads: the name
   setCountry(p, '');
   assert.equal(league(p).current.members_remain[0].country, 0, 'no country is the unknown flag, not a guessed one');
 });
+
+const me = (p) => {
+  const { re, code, ...body } = p.c.call('rankings.me');
+  assert.equal(code, 'ok');
+  return body;
+};
+
+test('rankings.me tells the launcher the account\'s own eligibility without naming the character or writing anything', () => {
+  const env = makeLobby();
+  const rows = () => env.host.sql.get('SELECT (SELECT COUNT(*) FROM unx_players) AS p, (SELECT COUNT(*) FROM unx_characters) AS c, (SELECT COUNT(*) FROM unx_scores) AS s, (SELECT COUNT(*) FROM unx_runs) AS r').p;
+  const stranger = env.connect('198.51.100.90');
+  stranger.hello({ name: 'Stranger' });
+  assert.deepEqual(me({ c: stranger }), { known: false, participating: false, counted: false, integrity: 'none' });
+  assert.equal(rows(), 0, 'asking registers nobody');
+
+  const verified = player(env, { country: 'br' });
+  assert.deepEqual(me(verified), { known: true, participating: true, counted: true, integrity: 'verified', country: 'br', player_id: verified.id });
+  const unknown = player(env, { integrity: -1 });
+  assert.equal(me(unknown).integrity, 'unknown');
+  assert.equal(me(unknown).counted, false);
+  const modified = player(env, { integrity: 1 });
+  assert.equal(me(modified).integrity, 'modified');
+  assert.equal(me(modified).counted, false);
+  const quiet = player(env, { statistics: false });
+  const own = me(quiet);
+  assert.equal(own.participating, false);
+  assert.equal(own.counted, false);
+  assert.equal(own.integrity, 'verified', 'keeping statistics private does not change the character\'s integrity');
+  for (const p of [verified, unknown, modified, quiet]) {
+    assert.deepEqual(Object.keys(me(p)).sort(), ['counted', 'country', 'integrity', 'known', 'participating', 'player_id']);
+  }
+});
+
+test('rankings.me follows the integrity the rankings use: a modified character is out of every board at once', () => {
+  const env = makeLobby();
+  const p = player(env);
+  assert.equal(record(p, 0, 50).result.recorded, true);
+  assert.equal(board(p, 0).result.entry_count, 1);
+  assert.equal(me(p).counted, true);
+  assert.equal(relogin(p, 1).status, 'ok');
+  assert.equal(me(p).counted, false);
+  assert.equal(board(p, 0).result.entry_count, 0);
+});

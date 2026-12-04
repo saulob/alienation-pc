@@ -3,7 +3,7 @@
 The canonical navigation icon set for the launchers. Filenames are semantic, so the folder can be copied to another
 project as it is.
 
-**Copy `SOURCES.md` with the icons.** `display.svg` and `bug-report.svg` require attribution, and that attribution has to
+**Copy `SOURCES.md` with the icons.** `display.svg` requires attribution, `bug-report.svg` and `leaderboards.svg` are MIT, and that attribution has to
 go wherever the icon goes.
 
 ## Attribution required
@@ -12,6 +12,7 @@ go wherever the icon goes.
 |---|---|---|---|---|---|
 | `display.svg` | Display Television Tv Screen Gadget | nickylimyeanfen | Inc Device Icons | https://www.svgrepo.com/svg/381247/display-television-tv-screen-gadget | CC Attribution License |
 | `bug-report.svg` | Bug File | Vectopus | Atlas Variety Line Icons | https://www.svgrepo.com/svg/456346/bug-file | MIT License |
+| `leaderboards.svg` | Leaderboard Star | Luca Burgio | Iconoir | https://www.svgrepo.com/svg/325337/leaderboard-star | MIT License |
 
 `display.svg` is not CC0 and not public domain. License: https://creativecommons.org/licenses/by/
 
@@ -21,6 +22,10 @@ sidebar's colours. The file's contents are unchanged.
 `bug-report.svg` is under the MIT License; its notice is in `packaging/licenses/THIRD-PARTY-LICENSES.txt`. Adapted for the
 launcher: renamed from `bug-file-svgrepo-com.svg` and drawn scaled, in the sidebar's colours. The file's contents are
 unchanged.
+
+`leaderboards.svg` is Iconoir's `leaderboard-star` (https://github.com/iconoir-icons/iconoir, MIT License, Copyright (c) 2021
+Luca Burgio). Its notice is in `packaging/licenses/THIRD-PARTY-LICENSES.txt`. Renamed from `leaderboard-star-svgrepo-com.svg`
+and drawn scaled, in the sidebar's colours; the file's contents are unchanged.
 
 ## CC0
 
@@ -43,3 +48,5 @@ CC0 asks for no attribution; the sources are kept for provenance.
 All files have LF line endings and their canonical names. `online.svg` also lost its white background rectangle and
 the drop-shadow filter on its lower line, because neither can be tinted. No path was changed, and each file keeps the
 colours it was published with: the launcher uses only their shape.
+
+Country flags used by the Rankings page are in `assets/launcher/flags` (flag-icons, MIT, notice in `LICENSE.txt` there and in `packaging/licenses/THIRD-PARTY-LICENSES.txt`).

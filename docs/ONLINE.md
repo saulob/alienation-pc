@@ -519,10 +519,10 @@ launcher that relies on a Worker change; Lote 11 needs no order (an older launch
 
 - Friends-only and invite-only squads are private: Join from the friend list is offered for a friend's private squad,
   and the game's host refuses a player who was not invited to an invite-only one (the lobby cannot tell the two apart).
-- The block list is always empty; leaderboards, weekly missions and leagues (NpScore, TSS) still fail cleanly, and
-  of the UNX Global Matrix features only login, player data and the player count are served (docs/UNX.md); UNX
-  online and global missions and leagues are refused as a bad request; UNX assignments are served by the Worker's replacement
-  rotation (docs/UNX.md). The original server is never contacted.
+- The block list is always empty; the weekly missions (TSS) still fail cleanly. Of the UNX Global Matrix features the
+  Worker serves login, player data, country statistics, leagues, mission statistics, the Ark Ship and Invasion boards
+  (NpScore) and the assignment rotation (docs/UNX.md), and the launcher's Rankings page reads the same data; UNX online
+  and global missions are refused as a bad request. The original server is never contacted.
 - The in-game prompt for an invitation pauses the game's input like any overlay list while it is open.
 - The searchable int attributes and the room description (attr 0x55) are passed through unchanged. The launcher shows
   only what the game's own filter names prove: 0x4d game_mode (bit 0 Hardcore) and 0x4f world_level; mission and

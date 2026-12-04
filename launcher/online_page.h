@@ -40,6 +40,9 @@ public:
         pointed_ = true;
     }
     void Draw(trg::Ui& ui);
+    // The lobby link, which the Rankings page reads through.
+    OnlineClient& Client() { return client_; }
+    const std::string& Build() const { return build_; }
 
 private:
     struct TestResult {
