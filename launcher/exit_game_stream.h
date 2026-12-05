@@ -12,7 +12,7 @@ extern "C" {
 
 enum { ALN_SCRIPT_EXIT_GAME = 1, ALN_SCRIPT_ONLINE_STATUS = 2, ALN_SCRIPT_CHEATS = 4, ALN_SCRIPT_ULTRAWIDE = 8,
        ALN_SCRIPT_STORE_SHORTCUT = 16, ALN_SCRIPT_UNX_ASSIGNMENTS = 32,
-       ALN_SCRIPT_UNX_EVENT = 64 };
+       ALN_SCRIPT_UNX_EVENT = 64, ALN_SCRIPT_INVASION = 128, ALN_SCRIPT_HOSTING = 256 };
 
 typedef struct {
     int applied; // the ALN_SCRIPT_* patches the registered overlay holds; 0: nothing registered
@@ -23,6 +23,8 @@ typedef struct {
     char store_shortcut[160];
     char unx_assignments[160];
     char unx_event[160];
+    char invasion[160];
+    char hosting[160];
     unsigned cheat_mask; // the cheats whose script sites are trapped (aln_cheats.h bits)
 } AlnScriptPatches;
 

@@ -574,11 +574,15 @@ export const ADMIN_JS = String.raw`(function () {
     ws_control_limited: 'Lobby messages refused: too many', ws_preauth_closed: 'Connections closed: too many frames before sign-in',
     relay_overrun: 'Relay frames over the sender budget', relay_invalid: 'Relay frames refused as invalid or stale',
     relay_suspended: 'Relay suspended for a sender over its budget',
-    unx_request: 'UNX requests handled', unx_limited: 'UNX requests refused: too many'
+    unx_request: 'UNX requests handled', unx_limited: 'UNX requests refused: too many',
+    internal_errors: 'Requests that failed with an internal error'
   };
   var REJECTS = { lobby_protocol: 'Sign-in refused: different lobby protocol', lobby_game: 'Sign-in refused: unsupported game',
     online_protocol: 'Room join refused: different online protocol', build: 'Room join refused: different game build' };
-  var JOIN_FAILED = { not_found: 'Room not found', full: 'Room full', closed: 'Room closed', incompatible: 'Incompatible room' };
+  var JOIN_FAILED = { not_found: 'Room not found', full: 'Room full', closed: 'Room closed', incompatible: 'Incompatible room',
+    invasion_unknown: 'Invasion: room not described', invasion_disabled: 'Invasion: disabled by host',
+    invader_present: 'Invasion: invader present', hardcore: 'Invasion: Hardcore room', not_public: 'Invasion: private room',
+    not_eligible: 'Invasion: character not verified', not_normal: 'Invasion: character not Normal' };
 
   function readStored(key) {
     try { return sessionStorage.getItem(key) || ''; } catch (e) { return ''; }

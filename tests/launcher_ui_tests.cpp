@@ -43,6 +43,8 @@
 #include "incident_page.h"
 #include "launcher_quit.h"
 #include "net/countries.h"
+#include "net/hosting.h"
+#include "online_settings.h"
 #include "options.h"
 #include "placement.h"
 #include "rankings_page.h"
@@ -279,6 +281,79 @@ void TestTracker() {
 struct TempFolder : TestTempDir {
     TempFolder() : TestTempDir("aln-launcher-ui") {}
 };
+
+// INV-C9F274: the Hosting Preferences keys: Use Game Setting by default and for a file without them, saved and read back,
+// a value that is not a choice is the game's own setting, and Reset puts them back.
+void TestHostingPreferences() {
+    TempFolder temp;
+    const fs::path file = temp.path / "alienation.ini";
+
+    LauncherSettings fresh(file);
+    net::OnlineConfig config = OnlineConfigOf(fresh);
+    CHECK(config.hosting_visibility == "game" && config.hosting_invasion == "game");
+
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << "online_enabled = 1\nonline_name = Saulo\n";
+    LauncherSettings old(file);
+    config = OnlineConfigOf(old);
+    CHECK(config.enabled && config.hosting_visibility == "game" && config.hosting_invasion == "game");
+
+    {
+        LauncherSettings settings(file);
+        CHECK(settings.SaveNow({{kHostingVisibilityKey, "friends"}, {kHostingInvasionKey, "off"}}));
+    }
+    LauncherSettings saved(file);
+    config = OnlineConfigOf(saved);
+    CHECK(config.hosting_visibility == "friends" && config.hosting_invasion == "off");
+    for (const char* choice : {"game", "public", "friends", "invite"}) CHECK(IsValidOnlineSetting(kHostingVisibilityKey, choice));
+    for (const char* choice : {"game", "on", "off"}) CHECK(IsValidOnlineSetting(kHostingInvasionKey, choice));
+    CHECK(!IsValidOnlineSetting(kHostingVisibilityKey, "everyone") && !IsValidOnlineSetting(kHostingInvasionKey, "friends"));
+    CHECK(!IsValidOnlineSetting(kHostingVisibilityKey, "") && !IsValidOnlineSetting(kHostingInvasionKey, "On"));
+
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << "hosting_visibility = everyone\nhosting_invasion = maybe\n";
+    LauncherSettings damaged(file);
+    config = OnlineConfigOf(damaged);
+    CHECK(config.hosting_visibility == "game" && config.hosting_invasion == "game");
+
+    LauncherSettings again(file);
+    again.Set(kHostingVisibilityKey, "invite");
+    again.Set(kHostingInvasionKey, "on");
+    again.ResetToDefaults();
+    config = OnlineConfigOf(again);
+    CHECK(config.hosting_visibility == "game" && config.hosting_invasion == "game");
+}
+
+// The choices the preferences turn into: the game's fields for each visibility, Hardcore and Invite Only rules, and a game
+// mode that is not known.
+void TestHostingStart() {
+    using namespace net;
+    constexpr HostMode normal = HostMode::kNormal, hardcore = HostMode::kHardcore, unknown = HostMode::kUnknown;
+    for (HostMode mode : {normal, hardcore, unknown}) {
+        const HostingStart start = HostingStartOf(HostVisibility::kGame, HostInvasion::kGame, mode);
+        CHECK(!start.visibility_set && !start.invasion_set);
+    }
+    HostingStart start = HostingStartOf(HostVisibility::kPublic, HostInvasion::kOff, normal);
+    CHECK(start.visibility_set && !start.friends_only && !start.is_private && start.invasion_set && !start.invasion_allowed);
+    start = HostingStartOf(HostVisibility::kFriendsOnly, HostInvasion::kOn, normal);
+    CHECK(start.friends_only && !start.is_private && start.invasion_set && start.invasion_allowed);
+    start = HostingStartOf(HostVisibility::kInviteOnly, HostInvasion::kOn, normal);
+    CHECK(start.is_private && !start.friends_only && start.invasion_set && !start.invasion_allowed);
+    start = HostingStartOf(HostVisibility::kInviteOnly, HostInvasion::kGame, normal);
+    CHECK(start.is_private && start.invasion_set && !start.invasion_allowed);
+    start = HostingStartOf(HostVisibility::kInviteOnly, HostInvasion::kGame, hardcore);
+    CHECK(start.is_private && !start.invasion_set);
+    // Hardcore invasion cannot be turned off: an explicit choice starts it allowed, Use Game Setting leaves the game's.
+    start = HostingStartOf(HostVisibility::kGame, HostInvasion::kOff, hardcore);
+    CHECK(start.invasion_set && start.invasion_allowed);
+    start = HostingStartOf(HostVisibility::kFriendsOnly, HostInvasion::kOn, hardcore);
+    CHECK(start.friends_only && start.invasion_set && start.invasion_allowed);
+    // A mode the screen does not name never starts invasion off.
+    start = HostingStartOf(HostVisibility::kGame, HostInvasion::kOff, unknown);
+    CHECK(!start.invasion_set);
+    start = HostingStartOf(HostVisibility::kPublic, HostInvasion::kOn, unknown);
+    CHECK(start.invasion_set && start.invasion_allowed);
+    CHECK(NormalizeHostVisibility("public") == "public" && NormalizeHostVisibility("PUBLIC") == "game" &&
+          NormalizeHostInvasion("on") == "on" && NormalizeHostInvasion("") == "game");
+}
 
 void TestSettingsRoundTrip() {
     TempFolder temp;
@@ -2134,6 +2209,27 @@ void TestRankingsPage(const fs::path& source) {
         CheckRankingsLayout(frames, "empty");
     }
 
+    for (const float scale : kDisplayScales) {
+        // INV-H8D462: a background read of a key already shown changes nothing in the header; only Refresh says Updating,
+        // and the tabs and the button keep their place either way.
+        RankingsFrames frames({900, 900}, scale);
+        frames.Seed();
+        frames.Frames(2);
+        const std::optional<SeenItem> before = frames.One("##rankings_refresh"), tab = frames.One("My Records");
+        CHECK(before && tab && !frames.page().cache().Updating());
+        frames.page().cache().Begin(aln::rankings::kCountryKey, ImGui::GetTime());
+        frames.Frames(2);
+        CHECK(frames.page().cache().Busy() && !frames.page().cache().Updating());
+        const std::optional<SeenItem> during = frames.One("##rankings_refresh");
+        CHECK(during && before && during->rect.Min.x == before->rect.Min.x && during->rect.Min.y == before->rect.Min.y);
+        frames.page().cache().Answer(aln::rankings::kCountryKey, ParseJson(R"({"status":"ok","result":{}})"), ImGui::GetTime());
+        // Past the gap after the refresh of opening the page.
+        frames.Frames(int(aln::rankings::AnswerCache::kManualGapSeconds * 60.0) + 2);
+        CHECK(frames.Click("##rankings_refresh") && frames.page().cache().Updating());
+        const std::optional<SeenItem> manual = frames.One("##rankings_refresh"), tab_after = frames.One("My Records");
+        CHECK(manual && before && manual->rect.Min.x == before->rect.Min.x && tab_after && tab && tab_after->rect.Min.x == tab->rect.Min.x);
+    }
+
     {
         // Offline: only the way to Online, no tabs data and no Refresh.
         SetOnline(false);
@@ -2170,6 +2266,8 @@ int main() {
     TestOpenPlacement();
     TestTracker();
     TestSettingsRoundTrip();
+    TestHostingPreferences();
+    TestHostingStart();
     TestPlacementLines();
     TestScaledSizes();
     TestDescriptionKeepsTypedText();

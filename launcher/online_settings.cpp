@@ -6,6 +6,7 @@
 #include <string>
 
 #include "net/connection_test.h"
+#include "net/hosting.h"
 #include "settings.h"
 
 namespace aln {
@@ -27,6 +28,12 @@ bool IsValidOnlineSetting(std::string_view key, std::string_view value) {
             return false;
         }
         return std::atoi(std::string(value).c_str()) <= 65535;
+    }
+    if (key == kHostingVisibilityKey) {
+        return value == net::kHostingGame || value == net::kHostingPublic || value == net::kHostingFriends || value == net::kHostingInvite;
+    }
+    if (key == kHostingInvasionKey) {
+        return value == net::kHostingGame || value == net::kHostingOn || value == net::kHostingOff;
     }
     if (key == kOnlineNameKey) {
         return value.size() <= 64;
@@ -57,6 +64,8 @@ net::OnlineConfig OnlineConfigOf(const trg::SettingsStore& settings) {
     config.udp_port = static_cast<uint16_t>(std::atoi(settings.Get(kOnlineUdpPortKey, "0").c_str()));
     config.stun = settings.Get(kOnlineStunKey, net::kDefaultStunServers);
     config.lobby_visible = settings.GetBool(kLobbyVisibleKey, false);
+    config.hosting_visibility = net::NormalizeHostVisibility(settings.Get(kHostingVisibilityKey, net::kHostingGame));
+    config.hosting_invasion = net::NormalizeHostInvasion(settings.Get(kHostingInvasionKey, net::kHostingGame));
     config.unx = settings.GetBool(kUnxEnabledKey, true);
     config.unx_statistics = settings.GetBool(kUnxStatisticsKey, true);
     config.unx_country = net::normalize_country(settings.Get(kUnxCountryKey, ""));

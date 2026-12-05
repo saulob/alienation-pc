@@ -2,11 +2,13 @@
 
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "net/connection_test.h"
 #include "online_client.h"
@@ -17,6 +19,11 @@
 namespace aln {
 
 class LauncherSettings;
+
+// The measured columns of the Lobby list, so every entry's buttons line up.
+struct LobbyLayout {
+    float flag_width = 0, join_width = 0, invade_width = 0, friend_width = 0, actions_width = 0, gap = 0, pad = 0;
+};
 
 // The launcher's Online page: online play, then with it on the Settings, Friends and Lobby tabs. Its lobby link
 // (OnlineClient) runs on every launcher frame, not only while the page is shown.
@@ -43,6 +50,8 @@ public:
     // The lobby link, which the Rankings page reads through.
     OnlineClient& Client() { return client_; }
     const std::string& Build() const { return build_; }
+    // The flag texture of a country code at a pixel height; an empty id shows the code instead.
+    void SetFlagSource(std::function<ImTextureID(const std::string&, int)> flag) { flag_ = std::move(flag); }
 
 private:
     struct TestResult {
@@ -67,13 +76,15 @@ private:
     void DrawStatusRows(trg::Ui& ui, const ConnectionStatus& status);
     bool DrawRequiredTestRow(trg::Ui& ui, const ConnectionTestLook& look, const char* button, bool focus);
     void DrawFriends(trg::Ui& ui);
-    void DrawPublicRooms(trg::Ui& ui);
     void DrawLobbyVisibility(trg::Ui& ui);
     void DrawCountry(trg::Ui& ui);
-    void DrawLobbyPlayers(trg::Ui& ui);
-    void DrawLobbyHeader(trg::Ui& ui, const OnlineClient::State& state);
-    void DrawLobbyList(trg::Ui& ui, const OnlineClient::State& state);
-    void DrawLobbyPlayer(trg::Ui& ui, const LobbyPlayer& player);
+    void DrawLobby(trg::Ui& ui);
+    void DrawLobbyHeader(trg::Ui& ui, const OnlineClient::State& state, size_t count);
+    void DrawLobbyList(trg::Ui& ui, const OnlineClient::State& state, const std::vector<LobbyEntry>& entries, bool visible);
+    void DrawLobbyEntry(trg::Ui& ui, const LobbyEntry& entry, const OnlineClient::State& state, const LobbyLayout& layout);
+    void DrawLobbyFlag(trg::Ui& ui, const std::string& country, float line);
+    void DrawHostingPreferences(trg::Ui& ui);
+    void DrawLobbyStatus(trg::Ui& ui, const LobbyEntryLines& lines, float left, float right);
 
     std::filesystem::path user_dir_;
     std::string build_;
@@ -97,6 +108,7 @@ private:
     int updated_minutes_ = -1;
     std::string updated_text_;
     std::optional<std::string> play_request_;
+    std::function<ImTextureID(const std::string&, int)> flag_;
 };
 
 } // namespace aln

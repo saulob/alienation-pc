@@ -47,6 +47,8 @@ public:
         std::string rooms_problem;
         // The lobby's UNX version from its greeting: 0 for a lobby that does not serve the original rankings.
         int unx_version = 0;
+        // The lobby's Invasion version from its greeting: 0 for a lobby that does not judge invader joins.
+        int invasion_version = 0;
         // The player's name and the lobby's clock from its greeting; the clock was read when `server_time_local` (the
         // clock passed to Update) said so.
         std::string name;
@@ -84,8 +86,11 @@ public:
     void DeclineInvitation(const std::string& invitation);
     // A friend's squad or a public room, through its session.
     void Join(const std::string& session, const std::string& who);
+    // A public room the player invades: the game joins it as the invader.
+    void Invade(const std::string& session, const std::string& who);
     struct PendingJoin {
         std::string session, invitation, who;
+        bool invade = false;
     };
     std::optional<PendingJoin> TakeJoin() { return std::exchange(join_, std::nullopt); }
     // Sends a friend request to a listed player, or accepts the one they sent.
@@ -94,7 +99,7 @@ public:
     // The Refresh lobby button; a read already running, or one that just ran, answers for it.
     void RefreshLobby(double now);
     void RefreshRooms(double now) { rooms_at_ = std::min(rooms_at_, now); }
-    bool LobbyRefreshing() const { return lobby_refresh_.active(); }
+    bool LobbyRefreshing() const { return lobby_refresh_.manual(); }
     // Every frame the list is on screen: nothing reads it otherwise.
     void WatchLobby(double now) { lobby_watched_at_ = now; }
 

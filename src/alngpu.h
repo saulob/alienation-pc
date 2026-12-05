@@ -41,6 +41,9 @@ int alngpu_request_close(void);
 int alngpu_text_input_begin(const char *initial_utf8, const char *prompt_utf8);
 int alngpu_text_input_poll(char *out_utf8, uint64_t size);
 int alngpu_choice_begin(const char *title, const char *const *items, const char *const *images, int count, int focus);
+/* A short notice (message and OK) drawn small, polled with alngpu_choice_poll: -1 open, -2 dismissed, 0 confirmed; begin
+ * returns 0 without a window. */
+int alngpu_notice_begin(const char *message);
 int alngpu_choice_poll(void);
 /* The choice list reads PS4 pad button bits from this callback every frame while it is open. */
 void alngpu_choice_set_input(uint32_t (*buttons)(void));

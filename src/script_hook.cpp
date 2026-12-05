@@ -17,6 +17,8 @@
 #include "aln_move_speed.h"
 #include "aln_noclip.h"
 #include "runtime_cheats.h"
+#include "runtime_hosting.h"
+#include "runtime_invasion.h"
 
 namespace {
 
@@ -311,6 +313,99 @@ constexpr ScriptSite kKr100Sites[] = {
     {SCRIPT_ACTION_STEALTH, 0x196d3fu, 0x14, 8, "be06002f00010b03145fb351560b"},
 };
 
+// The store of join_game_invader in the Network_Manager's stop_scan handler, the same instructions in every build.
+constexpr char kInvaderJoinWindow[] = "01129817b7a61f0000199817b7a60b0112d6bd5ed31f000019d6bd5ed30b011264c5b6db1987575656";
+// The `is_invader` store of the Join_Invite screen's client_join_game_request, which the invitation path hard-codes false.
+constexpr char kInvaderRequestWindow100[] = "920b0411851195fa0b0114851195fa030b01144d1ba48f09cdf06b001b4ce86b00";
+constexpr char kInvaderRequestWindow106[] = "0001010c020100010b0114723255a0030b01144d1ba48f099fa553001b1e9a5300";
+constexpr char kInvaderRequestWindowKr[] = "920b0411851195fa0b0114851195fa030b01144d1ba48f09d3046d001bb3fb6c00";
+// `setvar selected_mission; getvar selected_mission` of the menu manager's run_game handler, then its `pick 0`.
+constexpr char kInvaderMissionWindow[] = "19a2d2f33618a2d2f3360b00";
+struct GroupSite {
+    const char *build;
+    ScriptSite site;
+};
+constexpr GroupSite kInvasionSites[] = {
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_JOIN, 0x155d8au, 0x19, 36, kInvaderJoinWindow}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_REQUEST, 0x6bf0beu, 0x14, 18, kInvaderRequestWindow100}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_MISSION, 0x254f16u, 0x0b, 10, kInvaderMissionWindow}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_REQUEST_MENU, 0x255963u, 0x14, 10, "1c9d5925000002030b01144d1ba48f"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_REQUEST_MENU, 0x2559abu, 0x14, 22, "0c04041b91b72400000217a2d2f33611171d69430b01144d1ba48f"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_REQUEST_MENU, 0x26102fu, 0x14, 10, "1c691026000002030b01144d1ba48f"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_REQUEST_MENU, 0x261077u, 0x14, 22, "0c05041b91b72400000217a2d2f33611171d69430b01144d1ba48f"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_GAME_INIT, 0x2549b8u, 0x1d, 5, "10171d69431d39382500"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_HOST_ADMISSION, 0x15925au, 0x1d, 5, "114d1ba48f1ddb911500"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_HOST_PRESENT, 0x1591f8u, 0x08, 5, "000308d511082012"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_PERMISSION, 0x1592aeu, 0x1c, 7, "12928d65c3042c1c16931500"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVASION_KILLED_INVADER, 0x25ce78u, 0x08, 5, "17e44f9e3408e710"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVASION_KILLED_DEFENDER, 0x25ced9u, 0x08, 5, "17e44f9e3408e810"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVASION_INVADER_DIED, 0x25ce5au, 0x04, 7, "1b99d22500000204"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_INVASION_DEFENDER_DIED, 0x25cf2bu, 0x08, 7, "1b00cf2500000208e92f"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_INVADER_JOIN, 0x192b8bu, 0x19, 36, kInvaderJoinWindow}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_INVADER_REQUEST, 0x53a590u, 0x14, 18, kInvaderRequestWindow106}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_INVADER_MISSION, 0x2566feu, 0x0b, 10, kInvaderMissionWindow}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_INVADER_REQUEST_MENU, 0x2572a0u, 0x14, 12, "1ceb72250000010300010b01144d1ba48f"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_INVADER_REQUEST_MENU, 0x268987u, 0x14, 12, "1cd289260000010300010b01144d1ba48f"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_INVADER_GAME_INIT, 0x2560f7u, 0x1d, 5, "10171d69431d023f2500"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_INVADER_HOST_ADMISSION, 0x19626bu, 0x1d, 5, "114d1ba48f1d9f611900"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_INVADER_HOST_PRESENT, 0x1961bcu, 0x08, 5, "0003084b12089712"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_INVADER_HOST_DISABLED, 0x1961d9u, 0x08, 5, "0003084b12089812"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_INVADER_PERMISSION, 0x1962f9u, 0x1c, 7, "12928d65c3042c1c61631900"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_INVASION_KILLED_INVADER, 0x264128u, 0x08, 5, "17e44f9e34086511"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_INVASION_KILLED_DEFENDER, 0x264197u, 0x08, 5, "17e44f9e34086611"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_INVASION_INVADER_DIED, 0x264105u, 0x04, 7, "1b82402600000204"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_INVASION_DEFENDER_DIED, 0x2641f2u, 0x08, 7, "1bc7412600000208eb31"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_INVADER_JOIN, 0x15ffbdu, 0x19, 36, kInvaderJoinWindow}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_INVADER_REQUEST, 0x6d04c4u, 0x14, 18, kInvaderRequestWindowKr}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_INVADER_MISSION, 0x25c44bu, 0x0b, 10, kInvaderMissionWindow}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_INVADER_REQUEST_MENU, 0x25ce9au, 0x14, 12, "1ce5ce250000010300010b01144d1ba48f"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_INVADER_REQUEST_MENU, 0x268707u, 0x14, 12, "1c5287260000010300010b01144d1ba48f"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_INVADER_GAME_INIT, 0x25beedu, 0x1d, 5, "10171d69431d21ac2500"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_INVADER_HOST_ADMISSION, 0x163565u, 0x1d, 5, "114d1ba48f1d99341600"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_INVADER_HOST_PRESENT, 0x1634b6u, 0x08, 5, "000308fc11084812"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_INVADER_HOST_DISABLED, 0x1634d3u, 0x08, 5, "000308fc11084912"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_INVADER_PERMISSION, 0x1635b9u, 0x1c, 7, "12928d65c3042c1c21361600"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_INVASION_KILLED_INVADER, 0x264443u, 0x08, 5, "17e44f9e34080811"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_INVASION_KILLED_DEFENDER, 0x2644a4u, 0x08, 5, "17e44f9e34080911"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_INVASION_INVADER_DIED, 0x264425u, 0x04, 7, "1b6d482600000204"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_INVASION_DEFENDER_DIED, 0x2644f6u, 0x08, 7, "1bcb4426000002087830"}},
+};
+
+// The mission screen's saved options (is_private, friends_only, invasion_allowed) at the restore that fills the
+// selected mission and, from 1.06 on, at the squad message built from them, plus the stores of the player's own changes.
+constexpr GroupSite kHostingSites[] = {
+    {"CUSA00062-1.00", {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x6e1f62u, 0x14, 9, "3800020317a2d2f33614a33c7ec9"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x6e1f83u, 0x14, 39, "0317a2d2f33614a33c7ec917a2d2f3361562ac392e09fa1e6e001b23b96d0000020317a2d2f33614a33c7ec9"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x6e1fb0u, 0x14, 8, "00020417a2d2f33614a33c7ec9"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x6e1fd1u, 0x14, 39, "0417a2d2f33614a33c7ec917a2d2f3361562ac392e09fa1e6e001b23b96d0000020317a2d2f33614a33c7ec9"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_HOSTING_TOUCH_INVASION, 0x6e2077u, 0x14, 12, "1cef206e0000010400010b0114f98e9832"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_HOSTING_RESTORE_INVASION, 0x6e3b24u, 0x14, 12, "1cd33b6e0000010300010b0114f98e9832"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_HOSTING_RESTORE_PRIVATE, 0x6e3b3cu, 0x14, 12, "1237edf4711262ac392e0d011462ac392e"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_HOSTING_RESTORE_FRIENDS, 0x6e3b54u, 0x14, 12, "1237edf47112a33c7ec90d0114a33c7ec9"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x560a83u, 0x14, 9, "3800020317a2d2f33614a33c7ec9"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x560aa4u, 0x14, 39, "0317a2d2f33614a33c7ec917a2d2f3361562ac392e091b0a56001bb593550000020317a2d2f33614a33c7ec9"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x560ad1u, 0x14, 8, "00020417a2d2f33614a33c7ec9"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x560af2u, 0x14, 39, "0417a2d2f33614a33c7ec917a2d2f3361562ac392e091b0a56001bb593550000020317a2d2f33614a33c7ec9"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_HOSTING_TOUCH_INVASION, 0x560b9du, 0x14, 12, "1c150c560000010400010b0114f98e9832"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_HOSTING_RESTORE_INVASION, 0x56335bu, 0x14, 12, "1c0a34560000010300010b0114f98e9832"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_HOSTING_RESTORE_PRIVATE, 0x563373u, 0x14, 12, "1237edf4711262ac392e0d011462ac392e"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_HOSTING_RESTORE_FRIENDS, 0x56338bu, 0x14, 12, "1237edf47112a33c7ec90d0114a33c7ec9"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_HOSTING_SQUAD_PRIVATE, 0x56ce3du, 0x14, 12, "1237edf4711262ac392e0b011462ac392e"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_HOSTING_SQUAD_FRIENDS, 0x56ce50u, 0x14, 12, "1237edf47112a33c7ec90b0114a33c7ec9"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_HOSTING_SQUAD_INVASION, 0x56ce63u, 0x14, 12, "1237edf47112f98e98320b0314f98e9832"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x6f4449u, 0x14, 9, "3800020317a2d2f33614a33c7ec9"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x6f446au, 0x14, 39, "0317a2d2f33614a33c7ec917a2d2f3361562ac392e09e1436f001b16dd6e0000020317a2d2f33614a33c7ec9"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x6f4497u, 0x14, 8, "00020417a2d2f33614a33c7ec9"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x6f44b8u, 0x14, 39, "0417a2d2f33614a33c7ec917a2d2f3361562ac392e09e1436f001b16dd6e0000020317a2d2f33614a33c7ec9"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_HOSTING_TOUCH_INVASION, 0x6f455eu, 0x14, 12, "1cd6456f0000010400010b0114f98e9832"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_HOSTING_RESTORE_INVASION, 0x6f632bu, 0x14, 12, "1cda636f0000010300010b0114f98e9832"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_HOSTING_RESTORE_PRIVATE, 0x6f6343u, 0x14, 12, "1237edf4711262ac392e0d011462ac392e"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_HOSTING_RESTORE_FRIENDS, 0x6f635bu, 0x14, 12, "1237edf47112a33c7ec90d0114a33c7ec9"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_HOSTING_SQUAD_PRIVATE, 0x6fe373u, 0x14, 12, "1237edf4711262ac392e0b011462ac392e"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_HOSTING_SQUAD_FRIENDS, 0x6fe386u, 0x14, 12, "1237edf47112a33c7ec90b0114a33c7ec9"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_HOSTING_SQUAD_INVASION, 0x6fe399u, 0x14, 12, "1237edf47112f98e98320b0314f98e9832"}},
+};
+
 constexpr ScriptBuild kBuilds[] = {
     {"CUSA00062-1.00", 0x2b7700u, 0x2bba74u, 0x2b92cbu, 0xf0602u, 0x72a324u, 529, kEu100Sites, std::size(kEu100Sites),
      0x2b75c0u, 0x1ad730u, 4833, 19, 0x916e0u},
@@ -319,6 +414,32 @@ constexpr ScriptBuild kBuilds[] = {
     {"CUSA04430-1.00", 0x2b8d00u, 0x2bd074u, 0x2ba8cbu, 0xf1b48u, 0x73d7b3u, 531, kKr100Sites, std::size(kKr100Sites),
      0x2b8bc0u, 0x1ae340u, 4876, 19, 0x91700u},
 };
+
+template <size_t N>
+bool HasSites(const GroupSite (&rows)[N], const ScriptBuild *build) {
+    for (const GroupSite &row : rows)
+        if (build && build->build && std::string_view(build->build) == row.build) return true;
+    return false;
+}
+
+bool HasInvasionSites(const ScriptBuild *build) {
+    return HasSites(kInvasionSites, build);
+}
+
+bool HasHostingSites(const ScriptBuild *build) {
+    return HasSites(kHostingSites, build);
+}
+
+// The cheat sites of the build, then its invasion and hosting sites.
+std::vector<const ScriptSite *> SitesOf(const ScriptBuild *build) {
+    std::vector<const ScriptSite *> sites;
+    for (size_t i = 0; build && i < build->site_count; ++i) sites.push_back(&build->sites[i]);
+    for (const GroupSite &row : kInvasionSites)
+        if (build && build->build && std::string_view(build->build) == row.build) sites.push_back(&row.site);
+    for (const GroupSite &row : kHostingSites)
+        if (build && build->build && std::string_view(build->build) == row.build) sites.push_back(&row.site);
+    return sites;
+}
 
 // Instruction lengths of the Stated interpreter; 0 is an opcode the interpreter rejects.
 constexpr std::array<uint8_t, 256> MakeLengths() {
@@ -415,6 +536,11 @@ struct Trap {
 };
 
 std::vector<Trap> g_traps;
+// Missions.Mission_Details' own Invade store (`push true; <mission>; setf invade`) with the mission picked from the
+// stack, then the `pick 0` the trap replaced and a jump to the instruction after it. The run_game trap runs it.
+constexpr size_t kMissionSnippetSize = 15;
+std::array<uint8_t, kMissionSnippetSize> g_mission_snippet{};
+bool g_mission_snippet_ready = false;
 std::mutex g_deferred_mutex;
 std::atomic<uint64_t> g_deferred_code{0};
 unsigned g_deferred_count = 0;
@@ -1513,6 +1639,27 @@ extern "C" unsigned script_site_cheat_bit(ScriptAction action) {
     case SCRIPT_ACTION_NOCLIP_STEP:
     case SCRIPT_ACTION_NOCLIP_FALL: return aln::cheats::Bit(Cheat::NoClip);
     case SCRIPT_ACTION_STEALTH: return aln::cheats::Bit(Cheat::Stealth);
+    case SCRIPT_ACTION_INVADER_JOIN:
+    case SCRIPT_ACTION_INVADER_REQUEST:
+    case SCRIPT_ACTION_INVADER_MISSION:
+    case SCRIPT_ACTION_INVADER_REQUEST_MENU:
+    case SCRIPT_ACTION_INVADER_GAME_INIT:
+    case SCRIPT_ACTION_INVADER_HOST_ADMISSION:
+    case SCRIPT_ACTION_INVADER_HOST_PRESENT:
+    case SCRIPT_ACTION_INVADER_HOST_DISABLED:
+    case SCRIPT_ACTION_INVADER_PERMISSION:
+    case SCRIPT_ACTION_INVASION_KILLED_INVADER:
+    case SCRIPT_ACTION_INVASION_KILLED_DEFENDER:
+    case SCRIPT_ACTION_INVASION_INVADER_DIED:
+    case SCRIPT_ACTION_INVASION_DEFENDER_DIED: return SCRIPT_INVASION_BIT;
+    case SCRIPT_ACTION_HOSTING_RESTORE_INVASION:
+    case SCRIPT_ACTION_HOSTING_RESTORE_PRIVATE:
+    case SCRIPT_ACTION_HOSTING_RESTORE_FRIENDS:
+    case SCRIPT_ACTION_HOSTING_SQUAD_PRIVATE:
+    case SCRIPT_ACTION_HOSTING_SQUAD_FRIENDS:
+    case SCRIPT_ACTION_HOSTING_SQUAD_INVASION:
+    case SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY:
+    case SCRIPT_ACTION_HOSTING_TOUCH_INVASION: return SCRIPT_HOSTING_BIT;
     }
     return 0;
 }
@@ -1521,6 +1668,14 @@ extern "C" unsigned script_build_cheats(const ScriptBuild *build) {
     unsigned cheats = 0;
     for (size_t i = 0; build && i < build->site_count; ++i) cheats |= script_site_cheat_bit(build->sites[i].action);
     return cheats;
+}
+
+extern "C" unsigned script_build_invasion(const ScriptBuild *build) {
+    return HasInvasionSites(build) ? SCRIPT_INVASION_BIT : 0u;
+}
+
+extern "C" unsigned script_build_hosting(const ScriptBuild *build) {
+    return HasHostingSites(build) ? SCRIPT_HOSTING_BIT : 0u;
 }
 
 extern "C" unsigned script_sites_verify(const uint8_t *bytecode, size_t size, const ScriptBuild *build, unsigned wanted,
@@ -1540,8 +1695,8 @@ extern "C" unsigned script_sites_verify(const uint8_t *bytecode, size_t size, co
     if (starts.empty()) return *why = "bytecode does not decode", 0u;
     unsigned failed = 0;
     std::vector<uint32_t> offsets;
-    for (size_t i = 0; i < build->site_count; ++i) {
-        const ScriptSite &site = build->sites[i];
+    for (const ScriptSite *each : SitesOf(build)) {
+        const ScriptSite &site = *each;
         const unsigned bit = script_site_cheat_bit(site.action);
         if (!(wanted & bit)) continue;
         std::vector<uint8_t> window;
@@ -1554,23 +1709,21 @@ extern "C" unsigned script_sites_verify(const uint8_t *bytecode, size_t size, co
         }
         offsets.push_back(site.offset);
     }
-    return wanted & script_build_cheats(build) & ~failed;
+    return wanted & (script_build_cheats(build) | script_build_invasion(build) | script_build_hosting(build)) & ~failed;
 }
 
 extern "C" unsigned script_sites_apply(uint8_t *bytecode, size_t size, const ScriptBuild *build, unsigned cheats) {
     script_traps_reset();
     if (!bytecode || !build || uint64_t(build->code_base) + build->code_size > size) return 0;
     uint8_t *code = bytecode + build->code_base;
-    for (size_t i = 0; i < build->site_count; ++i) {
-        const ScriptSite &site = build->sites[i];
+    const std::vector<const ScriptSite *> sites = SitesOf(build);
+    for (const ScriptSite *site : sites) {
         std::vector<uint8_t> window;
-        if ((cheats & script_site_cheat_bit(site.action)) && !SiteWindow(code, build->code_size, site, window))
-            cheats &= ~script_site_cheat_bit(site.action);
+        if ((cheats & script_site_cheat_bit(site->action)) && !SiteWindow(code, build->code_size, *site, window))
+            cheats &= ~script_site_cheat_bit(site->action);
     }
-    for (size_t i = 0; i < build->site_count; ++i) {
-        const ScriptSite &site = build->sites[i];
-        if (cheats & script_site_cheat_bit(site.action)) g_traps.push_back({site.offset, site.opcode, site.action, false});
-    }
+    for (const ScriptSite *site : sites)
+        if (cheats & script_site_cheat_bit(site->action)) g_traps.push_back({site->offset, site->opcode, site->action, false});
     std::sort(g_traps.begin(), g_traps.end(), [](const Trap &a, const Trap &b) { return a.offset < b.offset; });
     // A trap the loader's walk would read differently waits for the live code; the others go into the stream.
     const std::vector<uint8_t> original(code, code + build->code_size);
@@ -1587,6 +1740,13 @@ extern "C" unsigned script_sites_apply(uint8_t *bytecode, size_t size, const Scr
             ++g_deferred_count;
         }
     }
+    for (const Trap &t : g_traps)
+        if (t.action == SCRIPT_ACTION_INVADER_MISSION) {
+            const int32_t back = int32_t(t.offset + 2u);
+            g_mission_snippet = {0x04, 0x0b, 0x01, 0x14, 0x17, 0x1d, 0x69, 0x43, 0x0b, 0x00, 0x1b,
+                                 uint8_t(back), uint8_t(back >> 8), uint8_t(back >> 16), uint8_t(back >> 24)};
+            g_mission_snippet_ready = true;
+        }
     g_player_const = build->player_const;
     g_live_window = nullptr;
     for (size_t i = 0; i < build->site_count; ++i)
@@ -1614,6 +1774,7 @@ extern "C" unsigned script_traps_active(void) {
 
 extern "C" void script_traps_reset(void) {
     g_traps.clear();
+    g_mission_snippet_ready = false;
     g_deferred_count = 0;
     g_deferred_code.store(0, std::memory_order_relaxed);
     g_active = 0;
@@ -1626,6 +1787,14 @@ extern "C" const uint8_t *script_loader_lengths(void) {
 
 extern "C" unsigned script_traps_deferred(void) {
     return g_deferred_count;
+}
+
+extern "C" unsigned script_traps_of(unsigned bit, unsigned *deferred) {
+    unsigned count = 0, late = 0;
+    for (const Trap &t : g_traps)
+        if (script_site_cheat_bit(t.action) & bit) ++count, late += t.deferred;
+    if (deferred) *deferred = late;
+    return count;
 }
 
 extern "C" int script_traps_deferred_live(void) {
@@ -1824,6 +1993,143 @@ extern "C" size_t script_hook_stub_bytes(void) {
 
 namespace {
 
+constexpr uint32_t kJoinGameHash = 0xa6b71798u;
+constexpr uint32_t kJoinInvaderHash = 0xdbb6c564u;
+
+// setvar join_game_invader after `pick 1; getf join_invader`: the flag at top - 8, the stop_scan message at top - 24.
+// The message must hold that same flag, so a different stack is never written.
+Outcome InvaderJoin(const VmContext &vm) {
+    const uint64_t flag = Load<uint64_t>(vm.top - 8);
+    const uint64_t message = TableOf(Load<uint64_t>(vm.top - 24));
+    const uint64_t flag_slot = FieldSlot(message, kJoinInvaderHash);
+    const bool absent = !flag_slot && message;
+    if (!message || (flag_slot && Load<uint64_t>(flag_slot) != flag)) {
+        runtime_invasion_join(nullptr, INVASION_FLAG_ABSENT);
+        return Outcome::Stack;
+    }
+    char session[129] = {};
+    const uint64_t session_slot = FieldSlot(message, kJoinGameHash);
+    if (const char *text = session_slot ? StringText(Load<uint64_t>(session_slot)) : nullptr)
+        std::memcpy(session, text, strnlen(text, sizeof(session) - 1));
+    const int native = absent ? INVASION_FLAG_ABSENT : flag == kTrue ? INVASION_FLAG_TRUE : INVASION_FLAG_FALSE;
+    const int invader = runtime_invasion_join(session[0] ? session : nullptr, native);
+    if (invader == (native == INVASION_FLAG_TRUE)) return Outcome::Unchanged;
+    Store<uint64_t>(vm.top - 8, invader ? kTrue : kFalse);
+    return Outcome::Applied;
+}
+
+constexpr uint32_t kParagonLevelHash = 0xfa951185u;
+
+// setf is_invader of the join request: the value at top - 16 (the false the game always pushes), the request table at top - 8.
+// The runtime says whether this join is an invasion, so the invitation's request carries the flag the mission list's does.
+Outcome InvaderRequest(const VmContext &vm) {
+    const uint64_t table = TableOf(Load<uint64_t>(vm.top - 8));
+    if (!table || !FieldSlot(table, kParagonLevelHash)) return Outcome::Stack;
+    const uint64_t flag = Load<uint64_t>(vm.top - 16);
+    if (flag != kTrue && flag != kFalse) return Outcome::Stack;
+    if (!runtime_invasion_request(flag == kTrue)) return Outcome::Unchanged;
+    if (flag == kTrue) return Outcome::Unchanged;
+    Store<uint64_t>(vm.top - 16, kTrue);
+    return Outcome::Applied;
+}
+
+constexpr uint32_t kDataHash = 0x349e4fe4u;
+constexpr uint32_t kGameModeHash = 0xd0eaf594u;
+constexpr uint32_t kIsPrivateHash = 0x2e39ac62u;
+
+// The game's mode of the screen that runs the site: its Data.game_mode, "normal" or "hardcore".
+int HostingMode(const VmContext &vm) {
+    const uint64_t data = FieldSlot(vm.self, kDataHash);
+    const uint64_t slot = data ? FieldSlot(TableOf(Load<uint64_t>(data)), kGameModeHash) : 0;
+    const char *mode = slot ? StringText(Load<uint64_t>(slot)) : nullptr;
+    if (!mode) return HOSTING_MODE_UNKNOWN;
+    if (!std::strncmp(mode, "normal", kMaxStringText)) return HOSTING_MODE_NORMAL;
+    if (!std::strncmp(mode, "hardcore", kMaxStringText)) return HOSTING_MODE_HARDCORE;
+    return HOSTING_MODE_UNKNOWN;
+}
+
+constexpr uint32_t kInvadeHash = 0x43691d17u;
+constexpr uint32_t kIsInvitedHash = 0x6ad096d4u;
+
+int NativeFlag(uint64_t value) {
+    return value == kTrue ? INVASION_FLAG_TRUE : value == kFalse ? INVASION_FLAG_FALSE : INVASION_FLAG_ABSENT;
+}
+
+// The mission run_game just stored in selected_mission, at top - 8. Whether it becomes the game's own Invade mission:
+// only an invitation's mission (is_invited, no invade) while this process holds an admitted invader room.
+bool InvaderMission(const VmContext &vm) {
+    const uint64_t mission = TableOf(Load<uint64_t>(vm.top - 8));
+    if (!mission) return false;
+    const uint64_t invited = FieldSlot(mission, kIsInvitedHash);
+    const uint64_t invade = FieldSlot(mission, kInvadeHash);
+    const int is_invited = invited && Load<uint64_t>(invited) == kTrue;
+    const int mode = HostingMode(vm);
+    const char *text = mode == HOSTING_MODE_NORMAL ? "normal" : mode == HOSTING_MODE_HARDCORE ? "hardcore" : "unknown";
+    return runtime_invasion_mission(is_invited, invade ? NativeFlag(Load<uint64_t>(invade)) : INVASION_FLAG_ABSENT, text) != 0;
+}
+
+// The game's own invasion steps, reported and never changed: the flag each one reads, or ABSENT when it reads none.
+void InvasionObserved(ScriptAction action, const VmContext &vm) {
+    const bool value = vm.top >= vm.base + 8;
+    switch (action) {
+    case SCRIPT_ACTION_INVADER_REQUEST_MENU:
+        if (vm.top >= vm.base + 16) runtime_invasion_native(INVASION_NATIVE_REQUEST, NativeFlag(Load<uint64_t>(vm.top - 16)));
+        return;
+    case SCRIPT_ACTION_INVADER_GAME_INIT:
+        if (value) runtime_invasion_native(INVASION_NATIVE_GAME_INIT, NativeFlag(Load<uint64_t>(vm.top - 8)));
+        return;
+    case SCRIPT_ACTION_INVADER_HOST_ADMISSION:
+        if (value) runtime_invasion_native(INVASION_NATIVE_HOST_ADMISSION, NativeFlag(Load<uint64_t>(vm.top - 8)));
+        return;
+    case SCRIPT_ACTION_INVADER_PERMISSION:
+        if (value) runtime_invasion_native(INVASION_NATIVE_PERMISSION, NativeFlag(Load<uint64_t>(vm.top - 8)));
+        return;
+    case SCRIPT_ACTION_INVADER_HOST_PRESENT: return runtime_invasion_native(INVASION_NATIVE_HOST_PRESENT, INVASION_FLAG_ABSENT);
+    case SCRIPT_ACTION_INVADER_HOST_DISABLED: return runtime_invasion_native(INVASION_NATIVE_HOST_DISABLED, INVASION_FLAG_ABSENT);
+    case SCRIPT_ACTION_INVASION_KILLED_INVADER: return runtime_invasion_native(INVASION_NATIVE_KILLED_INVADER, INVASION_FLAG_ABSENT);
+    case SCRIPT_ACTION_INVASION_KILLED_DEFENDER: return runtime_invasion_native(INVASION_NATIVE_KILLED_DEFENDER, INVASION_FLAG_ABSENT);
+    case SCRIPT_ACTION_INVASION_INVADER_DIED: return runtime_invasion_native(INVASION_NATIVE_INVADER_DIED, INVASION_FLAG_ABSENT);
+    case SCRIPT_ACTION_INVASION_DEFENDER_DIED: return runtime_invasion_native(INVASION_NATIVE_DEFENDER_DIED, INVASION_FLAG_ABSENT);
+    default: return;
+    }
+}
+
+// setf of a Hosting option: the value the game is about to store at top - 16, the table it goes to at top - 8. A squad
+// never allows invasion while it is private, unless the game is Hardcore (the game's own rule, applied to the message).
+Outcome HostingOption(ScriptAction action, const VmContext &vm) {
+    const uint64_t table = TableOf(Load<uint64_t>(vm.top - 8));
+    if (!table) return Outcome::WrongTarget;
+    const int mode = HostingMode(vm);
+    AlnHostingStart start;
+    const bool any = runtime_hosting_start(mode, &start) != 0;
+    const uint64_t current = Load<uint64_t>(vm.top - 16);
+    uint64_t value = current;
+    int field = HOSTING_FIELD_VISIBILITY;
+    switch (action) {
+    case SCRIPT_ACTION_HOSTING_RESTORE_PRIVATE:
+    case SCRIPT_ACTION_HOSTING_SQUAD_PRIVATE:
+        if (any && start.visibility) value = start.is_private ? kTrue : kFalse;
+        break;
+    case SCRIPT_ACTION_HOSTING_RESTORE_FRIENDS:
+    case SCRIPT_ACTION_HOSTING_SQUAD_FRIENDS:
+        if (any && start.visibility) value = start.friends_only ? kTrue : kFalse;
+        break;
+    case SCRIPT_ACTION_HOSTING_RESTORE_INVASION:
+    case SCRIPT_ACTION_HOSTING_SQUAD_INVASION: {
+        field = HOSTING_FIELD_INVASION;
+        if (any && start.invasion) value = start.invasion_allowed ? kTrue : kFalse;
+        const uint64_t priv = action == SCRIPT_ACTION_HOSTING_SQUAD_INVASION ? FieldSlot(table, kIsPrivateHash) : 0;
+        if (any && value == kTrue && mode != HOSTING_MODE_HARDCORE && priv && Load<uint64_t>(priv) == kTrue) value = kFalse;
+        break;
+    }
+    default: return Outcome::Unchanged;
+    }
+    if (value == current) return Outcome::Unchanged;
+    Store<uint64_t>(vm.top - 16, value);
+    runtime_hosting_applied(field);
+    return Outcome::Applied;
+}
+
 Outcome Apply(ScriptAction action, const VmContext &vm) {
     switch (action) {
     case SCRIPT_ACTION_HEALTH_FLOOR: return HealthFloor(vm);
@@ -1845,6 +2151,31 @@ Outcome Apply(ScriptAction action, const VmContext &vm) {
     case SCRIPT_ACTION_NOCLIP_STEP: return NoClipStep(vm);
     case SCRIPT_ACTION_NOCLIP_FALL: return NoClipFall(vm);
     case SCRIPT_ACTION_STEALTH: return StealthInvisible(vm);
+    case SCRIPT_ACTION_INVADER_JOIN: return InvaderJoin(vm);
+    case SCRIPT_ACTION_INVADER_REQUEST: return InvaderRequest(vm);
+    case SCRIPT_ACTION_INVADER_MISSION:
+    case SCRIPT_ACTION_INVADER_REQUEST_MENU:
+    case SCRIPT_ACTION_INVADER_GAME_INIT:
+    case SCRIPT_ACTION_INVADER_HOST_ADMISSION:
+    case SCRIPT_ACTION_INVADER_HOST_PRESENT:
+    case SCRIPT_ACTION_INVADER_HOST_DISABLED:
+    case SCRIPT_ACTION_INVADER_PERMISSION:
+    case SCRIPT_ACTION_INVASION_KILLED_INVADER:
+    case SCRIPT_ACTION_INVASION_KILLED_DEFENDER:
+    case SCRIPT_ACTION_INVASION_INVADER_DIED:
+    case SCRIPT_ACTION_INVASION_DEFENDER_DIED: return Outcome::Unchanged;  // script_trap_handler runs these itself
+    case SCRIPT_ACTION_HOSTING_RESTORE_INVASION:
+    case SCRIPT_ACTION_HOSTING_RESTORE_PRIVATE:
+    case SCRIPT_ACTION_HOSTING_RESTORE_FRIENDS:
+    case SCRIPT_ACTION_HOSTING_SQUAD_PRIVATE:
+    case SCRIPT_ACTION_HOSTING_SQUAD_FRIENDS:
+    case SCRIPT_ACTION_HOSTING_SQUAD_INVASION: return HostingOption(action, vm);
+    case SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY:
+        runtime_hosting_touched(HOSTING_FIELD_VISIBILITY);
+        return Outcome::Unchanged;
+    case SCRIPT_ACTION_HOSTING_TOUCH_INVASION:
+        runtime_hosting_touched(HOSTING_FIELD_INVASION);
+        return Outcome::Unchanged;
     }
     return Outcome::Unchanged;
 }
@@ -1893,6 +2224,27 @@ extern "C" void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs) {
     vm.base = Load<uint64_t>(vm.machine + kMachineStackBaseOffset);
     vm.constants = Load<uint64_t>(regs->rbp + kConstantsFrameOffset);
     vm.resolver_context = regs->rbp + kResolverFrameOffset;
+    if (trap->action == SCRIPT_ACTION_INVADER_JOIN || trap->action == SCRIPT_ACTION_INVADER_REQUEST) {
+        if (vm.top >= vm.base + (trap->action == SCRIPT_ACTION_INVADER_JOIN ? 24 : 16)) Apply(trap->action, vm);
+        return;
+    }
+    if (trap->action == SCRIPT_ACTION_INVADER_MISSION) {
+        // The stub dispatches rbx with r11 the instruction and r14 the next: the snippet runs in the game's own handlers.
+        if (g_mission_snippet_ready && vm.top >= vm.base + 8 && InvaderMission(vm)) {
+            regs->rbx = g_mission_snippet[0];
+            regs->r11 = uint64_t(uintptr_t(g_mission_snippet.data()));
+            regs->r14 = regs->r11 + 1;
+        }
+        return;
+    }
+    if (script_site_cheat_bit(trap->action) == SCRIPT_INVASION_BIT) {
+        InvasionObserved(trap->action, vm);
+        return;
+    }
+    if (script_site_cheat_bit(trap->action) == SCRIPT_HOSTING_BIT) {
+        if (vm.top >= vm.base + 16) Apply(trap->action, vm);
+        return;
+    }
     if (!runtime_cheats_online_locked() && vm.self && vm.top >= vm.base) {
         Apply(trap->action, vm);
         aln::unx::note_cheat_applied();

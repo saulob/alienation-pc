@@ -36,7 +36,34 @@ typedef enum {
     SCRIPT_ACTION_NOCLIP_STEP,      /* the instructions between it and the block's test: counted, never changed */
     SCRIPT_ACTION_NOCLIP_FALL,      /* free movement's fall_through branch (1.06, KR): its drop skipped while No Clip moves */
     SCRIPT_ACTION_STEALTH,          /* the player's stealth `invisible` store: enemies skip local humans */
+    SCRIPT_ACTION_INVADER_JOIN,     /* setvar join_game_invader: Invasion, online only (runtime_invasion.h); not a cheat */
+    SCRIPT_ACTION_INVADER_REQUEST,  /* setf is_invader of the Join_Invite client_join_game_request: Invasion, online only */
+    SCRIPT_ACTION_INVADER_MISSION,  /* the menu manager's run_game copy of the mission: an admitted invader's invitation
+                                       mission gets the game's own Invade flag (selected_mission.invade = true) */
+    SCRIPT_ACTION_INVADER_REQUEST_MENU,     /* setf is_invader of the menu manager's join requests: observed */
+    SCRIPT_ACTION_INVADER_GAME_INIT,        /* Game_Init's selected_mission.invade test: observed */
+    SCRIPT_ACTION_INVADER_HOST_ADMISSION,   /* the host's request.is_invader test: observed */
+    SCRIPT_ACTION_INVADER_HOST_PRESENT,     /* the host refuses a second invader: observed */
+    SCRIPT_ACTION_INVADER_HOST_DISABLED,    /* the host refuses an invader while invasion is off (1.06, KR): observed */
+    SCRIPT_ACTION_INVADER_PERMISSION,       /* the joining player's host_permission result: observed */
+    SCRIPT_ACTION_INVASION_KILLED_INVADER,  /* the game counts a killed invader: observed */
+    SCRIPT_ACTION_INVASION_KILLED_DEFENDER, /* the game counts a defender killed by the invader: observed */
+    SCRIPT_ACTION_INVASION_INVADER_DIED,    /* the invader died: observed */
+    SCRIPT_ACTION_INVASION_DEFENDER_DIED,   /* a defender died to the invader (host side): observed */
+    SCRIPT_ACTION_HOSTING_RESTORE_INVASION, /* the mission screen's restore of its saved options: invasion_allowed */
+    SCRIPT_ACTION_HOSTING_RESTORE_PRIVATE,  /* ... is_private */
+    SCRIPT_ACTION_HOSTING_RESTORE_FRIENDS,  /* ... friends_only */
+    SCRIPT_ACTION_HOSTING_SQUAD_PRIVATE,    /* the squad message built from the saved options: is_private (1.06, KR) */
+    SCRIPT_ACTION_HOSTING_SQUAD_FRIENDS,    /* ... friends_only */
+    SCRIPT_ACTION_HOSTING_SQUAD_INVASION,   /* ... invasion_allowed */
+    SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, /* the player picks a visibility in the mission screen */
+    SCRIPT_ACTION_HOSTING_TOUCH_INVASION,   /* the player switches invasion in the mission screen */
 } ScriptAction;
+
+/* The bit of the Invasion sites in the masks of script_sites_verify and script_sites_apply; no aln_cheats.h bit. */
+#define SCRIPT_INVASION_BIT (1u << 30)
+/* The bit of the Hosting Preferences sites (runtime_hosting.h); no aln_cheats.h bit. */
+#define SCRIPT_HOSTING_BIT (1u << 29)
 
 typedef struct {
     ScriptAction action;
@@ -79,6 +106,10 @@ const ScriptBuild *script_hook_build(const char *build);
 unsigned script_site_cheat_bit(ScriptAction action);
 /* The cheats all of whose sites are in the build's table. */
 unsigned script_build_cheats(const ScriptBuild *build);
+/* SCRIPT_INVASION_BIT when the build has the invader-join sites, else 0. */
+unsigned script_build_invasion(const ScriptBuild *build);
+/* SCRIPT_HOSTING_BIT when the build has the Hosting Preferences sites, else 0. */
+unsigned script_build_hosting(const ScriptBuild *build);
 
 /* Checks the inflated bytecode: header, names, an instruction sweep (every site on an instruction boundary, the trap
  * opcode never emitted), each window exact and unique, sites distinct. Returns the cheats of `wanted` whose every site
@@ -120,6 +151,8 @@ const uint8_t *script_loader_lengths(void);
 /* How many trapped sites wait for the first trap the game runs (they would move the loader's walk), and whether they
  * are in the live code yet. */
 unsigned script_traps_deferred(void);
+/* The active traps whose site serves `bit`; `deferred` (may be NULL) gets those written after the loader's walk. */
+unsigned script_traps_of(unsigned bit, unsigned *deferred);
 int script_traps_deferred_live(void);
 
 /* Player 1's No Clip: asks the next free-movement frame to place the character on the ground under it. 1 when No Clip

@@ -23,7 +23,10 @@
 #include "exit_game_script.h"
 #include "guest_hook.h"
 #include "runtime_cheats.h"
+#include "runtime_hosting.h"
+#include "runtime_invasion.h"
 #include "script_hook.h"
+#include "unx/cheat_listener.h"
 
 using aln::cheats::Cheat;
 
@@ -2211,6 +2214,672 @@ void TestStealth() {
 }
 
 // The prepared builds' own bytecode, when game\prepared holds them: every site verifies, and the traps go in.
+// INV-D8C742: the store of join_game_invader, the real window at the real 1.06 offset in a synthetic block named as
+// that build; the stack as the game leaves it there: the stop_scan message, the copied join_game_id, the flag.
+constexpr uint32_t kInvasionSite = 0x192b8bu;
+constexpr uint32_t kJoinGame = 0xa6b71798u, kJoinInvader = 0xdbb6c564u;
+const char kInvasionWindow[] = "01129817b7a61f0000199817b7a60b0112d6bd5ed31f000019d6bd5ed30b011264c5b6db1987575656";
+constexpr uint32_t kRequestSite = 0x53a590u, kParagonLevel = 0xfa951185u;
+const char kRequestWindow[] = "0001010c020100010b0114723255a0030b01144d1ba48f099fa553001b1e9a5300";
+
+// INV-P8D641: every 1.06 Invasion site, in offset order, at its real offset.
+constexpr uint32_t kMissionSite = 0x2566feu, kGameInitSite = 0x2560f7u, kKilledDefenderSite = 0x264197u;
+constexpr uint32_t kInvadeField = 0x43691d17u, kIsInvited = 0x6ad096d4u;
+struct InvasionWindow {
+  uint32_t site, before;
+  const char* hex;
+};
+const InvasionWindow kInvasionWindows[] = {
+    {kInvasionSite, 36, kInvasionWindow},
+    {0x1961bcu, 5, "0003084b12089712"},
+    {0x1961d9u, 5, "0003084b12089812"},
+    {0x19626bu, 5, "114d1ba48f1d9f611900"},
+    {0x1962f9u, 7, "12928d65c3042c1c61631900"},
+    {kGameInitSite, 5, "10171d69431d023f2500"},
+    {kMissionSite, 10, "19a2d2f33618a2d2f3360b00"},
+    {0x2572a0u, 12, "1ceb72250000010300010b01144d1ba48f"},
+    {0x264105u, 7, "1b82402600000204"},
+    {0x264128u, 5, "17e44f9e34086511"},
+    {kKilledDefenderSite, 5, "17e44f9e34086611"},
+    {0x2641f2u, 7, "1bc7412600000208eb31"},
+    {0x268987u, 12, "1cd289260000010300010b01144d1ba48f"},
+    {kRequestSite, 18, kRequestWindow},
+};
+
+std::vector<uint8_t> Unhex(const char* hex) {
+  std::vector<uint8_t> bytes;
+  for (size_t i = 0; hex[i] && hex[i + 1]; i += 2) bytes.push_back(uint8_t(std::strtoul(std::string(hex + i, 2).c_str(), nullptr, 16)));
+  return bytes;
+}
+
+int g_cheat_notes = 0;
+
+struct InvasionVm {
+  Fixture bytecode;
+  ScriptBuild build{};
+  Table message;
+  std::array<uint8_t, 0x100> machine{};
+  std::array<uint64_t, 8> stack{};
+  std::array<uint8_t, 0x400> frame{};
+  GuestRegs regs{};
+
+  InvasionVm() {
+    std::vector<uint8_t> code;
+    for (const InvasionWindow& w : kInvasionWindows) {
+      code.resize(w.site - w.before, 0x01);
+      const std::vector<uint8_t> bytes = Unhex(w.hex);
+      code.insert(code.end(), bytes.begin(), bytes.end());
+    }
+    bytecode = MakeBytecode(code);
+    build = {"CUSA00062-1.06", 0, 0, 0, bytecode.code_base, bytecode.code_size, 1, nullptr, 0, 0, 0, 0, 0, 0};
+    const uint64_t base = reinterpret_cast<uint64_t>(stack.data());
+    std::memcpy(machine.data() + 0xa0, &base, 8);
+    const uint64_t block = reinterpret_cast<uint64_t>(bytecode.data.data());
+    std::memcpy(frame.data() + frame.size() - 0x3c8, &block, 8);
+    regs.rbp = reinterpret_cast<uint64_t>(frame.data() + frame.size());
+    regs.r10 = reinterpret_cast<uint64_t>(machine.data());
+  }
+
+  // The join message: its session and, unless `flag` is 0 (the launcher's invitation join sends none), its flag.
+  void Join(const std::string& session, uint64_t flag, uint64_t on_stack) {
+    std::vector<Entry> fields{{kJoinGame, 0, HeapString(session, 0)}};
+    if (flag) fields.push_back({kJoinInvader, 0, flag});
+    message.Set(fields);
+    stack = {message.Value(), HeapString("id", 0), on_stack};
+    const uint64_t top = reinterpret_cast<uint64_t>(stack.data() + 3);
+    std::memcpy(machine.data() + 0x98, &top, 8);
+  }
+
+  uint64_t Run() {
+    regs.r11 = reinterpret_cast<uint64_t>(bytecode.data.data() + bytecode.code_base + kInvasionSite);
+    regs.rbx = SCRIPT_TRAP_OPCODE;
+    script_trap_handler(&regs);
+    return regs.rbx;
+  }
+
+  // The Join_Invite request as the game leaves it at the is_invader store: the pushed value, then the request table.
+  uint64_t Request(uint64_t value, bool paragon = true) {
+    request.Set(paragon ? std::vector<Entry>{{kParagonLevel, 0, I(0)}} : std::vector<Entry>{});
+    stack = {value, request.Value(), 0, 0};
+    const uint64_t top = reinterpret_cast<uint64_t>(stack.data() + 2);
+    std::memcpy(machine.data() + 0x98, &top, 8);
+    regs.r11 = reinterpret_cast<uint64_t>(bytecode.data.data() + bytecode.code_base + kRequestSite);
+    regs.rbx = SCRIPT_TRAP_OPCODE;
+    script_trap_handler(&regs);
+    return regs.rbx;
+  }
+  Table request;
+
+  // Any site with `values` on the stack, bottom first.
+  uint64_t At(uint32_t site, std::initializer_list<uint64_t> values) {
+    stack = {};
+    std::copy(values.begin(), values.end(), stack.begin());
+    const uint64_t top = reinterpret_cast<uint64_t>(stack.data() + values.size());
+    std::memcpy(machine.data() + 0x98, &top, 8);
+    regs.r11 = SiteAddress(site);
+    regs.r14 = regs.r11 + 1;
+    regs.rbx = SCRIPT_TRAP_OPCODE;
+    script_trap_handler(&regs);
+    return regs.rbx;
+  }
+  uint64_t SiteAddress(uint32_t site) { return reinterpret_cast<uint64_t>(bytecode.data.data() + bytecode.code_base + site); }
+  Table mission;
+};
+
+void TestInvasionSiteTables() {
+  CHECK(script_site_cheat_bit(SCRIPT_ACTION_INVADER_JOIN) == SCRIPT_INVASION_BIT);
+  CHECK(script_site_cheat_bit(SCRIPT_ACTION_INVADER_REQUEST) == SCRIPT_INVASION_BIT);
+  for (int a = SCRIPT_ACTION_INVADER_MISSION; a <= SCRIPT_ACTION_INVASION_DEFENDER_DIED; ++a)
+    CHECK(script_site_cheat_bit(ScriptAction(a)) == SCRIPT_INVASION_BIT);
+  CHECK((SCRIPT_INVASION_BIT & aln::cheats::kHookedEverywhere) == 0);
+  for (const char* key : aln::cheats::kSupportedBuilds) {
+    const ScriptBuild* build = script_hook_build(key);
+    CHECK(build && script_build_invasion(build) == SCRIPT_INVASION_BIT);
+    CHECK(build && (script_build_cheats(build) & SCRIPT_INVASION_BIT) == 0);
+  }
+  CHECK(script_build_invasion(nullptr) == 0);
+  Fixture f = MakeBytecode(kCode);
+  Sites s(f);
+  CHECK(script_build_invasion(&s.build) == 0);
+  CHECK(script_sites_verify(f.data.data(), f.data.size(), &s.build, SCRIPT_INVASION_BIT, &why_sink()) == 0);
+}
+
+void TestInvasionSiteApply() {
+  InvasionVm vm;
+  const char* why = "";
+  CHECK(script_sites_verify(vm.bytecode.data.data(), vm.bytecode.data.size(), &vm.build, SCRIPT_INVASION_BIT, &why) ==
+        SCRIPT_INVASION_BIT);
+  CHECK(script_sites_verify(vm.bytecode.data.data(), vm.bytecode.data.size(), &vm.build, kScriptCheats, &why) == 0);
+  CHECK(script_sites_apply(vm.bytecode.data.data(), vm.bytecode.data.size(), &vm.build, SCRIPT_INVASION_BIT) ==
+        SCRIPT_INVASION_BIT);
+  CHECK(script_traps_active() == SCRIPT_INVASION_BIT);
+  CHECK(vm.bytecode.data[vm.bytecode.code_base + kInvasionSite] == SCRIPT_TRAP_OPCODE);
+  unsigned late = 99;
+  CHECK(script_traps_of(SCRIPT_INVASION_BIT, &late) == std::size(kInvasionWindows) && late <= std::size(kInvasionWindows));
+  CHECK(script_traps_of(SCRIPT_HOSTING_BIT, nullptr) == 0);
+  script_traps_reset();
+  CHECK(script_traps_of(SCRIPT_INVASION_BIT, nullptr) == 0);
+
+  // Any one Invasion site changing makes the whole group unavailable.
+  for (const InvasionWindow& w : kInvasionWindows) {
+    InvasionVm one;
+    one.bytecode.data[one.bytecode.code_base + w.site] ^= 0xff;
+    CHECK(script_sites_verify(one.bytecode.data.data(), one.bytecode.data.size(), &one.build, SCRIPT_INVASION_BIT, &why) == 0);
+  }
+
+  InvasionVm changed;
+  changed.bytecode.data[changed.bytecode.code_base + kInvasionSite - 2] ^= 0xff;
+  CHECK(script_sites_verify(changed.bytecode.data.data(), changed.bytecode.data.size(), &changed.build, SCRIPT_INVASION_BIT,
+                            &why) == 0);
+
+  // Either site changing makes the whole invasion unavailable: a request that cannot be trapped never starts one.
+  InvasionVm no_request;
+  no_request.bytecode.data[no_request.bytecode.code_base + kRequestSite - 3] ^= 0xff;
+  CHECK(script_sites_verify(no_request.bytecode.data.data(), no_request.bytecode.data.size(), &no_request.build,
+                            SCRIPT_INVASION_BIT, &why) == 0);
+  CHECK(script_sites_apply(no_request.bytecode.data.data(), no_request.bytecode.data.size(), &no_request.build,
+                           SCRIPT_INVASION_BIT) == 0);
+  CHECK(no_request.bytecode.data[no_request.bytecode.code_base + kInvasionSite] != SCRIPT_TRAP_OPCODE);
+  script_traps_reset();
+}
+
+const char* g_blocked = nullptr;
+uint64_t g_now = 0;
+
+std::string TakeNotice() {
+  char text[512] = {};
+  return runtime_invasion_take_notice(text, sizeof(text)) ? text : "";
+}
+
+void TestInvasionHandler() {
+  // Online Play is on: the cheat traps are locked, the invasion trap is not, and it never counts as a cheat.
+  runtime_cheats_set_online(1);
+  aln::unx::set_cheat_listener([] { ++g_cheat_notes; });
+  g_cheat_notes = 0;
+  runtime_invasion_reset();
+  InvasionVm vm;
+  CHECK(script_sites_apply(vm.bytecode.data.data(), vm.bytecode.data.size(), &vm.build, SCRIPT_INVASION_BIT) ==
+        SCRIPT_INVASION_BIT);
+
+  vm.Join("squad-A", kFalse, kFalse);
+  CHECK(vm.Run() == 0x19);
+  CHECK(vm.stack[2] == kFalse && runtime_invasion_take_role(7) == INVASION_ROLE_COOPERATIVE);
+
+  // The invitation's join message carries no invader flag: the Invade of that session still makes it the invader.
+  runtime_invasion_set_intent("squad-A");
+  vm.Join("squad-A", 0, 0);
+  vm.Run();
+  CHECK(vm.stack[2] == kTrue && runtime_invasion_pending() == 0);
+  CHECK(runtime_invasion_session_join("squad-A") == 1);
+  runtime_invasion_session_room("squad-A", 7);
+  CHECK(runtime_invasion_take_role(7) == INVASION_ROLE_INVADER);
+  runtime_invasion_room_result(7, 1, nullptr);
+  CHECK(runtime_invasion_take_role(7) == INVASION_ROLE_COOPERATIVE);
+  runtime_invasion_room_left(7);
+
+  // The game's own Invade Mission is kept and reaches the lobby as the invader role.
+  vm.Join("squad-A", kTrue, kTrue);
+  vm.Run();
+  CHECK(vm.stack[2] == kTrue);
+  CHECK(runtime_invasion_session_join("squad-A") == 1);
+  runtime_invasion_session_room("squad-A", 9);
+  CHECK(runtime_invasion_take_role(9) == INVASION_ROLE_INVADER);
+  runtime_invasion_reset();
+
+  // A blocked character is not turned into a cooperative join, and the game's retries stay refused.
+  runtime_invasion_set_blocker([]() -> const char* { return g_blocked; });
+  g_blocked = "the selected character is not verified";
+  runtime_invasion_set_intent("squad-A");
+  vm.Join("squad-A", 0, 0);
+  vm.Run();
+  CHECK(vm.stack[2] == kTrue);
+  CHECK(runtime_invasion_session_join("squad-A") == 0);
+  vm.Join("squad-A", 0, 0);
+  vm.Run();
+  CHECK(vm.stack[2] == kTrue && runtime_invasion_session_join("squad-A") == 0);
+  runtime_invasion_session_room("squad-A", 7);
+  CHECK(runtime_invasion_take_role(7) == INVASION_ROLE_REFUSED && runtime_invasion_take_role(7) == INVASION_ROLE_REFUSED);
+  CHECK(TakeNotice().find("Use a verified character") != std::string::npos && TakeNotice().empty());
+  // An explicit cooperative join of the same squad works normally.
+  vm.Join("squad-A", kFalse, kFalse);
+  vm.Run();
+  CHECK(vm.stack[2] == kFalse && runtime_invasion_session_join("squad-A") == 1);
+  CHECK(runtime_invasion_take_role(7) == INVASION_ROLE_COOPERATIVE);
+  g_blocked = nullptr;
+  runtime_invasion_reset();
+
+  // A stack that is not the one the site leaves is never written; the intent stays for the game's own join.
+  runtime_invasion_set_intent("squad-A");
+  vm.Join("squad-A", kTrue, kFalse);
+  vm.Run();
+  CHECK(vm.stack[2] == kFalse);
+  CHECK(runtime_invasion_pending() == 1);
+
+  CHECK(g_cheat_notes == 0);
+  aln::unx::set_cheat_listener(nullptr);
+  runtime_invasion_reset();
+  script_traps_reset();
+  runtime_cheats_set_online(0);
+}
+
+void AdmitInvader(const char* session, uint64_t room) {
+  runtime_invasion_set_intent(session);
+  runtime_invasion_dispatched();
+  CHECK(runtime_invasion_join(session, INVASION_FLAG_ABSENT) == 1);
+  runtime_invasion_session_room(session, room);
+  CHECK(runtime_invasion_take_role(room) == INVASION_ROLE_INVADER);
+  runtime_invasion_room_result(room, 1, nullptr);
+}
+
+// INV-P8D641: the invitation into a running mission builds a mission without `invade`; once this process is the admitted
+// invader, run_game's copy runs the game's own Invade store and then the replaced `pick 0`, and jumps back after it.
+void TestInvaderMission() {
+  runtime_cheats_set_online(1);
+  runtime_invasion_reset();
+  InvasionVm vm;
+  CHECK(script_sites_apply(vm.bytecode.data.data(), vm.bytecode.data.size(), &vm.build, SCRIPT_INVASION_BIT) ==
+        SCRIPT_INVASION_BIT);
+  const uint64_t site = vm.SiteAddress(kMissionSite);
+  auto unchanged = [&] { return vm.regs.rbx == 0x0b && vm.regs.r11 == site && vm.regs.r14 == site + 1; };
+
+  vm.mission.Set({{kIsInvited, 0, kTrue}});
+  vm.At(kMissionSite, {vm.mission.Value()});
+  CHECK(unchanged());  // no admitted invader room: every ordinary co-op mission is left alone
+
+  AdmitInvader("squad-A", 4468);
+  vm.At(kMissionSite, {vm.mission.Value()});
+  CHECK(vm.regs.rbx == 0x04 && vm.regs.r14 == vm.regs.r11 + 1 && vm.regs.r11 != site);
+  const uint8_t* snippet = reinterpret_cast<const uint8_t*>(vm.regs.r11);
+  const uint8_t store[] = {0x04, 0x0b, 0x01, 0x14, 0x17, 0x1d, 0x69, 0x43, 0x0b, 0x00, 0x1b};
+  CHECK(std::memcmp(snippet, store, sizeof(store)) == 0);
+  int32_t back = 0;
+  std::memcpy(&back, snippet + sizeof(store), 4);
+  CHECK(uint64_t(vm.bytecode.code_base) + uint32_t(back) == vm.bytecode.code_base + kMissionSite + 2);
+  CHECK(vm.stack[0] == vm.mission.Value() && vm.stack[1] == 0);  // the stack is the game's to change
+
+  // Not the invitation's mission, or one that already carries invade: left as the game made it.
+  vm.mission.Set({{kIsInvited, 0, kFalse}});
+  vm.At(kMissionSite, {vm.mission.Value()});
+  CHECK(unchanged());
+  vm.mission.Set({});
+  vm.At(kMissionSite, {vm.mission.Value()});
+  CHECK(unchanged());
+  vm.mission.Set({{kIsInvited, 0, kTrue}, {kInvadeField, 0, kTrue}});
+  vm.At(kMissionSite, {vm.mission.Value()});
+  CHECK(unchanged());
+  vm.mission.Set({{kIsInvited, 0, kTrue}, {kInvadeField, 0, kFalse}});
+  vm.At(kMissionSite, {vm.mission.Value()});
+  CHECK(unchanged());
+  // A value that is not a table, and an empty stack.
+  vm.At(kMissionSite, {I(3)});
+  CHECK(unchanged());
+  vm.At(kMissionSite, {});
+  CHECK(unchanged());
+
+  // The room left: the next invitation is cooperative again.
+  runtime_invasion_room_left(4468);
+  vm.mission.Set({{kIsInvited, 0, kTrue}});
+  vm.At(kMissionSite, {vm.mission.Value()});
+  CHECK(unchanged());
+
+  runtime_invasion_reset();
+  script_traps_reset();
+  vm.At(kMissionSite, {vm.mission.Value()});
+  CHECK(vm.regs.rbx == SCRIPT_TRAP_OPCODE);  // no trap: the game's own handler
+  runtime_cheats_set_online(0);
+}
+
+// The observed steps never change the stack or the instruction, and they count with Online play's cheat lock on.
+void TestInvasionObserved() {
+  runtime_cheats_set_online(1);
+  aln::unx::set_cheat_listener([] { ++g_cheat_notes; });
+  g_cheat_notes = 0;
+  runtime_invasion_reset();
+  InvasionVm vm;
+  CHECK(script_sites_apply(vm.bytecode.data.data(), vm.bytecode.data.size(), &vm.build, SCRIPT_INVASION_BIT) ==
+        SCRIPT_INVASION_BIT);
+  CHECK(vm.At(kGameInitSite, {kTrue}) == 0x1d && vm.stack[0] == kTrue);
+  CHECK(runtime_invasion_native_count(INVASION_NATIVE_GAME_INIT) == 1);
+  vm.At(kGameInitSite, {});
+  CHECK(runtime_invasion_native_count(INVASION_NATIVE_GAME_INIT) == 1);
+  CHECK(vm.At(0x2572a0u, {kFalse, I(0)}) == 0x14 && vm.stack[0] == kFalse);
+  CHECK(runtime_invasion_native_count(INVASION_NATIVE_REQUEST) == 1);
+  CHECK(vm.At(0x19626bu, {kTrue}) == 0x1d && runtime_invasion_native_count(INVASION_NATIVE_HOST_ADMISSION) == 1);
+  CHECK(vm.At(0x1961bcu, {I(0)}) == 0x08 && runtime_invasion_native_count(INVASION_NATIVE_HOST_PRESENT) == 1);
+  CHECK(vm.At(0x1961d9u, {I(0)}) == 0x08 && runtime_invasion_native_count(INVASION_NATIVE_HOST_DISABLED) == 1);
+  CHECK(vm.At(0x1962f9u, {kTrue}) == 0x1c && runtime_invasion_native_count(INVASION_NATIVE_PERMISSION) == 1);
+  CHECK(vm.At(0x264105u, {}) == 0x04 && runtime_invasion_native_count(INVASION_NATIVE_INVADER_DIED) == 1);
+  CHECK(vm.At(0x264128u, {I(0)}) == 0x08 && runtime_invasion_native_count(INVASION_NATIVE_KILLED_INVADER) == 1);
+  for (int i = 0; i < 20; ++i) vm.At(kKilledDefenderSite, {I(0)});
+  CHECK(runtime_invasion_native_count(INVASION_NATIVE_KILLED_DEFENDER) == 20);
+  CHECK(vm.At(0x2641f2u, {}) == 0x08 && runtime_invasion_native_count(INVASION_NATIVE_DEFENDER_DIED) == 1);
+  CHECK(g_cheat_notes == 0);
+  runtime_invasion_native(INVASION_NATIVE_COUNT, INVASION_FLAG_TRUE);
+  runtime_invasion_native(-1, INVASION_FLAG_TRUE);
+  CHECK(runtime_invasion_native_count(INVASION_NATIVE_COUNT) == 0);
+  runtime_invasion_reset();
+  CHECK(runtime_invasion_native_count(INVASION_NATIVE_KILLED_DEFENDER) == 0);
+  aln::unx::set_cheat_listener(nullptr);
+  script_traps_reset();
+  runtime_cheats_set_online(0);
+}
+
+// The session id ties the launcher's Invade to the room the game joins (src/runtime_invasion.cpp).
+void TestInvasionLifecycle() {
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+  g_now = 1000;
+
+  // Matching ids, as the real game orders them: the session join of the event comes first, the invitation screen's join
+  // message (no invader flag) later, then the session data and the room.join.
+  runtime_invasion_set_intent("squad-A");
+  runtime_invasion_dispatched();
+  CHECK(runtime_invasion_session_join("squad-A") == 1 && runtime_invasion_pending() == 1);
+  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1 && runtime_invasion_pending() == 0);
+  CHECK(runtime_invasion_session_join("squad-A") == 1);
+  runtime_invasion_session_room("squad-A", 4455);
+  CHECK(runtime_invasion_take_role(4455) == INVASION_ROLE_INVADER);
+  runtime_invasion_room_result(4455, 1, nullptr);
+  runtime_invasion_room_left(4455);
+
+  // The observed failure: early session join, character login (an unverified character), the game's retry, and a
+  // cooperative room.join. The cooperative membership is never created and the failure outlasts the retries.
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+  runtime_invasion_set_blocker([]() -> const char* { return g_blocked; });
+  g_blocked = "the selected character is not verified";
+  runtime_invasion_set_intent("squad-A");
+  runtime_invasion_dispatched();
+  CHECK(runtime_invasion_session_join("squad-A") == 1);
+  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1);
+  CHECK(runtime_invasion_session_join("squad-A") == 0);
+  g_now += 5000;
+  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1);
+  CHECK(runtime_invasion_session_join("squad-A") == 0);
+  runtime_invasion_session_room("squad-A", 4455);
+  CHECK(runtime_invasion_take_role(4455) == INVASION_ROLE_REFUSED);
+  CHECK(runtime_invasion_take_role(4455) == INVASION_ROLE_REFUSED);
+  CHECK(runtime_invasion_take_role(4456) == INVASION_ROLE_COOPERATIVE);
+  CHECK(!TakeNotice().empty());
+  // The failure is scoped: another squad joins normally, and it ends with time.
+  CHECK(runtime_invasion_join("squad-B", INVASION_FLAG_ABSENT) == 0 && runtime_invasion_session_join("squad-B") == 1);
+  g_now += 121000;
+  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 0);
+  CHECK(runtime_invasion_session_join("squad-A") == 1);
+  g_blocked = nullptr;
+
+  // A new Invade of the squad starts afresh.
+  runtime_invasion_set_intent("squad-A");
+  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1 && runtime_invasion_session_join("squad-A") == 1);
+  runtime_invasion_session_room("squad-A", 4455);
+  CHECK(runtime_invasion_take_role(4455) == INVASION_ROLE_INVADER);
+  runtime_invasion_room_result(4455, 0, "invader_present");
+  CHECK(TakeNotice().find("already has an invader") != std::string::npos);
+  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1 && runtime_invasion_session_join("squad-A") == 0);
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+
+  // The Invade squad's room joined without any invader decision (the invitation never passed the store) is decided by the
+  // room.join itself: the invader, once, never a cooperative join.
+  runtime_invasion_set_intent("squad-A");
+  CHECK(runtime_invasion_session_join("squad-A") == 1);
+  runtime_invasion_session_room("squad-A", 42);
+  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_INVADER && runtime_invasion_pending() == 0);
+  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_INVADER);
+  runtime_invasion_room_result(42, 1, nullptr);
+  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_COOPERATIVE);
+  runtime_invasion_room_left(42);
+
+  // Unrelated callbacks keep the intent: another squad's join, an unreadable join, a session join of another squad.
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+  runtime_invasion_set_intent("squad-A");
+  CHECK(runtime_invasion_join("squad-B", INVASION_FLAG_FALSE) == 0 && runtime_invasion_pending() == 1);
+  CHECK(runtime_invasion_join(nullptr, INVASION_FLAG_ABSENT) == 0 && runtime_invasion_pending() == 1);
+  CHECK(runtime_invasion_session_join("squad-B") == 1 && runtime_invasion_pending() == 1);
+  CHECK(runtime_invasion_take_role(5) == INVASION_ROLE_COOPERATIVE && runtime_invasion_pending() == 1);
+  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1 && runtime_invasion_pending() == 0);
+
+  // A mismatched room cancels the invasion and keeps it cancelled; no room lookup seen: the join is refused.
+  runtime_invasion_session_join("squad-A");
+  runtime_invasion_session_room("squad-A", 42);
+  CHECK(runtime_invasion_take_role(43) == INVASION_ROLE_REFUSED);
+  CHECK(runtime_invasion_session_join("squad-A") == 0);
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+  runtime_invasion_set_intent("squad-A");
+  runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT);
+  runtime_invasion_session_join("squad-A");
+  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_REFUSED);
+
+  // Session data of another session does not name the room.
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+  runtime_invasion_set_intent("squad-A");
+  runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT);
+  runtime_invasion_session_join("squad-A");
+  runtime_invasion_session_room("squad-B", 42);
+  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_REFUSED);
+
+  // Repeated callbacks: the same decision twice is one invader join; a retried session join and room.join still match.
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+  runtime_invasion_set_intent("squad-A");
+  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1);
+  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_TRUE) == 1);
+  CHECK(runtime_invasion_session_join("squad-A") == 1 && runtime_invasion_session_join("squad-A") == 1);
+  runtime_invasion_session_room("squad-A", 42);
+  runtime_invasion_session_room("squad-A", 42);
+  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_INVADER && runtime_invasion_take_role(42) == INVASION_ROLE_INVADER);
+  runtime_invasion_room_result(42, 1, nullptr);
+  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_COOPERATIVE);
+
+  // An intent that was never started expires; its own squad's join is then refused, not joined cooperatively.
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+  runtime_invasion_set_intent("squad-A");
+  g_now += 600001;
+  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1);
+  CHECK(runtime_invasion_pending() == 0 && runtime_invasion_session_join("squad-A") == 0);
+
+  // Dispatched: 60 s from the hand-over, and the chain after the trap 60 s more; a chain that ends fails the invasion.
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+  runtime_invasion_set_intent("squad-A");
+  g_now += 590000;
+  runtime_invasion_dispatched();
+  g_now += 59000;
+  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1);
+  g_now += 61000;
+  CHECK(runtime_invasion_session_join("squad-A") == 0);
+
+  // Explicit cancellation clears the intent; the squad's join is the game's own.
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+  runtime_invasion_set_intent("squad-A");
+  runtime_invasion_cancel("test");
+  CHECK(runtime_invasion_pending() == 0 && runtime_invasion_session_join("squad-A") == 1);
+  runtime_invasion_cancel("nothing pending");
+
+  // An unrelated cooperative join drops a pending native invader join; a new intent replaces the old one.
+  runtime_invasion_join("squad-A", INVASION_FLAG_TRUE);
+  CHECK(runtime_invasion_join("squad-B", INVASION_FLAG_FALSE) == 0);
+  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_COOPERATIVE);
+  runtime_invasion_set_intent("squad-A");
+  runtime_invasion_set_intent("squad-C");
+  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_FALSE) == 0 && runtime_invasion_pending() == 1);
+  runtime_invasion_set_intent(nullptr);
+  CHECK(runtime_invasion_pending() == 0);
+
+  // Session ids are compared as the game stores them: up to 0x2f characters.
+  const std::string long_id(0x40, 'x');
+  runtime_invasion_set_intent(long_id.c_str());
+  CHECK(runtime_invasion_join(std::string(0x2f, 'x').c_str(), INVASION_FLAG_ABSENT) == 1);
+  runtime_invasion_reset();
+}
+
+// INV-H8D462, the third real attempt (guest log lines 367-397): early session join, the join trap without a readable session,
+// the room from the session, the invader room.join. The decision lives until the request to the host is built, through
+// the lobby's admission, and a refusal never leaves the request flagged or the room joinable cooperatively.
+void TestInvaderRequestLifecycle() {
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+  g_now = 5000;
+  const char *session = "1c4ab152-7c98-e07f-b5fb-8970a30c2a5a";
+  runtime_invasion_set_intent(session);
+  runtime_invasion_dispatched();
+  CHECK(runtime_invasion_session_join(session) == 1);
+  CHECK(runtime_invasion_join(nullptr, INVASION_FLAG_ABSENT) == 0);
+  runtime_invasion_session_room(session, 4461);
+  CHECK(runtime_invasion_request(0) == 0);
+  CHECK(runtime_invasion_take_role(4461) == INVASION_ROLE_INVADER);
+  // Sent, not answered yet: the request built meanwhile already carries the flag.
+  CHECK(runtime_invasion_request(0) == 1);
+  runtime_invasion_room_result(4461, 1, nullptr);
+  CHECK(runtime_invasion_request(0) == 1 && runtime_invasion_request(1) == 1);
+  CHECK(TakeNotice().empty());
+  CHECK(runtime_invasion_after_failure("the game stops its Matching2 context") == 0);
+  runtime_invasion_room_left(4461);
+  CHECK(runtime_invasion_request(0) == 0);
+
+  // The same sequence refused by the lobby: no flag, no cooperative room.join, the session join of the retries refused,
+  // one notice, and an explicit new Invade starts over.
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+  runtime_invasion_set_intent(session);
+  runtime_invasion_dispatched();
+  CHECK(runtime_invasion_session_join(session) == 1);
+  runtime_invasion_session_room(session, 4461);
+  CHECK(runtime_invasion_take_role(4461) == INVASION_ROLE_INVADER);
+  runtime_invasion_room_result(4461, 0, "internal");
+  CHECK(runtime_invasion_request(0) == 0);
+  CHECK(runtime_invasion_take_role(4461) == INVASION_ROLE_REFUSED);
+  CHECK(runtime_invasion_session_join(session) == 0 && runtime_invasion_session_join(session) == 0);
+  CHECK(TakeNotice().find("the online service refused it (internal)") != std::string::npos && TakeNotice().empty());
+  // The game's next steps are logged with their time while the failure is refused; a new Invade ends that.
+  g_now += 9000;
+  CHECK(runtime_invasion_after_failure("the game stops its Matching2 context") == 1);
+  runtime_invasion_set_intent(session);
+  CHECK(runtime_invasion_after_failure("the game joins a room") == 0);
+  CHECK(runtime_invasion_session_join(session) == 1);
+  runtime_invasion_reset();
+}
+
+// INV-C9F274: the second real failure. The invitation reaches the room.join without ever passing the stop_scan store (the
+// trap is installed but never runs), so the decision falls to the room.join, and the request to the host then carries it.
+void TestInvasionInvitationSequence() {
+  runtime_cheats_set_online(1);
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+  g_now = 1000;
+  InvasionVm vm;
+  CHECK(script_sites_apply(vm.bytecode.data.data(), vm.bytecode.data.size(), &vm.build, SCRIPT_INVASION_BIT) ==
+        SCRIPT_INVASION_BIT);
+  CHECK(vm.bytecode.data[vm.bytecode.code_base + kRequestSite] == SCRIPT_TRAP_OPCODE);
+
+  // Not an invasion: the request keeps the game's false.
+  CHECK(vm.Request(kFalse) == 0x14 && vm.stack[0] == kFalse);
+
+  runtime_invasion_set_intent("squad-A");
+  runtime_invasion_dispatched();
+  CHECK(runtime_invasion_session_join("squad-A") == 1);
+  runtime_invasion_session_room("squad-A", 4460);
+  CHECK(vm.Request(kFalse) == 0x14 && vm.stack[0] == kFalse);
+  CHECK(runtime_invasion_pending() == 1);
+  CHECK(runtime_invasion_take_role(4460) == INVASION_ROLE_INVADER);
+  CHECK(runtime_invasion_pending() == 0);
+
+  // Admitted or not yet answered, every request to the host of that room is an invader request, repeated ones too.
+  CHECK(vm.Request(kFalse) == 0x14 && vm.stack[0] == kTrue);
+  runtime_invasion_room_result(4460, 1, nullptr);
+  CHECK(vm.Request(kFalse) == 0x14 && vm.stack[0] == kTrue);
+  CHECK(vm.Request(kTrue) == 0x14 && vm.stack[0] == kTrue);
+
+  // A stack that is not the request's is never written.
+  CHECK(vm.Request(kFalse, false) == 0x14 && vm.stack[0] == kFalse);
+  CHECK(vm.Request(I(1)) == 0x14 && vm.stack[0] == I(1));
+
+  // Leaving the room ends it: a cooperative join afterwards sends the plain request.
+  runtime_invasion_room_left(4460);
+  CHECK(vm.Request(kFalse) == 0x14 && vm.stack[0] == kFalse);
+
+  // A blocked character: no invader role, no flag, the retries refused, an explicit cooperative join still works.
+  runtime_invasion_set_blocker([]() -> const char* { return g_blocked; });
+  g_blocked = "the selected character is not verified";
+  runtime_invasion_set_intent("squad-A");
+  CHECK(runtime_invasion_session_join("squad-A") == 1);
+  runtime_invasion_session_room("squad-A", 4460);
+  CHECK(runtime_invasion_take_role(4460) == INVASION_ROLE_REFUSED);
+  CHECK(runtime_invasion_take_role(4460) == INVASION_ROLE_REFUSED);
+  CHECK(runtime_invasion_session_join("squad-A") == 0);
+  CHECK(vm.Request(kFalse) == 0x14 && vm.stack[0] == kFalse);
+  CHECK(TakeNotice().find("Use a verified character") != std::string::npos);
+  g_blocked = nullptr;
+
+  // A room that is not the Invade squad's is not turned into an invader join.
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+  runtime_invasion_set_intent("squad-A");
+  runtime_invasion_session_room("squad-A", 4460);
+  CHECK(runtime_invasion_take_role(9999) == INVASION_ROLE_COOPERATIVE);
+  CHECK(vm.Request(kFalse) == 0x14 && vm.stack[0] == kFalse);
+
+  // The lobby refusing the invader join leaves no flag behind.
+  runtime_invasion_reset();
+  runtime_invasion_set_clock([] { return g_now; });
+  runtime_invasion_set_intent("squad-A");
+  runtime_invasion_session_room("squad-A", 4460);
+  CHECK(runtime_invasion_take_role(4460) == INVASION_ROLE_INVADER);
+  runtime_invasion_room_result(4460, 0, "invasion_disabled");
+  CHECK(vm.Request(kFalse) == 0x14 && vm.stack[0] == kFalse);
+  CHECK(!TakeNotice().empty());
+
+  runtime_invasion_reset();
+  script_traps_reset();
+  runtime_cheats_set_online(0);
+}
+
+void TestInvasionRefusals() {
+  for (const char* code : {"invasion_unknown", "invasion_disabled", "invader_present", "mode_mismatch", "not_public",
+                           "not_eligible"})
+    CHECK(runtime_invasion_refusal(code) != nullptr);
+  CHECK(runtime_invasion_refusal("full") == nullptr && runtime_invasion_refusal("not_found") == nullptr);
+  CHECK(runtime_invasion_refusal(nullptr) == nullptr);
+  runtime_invasion_reset();
+  CHECK(runtime_invasion_available() == 0);
+  runtime_invasion_set_available(1);
+  CHECK(runtime_invasion_available() == 1);
+  runtime_invasion_reset();
+}
+
+void TestRealInvasionSite() {
+  for (const char* key : {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"}) {
+    const std::filesystem::path stream = std::filesystem::path(ALN_SOURCE_DIR) / "game" / "prepared" / key / "stream.dat";
+    const ExitGameScriptSite* block = exit_game_script_site(key);
+    const ScriptBuild* build = script_hook_build(key);
+    if (!block || !build || !std::filesystem::exists(stream)) {
+      std::printf("  skipped the real invader join of %s: not prepared\n", key);
+      continue;
+    }
+    std::ifstream in(stream, std::ios::binary);
+    in.seekg(std::streamoff(block->block + EXIT_GAME_BLOCK_HEADER));
+    std::vector<uint8_t> compressed(block->zsize);
+    in.read(reinterpret_cast<char*>(compressed.data()), std::streamsize(compressed.size()));
+    std::vector<uint8_t> data(block->dsize);
+    uLongf size = block->dsize;
+    CHECK(uncompress(data.data(), &size, compressed.data(), uLong(compressed.size())) == Z_OK && size == block->dsize);
+    const char* why = "";
+    const unsigned verified = script_sites_verify(data.data(), data.size(), build, SCRIPT_INVASION_BIT, &why);
+    if (verified != SCRIPT_INVASION_BIT) std::printf("  %s invader join: %s\n", key, why);
+    CHECK(verified == SCRIPT_INVASION_BIT);
+    const std::vector<uint8_t> original(data.begin() + build->code_base, data.begin() + build->code_base + build->code_size);
+    CHECK(script_sites_apply(data.data(), data.size(), build, kRealCheats | SCRIPT_INVASION_BIT) ==
+          (kRealCheats | SCRIPT_INVASION_BIT));
+    CHECK(LoaderCalls(data.data() + build->code_base, build->code_size) == LoaderCalls(original.data(), original.size()));
+    script_traps_reset();
+  }
+}
+
 void TestRealBytecode() {
   for (const char* key : {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"}) {
     const std::filesystem::path stream = std::filesystem::path(ALN_SOURCE_DIR) / "game" / "prepared" / key / "stream.dat";
@@ -5286,6 +5955,310 @@ void RunCoop() {
   TestOnlineLockout();
 }
 
+// INV-F6A283: Hosting Preferences on the production trap handlers. The synthetic 1.06 block holds the real windows of the
+// mission screen's restore, the squad message and the player's own changes (the stack as the game leaves it at each store:
+// the value to store at top - 16, the table it goes to at top - 8).
+struct HostingRow {
+  ScriptAction action;
+  uint32_t offset;
+  uint8_t before;
+  const char* window;
+};
+constexpr HostingRow kHostingRows[] = {
+    {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x560a83u, 9, "3800020317a2d2f33614a33c7ec9"},
+    {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x560aa4u, 39, "0317a2d2f33614a33c7ec917a2d2f3361562ac392e091b0a56001bb593550000020317a2d2f33614a33c7ec9"},
+    {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x560ad1u, 8, "00020417a2d2f33614a33c7ec9"},
+    {SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, 0x560af2u, 39, "0417a2d2f33614a33c7ec917a2d2f3361562ac392e091b0a56001bb593550000020317a2d2f33614a33c7ec9"},
+    {SCRIPT_ACTION_HOSTING_TOUCH_INVASION, 0x560b9du, 12, "1c150c560000010400010b0114f98e9832"},
+    {SCRIPT_ACTION_HOSTING_RESTORE_INVASION, 0x56335bu, 12, "1c0a34560000010300010b0114f98e9832"},
+    {SCRIPT_ACTION_HOSTING_RESTORE_PRIVATE, 0x563373u, 12, "1237edf4711262ac392e0d011462ac392e"},
+    {SCRIPT_ACTION_HOSTING_RESTORE_FRIENDS, 0x56338bu, 12, "1237edf47112a33c7ec90d0114a33c7ec9"},
+    {SCRIPT_ACTION_HOSTING_SQUAD_PRIVATE, 0x56ce3du, 12, "1237edf4711262ac392e0b011462ac392e"},
+    {SCRIPT_ACTION_HOSTING_SQUAD_FRIENDS, 0x56ce50u, 12, "1237edf47112a33c7ec90b0114a33c7ec9"},
+    {SCRIPT_ACTION_HOSTING_SQUAD_INVASION, 0x56ce63u, 12, "1237edf47112f98e98320b0314f98e9832"},
+};
+constexpr uint32_t kDataName = 0x349e4fe4u, kGameModeName = 0xd0eaf594u, kIsPrivateName = 0x2e39ac62u;
+
+uint32_t HostingOffset(ScriptAction action, int nth = 0) {
+  for (const HostingRow& row : kHostingRows)
+    if (row.action == action && nth-- == 0) return row.offset;
+  return 0;
+}
+
+struct HostingVm {
+  Fixture bytecode;
+  ScriptBuild build{};
+  Table self, data, target;
+  std::array<uint8_t, 0x100> machine{};
+  std::array<uint64_t, 8> stack{};
+  std::array<uint8_t, 0x400> frame{};
+  GuestRegs regs{};
+
+  // `mode`: the Data.game_mode text; nullptr leaves the screen without a Data table.
+  explicit HostingVm(const char* mode, bool apply = true) {
+    uint32_t last = 0;
+    for (const HostingRow& row : kHostingRows) last = std::max(last, row.offset);
+    std::vector<uint8_t> code(last + 32, 0x01);
+    for (const HostingRow& row : kHostingRows) {
+      const std::vector<uint8_t> window = Unhex(row.window);
+      std::copy(window.begin(), window.end(), code.begin() + row.offset - row.before);
+    }
+    bytecode = MakeBytecode(code);
+    build = {"CUSA00062-1.06", 0, 0, 0, bytecode.code_base, bytecode.code_size, 1, nullptr, 0, 0, 0, 0, 0, 0};
+    if (mode) {
+      data.Set({{kGameModeName, 0, HeapString(mode, 0)}});
+      self.Set({{kDataName, 0, data.Value()}});
+    } else {
+      self.Set({});
+    }
+    const int32_t slot = 0;
+    std::memcpy(machine.data() + 0x90, &slot, 4);
+    const uint64_t self_value = self.Value();
+    std::memcpy(machine.data() + 0x80, &self_value, 8);
+    const uint64_t base = reinterpret_cast<uint64_t>(stack.data());
+    std::memcpy(machine.data() + 0xa0, &base, 8);
+    const uint64_t block = reinterpret_cast<uint64_t>(bytecode.data.data());
+    std::memcpy(frame.data() + frame.size() - 0x3c8, &block, 8);
+    regs.rbp = reinterpret_cast<uint64_t>(frame.data() + frame.size());
+    regs.r10 = reinterpret_cast<uint64_t>(machine.data());
+    if (apply) script_sites_apply(bytecode.data.data(), bytecode.data.size(), &build, SCRIPT_HOSTING_BIT);
+  }
+  ~HostingVm() { script_traps_reset(); }
+
+  // The store at `action`'s site of `value` into a table holding `fields`; returns the value the game then stores.
+  uint64_t Store(ScriptAction action, uint64_t value, std::vector<Entry> fields = {}, size_t pushed = 2, int nth = 0) {
+    std::sort(fields.begin(), fields.end(), [](const Entry& a, const Entry& b) { return a.hash < b.hash; });
+    target.Set(fields);
+    stack = {value, target.Value(), 0, 0};
+    const uint64_t top = reinterpret_cast<uint64_t>(stack.data() + pushed);
+    std::memcpy(machine.data() + 0x98, &top, 8);
+    regs.r11 = reinterpret_cast<uint64_t>(bytecode.data.data() + bytecode.code_base + HostingOffset(action, nth));
+    regs.rbx = SCRIPT_TRAP_OPCODE;
+    script_trap_handler(&regs);
+    CHECK(regs.rbx == 0x14);
+    return stack[0];
+  }
+};
+
+constexpr ScriptAction kRestoreInvasion = SCRIPT_ACTION_HOSTING_RESTORE_INVASION,
+                       kRestorePrivate = SCRIPT_ACTION_HOSTING_RESTORE_PRIVATE,
+                       kRestoreFriends = SCRIPT_ACTION_HOSTING_RESTORE_FRIENDS,
+                       kSquadPrivate = SCRIPT_ACTION_HOSTING_SQUAD_PRIVATE,
+                       kSquadFriends = SCRIPT_ACTION_HOSTING_SQUAD_FRIENDS,
+                       kSquadInvasion = SCRIPT_ACTION_HOSTING_SQUAD_INVASION;
+
+void TestHostingSiteTables() {
+  for (ScriptAction action : {kRestoreInvasion, kRestorePrivate, kRestoreFriends, kSquadPrivate, kSquadFriends, kSquadInvasion,
+                              SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, SCRIPT_ACTION_HOSTING_TOUCH_INVASION})
+    CHECK(script_site_cheat_bit(action) == SCRIPT_HOSTING_BIT);
+  CHECK((SCRIPT_HOSTING_BIT & aln::cheats::kHookedEverywhere) == 0 && SCRIPT_HOSTING_BIT != SCRIPT_INVASION_BIT);
+  for (const char* key : aln::cheats::kSupportedBuilds) {
+    const ScriptBuild* build = script_hook_build(key);
+    CHECK(build && script_build_hosting(build) == SCRIPT_HOSTING_BIT);
+    CHECK(build && (script_build_cheats(build) & SCRIPT_HOSTING_BIT) == 0);
+  }
+  CHECK(script_build_hosting(nullptr) == 0);
+  Fixture f = MakeBytecode(kCode);
+  Sites s(f);
+  CHECK(script_build_hosting(&s.build) == 0);
+  CHECK(script_sites_verify(f.data.data(), f.data.size(), &s.build, SCRIPT_HOSTING_BIT, &why_sink()) == 0);
+
+  HostingVm vm("normal", false);
+  const char* why = "";
+  CHECK(script_sites_verify(vm.bytecode.data.data(), vm.bytecode.data.size(), &vm.build, SCRIPT_HOSTING_BIT, &why) ==
+        SCRIPT_HOSTING_BIT);
+  CHECK(script_sites_apply(vm.bytecode.data.data(), vm.bytecode.data.size(), &vm.build, SCRIPT_HOSTING_BIT) == SCRIPT_HOSTING_BIT);
+  CHECK(script_traps_active() == SCRIPT_HOSTING_BIT);
+  for (const HostingRow& row : kHostingRows)
+    CHECK(vm.bytecode.data[vm.bytecode.code_base + row.offset] == SCRIPT_TRAP_OPCODE);
+
+  // One changed site makes the whole group unavailable: a half-trapped mission screen would drift apart.
+  for (const HostingRow& row : kHostingRows) {
+    HostingVm changed("normal", false);
+    changed.bytecode.data[changed.bytecode.code_base + row.offset - 1] ^= 0xff;
+    CHECK(script_sites_verify(changed.bytecode.data.data(), changed.bytecode.data.size(), &changed.build, SCRIPT_HOSTING_BIT,
+                              &why) == 0);
+  }
+}
+
+void TestHostingUseGameSetting() {
+  runtime_hosting_reset();
+  CHECK(!runtime_hosting_wanted());
+  runtime_hosting_configure("everyone", "maybe");
+  CHECK(!runtime_hosting_wanted());
+  for (const char* mode : {"normal", "hardcore", "menu"}) {
+    HostingVm vm(mode);
+    for (uint64_t value : {kTrue, kFalse}) {
+      for (ScriptAction action : {kRestoreInvasion, kRestorePrivate, kRestoreFriends, kSquadPrivate, kSquadFriends, kSquadInvasion})
+        CHECK(vm.Store(action, value) == value);
+      CHECK(vm.Store(kSquadInvasion, kTrue, {{kIsPrivateName, 0, kTrue}}) == kTrue);
+    }
+  }
+  HostingVm none(nullptr);
+  CHECK(none.Store(kRestorePrivate, kTrue) == kTrue && none.Store(kRestoreInvasion, kFalse) == kFalse);
+  runtime_hosting_reset();
+}
+
+void TestHostingVisibilityChoices() {
+  struct Case {
+    const char* choice;
+    uint64_t is_private, friends_only;
+  };
+  for (const Case& c : {Case{"public", kFalse, kFalse}, Case{"friends", kFalse, kTrue}, Case{"invite", kTrue, kFalse}}) {
+    for (const char* mode : {"normal", "hardcore"}) {
+      runtime_hosting_configure(c.choice, "game");
+      CHECK(runtime_hosting_wanted());
+      HostingVm vm(mode);
+      for (uint64_t saved : {kTrue, kFalse}) {
+        CHECK(vm.Store(kRestorePrivate, saved) == c.is_private);
+        CHECK(vm.Store(kRestoreFriends, saved) == c.friends_only);
+        CHECK(vm.Store(kSquadPrivate, saved) == c.is_private);
+        CHECK(vm.Store(kSquadFriends, saved) == c.friends_only);
+      }
+      // The invasion switch is another option, left to the game; Invite Only clears it in Normal missions as the game does.
+      const bool cleared = std::strcmp(c.choice, "invite") == 0 && std::strcmp(mode, "normal") == 0;
+      CHECK(vm.Store(kRestoreInvasion, kTrue) == (cleared ? kFalse : kTrue) && vm.Store(kRestoreInvasion, kFalse) == kFalse);
+    }
+  }
+  runtime_hosting_reset();
+}
+
+void TestHostingInvasionChoices() {
+  const auto stored = [](const char* visibility, const char* invasion, const char* mode, uint64_t saved, bool squad = false,
+                         uint64_t message_private = kFalse) {
+    runtime_hosting_configure(visibility, invasion);
+    HostingVm vm(mode);
+    return vm.Store(squad ? kSquadInvasion : kRestoreInvasion, saved,
+                    squad ? std::vector<Entry>{{kIsPrivateName, 0, message_private}} : std::vector<Entry>{});
+  };
+  for (bool squad : {false, true}) {
+    CHECK(stored("game", "on", "normal", kFalse, squad) == kTrue && stored("game", "on", "normal", kTrue, squad) == kTrue);
+    CHECK(stored("game", "off", "normal", kTrue, squad) == kFalse && stored("game", "off", "normal", kFalse, squad) == kFalse);
+    // Hardcore invasion cannot be turned off: an explicit choice starts it allowed.
+    CHECK(stored("game", "off", "hardcore", kFalse, squad) == kTrue && stored("game", "on", "hardcore", kFalse, squad) == kTrue);
+    // A mode that is not known never starts invasion off, and On never needs the mode.
+    CHECK(stored("game", "off", "menu", kTrue, squad) == kTrue && stored("game", "on", "menu", kFalse, squad) == kTrue);
+    CHECK(stored("game", "on", nullptr, kFalse, squad) == kTrue && stored("game", "off", nullptr, kTrue, squad) == kTrue);
+    // The game's Invite Only option clears invasion; the choice Invite Only starts with it off.
+    CHECK(stored("invite", "on", "normal", kTrue, squad) == kFalse && stored("invite", "game", "normal", kTrue, squad) == kFalse);
+    CHECK(stored("friends", "on", "normal", kFalse, squad) == kTrue && stored("public", "off", "normal", kTrue, squad) == kFalse);
+  }
+  // The squad message the game builds from saved options never combines a private squad with invasion, outside Hardcore.
+  CHECK(stored("game", "on", "normal", kFalse, true, kTrue) == kFalse);
+  CHECK(stored("game", "on", "hardcore", kFalse, true, kTrue) == kTrue);
+  CHECK(stored("game", "on", "normal", kFalse, true, kFalse) == kTrue);
+  CHECK(stored("game", "on", "normal", kFalse, true, 0) == kTrue);
+  runtime_hosting_reset();
+}
+
+void TestHostingInGameChanges() {
+  runtime_hosting_configure("friends", "off");
+  HostingVm vm("normal");
+  CHECK(vm.Store(kRestoreFriends, kFalse) == kTrue && vm.Store(kRestoreInvasion, kTrue) == kFalse);
+  // The player picks another visibility: the preference no longer replaces it, the invasion preference still does.
+  vm.Store(SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, kFalse);
+  CHECK(vm.Store(kRestorePrivate, kTrue) == kTrue && vm.Store(kRestoreFriends, kFalse) == kFalse);
+  CHECK(vm.Store(kSquadPrivate, kTrue) == kTrue && vm.Store(kSquadFriends, kFalse) == kFalse);
+  CHECK(vm.Store(kRestoreInvasion, kTrue) == kFalse);
+  // Then the invasion switch: the game's value stays, whichever it is, every time the screen opens.
+  vm.Store(SCRIPT_ACTION_HOSTING_TOUCH_INVASION, kTrue);
+  for (int opened = 0; opened < 3; ++opened) {
+    CHECK(vm.Store(kRestoreInvasion, kTrue) == kTrue && vm.Store(kRestoreInvasion, kFalse) == kFalse);
+    CHECK(vm.Store(kSquadInvasion, kTrue) == kTrue && vm.Store(kSquadInvasion, kFalse) == kFalse);
+  }
+  // Every one of the touch sites counts, and a touch never changes the value.
+  runtime_hosting_configure("public", "on");
+  HostingVm other("normal");
+  CHECK(other.Store(kRestorePrivate, kTrue) == kFalse);
+  for (int nth = 0; nth < 4; ++nth) {
+    runtime_hosting_configure("public", "on");
+    CHECK(other.Store(SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, kTrue, {}, 2, nth) == kTrue);
+    CHECK(other.Store(kRestorePrivate, kTrue) == kTrue);
+  }
+  CHECK(other.Store(kRestoreInvasion, kFalse) == kTrue);
+  // A new configuration forgets the player's changes (a new session).
+  runtime_hosting_configure("public", "on");
+  CHECK(other.Store(kRestorePrivate, kTrue) == kFalse && other.Store(kRestoreInvasion, kFalse) == kTrue);
+  runtime_hosting_reset();
+}
+
+void TestHostingStackGuards() {
+  runtime_hosting_configure("invite", "on");
+  HostingVm vm("normal");
+  // Fewer than two values on the stack: nothing is read or written.
+  CHECK(vm.Store(kRestorePrivate, kFalse, {}, 1) == kFalse && vm.Store(kRestoreInvasion, kTrue, {}, 0) == kTrue);
+  // The target is not a table: the game's value stays.
+  vm.stack = {kFalse, I(3), 0, 0};
+  const uint64_t top = reinterpret_cast<uint64_t>(vm.stack.data() + 2);
+  std::memcpy(vm.machine.data() + 0x98, &top, 8);
+  vm.regs.r11 = reinterpret_cast<uint64_t>(vm.bytecode.data.data() + vm.bytecode.code_base + HostingOffset(kRestorePrivate));
+  vm.regs.rbx = SCRIPT_TRAP_OPCODE;
+  script_trap_handler(&vm.regs);
+  CHECK(vm.regs.rbx == 0x14 && vm.stack[0] == kFalse);
+  // Online Play locks the cheat traps, never this one.
+  for (int online : {0, 1}) {
+    runtime_cheats_set_online(online);
+    CHECK(vm.Store(kRestorePrivate, kFalse) == kTrue);
+  }
+  runtime_cheats_set_online(0);
+  runtime_hosting_reset();
+}
+
+void TestRealHostingSites() {
+  for (const char* key : {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"}) {
+    const std::filesystem::path stream = std::filesystem::path(ALN_SOURCE_DIR) / "game" / "prepared" / key / "stream.dat";
+    const ExitGameScriptSite* block = exit_game_script_site(key);
+    const ScriptBuild* build = script_hook_build(key);
+    if (!block || !build || !std::filesystem::exists(stream)) {
+      std::printf("  skipped the real hosting sites of %s: not prepared\n", key);
+      continue;
+    }
+    std::ifstream in(stream, std::ios::binary);
+    in.seekg(std::streamoff(block->block + EXIT_GAME_BLOCK_HEADER));
+    std::vector<uint8_t> compressed(block->zsize);
+    in.read(reinterpret_cast<char*>(compressed.data()), std::streamsize(compressed.size()));
+    std::vector<uint8_t> data(block->dsize);
+    uLongf size = block->dsize;
+    CHECK(uncompress(data.data(), &size, compressed.data(), uLong(compressed.size())) == Z_OK && size == block->dsize);
+    const char* why = "";
+    const unsigned verified = script_sites_verify(data.data(), data.size(), build, SCRIPT_HOSTING_BIT, &why);
+    if (verified != SCRIPT_HOSTING_BIT) std::printf("  %s hosting sites: %s\n", key, why);
+    CHECK(verified == SCRIPT_HOSTING_BIT);
+    const std::vector<uint8_t> original(data.begin() + build->code_base, data.begin() + build->code_base + build->code_size);
+    CHECK(script_sites_apply(data.data(), data.size(), build, SCRIPT_HOSTING_BIT) == SCRIPT_HOSTING_BIT);
+    const uint8_t* loaded = data.data() + build->code_base;
+    CHECK(LoaderCalls(loaded, build->code_size) == LoaderCalls(original.data(), original.size()));
+    CHECK(script_traps_deferred() == 0);
+    // Every trap replaces a setf (0x14) and is a site of its own: the 1.00 block has no squad message (3 restore sites and
+    // 5 changes), 1.06 and KR have both (11).
+    size_t trapped = 0;
+    std::vector<uint32_t> offsets;
+    for (uint32_t at = 0; at < build->code_size; ++at) {
+      if (loaded[at] == original[at]) continue;
+      CHECK(loaded[at] == SCRIPT_TRAP_OPCODE && original[at] == 0x14);
+      offsets.push_back(at);
+      ++trapped;
+    }
+    CHECK(trapped == (std::strcmp(key, "CUSA00062-1.00") == 0 ? 8u : 11u));
+    // The interpreter's addressing on the real block: each trap resumes the replaced opcode and reads nothing it should not.
+    std::array<uint8_t, 0x100> machine{};
+    std::array<uint8_t, 0x400> frame{};
+    const uint64_t block_address = reinterpret_cast<uint64_t>(data.data());
+    std::memcpy(frame.data() + frame.size() - 0x3c8, &block_address, 8);
+    GuestRegs regs{};
+    regs.rbp = reinterpret_cast<uint64_t>(frame.data() + frame.size());
+    regs.r10 = reinterpret_cast<uint64_t>(machine.data());
+    for (uint32_t at : offsets) {
+      regs.r11 = block_address + build->code_base + at;
+      regs.rbx = SCRIPT_TRAP_OPCODE;
+      script_trap_handler(&regs);
+      CHECK(regs.rbx == 0x14);
+    }
+    std::printf("  %s: %zu hosting sites verified and trapped\n", key, trapped);
+    script_traps_reset();
+  }
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   script_resolver_set_verified(1);
@@ -5324,6 +6297,23 @@ int main(int argc, char** argv) {
   RunNoClip();
   TestTableStub();
   TestRealBytecode();
+  TestInvasionSiteTables();
+  TestInvasionSiteApply();
+  TestInvasionHandler();
+  TestInvaderMission();
+  TestInvasionObserved();
+  TestInvasionLifecycle();
+  TestInvaderRequestLifecycle();
+  TestInvasionInvitationSequence();
+  TestInvasionRefusals();
+  TestRealInvasionSite();
+  TestHostingSiteTables();
+  TestHostingUseGameSetting();
+  TestHostingVisibilityChoices();
+  TestHostingInvasionChoices();
+  TestHostingInGameChanges();
+  TestHostingStackGuards();
+  TestRealHostingSites();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

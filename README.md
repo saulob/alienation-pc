@@ -168,7 +168,8 @@ The launcher's **Online** page provides:
 
 - an **Online play** switch (with it Off the game runs fully offline) and your **Online name**
 - your **Friend Code**, **Friends** and **friend requests**
-- the public **Lobby** and public rooms, with **Join**
+- **Hosting Preferences** (Online > Settings): **Default Visibility** and **Allow Invasion**, saved with Use Game Setting as the default. They are the starting choice of the mission screen and of the squad it creates, applied when the game starts with Online play on (the saved game options are not changed); the options in the game stay changeable and keep your change until you restart the game. Hardcore invasion cannot be turned off, and Invite Only missions never allow it. Not yet verified in a running game
+- the **Lobby**, one list of players and the public squads they host, with **Join**, each squad's invasion state (Invasion Allowed, Disabled or In Progress), **Invade** (experimental, see below) and **Add Friend**
 - **Connection status** and a **Connection test**
 - **invitations**, with **Accept and play**
 
@@ -189,6 +190,8 @@ How it works:
 
 In game, the squad menus offer Create Squad, Join Squad, Friends only, Invite only and Invite friends.
 
+**Invasion (experimental, not yet played):** **Invade** on a public room starts the game and enters that squad as its invader, through the game's own invader join, as the in-game Invade Mission does. It is offered only when the host's game allows invasion (a Hardcore host cannot turn it off), the squad has no invader, is public and has a free seat; hover the button to see why it is unavailable. Only a verified character without cheats, of the same game mode as the squad (Normal with Normal, Hardcore with Hardcore, never mixed), may invade; Hardcore invasion has not been exercised in game; the online service refuses anything else and the game's log names the reason. An Invade is never turned into a cooperative Join, not even by the game's own automatic retry after a refusal; the game shows why when your character cannot invade. A complete invasion match between two PCs has not been tested yet, so Invasion and Defense rankings may stay empty.
+
 **Testing notes:** online 2-player games have been played by hand. Squads of 3 and 4 players are verified headlessly (protocol, rooms, invitations, relay) and have had less manual gameplay testing. Weekly missions (TSS) and the UNX online and global missions are unavailable. Technical details and known limits: [docs/ONLINE.md](docs/ONLINE.md).
 
 <img width="1344" height="795" alt="2026-11-13_18-06" src="https://github.com/user-attachments/assets/d945d243-91bb-44ab-b114-f2f52b2ac0e3" />
@@ -201,7 +204,7 @@ Above the tabs, summary cards show **Ranked Countries**, your **Country Rank**, 
 
 - **Country**: a **Your Country / Region** card, then Rank, flag, country or region name and Average XP. Your country is the one saved on the Online page; it is never guessed. The average is per ranked player over all counted missions; no weekly period applies.
 - **Ark Ship**: a compact filter row (**Squad Type**: 1 Bio-specialist, 1 Tank, 1 Saboteur, 2, 3 and 4 Players; **Normal** or **Hardcore**; **Global** or **Friends Only**), cards for your rank, score, date and the number of ranked players on that board, then Rank, Player, Score and Date. The original board title is "Mothership rounds cleared"; the column is Score.
-- **Invasion**: the same layout for the two Invasion boards (**Invasion** and **Defense**) with **Global** or **Friends Only**. Invasion (player versus player) gameplay is not available in Alienation PC yet, so these boards stay empty until it is restored; they will fill from the same service without a launcher change.
+- **Invasion**: the same layout for the two Invasion boards (**Invasion** and **Defense**) with **Global** or **Friends Only**. Invasion (player versus player) is experimental and has not been played in a complete match yet, so these boards may stay empty; they fill from the same service without a launcher change.
 - **Leagues**: cards for your current league, your rank, the round countdown and your zone, the group's table with its Promotion, Staying and Relegation zones, and a compact league ladder beside it (a row above it when the page is narrow) with yours highlighted, higher leagues first. The nine tiers carry the game's own names for the game version the launcher is set to: Bronze, Silver, Gold, Platinum, Diamond, Warrior, Expert, Master and Elite for 1.06, and Recruit, Trainee, Grunt, Fighter, Soldier, Warrior, Expert, Master and Elite for the Asian build; a version without leagues shows Tier 0 to Tier 8. Names are the English ones. Promotion rewards are applied by the game itself, and league emblems are game artwork that is not shipped or shown.
 - **My Records**: your online name, country and character status (verified, not verified or modified), cards for your country ranking, current league, league position and score, the Ark Ship and Invasion boards you are ranked on, ranking eligibility and Share statistics, and the Ark Ship and Invasion results the service holds for you. Alienation keeps no separate local ranking records.
 

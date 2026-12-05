@@ -351,6 +351,7 @@ public:
         steps.Done("dlc", SDL_GetTicks());
         trophy_page_ = std::make_unique<TrophyPage>(host_, UserDir());
         online_page_ = std::make_unique<OnlinePage>(UserDir());
+        online_page_->SetFlagSource([this](const std::string& code, int height) { return FlagTexture(code, height); });
         rankings_page_ = std::make_unique<RankingsPage>(RankingsHooks{
             [this] { return online_page_ ? &online_page_->Client() : nullptr; },
             [this](const std::string& code, int height) { return FlagTexture(code, height); },

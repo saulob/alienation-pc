@@ -178,3 +178,45 @@ test('refused joins and relayed traffic are counted in memory, then written with
     { dimension: 'relay', value: 'frames', count: 1 },
   ]);
 });
+
+function accountOf(env, name) {
+  return env.host.sql.get('SELECT account FROM accounts WHERE name = ?', name)?.account;
+}
+
+test('rooms.list names the host listing only to a listed reader, so the launcher shows one entry per host', () => {
+  const env = makeLobby({ log: () => {} });
+  const listedHost = host(env, { name: 'ListedHost', online_protocol: 1, lobby: true });
+  host(env, { name: 'QuietHost', online_protocol: 1 });
+  const viewer = greeted(env, { name: 'Viewer', online_protocol: 1, lobby: true });
+  const players = viewer.call('lobby.list').players;
+  const handle = players.find((p) => p.name === 'ListedHost').player;
+  const rooms = viewer.call('rooms.list').rooms;
+  assert.equal(rooms.find((r) => r.host === 'ListedHost').host_player, handle);
+  assert.equal('host_player' in rooms.find((r) => r.host === 'QuietHost'), false);
+  assert.equal(players.some((p) => p.name === 'QuietHost'), false);
+  const unlisted = greeted(env, { name: 'Unlisted', online_protocol: 1 });
+  assert.ok(unlisted.call('rooms.list').rooms.every((r) => !('host_player' in r)));
+  assert.ok(listedHost.room.id);
+});
+
+test('a listed host never sees their own handle on their room row', () => {
+  const env = makeLobby({ log: () => {} });
+  const mine = host(env, { name: 'Mine', online_protocol: 1, lobby: true });
+  assert.ok(mine.client.call('rooms.list').rooms.every((r) => !('host_player' in r)));
+});
+
+test('lobby.list shows a country only for a player who shares statistics', () => {
+  const env = makeLobby({ log: () => {} });
+  const viewer = greeted(env, { name: 'Viewer', online_protocol: 1, lobby: true });
+  greeted(env, { name: 'Sharer', online_protocol: 1, lobby: true });
+  greeted(env, { name: 'Private', online_protocol: 1, lobby: true });
+  greeted(env, { name: 'NoProfile', online_protocol: 1, lobby: true });
+  for (const [name, statistics] of [['Sharer', 1], ['Private', 0]]) {
+    env.host.sql.run(`INSERT INTO unx_players (account, country, statistics, first_login, last_login, logins)
+      VALUES (?, 'br', ?, 1, 1, 1)`, accountOf(env, name), statistics);
+  }
+  const by = Object.fromEntries(viewer.call('lobby.list').players.map((p) => [p.name, p]));
+  assert.equal(by.Sharer.country, 'br');
+  assert.equal('country' in by.Private, false);
+  assert.equal('country' in by.NoProfile, false);
+});

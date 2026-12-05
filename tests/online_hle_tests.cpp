@@ -27,6 +27,7 @@
 #include "online_client.h"
 #include "online_view.h"
 #include "online_status.h"
+#include "runtime_invasion.h"
 #include "runtime_online.h"
 #include "runtime_unx.h"
 #include "startup_phase.h"
@@ -271,6 +272,11 @@ extern "C" int alngpu_choice_begin(const char* title, const char* const* items, 
     return 1;
 }
 extern "C" int alngpu_choice_poll(void) { return g_choice_answer; }
+std::vector<std::string> g_notices;
+extern "C" int alngpu_notice_begin(const char* message) {
+    g_notices.push_back(message);
+    return 1;
+}
 extern "C" int runtime_online_status(void);
 int g_np_signed_in = 0;
 extern "C" int runtime_np_signed_in(void) { return g_np_signed_in; }
@@ -1423,6 +1429,118 @@ void LateJoin(const char* url, const fs::path& base, uint16_t ctx, void* const* 
     for (auto& node : nodes) node->Leave(room);
 }
 
+// INV-D8C742: the game's JoinRoom after its join was made the invader carries the role once; the lobby refuses an invader
+// into a room whose host does not allow invasion, and the game's next, cooperative join of that room is seated.
+void InvaderRole(const char* url, const fs::path& base, uint16_t ctx, void* const* opt) {
+    Mesh nodes;
+    nodes.push_back(std::make_unique<MeshNode>(url, base / "invasion-host", "InvHost"));
+    MeshNode& host = *nodes[0];
+    CHECK(host.ok());
+    if (!host.ok()) return;
+    std::vector<uint8_t> description(0x70);
+    description[0] = 2; // the description version; byte 1 without bit 1: invasion not allowed
+    net::Json create = net::Json::Object();
+    create.set("world", 1);
+    create.set("slots", 4);
+    create.set("flags", int64_t(kPublic));
+    create.set("bin_int", Attrs(0x57, {1}));
+    create.set("bin_ext", Attrs(0x55, description));
+    std::string code;
+    const net::Json made = host.player.Call("room.create", create, &code);
+    CHECK(code == "ok");
+    if (code != "ok") return;
+    host.Seat(made);
+    const uint64_t room = made["room"]["id"].as_u64();
+    runtime_invasion_reset();
+    CHECK(runtime_invasion_join("squad", INVASION_FLAG_TRUE) == 1);
+    CHECK(runtime_invasion_session_join("squad") == 1);
+    runtime_invasion_session_room("squad", room);
+    const Seen::Request* refused = JoinAsGame(ctx, opt, room);
+    CHECK(refused && refused->error == int32_t(0x80550ca2));
+    CHECK(runtime_invasion_take_role(room) == INVASION_ROLE_REFUSED);
+    // A room other than the squad's is never joined, as the invader or cooperatively.
+    CHECK(runtime_invasion_join("squad", INVASION_FLAG_TRUE) == 1);
+    CHECK(runtime_invasion_session_join("squad") == 1);
+    runtime_invasion_session_room("squad", room + 1);
+    uint8_t request[0x28] = {};
+    Wr<uint64_t>(request, 0, room);
+    uint32_t id = 0;
+    CHECK(Fn<Request>("sceNpMatching2JoinRoom")(ctx, request, opt, &id) == int32_t(0x80550ca2));
+    CHECK(runtime_invasion_take_role(room) == INVASION_ROLE_COOPERATIVE);
+    const Seen::Request* joined = JoinAsGame(ctx, opt, room);
+    CHECK(joined && joined->error == 0 && joined->me == 0x20);
+    if (joined && !joined->error) LeaveAsGame(ctx, opt, room);
+    host.Leave(room);
+    runtime_invasion_reset();
+    std::printf("online-hle: INV-D8C742 invader role: refused for an invasion-disabled room, cooperative join seated\n");
+}
+
+// INV-B4F826: the observed runtime sequence against the real Matching2 join. The invitation's early session join passes,
+// the trap sees no invader flag for an unverified character, the game's automatic retries are refused, and its cooperative
+// room.join of the squad's room is never sent, so the host never gains a member. Only an explicit cooperative action ends it.
+void InvadeStaysFailed(const char* url, const fs::path& base, uint16_t ctx, void* const* opt) {
+    Mesh nodes;
+    nodes.push_back(std::make_unique<MeshNode>(url, base / "invasion-failed-host", "InvFailHost"));
+    MeshNode& host = *nodes[0];
+    CHECK(host.ok());
+    if (!host.ok()) return;
+    std::vector<uint8_t> description(0x70);
+    description[0] = 2;
+    description[1] = 2; // invasion allowed, so a cooperative join would be admitted if the guard let it through
+    net::Json create = net::Json::Object();
+    create.set("world", 1);
+    create.set("slots", 4);
+    create.set("flags", int64_t(kPublic));
+    create.set("bin_ext", Attrs(0x55, description));
+    std::string code;
+    const net::Json made = host.player.Call("room.create", create, &code);
+    CHECK(code == "ok");
+    if (code != "ok") return;
+    host.Seat(made);
+    const uint64_t room = made["room"]["id"].as_u64();
+    const auto members = [&] {
+        net::Json ask = net::Json::Object();
+        ask.set("room", net::u64_text(room));
+        return host.player.Call("room.members", ask, &code)["members"].items().size();
+    };
+    CHECK(members() == 1);
+
+    runtime_invasion_reset();
+    runtime_invasion_set_blocker([]() -> const char* { return "the selected character is not verified"; });
+    runtime_invasion_set_intent("squad-x");
+    runtime_invasion_dispatched();
+    CHECK(runtime_invasion_session_join("squad-x") == 1);
+    CHECK(runtime_invasion_join("squad-x", INVASION_FLAG_ABSENT) == 1);
+    CHECK(runtime_invasion_session_join("squad-x") == 0);
+    CHECK(runtime_invasion_session_join("squad-x") == 0);
+    runtime_invasion_session_room("squad-x", room);
+    uint8_t request[0x28] = {};
+    Wr<uint64_t>(request, 0, room);
+    uint32_t id = 0;
+    CHECK(Fn<Request>("sceNpMatching2JoinRoom")(ctx, request, opt, &id) == int32_t(0x80550ca2));
+    CHECK(Fn<Request>("sceNpMatching2JoinRoom")(ctx, request, opt, &id) == int32_t(0x80550ca2));
+    CHECK(members() == 1);
+
+    // INV-C9F274: a new Invade of the squad through the invitation's sequence, whose game never passes the stop_scan store.
+    // The room.join itself decides it (here a blocked character: refused before anything is sent, never cooperative).
+    runtime_invasion_set_intent("squad-x");
+    runtime_invasion_dispatched();
+    CHECK(runtime_invasion_session_join("squad-x") == 1);
+    runtime_invasion_session_room("squad-x", room);
+    CHECK(Fn<Request>("sceNpMatching2JoinRoom")(ctx, request, opt, &id) == int32_t(0x80550ca2));
+    CHECK(runtime_invasion_pending() == 0 && runtime_invasion_request(0) == 0);
+
+    // An explicit cooperative join of the same squad is a new action: nothing refuses it (InvaderRole seats one on the wire).
+    CHECK(runtime_invasion_join("squad-x", INVASION_FLAG_FALSE) == 0);
+    CHECK(runtime_invasion_session_join("squad-x") == 1);
+    runtime_invasion_session_room("squad-x", room);
+    CHECK(runtime_invasion_take_role(room) == INVASION_ROLE_COOPERATIVE);
+    host.Leave(room);
+    runtime_invasion_set_blocker(nullptr);
+    runtime_invasion_reset();
+    std::printf("online-hle: INV-B4F826/C9F274 failed Invade stays failed, the invitation Invade is decided at the room.join, explicit cooperative join not refused\n");
+}
+
 // The launcher while no game runs: the squad invitation arrives at the launcher's lobby link, Accept and play leaves the
 // pending join the game reads at start, and the game enters the inviter's room through the session.
 void LauncherAcceptAndPlay(const char* url, const fs::path& base, uint16_t ctx, void* const* opt) {
@@ -2050,6 +2168,8 @@ int main() {
     const int32_t web = Fn<WebContext>("sceNpWebApiCreateContext")(Fn<WebInit>("sceNpWebApiInitialize")(1, 0x20000), g_settings.online_id.c_str());
     for (int players = 2; players <= 4; ++players) RoomOfSize(players, url, base, ctx, opt, sock, web);
     LateJoin(url, base, ctx, opt, sock);
+    InvaderRole(url, base, ctx, opt);
+    InvadeStaysFailed(url, base, ctx, opt);
 
     // Shutdown in the game's order: abort, shutdown, close; then the context stops.
     CHECK(Fn<Abort>("sceNetSocketAbort")(sock, 0) == 0);

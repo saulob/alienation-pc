@@ -61,10 +61,11 @@ const lastDelivered = (client) => parseRelayFrame(client.binary.at(-1));
 test('hello advertises the relay and its largest payload; a client that did not ask still gets a normal answer', () => {
   const e = env();
   const modern = player(e);
-  const { unx, ...relayCapabilities } = modern.helloReply.capabilities;
+  const { unx, invasion, ...relayCapabilities } = modern.helloReply.capabilities;
   assert.deepEqual(relayCapabilities, { relay_supported: true, relay_max_payload: RELAY.maxPayload });
   assert.deepEqual(CAPABILITIES, relayCapabilities);
   assert.equal(unx.version, 2); // the UNX service is offered beside the relay (unx.test.js)
+  assert.equal(invasion.version, 1); // invasion.test.js
   const legacy = player(e, { relay: false });
   assert.equal(legacy.helloReply.code, 'ok');
   assert.ok(e.logs.some((l) => l.includes('relay: negotiated')));

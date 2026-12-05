@@ -17,6 +17,7 @@
 #include "online_settings.h"
 #include "online_view.h"
 #include "page_margin.h"
+#include "status_icons.h"
 
 namespace aln {
 
@@ -140,23 +141,6 @@ void Title(const trg::Ui& ui, const char* text) {
     ImGui::PopFont();
 }
 
-void Star(ImDrawList* draw, ImVec2 center, float radius, ImU32 color) {
-    ImVec2 points[10];
-    for (int i = 0; i < 10; ++i) {
-        const float r = i % 2 ? radius * 0.45f : radius;
-        const float a = -1.5707963f + float(i) * 0.6283185f;
-        points[i] = ImVec2(center.x + std::cos(a) * r, center.y + std::sin(a) * r);
-    }
-    draw->AddConcavePolyFilled(points, 10, color);
-}
-
-void Shield(ImDrawList* draw, ImVec2 at, float size, ImU32 color) {
-    const float w = size * 0.78f, x = at.x + (size - w) * 0.5f, y = at.y + size * 0.06f, h = size * 0.88f;
-    const ImVec2 points[] = {{x, y + h * 0.16f}, {x + w * 0.5f, y}, {x + w, y + h * 0.16f},
-                             {x + w, y + h * 0.48f}, {x + w * 0.5f, y + h}, {x, y + h * 0.48f}};
-    draw->AddConvexPolyFilled(points, 6, color);
-}
-
 // The coin of a ranking medal: its colour and its place as a numeral in dark ink.
 void DrawMedal(ImVec2 at, float size, Medal medal) {
     ImDrawList* draw = ImGui::GetWindowDrawList();
@@ -167,53 +151,6 @@ void DrawMedal(ImVec2 at, float size, Medal medal) {
     const char text[2] = {char('0' + (medal == Medal::kGold ? 1 : medal == Medal::kSilver ? 2 : 3)), 0};
     const ImVec2 extent = ImGui::CalcTextSize(text);
     draw->AddText(ImVec2(center.x - extent.x * 0.5f, center.y - extent.y * 0.5f), ink, text);
-}
-
-enum class Icon { kNone, kGlobe, kTrophy, kClock, kGroup, kShield, kStar };
-
-struct MarkShape {
-    enum class Kind { kDisc, kRect, kLine, kRing } kind;
-    float v[5];
-};
-using Kind = MarkShape::Kind;
-constexpr MarkShape kGlobeMark[] = {{Kind::kRing, {0.5f, 0.5f, 0.38f, 0.09f}}, {Kind::kLine, {0.12f, 0.5f, 0.88f, 0.5f, 0.07f}},
-                                    {Kind::kLine, {0.5f, 0.12f, 0.5f, 0.88f, 0.07f}}, {Kind::kRing, {0.5f, 0.5f, 0.17f, 0.07f}}};
-constexpr MarkShape kTrophyMark[] = {{Kind::kRect, {0.24f, 0.08f, 0.52f, 0.40f}}, {Kind::kDisc, {0.50f, 0.48f, 0.26f}},
-                                     {Kind::kRing, {0.22f, 0.26f, 0.12f, 0.06f}}, {Kind::kRing, {0.78f, 0.26f, 0.12f, 0.06f}},
-                                     {Kind::kRect, {0.44f, 0.70f, 0.12f, 0.12f}}, {Kind::kRect, {0.28f, 0.84f, 0.44f, 0.10f}}};
-constexpr MarkShape kClockMark[] = {{Kind::kRing, {0.50f, 0.50f, 0.38f, 0.09f}}, {Kind::kLine, {0.50f, 0.50f, 0.50f, 0.26f, 0.08f}},
-                                    {Kind::kLine, {0.50f, 0.50f, 0.68f, 0.60f, 0.08f}}, {Kind::kDisc, {0.50f, 0.50f, 0.05f}}};
-constexpr MarkShape kGroupMark[] = {{Kind::kDisc, {0.18f, 0.40f, 0.10f}}, {Kind::kRect, {0.04f, 0.56f, 0.26f, 0.26f}},
-                                    {Kind::kDisc, {0.82f, 0.40f, 0.10f}}, {Kind::kRect, {0.70f, 0.56f, 0.26f, 0.26f}},
-                                    {Kind::kDisc, {0.50f, 0.30f, 0.14f}}, {Kind::kRect, {0.30f, 0.50f, 0.40f, 0.34f}}};
-
-void DrawIcon(ImDrawList* draw, ImVec2 at, float size, Icon icon, ImU32 color) {
-    const auto point = [&](float x, float y) { return ImVec2(at.x + x * size, at.y + y * size); };
-    if (icon == Icon::kShield) {
-        Shield(draw, at, size, color);
-        return;
-    }
-    if (icon == Icon::kStar) {
-        Star(draw, point(0.5f, 0.54f), size * 0.5f, color);
-        return;
-    }
-    std::span<const MarkShape> shapes;
-    switch (icon) {
-    case Icon::kGlobe: shapes = kGlobeMark; break;
-    case Icon::kTrophy: shapes = kTrophyMark; break;
-    case Icon::kClock: shapes = kClockMark; break;
-    case Icon::kGroup: shapes = kGroupMark; break;
-    default: return;
-    }
-    for (const MarkShape& shape : shapes) {
-        const float* v = shape.v;
-        switch (shape.kind) {
-        case Kind::kDisc: draw->AddCircleFilled(point(v[0], v[1]), v[2] * size, color, 20); break;
-        case Kind::kRect: draw->AddRectFilled(point(v[0], v[1]), point(v[0] + v[2], v[1] + v[3]), color, size * 0.08f); break;
-        case Kind::kLine: draw->AddLine(point(v[0], v[1]), point(v[2], v[3]), color, std::max(1.0f, v[4] * size)); break;
-        case Kind::kRing: draw->AddCircle(point(v[0], v[1]), v[2] * size, color, 24, std::max(1.0f, v[3] * size)); break;
-        }
-    }
 }
 
 enum class Tone { kNone, kGood, kBad, kGold };
@@ -456,7 +393,7 @@ void NameCell(RowLayout& row, trg::Ui& ui, const std::string& name, bool own, bo
         const float star = std::round(12.0f * s);
         row.Center(star);
         const ImVec2 at = ImGui::GetCursorScreenPos();
-        Star(ImGui::GetWindowDrawList(), ImVec2(at.x + star * 0.5f, at.y + star * 0.5f), star * 0.5f, trg::Col(t.accent));
+        DrawStar(ImGui::GetWindowDrawList(), ImVec2(at.x + star * 0.5f, at.y + star * 0.5f), star * 0.5f, trg::Col(t.accent));
         ImGui::Dummy(ImVec2(star, star));
         ImGui::SameLine(0.0f, 4.0f * s);
         available -= star + 4.0f * s;
@@ -537,6 +474,7 @@ void RankingsPage::SendWanted(double now) {
         }
         return;
     }
+    cache_->Settle();
 }
 
 bool RankingsPage::Failed(const std::string& key) const {
@@ -783,7 +721,7 @@ void RankingsPage::DrawTabs(trg::Ui& ui, Access access, double now) {
         const char* refresh = Tr("Refresh");
         const float button = ImGui::CalcTextSize(refresh).x + ImGui::GetStyle().FramePadding.x * 2.0f;
         std::string status;
-        if (cache_->Busy()) {
+        if (cache_->Updating()) {
             status = Tr("Updating...");
         } else if (cache_->last_success()) {
             const int minutes = int((now - *cache_->last_success()) / 60.0);
@@ -791,9 +729,11 @@ void RankingsPage::DrawTabs(trg::Ui& ui, Access access, double now) {
         }
         ImGui::PushFont(nullptr, kHelpSize);
         const float status_w = ImGui::CalcTextSize(status.c_str()).x, status_h = ImGui::GetTextLineHeight();
+        // The row is laid out for the widest status it shows, so a change of status never moves the tabs or the button.
+        const float reserved_w = std::max({status_w, ImGui::CalcTextSize(Tr("Updating...")).x, ImGui::CalcTextSize(Tr("Updated just now")).x});
         ImGui::PopFont();
         const float gap = 8.0f * s;
-        const bool both = right - button - gap - status_w > tabs_right + 12.0f * s;
+        const bool both = right - button - gap - reserved_w > tabs_right + 12.0f * s;
         const bool refresh_only = !both && right - button > tabs_right + 8.0f * s;
         if (both || refresh_only) {
             if (both) {
@@ -813,7 +753,7 @@ void RankingsPage::DrawTabs(trg::Ui& ui, Access access, double now) {
             ImGui::PopFont();
             ImGui::SameLine(right - button);
         }
-        if (ImGui::Button((std::string(refresh) + "###rankings_refresh").c_str(), ImVec2(button, 0))) cache_->Refresh(now);
+        if (ImGui::Button((std::string(refresh) + "###rankings_refresh").c_str(), ImVec2(button, 0))) cache_->RefreshByUser(now);
     }
     ImGui::PopStyleVar(2);
     ImGui::PopFont();
@@ -980,7 +920,7 @@ bool RankingsPage::DrawShowMe(trg::Ui& ui) {
     const float height = ImGui::GetItemRectSize().y, middle = at.y + std::floor(height * 0.5f);
     const float left = at.x + ImGui::GetStyle().FramePadding.x;
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    Star(draw, ImVec2(left + star * 0.5f, middle), star * 0.5f, trg::Col(ui.theme().accent));
+    DrawStar(draw, ImVec2(left + star * 0.5f, middle), star * 0.5f, trg::Col(ui.theme().accent));
     const ImVec2 text = ImGui::CalcTextSize(label);
     draw->AddText(ImVec2(left + star + gap, middle - std::floor(text.y * 0.5f)), ImGui::GetColorU32(ImGuiCol_Text), label);
     return pressed;
@@ -1126,7 +1066,7 @@ void RankingsPage::DrawLeagueLadder(trg::Ui& ui, int current_tier, float width, 
         draw->AddText(ImVec2(text_x, min.y + std::floor((row_h - line) * 0.5f)), ink, label.c_str());
         if (current) {
             const float star = std::round(12.0f * s);
-            Star(draw, ImVec2(max.x - 10.0f * s - star * 0.5f, min.y + row_h * 0.5f), star * 0.5f, ink);
+            DrawStar(draw, ImVec2(max.x - 10.0f * s - star * 0.5f, min.y + row_h * 0.5f), star * 0.5f, ink);
         }
         draw->PopClipRect();
         bottom = y + row_h;
@@ -1164,7 +1104,7 @@ void RankingsPage::DrawLeagueTable(trg::Ui& ui) {
                 const float star = std::round(12.0f * s);
                 layout.Center(star);
                 const ImVec2 at = ImGui::GetCursorScreenPos();
-                Star(ImGui::GetWindowDrawList(), ImVec2(at.x + star * 0.5f, at.y + star * 0.5f), star * 0.5f, trg::Col(t.accent));
+                DrawStar(ImGui::GetWindowDrawList(), ImVec2(at.x + star * 0.5f, at.y + star * 0.5f), star * 0.5f, trg::Col(t.accent));
                 ImGui::Dummy(ImVec2(star, star));
                 ImGui::SameLine(0.0f, 4.0f * s);
                 available -= star + 4.0f * s;
@@ -1341,7 +1281,7 @@ void RankingsPage::DrawMyRecords(trg::Ui& ui, double now) {
             draw->AddCircle(c, r, trg::Col(color), 20, w);
             draw->AddLine(ImVec2(c.x - r * 0.62f, c.y + r * 0.62f), ImVec2(c.x + r * 0.62f, c.y - r * 0.62f), trg::Col(color), w);
         } else {
-            Shield(ImGui::GetWindowDrawList(), at, mark, trg::Col(color));
+            DrawShield(ImGui::GetWindowDrawList(), at, mark, trg::Col(color));
         }
         ImGui::Dummy(ImVec2(mark, mark));
         ImGui::SameLine(0.0f, 5.0f * s);

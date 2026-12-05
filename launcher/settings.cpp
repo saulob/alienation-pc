@@ -66,6 +66,8 @@ constexpr ManagedSetting kBaseSettings[] = {
     {kConnectionTestResultKey, ""},
     {kPingDisplayKey, "0"},
     {kLobbyVisibleKey, "0"},
+    {kHostingVisibilityKey, "game"},
+    {kHostingInvasionKey, "game"},
     {kLauncherXKey, ""},
     {kLauncherYKey, ""},
     {kLauncherWidthKey, ""},
@@ -167,7 +169,7 @@ bool IsValidSetting(std::string_view key, std::string_view value) {
         return std::any_of(std::begin(aln_aspect_ratios), std::end(aln_aspect_ratios),
                            [&](const AlnAspectRatio& aspect) { return value == aspect.key; });
     }
-    if (IsOnlineSetting(key)) {
+    if (IsOnlineSetting(key) || key == kHostingVisibilityKey || key == kHostingInvasionKey) {
         return IsValidOnlineSetting(key, value);
     }
     for (const cheats::CheatInfo& cheat : cheats::kCheats) {

@@ -8,6 +8,7 @@
 #include <sstream>
 
 #include "runtime.h"
+#include "runtime_invasion.h"
 #include "runtime_unx.h"
 #include "unx/cheat_listener.h"
 #include "unx/save_preview.h"
@@ -54,6 +55,11 @@ void CheatApplied() {
         tracker->cheat_used();
         if (first) std::printf("Integrity: a cheat took effect; the characters this session changes are marked\n");
     }
+}
+
+int SessionCheated() {
+    aln::unx::SessionTracker* tracker = Tracker();
+    return tracker && tracker->cheated() ? 1 : 0;
 }
 
 // Saves written while the retired assignment preview existed may hold its entries (unx/save_preview.h); they are removed when the
@@ -105,11 +111,24 @@ void SaveCommitted(const char* host) {
     }
 }
 
+constexpr int kNoLogin = -2;
+int g_login_flags = kNoLogin;
+
+// The character of the last UNX login is the one the game plays; an invasion needs it verified (docs/ONLINE.md, Invasion).
+const char* InvasionBlocker() {
+    if (SessionCheated()) return "a cheat took effect in this session";
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_login_flags == -1) return "the selected character is not verified (this PC did not see it created)";
+    if (g_login_flags > 0) return "the selected character was marked as modified by a cheat";
+    return nullptr;
+}
+
 int FlagsOf(const std::string& character) {
     int flags;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         flags = g_store ? g_store->flags(character) : -1;
+        g_login_flags = flags;
     }
     const char* state = flags < 0 ? "unknown (this PC did not see it created)" : flags == 0 ? "verified" : "modified";
     std::printf("Integrity: character %s is sent to the Worker as %s\n", aln::unx::short_id(character).c_str(), state);
@@ -123,6 +142,7 @@ extern "C" void runtime_integrity_configure(const char* user_dir) {
     g_store = std::make_unique<aln::unx::IntegrityStore>(std::filesystem::path(user_dir ? user_dir : "user") / "unx_integrity.json");
     g_tracker = std::make_unique<aln::unx::SessionTracker>(*g_store, [](const std::string& line) { std::printf("%s\n", line.c_str()); });
     aln::unx::set_cheat_listener(CheatApplied);
+    runtime_invasion_set_blocker(InvasionBlocker);
     runtime_savedata_set_listener(SaveMounted, SaveCommitted);
     runtime_savedata_set_normalizer(NormalizeSave);
     aln::online::unx_set_integrity_source(FlagsOf);

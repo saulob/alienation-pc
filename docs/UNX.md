@@ -355,8 +355,9 @@ The Worker's `unx_players.country` is the player's country; the launcher and the
   listed. The calls are made with the player's lobby account; nothing goes to Sony.
 - Not verified on 1.00 and KR: the request manager's poll loop and the result callback (the entry converter and the call
   setup are byte-identical in all three builds, checked). The two game-data calls are not served.
-- Invasion: the mission screen's `INVASION: Allowed` is the original PvP setting, which this port only exposes. Only the two
-  Invasion leaderboards are served; nothing implements invasion matchmaking or the invader's session, and no log has shown one.
+- Invasion: the mission screen's `INVASION: Allowed` is the original PvP setting. The invader's join is the game's own
+  (docs/ONLINE.md, Invasion); the lobby judges it and the two Invasion leaderboards are served. No invasion match has been
+  played yet.
 
 ## How the port serves it
 
@@ -469,7 +470,11 @@ a character's integrity; `score.record`, `submitMissionEndStats`, `login` and `j
   order of the three armors inside it is checked in the scripts of all three builds: the score submit code adds 6 when the mission is
   not `normal` to the squad index (one player: `health_regen` 0, `shield_armor` 1, any other armor 2; two players 3; three 4;
   four 5), the Leaderboard screen shows table name `TABLE%d_NAME` for the board modulo 6 and switches mode by 6, and cycles the
-  Invasion boards over 12 and 13 (`wrap_range_closed`, names Invasion and Defense). The 1.06 scripts hold no Invasion score submit.
+  Invasion boards over 12 and 13 (`wrap_range_closed`, names Invasion and Defense). All three builds submit Invasion scores
+  (`[INVASION/DEFENSE] Score ... submit to board`): a defender killing the invader adds 1 to the save's cumulative
+  `INVADERS_KILLED` and submits it to board 13 (Defense); the invader killing a defender adds the kill's points to
+  `DEFENDERS_KILLED` and submits it to board 12 (Invasion). The scores are cumulative, so a repeated submit of the same
+  total changes nothing under keep-best.
 - **Leagues**: the nine tiers are `tier_index` 0 to 8 (a promotion adds 1, a new player starts at 0). The league texts are
   localization strings looked up by key, not script literals: the Stated block only holds the defaults "TIER0" to "TIER8", and
   the English localization block of each build (a RAWD block of `stream.dat`: CUSA00062 1.06 at 0x3cac1840, CUSA04430 1.00 at

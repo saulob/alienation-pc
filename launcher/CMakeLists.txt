@@ -37,6 +37,7 @@ find_package(PNG REQUIRED)
 # sources itself, so it never links these copies.
 add_library(aln_site_checks STATIC ${PROJECT_SOURCE_DIR}/src/exit_game.c ${PROJECT_SOURCE_DIR}/src/guest_hook.c
     ${PROJECT_SOURCE_DIR}/src/online_status.c ${PROJECT_SOURCE_DIR}/src/runtime_cheats.cpp ${PROJECT_SOURCE_DIR}/src/script_hook.cpp
+    ${PROJECT_SOURCE_DIR}/src/runtime_hosting.cpp ${PROJECT_SOURCE_DIR}/src/runtime_invasion.cpp
     ${PROJECT_SOURCE_DIR}/src/skip_intro.c ${PROJECT_SOURCE_DIR}/src/stepper_diag.c ${PROJECT_SOURCE_DIR}/src/ultrawide_camera.c)
 target_include_directories(aln_site_checks PUBLIC ${PROJECT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 set_target_properties(aln_site_checks PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)

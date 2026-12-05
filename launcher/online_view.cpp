@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 #include <tuple>
 
 #include "net/online_config.h"
@@ -22,8 +23,7 @@ const char* OnlineTabLabel(OnlineTab tab) {
     return "";
 }
 
-std::vector<OnlineSection> OnlinePageSections(bool on, OnlineTab tab, size_t friend_requests, bool lobby_visible,
-                                              size_t invitations) {
+std::vector<OnlineSection> OnlinePageSections(bool on, OnlineTab tab, size_t friend_requests, size_t invitations) {
     if (!on) {
         return {OnlineSection::kOnlinePlay};
     }
@@ -32,7 +32,7 @@ std::vector<OnlineSection> OnlinePageSections(bool on, OnlineTab tab, size_t fri
     switch (tab) {
     case OnlineTab::kSettings:
         for (const OnlineSection section : {OnlineSection::kOnlineName, OnlineSection::kUnxCountry, OnlineSection::kUnxStatistics,
-                                            OnlineSection::kFriendCode, OnlineSection::kConnectionTest}) {
+                                            OnlineSection::kHostingPreferences, OnlineSection::kFriendCode, OnlineSection::kConnectionTest}) {
             sections.push_back(section);
         }
         break;
@@ -46,11 +46,8 @@ std::vector<OnlineSection> OnlinePageSections(bool on, OnlineTab tab, size_t fri
         sections.push_back(OnlineSection::kFriends);
         break;
     case OnlineTab::kLobby:
-        sections.push_back(OnlineSection::kPublicRooms);
         sections.push_back(OnlineSection::kLobbyVisibility);
-        if (lobby_visible) {
-            sections.push_back(OnlineSection::kLobbyPlayers);
-        }
+        sections.push_back(OnlineSection::kLobbyList);
         break;
     }
     return sections;
@@ -214,6 +211,10 @@ std::vector<PublicRoom> ReadPublicRooms(const net::Json& rows) {
             if (id == 0x4d) room.game_mode = int(value);
             if (id == 0x4f) room.world_level = int(value);
         }
+        room.host_player = row["host_player"].as_string();
+        room.invasion = row["invasion"].as_string();
+        if (room.invasion != "allowed" && room.invasion != "disabled" && room.invasion != "active") room.invasion.clear();
+        room.invadable = room.invasion == "allowed" && row["invadable"].as_bool();
         if (room.host.empty() || room.players < 1 || room.slots < room.players) continue;
         rooms.push_back(std::move(room));
     }
@@ -225,9 +226,23 @@ std::string PublicRoomStatus(const PublicRoom& room) {
     text += room.joinable ? "Joinable" : "Full";
     if (room.game_mode >= 0) text += room.game_mode & 1 ? " \xC2\xB7 Hardcore" : " \xC2\xB7 Normal";
     if (room.world_level > 0) text += " \xC2\xB7 World level " + std::to_string(room.world_level);
+    if (room.invasion == "allowed") text += " \xC2\xB7 Invasion Allowed";
+    if (room.invasion == "disabled") text += " \xC2\xB7 Invasion Disabled";
+    if (room.invasion == "active") text += " \xC2\xB7 Invasion In Progress";
     if (!room.version.empty()) text += " \xC2\xB7 v" + room.version;
     text += " \xC2\xB7 " + (room.minutes < 1 ? std::string("just opened") : std::to_string(room.minutes) + " min");
     return text;
+}
+
+std::string InvadeBlocker(const PublicRoom& room, int invasion_version) {
+    if (invasion_version < 1) return "The lobby does not offer Invasion yet.";
+    if (room.session.empty()) return "This squad cannot be entered from the launcher.";
+    if (room.invasion.empty()) return "The host's game does not say whether it allows invasion.";
+    if (room.invasion == "disabled") return "The host does not allow invasion.";
+    if (room.invasion == "active") return "The squad already has an invader.";
+    if (!room.joinable) return "The squad is full or closed.";
+    if (!room.invadable) return "This squad cannot be invaded now.";
+    return {};
 }
 
 std::string FriendRequestText(const OnlinePlayer& sender) {
@@ -260,8 +275,9 @@ std::string SquadInvitationText(const SquadInvitation& invitation, const std::st
            (invitation.minutes < 1 ? std::string("just now") : std::to_string(invitation.minutes) + " min ago");
 }
 
-std::string PendingJoinText(const std::string& session, const std::string& invitation, int64_t unix_seconds) {
-    return "session=" + session + "\ninvitation=" + invitation + "\ntime=" + std::to_string(unix_seconds) + "\n";
+std::string PendingJoinText(const std::string& session, const std::string& invitation, int64_t unix_seconds, bool invade) {
+    return "session=" + session + "\ninvitation=" + invitation + "\ntime=" + std::to_string(unix_seconds) + "\n" +
+           (invade ? "mode=invade\n" : "");
 }
 
 void SortLobbyPlayers(std::vector<LobbyPlayer>& players) {
@@ -288,6 +304,7 @@ std::vector<LobbyPlayer> ReadLobbyPlayers(const net::Json& rows) {
     for (const net::Json& row : rows.items()) {
         const std::string state = row["state"].as_string();
         LobbyPlayer player{row["player"].as_string(), row["name"].as_string(), row["version"].as_string()};
+        player.country = row["country"].as_string();
         if (player.player.empty() || player.name.empty()) {
             continue;
         }
@@ -311,12 +328,121 @@ std::string LobbyUpdatedText(int minutes) {
 
 LobbyAction LobbyActionOf(LobbyRelation relation) {
     switch (relation) {
-    case LobbyRelation::kNone: return {"Send friend request", true, false};
+    case LobbyRelation::kNone: return {"Add Friend", true, false};
     case LobbyRelation::kPending: return {"Pending", false, false};
     case LobbyRelation::kFriend: return {"Friend", false, false};
     case LobbyRelation::kIncoming: return {"Accept", true, true, true};
     }
     return {};
+}
+
+std::vector<LobbyEntry> MergeLobby(const std::vector<LobbyPlayer>& players, const std::vector<PublicRoom>& rooms) {
+    std::vector<LobbyEntry> entries;
+    entries.reserve(players.size() + rooms.size());
+    std::map<std::string, size_t> by_handle;
+    for (const LobbyPlayer& p : players) {
+        by_handle.emplace(p.player, entries.size());
+        LobbyEntry entry;
+        entry.name = p.name;
+        entry.player = p.player;
+        entry.country = p.country;
+        entry.version = p.version;
+        entry.relation = p.relation;
+        entry.listed = true;
+        entries.push_back(std::move(entry));
+    }
+    for (const PublicRoom& room : rooms) {
+        const auto found = room.host_player.empty() ? by_handle.end() : by_handle.find(room.host_player);
+        if (found != by_handle.end() && !entries[found->second].hosting) {
+            LobbyEntry& entry = entries[found->second];
+            entry.hosting = true;
+            entry.room = room;
+            if (entry.version.empty()) entry.version = room.version;
+            continue;
+        }
+        LobbyEntry entry;
+        entry.name = room.host;
+        entry.version = room.version;
+        entry.hosting = true;
+        entry.room = room;
+        if (found != by_handle.end()) {
+            const LobbyEntry& host = entries[found->second];
+            entry.name = host.name;
+            entry.player = host.player;
+            entry.country = host.country;
+            entry.relation = host.relation;
+        }
+        entries.push_back(std::move(entry));
+    }
+    const auto rank = [](const LobbyEntry& e) {
+        if (e.relation == LobbyRelation::kIncoming) return 0;
+        if (e.relation == LobbyRelation::kPending) return 1;
+        if (e.hosting) return 2;
+        return e.relation == LobbyRelation::kFriend ? 3 : 4;
+    };
+    const auto folded = [](std::string text) {
+        for (char& c : text) c = char(std::tolower(static_cast<unsigned char>(c)));
+        return text;
+    };
+    std::stable_sort(entries.begin(), entries.end(), [&](const LobbyEntry& a, const LobbyEntry& b) {
+        return std::tuple(rank(a), folded(a.name), a.room.session, a.player) < std::tuple(rank(b), folded(b.name), b.room.session, b.player);
+    });
+    return entries;
+}
+
+std::string RoomOpenedText(int minutes) {
+    if (minutes < 1) return "Room just opened";
+    if (minutes < 60) return "Room opened " + std::to_string(minutes) + " min ago";
+    if (minutes < 60 * 24) return "Room opened " + std::to_string(minutes / 60) + " h ago";
+    const int days = minutes / (60 * 24);
+    return "Room opened " + std::to_string(days) + (days == 1 ? " day ago" : " days ago");
+}
+
+LobbyEntryLines LobbyEntryLinesOf(const LobbyEntry& entry) {
+    const char* dot = " \xC2\xB7 ";
+    LobbyEntryLines lines;
+    if (!entry.hosting) {
+        lines.primary = "Online";
+        if (!entry.version.empty()) lines.primary += dot + std::string("v") + entry.version;
+        return lines;
+    }
+    const PublicRoom& room = entry.room;
+    lines.primary = std::string("In a squad") + dot + std::to_string(room.players) + "/" + std::to_string(room.slots) + " players";
+    if (room.game_mode >= 0) lines.primary += dot + std::string(room.game_mode & 1 ? "Hardcore" : "Normal");
+    if (room.world_level > 0) lines.primary += dot + std::string("World level ") + std::to_string(room.world_level);
+    if (!room.version.empty()) lines.primary += dot + std::string("v") + room.version;
+    lines.indicators.push_back(room.joinable ? LobbyIndicator{"Joinable", LobbyTone::kGood, LobbyMark::kNone}
+                                             : LobbyIndicator{"Full", LobbyTone::kWarn, LobbyMark::kNone});
+    if (room.invasion == "allowed") lines.indicators.push_back({"Invasion Allowed", LobbyTone::kGood, LobbyMark::kSwords});
+    if (room.invasion == "disabled") lines.indicators.push_back({"Invasion Disabled", LobbyTone::kMuted, LobbyMark::kShield});
+    if (room.invasion == "active") lines.indicators.push_back({"Invasion In Progress", LobbyTone::kDanger, LobbyMark::kSwords});
+    lines.indicators.push_back({RoomOpenedText(room.minutes), LobbyTone::kMuted, LobbyMark::kClock});
+    return lines;
+}
+
+std::string LobbyEntryStatus(const LobbyEntry& entry) {
+    const LobbyEntryLines lines = LobbyEntryLinesOf(entry);
+    std::string text = lines.primary;
+    for (const LobbyIndicator& indicator : lines.indicators) text += " \xC2\xB7 " + indicator.text;
+    return text;
+}
+
+LobbyEntryActions LobbyEntryActionsOf(const LobbyEntry& entry, int invasion_version) {
+    LobbyEntryActions actions;
+    if (!entry.hosting) {
+        actions.join_blocker = actions.invade_blocker = "This player is not in a public squad.";
+    } else {
+        if (entry.room.session.empty()) actions.join_blocker = "This squad cannot be entered from the launcher.";
+        else if (!entry.room.joinable) actions.join_blocker = "The squad is full or closed.";
+        actions.invade_blocker = InvadeBlocker(entry.room, invasion_version);
+    }
+    actions.friend_action = LobbyActionOf(entry.relation);
+    if (entry.player.empty()) {
+        actions.friend_action.enabled = false;
+        actions.friend_action.decline = false;
+        actions.friend_blocker = "This player is not visible in the Lobby: add them with their friend code.";
+    }
+    return actions;
 }
 
 } // namespace aln

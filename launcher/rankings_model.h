@@ -211,6 +211,13 @@ public:
     void Retry(const std::string& key);
     // Every key is due again, unless one was refreshed a moment ago.
     bool Refresh(double now);
+    // The Refresh button: the same, and the page says Updating until every key it shows has its answer.
+    bool RefreshByUser(double now);
+    // Nothing the page shows is due or in flight: a refresh the player asked for is over.
+    void Settle() { by_user_ = false; }
+    // What the header says: only a refresh the player asked for, or the first load, reads as Updating. Background reads
+    // of answers already shown keep "Updated ..." so the header never alternates between the two.
+    bool Updating() const { return by_user_ || (Busy() && !last_success_); }
     // One answered key is read again the next time it is wanted.
     void MarkStale(const std::string& key);
     const Entry* Find(const std::string& key) const;
@@ -226,6 +233,7 @@ private:
     std::optional<double> last_success_;
     double refreshed_at_ = -1e9;
     uint64_t generation_ = 0;
+    bool by_user_ = false;
 };
 
 } // namespace aln::rankings

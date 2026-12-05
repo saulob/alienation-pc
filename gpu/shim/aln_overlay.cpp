@@ -89,6 +89,7 @@ bool text_entry_active = false;
 std::string text_entry_prompt, text_entry_text;
 // The game's save list (sceSaveDataDialog): a choice made with the arrows/D-pad.
 std::atomic<bool> choice_active{false};
+bool choice_compact = false; // a notice: a message and OK, sized to its text
 std::string choice_title;
 std::vector<std::string> choice_items;
 int choice_index = 0;
@@ -522,9 +523,45 @@ void TextEntryBox() {
     ImGui::End();
 }
 
+// A short message with one OK: as wide as its text needs (within a share of the display) and as tall, so a notice is
+// never the large list panel. The same input as the list: Enter or Cross confirms, Esc or Circle dismisses.
+void NoticeBox() {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const ImVec2 area = viewport->WorkSize;
+    const float width = std::min(std::max(area.x * 0.30f, 380.0f * base_scale), std::min(area.x * 0.9f, 560.0f * base_scale));
+    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + area.x * 0.5f, viewport->WorkPos.y + area.y * 0.5f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(width, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.96f);
+    const ImGuiWindowFlags passive = ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing;
+    ImGui::Begin("##notice", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | passive);
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::SetWindowFontScale(1.15f);
+    ImGui::TextUnformatted(choice_title.c_str());
+    ImGui::SetWindowFontScale(1.0f);
+    ImGui::Dummy(ImVec2(0.0f, 4.0f * base_scale));
+    ImGui::Separator();
+    const char* ok = aln::Tr("OK");
+    const ImVec2 extent = ImGui::CalcTextSize(ok);
+    const float pad = 6.0f * base_scale;
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const float left = at.x + (ImGui::GetContentRegionAvail().x - extent.x) * 0.5f;
+    ImGui::Dummy(ImVec2(0.0f, extent.y + pad * 2.0f));
+    ImGui::GetWindowDrawList()->AddRect(ImVec2(left - pad * 2.0f, at.y), ImVec2(left + extent.x + pad * 2.0f, at.y + extent.y + pad * 2.0f),
+                                        IM_COL32(255, 230, 140, 255), 3.0f * base_scale, 0, 2.0f * base_scale);
+    ImGui::GetWindowDrawList()->AddText(ImVec2(left, at.y + pad), IM_COL32(255, 230, 140, 255), ok);
+    ImGui::TextDisabled("%s", aln::Tr("Enter or Cross (A): OK   Esc or Circle (B): dismiss"));
+    ImGui::PopTextWrapPos();
+    ImGui::End();
+}
+
 // A centred panel of a fixed share of the display: the title, rows that scroll (room for at least six at 720p) and
 // the controls.
 void ChoiceBox() {
+    if (choice_compact) {
+        NoticeBox();
+        return;
+    }
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     const ImVec2 area = viewport->WorkSize;
     const ImVec2 size(std::min(std::max(area.x * 0.46f, 560.0f * base_scale), area.x * 0.9f),
@@ -1017,8 +1054,9 @@ bool CapturesInput() {
 }
 
 void BeginChoice(const std::string& title, const std::vector<std::string>& items,
-                 std::vector<AlnPng::Image> pictures, int focus) {
+                 std::vector<AlnPng::Image> pictures, int focus, bool compact) {
     std::scoped_lock lock{imgui_mutex};
+    choice_compact = compact;
     RetireChoiceTextures();
     choice_pictures = std::move(pictures);
     choice_pictures.resize(items.size());

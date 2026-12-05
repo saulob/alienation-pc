@@ -2,7 +2,10 @@
 // the Worker's answers parsed (country, Ark Ship, Invasion, leagues, own standing), malformed and empty answers, pagination,
 // the countdown, and the request cache that keeps a late answer from showing on another tab or filter.
 #include <cstdio>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "net/json.h"
 #include "rankings_model.h"
@@ -307,6 +310,62 @@ void Cache() {
     CHECK(many.Find("a") != nullptr);
 }
 
+// INV-H8D462: the header alternated between Updating and Updated just now while the visible keys were read again one
+// after another. The loop below is the page's own rule (one request in flight, the first due key) at 60 frames a second
+// with a 0.25 s answer, over two TTL periods.
+void RefreshStatus() {
+    const std::vector<std::string> keys = {kCountryKey, kLeagueKey, kMeKey, OwnKey(0, false), RangeKey(0, 0, false)};
+    AnswerCache cache;
+    std::optional<std::pair<std::string, double>> pending;
+    int requests = 0, updating_frames = 0, status_changes = 0;
+    bool was_updating = false;
+    const auto frame = [&](double now) {
+        if (pending && now >= pending->second) {
+            cache.Answer(pending->first, J(R"({"status":"ok","result":{}})"), now);
+            pending.reset();
+        }
+        if (!cache.Busy()) {
+            bool sent = false;
+            for (const std::string& key : keys) {
+                if (!cache.Due(key, now)) continue;
+                cache.Begin(key, now);
+                pending = std::make_pair(key, now + 0.25);
+                ++requests;
+                sent = true;
+                break;
+            }
+            if (!sent) cache.Settle();
+        }
+        const bool updating = cache.Updating();
+        updating_frames += updating ? 1 : 0;
+        status_changes += updating != was_updating ? 1 : 0;
+        was_updating = updating;
+    };
+    double now = 0;
+    for (; now < 2.0; now += 1.0 / 60.0) frame(now);
+    // The first load: one request per key, Updating until the first answer only.
+    CHECK(requests == int(keys.size()) && status_changes == 2 && updating_frames > 0 && updating_frames <= 16);
+    const int first_load = updating_frames;
+    for (; now < 2.0 * AnswerCache::kTtlSeconds + 2.0; now += 1.0 / 60.0) frame(now);
+    // Each key once per TTL, never a request just because another one was answered, and no status change at all.
+    CHECK(requests == 3 * int(keys.size()));
+    CHECK(updating_frames == first_load && status_changes == 2);
+
+    // The Refresh button: Updating until every key it shows has been read again, then Updated, once.
+    CHECK(cache.RefreshByUser(now));
+    const int before = requests;
+    status_changes = 0;
+    for (const double end = now + 3.0; now < end; now += 1.0 / 60.0) frame(now);
+    CHECK(requests == before + int(keys.size()) && status_changes == 2 && !cache.Updating());
+    // Pressed again at once: refused, nothing sent, nothing shown.
+    CHECK(!cache.RefreshByUser(now - 1.0) && !cache.Updating());
+
+    // Going offline forgets the player's refresh with the answers.
+    CHECK(cache.RefreshByUser(now + AnswerCache::kManualGapSeconds) && cache.Updating());
+    cache.Clear();
+    CHECK(!cache.Updating() && !cache.last_success());
+}
+
 void Presentation() {
     CHECK(MedalOf(1) == Medal::kGold && MedalOf(2) == Medal::kSilver && MedalOf(3) == Medal::kBronze);
     CHECK(MedalOf(4) == Medal::kNone && MedalOf(0) == Medal::kNone && MedalOf(-1) == Medal::kNone);
@@ -335,6 +394,7 @@ int main() {
     Standings();
     Formatting();
     Cache();
+    RefreshStatus();
     Presentation();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "rankings tests OK", g_failures);
     return g_failures ? 1 : 0;

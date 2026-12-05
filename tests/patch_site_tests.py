@@ -442,10 +442,15 @@ def check_script_loader(label, image):
           f'{label}: the script loader no longer rewrites intrinsic calls in place')
 
 
+def build_rows(source):
+    """The kBuilds table only: the site tables before it start their rows with the same build names."""
+    return source[source.index('ScriptBuild kBuilds[]'):]
+
+
 def check_body_native(label, image, build):
     """ALN-NOCLIP: rigidbody_set_transform, whose stored placement request No Clip's snapshot reads (read only)."""
     source = (ROOT / 'src' / 'script_hook.cpp').read_text(encoding='utf-8')
-    row = re.search(r'\{"' + re.escape(build) + r'",.*?u, \d+, \d+, (0x[0-9a-f]+)u\}', source, re.S)
+    row = re.search(r'\{"' + re.escape(build) + r'",.*?u, \d+, \d+, (0x[0-9a-f]+)u\}', build_rows(source), re.S)
     body = re.search(r'kTransformNativePattern\[\] =((?:\s*"[0-9a-f?]+")+);', source)
     check(row and body, f'{label}: no body native row or pattern')
     if not (row and body):
@@ -470,7 +475,7 @@ def check_script_resolver(label, image, build, table):
     """The machine reference resolver and the interpreter context it reads, as src/script_hook.cpp ports them."""
     source = (ROOT / 'src' / 'script_hook.cpp').read_text(encoding='utf-8')
     row = re.search(r'\{"' + re.escape(build) + r'",.*?std::size\(\w+\),\s*(0x[0-9a-f]+)u, (0x[0-9a-f]+)u, \d+, \d+, 0x[0-9a-f]+u\}',
-                    source, re.S)
+                    build_rows(source), re.S)
     pattern = re.search(r'kResolverPattern\[\] = "([0-9a-f?]+)"', source)
     context = re.search(r'kContextSetupBytes\[\] =\s*"([0-9a-f]+)"\s*"([0-9a-f]+)"', source)
     check(row and pattern and context, f'{label}: no resolver row or pattern')
@@ -518,7 +523,7 @@ def check_script_sites(label, build, code_block):
     check(code_block[name_offset:code_block.index(b'\0', name_offset)] == b'AN.Player.Player_Character',
           f'{label}: constant {player} is not the player machine')
     source = (ROOT / 'src' / 'script_hook.cpp').read_text(encoding='utf-8')
-    active = re.search(r'\{"' + re.escape(build) + r'",.*?u, (\d+), (\d+), 0x[0-9a-f]+u\}', source, re.S)
+    active = re.search(r'\{"' + re.escape(build) + r'",.*?u, (\d+), (\d+), 0x[0-9a-f]+u\}', build_rows(source), re.S)
     active_offset = struct.unpack_from('<I', code_block, table + 8 * int(active.group(1)) + 4)[0] if active else 0
     check(bool(active) and code_block[active_offset:code_block.index(b'\0', active_offset)] == b'charging',
           f'{label}: the ability state constant is not "charging"')

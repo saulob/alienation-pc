@@ -334,7 +334,10 @@ test('failed joins list every reason, in order, with counts and shares', async (
   putDimensions(env, 0, 'join_failed', { full: 3, not_found: 1 });
   const page = await dashboard(env, 30);
   assert.deepEqual(rowsOf(page, 'd-join-failed').map((r) => [r.name, r.count]), [['Room not found', '1 · 25%'], ['Room full', '3 · 75%'],
-    ['Room closed', '0 · 0%'], ['Incompatible room', '0 · 0%']]);
+    ['Room closed', '0 · 0%'], ['Incompatible room', '0 · 0%'], ['Invasion: room not described', '0 · 0%'],
+    ['Invasion: disabled by host', '0 · 0%'], ['Invasion: invader present', '0 · 0%'], ['Invasion: Hardcore room', '0 · 0%'],
+    ['Invasion: private room', '0 · 0%'], ['Invasion: character not verified', '0 · 0%'],
+    ['Invasion: character not Normal', '0 · 0%']]);
   assert.deepEqual(cardsIn(page, 'activity')['Failed joins'], ['4']);
   assert.ok((await dashboard(makeLobby(), 30)).get('d-join-failed').textContent.includes('No data yet'));
 });

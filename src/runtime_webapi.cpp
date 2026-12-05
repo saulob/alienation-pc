@@ -15,6 +15,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "alngpu.h"
@@ -22,6 +23,7 @@
 #include "net/json.h"
 #include "net/lobby_link.h"
 #include "runtime.h"
+#include "runtime_invasion.h"
 #include "runtime_online.h"
 
 #define ALN_SYSV __attribute__((sysv_abi))
@@ -158,6 +160,7 @@ Reply SessionCall(const char* op, const std::string& session, Json body = Json::
     uint64_t room = 0;
     if (data.size() >= 8) std::memcpy(&room, data.data(), sizeof(room));
     std::printf("Session: %s leads to room %llu\n", session.c_str(), (unsigned long long)room);
+    runtime_invasion_session_room(session.c_str(), room);
     return {200, std::string(data.begin(), data.end())};
 }
 
@@ -360,6 +363,7 @@ Reply Route(const std::string& group, int method, const std::string& path, const
     if (group == "sessionInvitation") {
         if (method == kPost && is({"v1", "sessions"})) return CreateSession(body, content_type);
         if (method == kPost && is({"v1", "sessions", "", "members"})) {
+            if (!runtime_invasion_session_join(p[2].c_str())) return {403, ""};
             std::printf("Session: joining %s\n", p[2].c_str());
             return SessionCall("session.join", p[2]);
         }
@@ -372,6 +376,7 @@ Reply Route(const std::string& group, int method, const std::string& path, const
             return SessionCall("session.update", p[2], std::move(update));
         }
         if (method == kDelete && (is({"v1", "sessions", ""}) || is({"v1", "sessions", "", "members", ""}))) {
+            runtime_invasion_after_failure("the game leaves its NP session");
             return SessionCall("session.leave", p[2]);
         }
         if (method == kPut && is({"v1", "users", "", "invitations", ""})) {
@@ -539,6 +544,7 @@ Dialog g_dialog;
 std::deque<Invitation> g_incoming;
 std::optional<Invitation> g_prompt;
 std::optional<Invitation> g_pending_join;
+bool g_pending_invade = false;
 
 std::string FriendLabel(const Json& f) {
     const std::string name = f["display_name"].as_string().empty() ? f["name"].as_string() : f["display_name"].as_string();
@@ -820,20 +826,48 @@ void sessions_event(const std::string& event, const Json& body) {
     g_incoming.push_back(std::move(invitation));
 }
 
+// An invasion that did not start is told to the player in the game's own choice list, one at a time, never over another.
+void InvasionNotice() {
+    static bool open = false;
+    static std::string waiting;
+    if (open) {
+        if (alngpu_choice_poll() != -1) open = false;
+        return;
+    }
+    char text[512];
+    if (waiting.empty() && runtime_invasion_take_notice(text, sizeof(text))) waiting = text;
+    if (waiting.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_dialog_mutex);
+        if (g_prompt || g_dialog.status == kStatusRunning || alngpu_overlay_captures_input()) return;
+    }
+    if (!alngpu_notice_begin(waiting.c_str())) std::printf("Invasion: no window to show the player: %s\n", waiting.c_str());
+    else open = true;
+    waiting.clear();
+}
+
 void sessions_pump() {
     std::optional<Invitation> join, answered;
     int choice = -1;
+    bool invade = false;
     {
         std::lock_guard<std::mutex> lock(g_dialog_mutex);
         join.swap(g_pending_join);
+        invade = std::exchange(g_pending_invade, false);
         if (g_prompt && (choice = alngpu_choice_poll()) != -1) answered.swap(g_prompt);
+    }
+    if (join && invade && !runtime_invasion_available()) {
+        runtime_invasion_cancel("the game's invader join is not available in this build or session");
+        join.reset();
     }
     if (join) {
         std::printf("Online: joining the squad chosen in the launcher (%s)\n",
-                    join->invitation.empty() ? "Join" : "invitation accepted");
+                    invade ? "Invade" : join->invitation.empty() ? "Join" : "invitation accepted");
         PushSessionEvent(join->session, join->invitation);
+        if (invade) runtime_invasion_dispatched();
     }
     if (answered) AnswerPrompt(*answered, choice);
+    InvasionNotice();
     std::lock_guard<std::mutex> lock(g_dialog_mutex);
     PromptNext();
 }
@@ -844,6 +878,7 @@ void load_pending_join(const std::string& user_dir) {
     if (!in) return;
     Invitation join;
     int64_t written = 0;
+    bool invade = false;
     for (std::string line; std::getline(in, line);) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         const size_t eq = line.find('=');
@@ -852,6 +887,7 @@ void load_pending_join(const std::string& user_dir) {
         if (key == "session") join.session = value.substr(0, kSessionIdChars);
         if (key == "invitation") join.invitation = value.substr(0, kInvitationIdChars);
         if (key == "time") written = std::atoll(value.c_str());
+        if (key == "mode") invade = value == "invade";
     }
     in.close();
     std::error_code ec;
@@ -861,8 +897,11 @@ void load_pending_join(const std::string& user_dir) {
         std::printf("Online: a Join from the launcher was too old and is dropped\n");
         return;
     }
+    invade = invade && join.invitation.empty();
+    if (invade) runtime_invasion_set_intent(join.session.c_str());
     std::lock_guard<std::mutex> lock(g_dialog_mutex);
     g_pending_join = std::move(join);
+    g_pending_invade = invade;
 }
 
 } // namespace aln::online

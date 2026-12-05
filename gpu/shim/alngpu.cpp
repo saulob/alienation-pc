@@ -401,6 +401,12 @@ extern "C" int alngpu_choice_begin(const char* title, const char* const* items, 
     return 1;
 }
 
+extern "C" int alngpu_notice_begin(const char* message) {
+    if (!g_window) return 0;
+    AlnOverlay::BeginChoice(message ? message : "", {"OK"}, {}, 0, true);
+    return 1;
+}
+
 extern "C" int alngpu_choice_poll(void) {
     AlnOverlay::PollChoiceInput(); // the game polls the dialog; the list reads the pad here too
     return AlnOverlay::PollChoice();

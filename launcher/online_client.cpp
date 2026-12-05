@@ -226,6 +226,7 @@ void OnlineClient::Handle(const net::LobbyMessage& message, double now) {
         state_.link = Link::kUp;
         state_.friend_code = message.body["friend_code"].as_string();
         state_.unx_version = int(message.body["capabilities"]["unx"]["version"].as_int());
+        state_.invasion_version = int(message.body["capabilities"]["invasion"]["version"].as_int());
         state_.name = message.body["name"].as_string();
         state_.server_time_ms = message.body["time"].as_int();
         state_.server_time_local = now;
@@ -497,6 +498,10 @@ void OnlineClient::DeclineInvitation(const std::string& invitation) {
 
 void OnlineClient::Join(const std::string& session, const std::string& who) {
     if (!session.empty()) join_ = PendingJoin{session, "", who};
+}
+
+void OnlineClient::Invade(const std::string& session, const std::string& who) {
+    if (!session.empty()) join_ = PendingJoin{session, "", who, true};
 }
 
 void OnlineClient::RefreshLobby(double now) {

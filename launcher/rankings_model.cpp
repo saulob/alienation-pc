@@ -497,6 +497,12 @@ bool AnswerCache::Refresh(double now) {
     return true;
 }
 
+bool AnswerCache::RefreshByUser(double now) {
+    if (!Refresh(now)) return false;
+    by_user_ = true;
+    return true;
+}
+
 void AnswerCache::MarkStale(const std::string& key) {
     if (const auto it = entries_.find(key); it != entries_.end() && !it->second.loading) it->second.fetched_at = -1e9;
 }
@@ -512,6 +518,7 @@ void AnswerCache::Clear() {
     in_flight_ = nullptr;
     last_success_.reset();
     refreshed_at_ = -1e9;
+    by_user_ = false;
 }
 
 void AnswerCache::Trim() {

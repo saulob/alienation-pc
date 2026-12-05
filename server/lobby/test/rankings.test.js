@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { makeLobby } from './harness.js';
+import { recordEncounter } from '../src/encounters.js';
 import { COUNTERS, DEFAULT_POLICY, SCORE_LIMITS, eligible, integrityState, resolvePolicy, zoneSizes, zonesOf } from '../src/rankings.js';
 
 const DAY = 24 * 3600 * 1000;
@@ -349,6 +350,7 @@ test('score boards keep each player\'s best, rank deterministically and share ra
 test('normal, hardcore and invasion boards are separate and invalid input is refused', () => {
   const env = makeLobby();
   const a = player(env);
+  recordEncounter(env.host.sql, env.host.now(), 'defender', [a.account]);
   record(a, 2, 111);
   record(a, 8, 222);
   record(a, 13, 333);
@@ -419,6 +421,7 @@ test('the administration summary separates counted, unverified, modified, duplic
   mission(legacy, 1);
   mission(cheat, 1);
   ask(a, 'submitMissionEndStats', { score: -1 }, { run: runId() });
+  recordEncounter(env.host.sql, env.host.now(), 'invader', [a.account]);
   record(a, 1, 10);
   record(a, 7, 20);
   record(a, 12, 30);

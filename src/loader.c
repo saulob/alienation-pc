@@ -22,6 +22,8 @@
 #include "video_side_fill.h"
 #include "stepper_diag.h"
 #include "runtime_cheats.h"
+#include "runtime_hosting.h"
+#include "runtime_invasion.h"
 #include "script_hook.h"
 #include "exit_game.h"
 #include "online_status.h"
@@ -462,8 +464,11 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
     else printf("Exit Game: unavailable: %s\n", why);
     if (online_status_install(code, size, build_key, runtime_online_status, status_stubs, status_stubs_size))
         wanted |= ALN_SCRIPT_ONLINE_STATUS;
+    const int online = runtime_online_requested();
     if (cheat_stubs_size && script_hook_install(code, size, build_key, cheat_stubs, cheat_stubs_size))
-        wanted |= ALN_SCRIPT_CHEATS;
+        wanted |= online ? ALN_SCRIPT_INVASION | (runtime_hosting_wanted() ? ALN_SCRIPT_HOSTING : 0) : ALN_SCRIPT_CHEATS;
+    else if (online)
+        printf("Invasion: unavailable: the script interpreter is not hooked; joins stay cooperative\n");
     const int ultrawide_key = !strcmp(aspect_ratio->key, "21:9") || !strcmp(aspect_ratio->key, "32:9");
     const int ultrawide = ultrawide_key && aln_ultrawide_active(render_target.width, render_target.height);
     if (ultrawide) wanted |= ALN_SCRIPT_ULTRAWIDE;
@@ -486,6 +491,11 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
         runtime_cheats_set_supported(patches.cheat_mask & script_owner_cheats());
         printf("Cheats: script sites %s%s\n", patches.cheat_mask ? "" : "unavailable: ", patches.cheats);
     }
+    runtime_invasion_set_available((patches.applied & ALN_SCRIPT_INVASION) != 0);
+    if (wanted & ALN_SCRIPT_INVASION)
+        printf("Invasion: %s%s\n", patches.applied & ALN_SCRIPT_INVASION ? "" : "unavailable: ", patches.invasion);
+    if (wanted & ALN_SCRIPT_HOSTING)
+        printf("Hosting Preferences: %s%s\n", patches.applied & ALN_SCRIPT_HOSTING ? "" : "unavailable: ", patches.hosting);
     if (wanted & ALN_SCRIPT_ONLINE_STATUS)
         printf("Online status: %s%s\n", patches.applied & ALN_SCRIPT_ONLINE_STATUS ? "" : "unavailable: ",
                patches.online_status);
@@ -853,7 +863,8 @@ int main(int argc, char **argv) {
     const size_t exit_game_bytes = known_build ? exit_game_stub_bytes() : 0;
     const size_t status_bytes = known_build ? online_status_stub_bytes() : 0;
     const size_t stepper_bytes = known_build ? stepper_diag_stub_bytes() : 0;
-    const size_t cheat_bytes = known_build && runtime_cheats_hooks_wanted(build_key) ? script_hook_stub_bytes() : 0;
+    const int script_traps = runtime_cheats_hooks_wanted(build_key) || runtime_online_requested();
+    const size_t cheat_bytes = known_build && script_traps ? script_hook_stub_bytes() : 0;
     const int ultrawide_menu_fov = known_build && (!strcmp(aspect_ratio->key, "21:9") || !strcmp(aspect_ratio->key, "32:9")) &&
                                    aln_ultrawide_active(render_target.width, render_target.height);
     const size_t ultrawide_camera_bytes = ultrawide_menu_fov ? ultrawide_camera_stub_bytes() : 0;

@@ -28,6 +28,7 @@
 #include "net/online_version.h"
 #include "net/relay_frame.h"
 #include "online_status.h"
+#include "runtime_invasion.h"
 #include "runtime_online.h"
 #include "startup_phase.h"
 
@@ -161,6 +162,7 @@ struct State {
     uint32_t world = 1;
     net::RoomKey key{};
     std::map<uint16_t, Member> members;
+    uint16_t invader = 0; // the member the lobby named the invader of this squad, for the log
     std::map<uint16_t, Signal> signals;
     // our endpoint as reported to the lobby; the socket belongs to the P2P layer
     std::weak_ptr<net::PeerSocket> socket;
@@ -432,8 +434,10 @@ void ClearRoom() {
         socket->disable_relay();
     }
     p2p_forget_members();
+    runtime_invasion_room_left(g.room);
     g.room = 0;
     g.me = g.owner = g.slots = 0;
+    g.invader = 0;
     g.members.clear();
     g.signals.clear();
     g.last_external.clear();
@@ -713,12 +717,14 @@ void OnResponse(const net::LobbyMessage& m) {
         }
         if (p.kind == Kind::kCreateJoin) {
             data = JoinResponse(*block, m.body);
+            if (p.event == kEvJoin && p.room) runtime_invasion_room_result(p.room, 1, nullptr);
             std::printf("Matching2: %s room %llu as member 0x%x (owner 0x%x, %zu member(s), %u slots)\n",
                         p.event == kEvJoin ? "joined" : "created", (unsigned long long)g.room, g.me, g.owner, g.members.size(),
                         g.slots);
         }
     } else {
         std::printf("Matching2: request 0x%04x failed: %s\n", p.event, m.code.c_str());
+        if (p.event == kEvJoin && p.room) runtime_invasion_room_result(p.room, 0, m.code.c_str());
         if (p.event == kEvSetExternal) g.last_external.clear();
         if (m.code == "incompatible")
             std::printf("Online: room of another game build or online version (room %s, protocol %lld; this PC %s, protocol %d)\n",
@@ -783,6 +789,10 @@ void OnEvent(const net::LobbyMessage& m) {
         const Member joined = MemberOf(b["member"]);
         g.members[joined.id] = joined;
         std::printf("Matching2: member 0x%x joined\n", joined.id);
+        if (b["member"]["role"].as_string() == "invader") {
+            g.invader = joined.id;
+            std::printf("Invasion: the invader (member 0x%x) joined this squad\n", joined.id);
+        }
         NoteRoom();
         uint8_t* data = block->alloc(0x10);
         Wr<uint8_t*>(data, 0, MemberStruct(*block, joined));
@@ -796,6 +806,10 @@ void OnEvent(const net::LobbyMessage& m) {
         MemberGone(id);
         NoteRoom();
         std::printf("Matching2: member 0x%x left (%s)\n", id, b["why"].as_string().c_str());
+        if (g.invader == id) {
+            g.invader = 0;
+            std::printf("Invasion: the invader left this squad (%s)\n", b["why"].as_string().c_str());
+        }
         uint8_t* data = block->alloc(0x10);
         Wr<uint8_t*>(data, 0, MemberStruct(*block, left));
         PushRoomEvent(kRoomMemberLeft, block, data);
@@ -1037,6 +1051,7 @@ ALN_SYSV int32_t m2_register_context_callback(void* callback, void* arg) {
 
 ALN_SYSV int32_t m2_context_start(uint16_t context, uint64_t timeout) {
     (void)context, (void)timeout;
+    runtime_invasion_after_failure("the game starts its Matching2 context");
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g.context) return kErrNotStarted;
     g.start_wanted = true;
@@ -1056,6 +1071,7 @@ ALN_SYSV int32_t m2_context_start(uint16_t context, uint64_t timeout) {
 
 ALN_SYSV int32_t m2_context_stop(uint16_t context) {
     (void)context;
+    runtime_invasion_after_failure("the game stops its Matching2 context");
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g.room && LinkUsable()) {
         Json body = Json::Object();
@@ -1130,12 +1146,23 @@ ALN_SYSV int32_t m2_create_join_room(uint16_t context, const uint8_t* request, c
 ALN_SYSV int32_t m2_join_room(uint16_t context, const uint8_t* request, const void* opt, uint32_t* id) {
     (void)context;
     if (!request) return kErrInvalid;
+    runtime_invasion_after_failure("the game joins a room");
     std::lock_guard<std::mutex> lock(g_mutex);
+    const uint64_t room = Rd<uint64_t>(request, 0);
+    const int role = runtime_invasion_take_role(room);
+    if (role == INVASION_ROLE_REFUSED) {
+        std::printf("Matching2: join room %llu not sent: the invasion cannot be matched to this room\n", (unsigned long long)room);
+        return kErrRefused;
+    }
     Json body = Json::Object();
-    body.set("room", net::u64_text(Rd<uint64_t>(request, 0)));
+    body.set("room", net::u64_text(room));
     body.set("member_bin", BinAttrs(Rd<const uint8_t*>(request, 0x18), Rd<uint64_t>(request, 0x20)));
-    std::printf("Matching2: join room %llu\n", (unsigned long long)Rd<uint64_t>(request, 0));
-    const uint32_t r = Issue(Kind::kCreateJoin, "room.join", std::move(body), opt, kEvJoin);
+    const bool invader = role == INVASION_ROLE_INVADER;
+    if (invader) body.set("role", "invader");
+    std::printf("Matching2: join room %llu%s\n", (unsigned long long)room, invader ? " as the invader" : "");
+    Pending pending = GamePending(Kind::kCreateJoin, opt, kEvJoin);
+    pending.room = invader ? room : 0;
+    const uint32_t r = Issue(pending, "room.join", std::move(body));
     if (id) *id = r;
     return 0;
 }

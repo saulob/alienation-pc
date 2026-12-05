@@ -305,9 +305,10 @@ test('a database from before the session column gains it and keeps its accounts'
   env.host.sql.run('ALTER TABLE rooms DROP COLUMN build');
   env.host.sql.run('ALTER TABLE unx_players DROP COLUMN profile_set');
   env.host.sql.run('ALTER TABLE unx_bounty_rotations DROP COLUMN catalogue');
+  env.host.sql.run('ALTER TABLE members DROP COLUMN role');
   env.host.sql.run(`UPDATE meta SET v = '1' WHERE k = 'schema'`);
   env.lobby = new Lobby(env.host);
-  assert.equal(env.lobby.meta('schema'), '13');
+  assert.equal(env.lobby.meta('schema'), '17');
   assert.equal(env.lobby.accountRow(owner.account).session, 0);
   const next = env.connect();
   Object.assign(next, { account: owner.account, secret: owner.secret });

@@ -5,6 +5,8 @@
 // Every figure shown is derived from the stored runs and scores, joined with the character's integrity as it is now, so a
 // character marked as modified later disappears from every ranking at once.
 
+import { encounterAllows } from './encounters.js';
+
 const DAY_MS = 24 * 3600 * 1000;
 
 // Replacement rules where the original server's are not recoverable (docs/UNX.md); every key can be overridden by the
@@ -398,6 +400,10 @@ export class Rankings {
     if (state === 'modified') {
       this.count('score_excluded');
       return ok({ recorded: false, excluded: true });
+    }
+    if (!encounterAllows(this.sql, this.now(), att.account, msg.board)) {
+      this.count('score_rejected');
+      return ok({ recorded: false, encounter: false });
     }
     if (profile.statistics === 0) {
       this.count('score_private');

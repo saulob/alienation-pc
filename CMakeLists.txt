@@ -118,6 +118,8 @@ set(ALN_RUNTIME_SOURCES
     src/runtime_online.cpp
     src/runtime_p2p.cpp
     src/runtime_integrity.cpp
+    src/runtime_hosting.cpp
+    src/runtime_invasion.cpp
     src/runtime_unx.cpp
     src/runtime_score.cpp
     src/runtime_pad.c
@@ -265,7 +267,7 @@ target_link_libraries(aln-exit-game-menu-tests PRIVATE ZLIB::ZLIB)
 # The PlayStation Store shortcut removal on each prepared build's real bytecode (tools/test.ps1); not part of the default build.
 add_executable(aln-unx-assignments-tests EXCLUDE_FROM_ALL tests/unx_assignments_script_tests.cpp launcher/unx_assignments_script.c
     launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c launcher/store_shortcut_script.c
-    src/script_hook.cpp src/guest_hook.c src/runtime_cheats.cpp)
+    src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp)
 set_target_properties(aln-unx-assignments-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(aln-unx-assignments-tests PRIVATE src launcher)
 target_compile_definitions(aln-unx-assignments-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -299,7 +301,7 @@ target_compile_options(aln-skip-intro-tests PRIVATE -Wall -Wextra -Werror)
 # Focused tests of the Issue5Diag stepper sites, hook and accounting (tools/test.ps1); not part of the default build.
 # Cheat hooks in the Stated bytecode: site verification, traps, the trap handler on a synthetic interpreter, the table
 # stub; the prepared builds' real bytecode when present.
-add_executable(aln-script-hook-tests EXCLUDE_FROM_ALL tests/script_hook_tests.cpp src/script_hook.cpp src/guest_hook.c
+add_executable(aln-script-hook-tests EXCLUDE_FROM_ALL tests/script_hook_tests.cpp src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c
     src/runtime_cheats.cpp launcher/exit_game_script.c)
 set_target_properties(aln-script-hook-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(aln-script-hook-tests PRIVATE src launcher)
@@ -718,7 +720,7 @@ endif()
 # The classic Matching2, NpWebApi sessions, the Invitation dialog, DGRAM_P2P entry points and the launcher's online client
 # against a loopback development lobby (tools/test.ps1 starts one).
 add_executable(aln-online-hle-tests EXCLUDE_FROM_ALL tests/online_hle_tests.cpp src/runtime_matching2.cpp src/runtime_p2p.cpp
-    src/runtime_unx.cpp    src/runtime_webapi.cpp src/online_status.c src/guest_hook.c launcher/online_client.cpp launcher/online_view.cpp)
+    src/runtime_unx.cpp    src/runtime_webapi.cpp src/runtime_invasion.cpp src/online_status.c src/guest_hook.c launcher/online_client.cpp launcher/online_view.cpp)
 target_include_directories(aln-online-hle-tests PRIVATE src launcher)
 set_target_properties(aln-online-hle-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-online-hle-tests PRIVATE -Wall -Wextra)
