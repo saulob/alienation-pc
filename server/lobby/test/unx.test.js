@@ -76,8 +76,8 @@ test('an account never reads or writes another account\'s characters', () => {
   a.call('unx.request', { req: 'updateOwnPlayerData', data: { character: { level: 13, paragon_level: 4 } } });
   const seen = b.call('unx.request', { req: 'getOtherPlayerData', data: { ids: [ids[0], ids[1]] } });
   assert.equal(seen.status, 'ok');
-  const alpha = seen.result.find((p) => p.id === ids[0]);
-  const bravo = seen.result.find((p) => p.id === ids[1]);
+  const alpha = seen.result.find((p) => p.id === String(ids[0]));
+  const bravo = seen.result.find((p) => p.id === String(ids[1]));
   assert.equal(alpha.character.level, 13);
   assert.equal(alpha.character.paragon_level, 4);
   assert.equal(bravo.character.level, 40);
@@ -126,6 +126,23 @@ test('reads refuse malformed id lists and answer an empty list for unknown playe
   for (const ids of ['1', [0], [-1], [1.5], Array.from({ length: 17 }, (_, i) => i + 1), [2 ** 40]]) {
     assert.equal(c.call('unx.request', { req: 'getOtherPlayerData', data: { ids } }).status, 'bad_req', JSON.stringify(ids));
   }
+  for (const ids of [['0'], ['-1'], ['01'], ['1.5'], ['x'], [''], ['2147483648'], [null], [true]]) {
+    assert.equal(c.call('unx.request', { req: 'getOtherPlayerData', data: { ids } }).status, 'bad_req', JSON.stringify(ids));
+  }
+});
+
+test('player ids go out as strings and come back as strings or numbers', () => {
+  const env = makeLobby();
+  const a = signedIn(env, 'Alpha').c;
+  const b = signedIn(env, 'Bravo').c;
+  const id = a.call('unx.request', login(CHARACTER)).result.id;
+  // A squad's members arrive as strings (online_missions.js), a league's as numbers: the game asks with either.
+  for (const asked of [id, String(id)]) {
+    const seen = b.call('unx.request', { req: 'getOtherPlayerData', data: { ids: [asked] } });
+    assert.equal(seen.status, 'ok');
+    assert.deepEqual(seen.result.map((p) => p.id), [String(id)]);
+  }
+  assert.equal(b.call('unx.request', { req: 'getOtherPlayerData', data: { ids: [id, String(id)] } }).result.length, 1);
 });
 
 test('global statistics count only real players and fabricate no kills or countries', () => {

@@ -242,8 +242,8 @@ test('no per-session or per-player analytics table exists', () => {
   const tables = env.host.sql.all(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
     .map((r) => r.name).sort();
   assert.deepEqual(tables, ['accounts', 'friend_requests', 'friends', 'incident_dump_chunks', 'incident_dumps', 'incident_quota', 'incident_tracking', 'incidents', 'invasion_encounters',
-    'invitations', 'members', 'meta', 'metrics_daily', 'metrics_daily_dimensions', 'metrics_samples', 'registrations',
-    'room_sessions', 'rooms', 'unx_bounty_rotations', 'unx_characters', 'unx_counters', 'unx_country_players', 'unx_country_snapshots', 'unx_country_totals',
+    'invitations', 'members', 'meta', 'metrics_daily', 'metrics_daily_dimensions', 'metrics_samples', 'online_mission_viewers', 'online_missions',
+    'registrations', 'room_sessions', 'rooms', 'unx_bounty_rotations', 'unx_characters', 'unx_counters', 'unx_country_players', 'unx_country_snapshots', 'unx_country_totals',
     'unx_league_groups', 'unx_league_members', 'unx_players', 'unx_runs', 'unx_scores', 'unx_submissions']);
   const forbidden = /account|name|ip|port|code|friend|room_id|session_id|user|device|machine|hash|city|lat|lon|postal/;
   for (const table of tables.filter((t) => t.startsWith('metrics_'))) {

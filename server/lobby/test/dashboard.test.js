@@ -337,7 +337,8 @@ test('failed joins list every reason, in order, with counts and shares', async (
     ['Room closed', '0 · 0%'], ['Incompatible room', '0 · 0%'], ['Invasion: room not described', '0 · 0%'],
     ['Invasion: disabled by host', '0 · 0%'], ['Invasion: invader present', '0 · 0%'], ['Invasion: Hardcore room', '0 · 0%'],
     ['Invasion: private room', '0 · 0%'], ['Invasion: character not verified', '0 · 0%'],
-    ['Invasion: character not Normal', '0 · 0%']]);
+    ['Invasion: character not Normal', '0 · 0%'], ['Invasion: squad of three or more', '0 · 0%'],
+    ['Invasion: host level unknown', '0 · 0%'], ['Invasion: invader level above host + 1', '0 · 0%']]);
   assert.deepEqual(cardsIn(page, 'activity')['Failed joins'], ['4']);
   assert.ok((await dashboard(makeLobby(), 30)).get('d-join-failed').textContent.includes('No data yet'));
 });

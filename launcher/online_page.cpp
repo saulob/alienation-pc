@@ -38,6 +38,8 @@ const char* kHostingApplied = "Applied when the game starts with Online play on.
 const char* kLobbyHiddenListHelp = "Public squads of your game version. Turn on Show me in Lobby to see the other players too.";
 const char* kInvadeHelp = "Starts the game and enters the squad as its invader (player versus player). Only a verified "
                           "Normal character without cheats may invade; the host's game decides at the door.";
+const char* kFindInvasionHelp = "Lists only the public squads of your game version you can invade. Choose one and press "
+                                "Invade; nothing starts by itself. Press again to list every squad.";
 const char* kNameHelp = "What other players see: up to 16 letters, digits, - or _.";
 const char* kFriendCodeHelp = "Share this code so another player can add you.";
 const char* kTestHelp = "Checks that you can reach the online service and that other players can reach you. Takes a few "
@@ -721,7 +723,7 @@ void OnlinePage::DrawLobbyStatus(trg::Ui& ui, const LobbyEntryLines& lines, floa
 }
 
 void OnlinePage::DrawLobbyEntry(trg::Ui& ui, const LobbyEntry& entry, const OnlineClient::State& state, const LobbyLayout& layout) {
-    const LobbyEntryActions actions = LobbyEntryActionsOf(entry, state.invasion_version);
+    const LobbyEntryActions actions = LobbyEntryActionsOf(entry, state.invasion_version, build_);
     ImGui::PushID((entry.player + "|" + entry.room.session + "|" + entry.name).c_str());
     const float x0 = ImGui::GetCursorPosX();
     const float y0 = ImGui::GetCursorPosY() + layout.pad;
@@ -774,7 +776,8 @@ void OnlinePage::DrawLobbyHeader(trg::Ui& ui, const OnlineClient::State& state, 
     const char* idle = Tr("Refresh lobby");
     const char* busy = Tr("Refreshing...");
     const float button_width = std::max(ImGui::CalcTextSize(idle).x, ImGui::CalcTextSize(busy).x) + style.FramePadding.x * 2.0f;
-    float left = right - button_width;
+    const float find_width = std::max({ButtonWidth("Find Invasion"), ButtonWidth("Stop search"), ButtonWidth("Show all squads")});
+    float left = right - button_width - style.ItemSpacing.x - find_width;
     ImGui::SameLine();
     const float line = ImGui::GetCursorPosY();
     if (state.lobby_fetched) {
@@ -792,6 +795,21 @@ void OnlinePage::DrawLobbyHeader(trg::Ui& ui, const OnlineClient::State& state, 
         ImGui::TextColored(ui.theme().dim, "%s", updated_text_.c_str());
         ImGui::PopFont();
     }
+    const bool finding = client_.FindingInvasion();
+    const bool filtering = state.invasion_filter;
+    std::string find_blocker;
+    if (state.link != OnlineClient::Link::kUp) find_blocker = "The lobby is not connected.";
+    else if (build_.empty()) find_blocker = "Install the game to see its public squads.";
+    else if (state.invasion_version < 1) find_blocker = "The lobby does not offer Invasion yet.";
+    ImGui::SameLine(right - button_width - style.ItemSpacing.x - find_width);
+    ImGui::SetCursorPosY(line + (title_height - ImGui::GetFrameHeight()) * 0.5f);
+    ImGui::PushID("find_invasion");
+    const char* find_label = finding ? "Stop search" : filtering ? "Show all squads" : "Find Invasion";
+    if (CompactButton(find_label, find_width, finding || filtering ? std::string() : find_blocker, kFindInvasionHelp,
+                      !finding && !filtering)) {
+        client_.FindInvasion(ImGui::GetTime());
+    }
+    ImGui::PopID();
     const bool refreshing = client_.LobbyRefreshing();
     ImGui::SameLine(right - button_width);
     ImGui::SetCursorPosY(line + (title_height - ImGui::GetFrameHeight()) * 0.5f);
@@ -838,7 +856,9 @@ void OnlinePage::DrawLobby(trg::Ui& ui) {
     client_.WatchLobby(ImGui::GetTime());
     const OnlineClient::State state = client_.state();
     const bool visible = ui.settings().GetBool(kLobbyVisibleKey, false);
-    const std::vector<LobbyEntry> entries = MergeLobby(state.lobby, state.rooms);
+    const std::vector<LobbyEntry> entries = state.invasion_filter
+                                                ? InvasionLobby(state.lobby, state.rooms, state.invasion_version, build_)
+                                                : MergeLobby(state.lobby, state.rooms);
     DrawLobbyHeader(ui, state, entries.size());
     if (state.link == OnlineClient::Link::kUnreachable) {
         ui.Help(kUnreachable);
@@ -848,6 +868,8 @@ void OnlinePage::DrawLobby(trg::Ui& ui) {
         ui.Help(TrValue(state.lobby_problem).c_str());
     } else if (!state.rooms_problem.empty()) {
         ui.Help(TrValue(state.rooms_problem).c_str());
+    } else if (!state.find_status.empty()) {
+        ui.Help(TrValue(state.find_status).c_str());
     } else if (!state.notice.empty()) {
         ui.Help(TrValue(state.notice).c_str());
     } else {

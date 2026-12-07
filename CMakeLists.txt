@@ -56,7 +56,7 @@ target_compile_options(aln_keys PRIVATE -Wall -Wextra -Werror)
 # The online layer of the launcher's Online page and the game's online play (identity, lobby link, STUN, UPnP, peer
 # transport); nothing in it runs unless Online play is on.
 add_library(aln_net STATIC src/net/addr.cpp src/net/connection_test.cpp src/net/countries.cpp src/net/crypto.cpp src/net/identity.cpp
-    src/net/json.cpp src/net/lobby_link.cpp src/net/online_config.cpp src/net/online_version.cpp src/net/peer_socket.cpp
+    src/net/invasion_find.cpp src/net/json.cpp src/net/lobby_link.cpp src/net/online_config.cpp src/net/online_version.cpp src/net/peer_socket.cpp
     src/net/relay_frame.cpp src/net/stun.cpp src/net/upnp.cpp src/net/websocket.cpp
     $<IF:$<BOOL:${WIN32}>,src/net/websocket_win.cpp,src/net/websocket_posix.cpp>)
 target_include_directories(aln_net PUBLIC src)
@@ -266,7 +266,7 @@ target_link_libraries(aln-exit-game-menu-tests PRIVATE ZLIB::ZLIB)
 
 # The PlayStation Store shortcut removal on each prepared build's real bytecode (tools/test.ps1); not part of the default build.
 add_executable(aln-unx-assignments-tests EXCLUDE_FROM_ALL tests/unx_assignments_script_tests.cpp launcher/unx_assignments_script.c
-    launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c launcher/store_shortcut_script.c
+    launcher/room_leave_script.c launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c launcher/store_shortcut_script.c
     src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp)
 set_target_properties(aln-unx-assignments-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(aln-unx-assignments-tests PRIVATE src launcher)
@@ -737,7 +737,7 @@ set_target_properties(aln-score-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_RE
 target_compile_options(aln-score-tests PRIVATE -Wall -Wextra)
 target_link_libraries(aln-score-tests PRIVATE aln_unx aln_net $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
 # The original UNX protocol, the virtual endpoint on a fake lobby, and the per-character integrity marks; no game, no window.
-add_executable(aln-unx-tests EXCLUDE_FROM_ALL tests/unx_tests.cpp src/runtime_unx.cpp)
+add_executable(aln-unx-tests EXCLUDE_FROM_ALL tests/unx_tests.cpp src/runtime_unx.cpp src/runtime_invasion.cpp)
 target_include_directories(aln-unx-tests PRIVATE src)
 set_target_properties(aln-unx-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-unx-tests PRIVATE -Wall -Wextra)

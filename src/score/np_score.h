@@ -39,6 +39,9 @@ inline constexpr size_t kSerialRank = 0x5c, kRank = 0x60, kScore = 0x70, kRecord
 // One Worker call: the operation's fields in, the Worker's answer out; false when it could not be asked.
 using Backend = std::function<bool(const net::Json& request, net::Json* answer)>;
 
+// What an accepted score.record stored: the Worker answers "ok" also when it kept nothing. Empty for an unreadable answer.
+const char* RecordOutcome(const net::Json& answer);
+
 class NpScore {
 public:
     NpScore(Backend backend, std::function<bool(const char* online_id)> is_local, std::function<uint64_t()> now_ms);

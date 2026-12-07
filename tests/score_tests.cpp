@@ -220,8 +220,21 @@ void TestRecord() {
     request = np.CreateRequest();
     CHECK(np.RecordScore(request, 0, 1, info, &rank) == 0 && Finish(np, request, &result) == 0 && result == 0);
 
+    const auto outcome = [](const char* flag, bool value) {
+        net::Json body = net::Json::Object();
+        body.set("recorded", std::string(flag) == "recorded" && value);
+        if (std::string(flag) != "recorded") body.set(flag, value);
+        return std::string(RecordOutcome(Ok(std::move(body))));
+    };
+    CHECK(outcome("recorded", true) == "stored");
+    CHECK(outcome("encounter", false) == "not stored: the online service admitted no invasion of this side");
+    CHECK(outcome("excluded", true) == "not stored: this character is excluded from the boards");
+    CHECK(outcome("private", true) == "not stored: ranking statistics are private");
+    CHECK(outcome("recorded", false) == "not stored: the board already holds a score at least as high");
+
     net::Json refused = net::Json::Object();
     refused.set("status", "bad_req");
+    CHECK(std::string(RecordOutcome(refused)).empty());
     fake.reply = refused;
     request = np.CreateRequest();
     CHECK(np.RecordScore(request, 0, 1, info, &rank) == 0 && Finish(np, request, &result) == 0 && result == kFailed);

@@ -11,8 +11,12 @@ export const UNX_REQUESTS = ['login', 'updateOwnPlayerData', 'getOtherPlayerData
   'subscribeToCountryStatsReports', 'unsubscribeFromCountryStatsReports', 'countryStatsReport',
   'getCurrentLeagueGroupData', 'joinLeague', 'submitMissionEndStats', 'score.record', 'score.board', 'score.range', 'getBounties'];
 
+// The online-mission service (online_missions.js), served beside them for the same connection.
+export const ONLINE_MISSION_REQUESTS = ['createOnlineMission', 'updateOnlineMission', 'joinOnlineMission', 'leaveOnlineMission',
+  'startViewingOnlineMissions', 'stopViewingOnlineMissions'];
+
 // What the Worker tells the client it offers; the client starts its login only when this is present.
-export const UNX_CAPABILITY = { version: UNX_VERSION, requests: UNX_REQUESTS };
+export const UNX_CAPABILITY = { version: UNX_VERSION, requests: [...UNX_REQUESTS, ...ONLINE_MISSION_REQUESTS] };
 
 // Character integrity (docs/UNX.md): marks are only ever added, per character, and a character nobody has proved clean
 // carries UNKNOWN. Only a character with no mark at all may take part in competitive services.
@@ -49,6 +53,13 @@ export const PROFILE_MIGRATION = [
 const refuse = () => ({ status: 'bad_req' });
 const ok = (result) => (result === undefined ? { status: 'ok' } : { status: 'ok', result });
 const isInt = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
+// The game keys its player cache (player_info_add/get) by string ids only: another player's id goes out as a decimal
+// string, and comes back either way (a league member's number, a squad member's string).
+export const wirePlayerId = (id) => String(id);
+const playerIdOf = (v) => {
+  const n = typeof v === 'string' && /^[1-9][0-9]{0,9}$/.test(v) ? Number(v) : v;
+  return isInt(n, 1, 0x7fffffff) ? n : null;
+};
 // The game's own values are not all strings or whole numbers (an armor code may be a number, a level a float).
 const word = (v, max) => {
   const raw = typeof v === 'string' ? v : typeof v === 'number' && Number.isFinite(v) ? String(v) : '';
@@ -216,17 +227,16 @@ export class Unx {
   }
 
   others(msg) {
-    const ids = msg.data?.ids;
-    if (!Array.isArray(ids) || ids.length > UNX_LIMITS.playersPerRead || !ids.every((id) => isInt(id, 1, 0x7fffffff))) {
-      return refuse();
-    }
+    const asked = msg.data?.ids;
+    const ids = Array.isArray(asked) ? asked.map(playerIdOf) : null;
+    if (!ids || ids.length > UNX_LIMITS.playersPerRead || ids.includes(null)) return refuse();
     const out = [];
     for (const id of new Set(ids)) {
       const p = this.sql.get(`SELECT p.player_id, p.country, a.name, c.armor, c.level, c.paragon FROM unx_players p
         JOIN accounts a ON a.account = p.account JOIN unx_characters c ON c.account = p.account AND c.character = p.character
         WHERE p.player_id = ? AND p.statistics = 1`, id);
       if (!p) continue;
-      out.push({ id: p.player_id, user_id: p.name, country: p.country || 'xx',
+      out.push({ id: wirePlayerId(p.player_id), user_id: p.name, country: p.country || 'xx',
         character: { armor: p.armor, level: p.level, paragon_level: p.paragon } });
     }
     return ok(out);

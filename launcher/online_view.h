@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "net/connection_test.h"
+#include "net/invasion_find.h"
 #include "net/json.h"
 
 namespace aln {
@@ -154,8 +155,13 @@ struct PublicRoom {
 std::vector<PublicRoom> ReadPublicRooms(const net::Json& rows);
 // "2/4 players · Joinable · Hardcore · World level 3 · Invasion Allowed · v0.1.0 · 5 min"
 std::string PublicRoomStatus(const PublicRoom& room);
-// Why Invade cannot be chosen for this room, or empty when it can; `invasion_version` is the lobby's (0: none).
-std::string InvadeBlocker(const PublicRoom& room, int invasion_version);
+// The room as net::invasion_blocker judges it: one judgement for Invade and Find Invasion.
+net::InvasionRoom InvasionRoomOf(const PublicRoom& room);
+// Why Invade cannot be chosen for this room, or empty when it can; `invasion_version` is the lobby's (0: none), `build`
+// this PC's game build. The character is not known here: the lobby and the game judge it when the invader joins.
+std::string InvadeBlocker(const PublicRoom& room, int invasion_version, const std::string& build);
+// Find Invasion: the rooms whose Invade can be chosen (InvadeBlocker empty), in list order; none without Invasion.
+std::vector<PublicRoom> InvadableRooms(const std::vector<PublicRoom>& rooms, int invasion_version, const std::string& build);
 std::string FriendRequestText(const OnlinePlayer& sender);
 
 // A squad invitation from a friend, as invite.list and the invite.received event give it.
@@ -217,6 +223,9 @@ struct LobbyEntry {
     PublicRoom room = {};
 };
 std::vector<LobbyEntry> MergeLobby(const std::vector<LobbyPlayer>& players, const std::vector<PublicRoom>& rooms);
+// Find Invasion's Lobby: the rows of MergeLobby that host a squad this player may invade (InvadableRooms), nothing else.
+std::vector<LobbyEntry> InvasionLobby(const std::vector<LobbyPlayer>& players, const std::vector<PublicRoom>& rooms,
+                                      int invasion_version, const std::string& build);
 // The whole status in one line, for text only readers: the primary line and the indicators joined with " · ".
 std::string LobbyEntryStatus(const LobbyEntry& entry);
 
@@ -246,7 +255,7 @@ struct LobbyEntryActions {
     LobbyAction friend_action;
     std::string friend_blocker; // why Add Friend cannot be used, when the entry has no handle
 };
-LobbyEntryActions LobbyEntryActionsOf(const LobbyEntry& entry, int invasion_version);
+LobbyEntryActions LobbyEntryActionsOf(const LobbyEntry& entry, int invasion_version, const std::string& build);
 
 // When the Lobby list is read: rarely by itself, at once for a friend event or the button, one read at a time.
 class LobbyRefresh {

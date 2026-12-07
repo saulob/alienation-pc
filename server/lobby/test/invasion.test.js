@@ -23,23 +23,24 @@ function room(options = {}, hardcore = false) {
 }
 
 let nextIp = 20;
-function greeted(env, name) {
+function greeted(env, name, build = 'CUSA00062-1.06') {
   const client = env.connect(`198.51.100.${nextIp++}`);
-  assert.equal(client.hello({ name, build: 'CUSA00062-1.06' }).code, 'ok');
+  assert.equal(client.hello({ name, build }).code, 'ok');
   return client;
 }
 
-function signedIn(env, name, { integrity = 0, mode = 'normal' } = {}) {
-  const client = greeted(env, name);
-  const reply = client.call('unx.request', { req: 'login', build: 'CUSA00062-1.06',
-    data: { character: { id: `${ID}-${name}`, armor: 'x', level: 10, game_mode: mode } },
+function signedIn(env, name, { integrity = 0, mode = 'normal', level = 10, build = 'CUSA00062-1.06' } = {}) {
+  const client = greeted(env, name, build);
+  const reply = client.call('unx.request', { req: 'login', build,
+    data: { character: { id: `${ID}-${name}`, armor: 'x', level, game_mode: mode } },
     client: { country: 'br', statistics: true, integrity } });
   assert.equal(reply.code, 'ok');
   return client;
 }
 
-function hosted(env, options, hardcore, flags = PUBLIC) {
-  const host = greeted(env, 'Host');
+// The host's game signs in to UNX before it hosts, so its player data is known (1.06's Invade Mission needs it).
+function hosted(env, options, hardcore, flags = PUBLIC, { build = 'CUSA00062-1.06', level = 10 } = {}) {
+  const host = signedIn(env, 'Host', { build, level });
   const created = host.call('room.create', { ...room(options, hardcore), flags });
   assert.equal(created.code, 'ok');
   return { host, id: created.room.id };
@@ -75,7 +76,7 @@ test('rooms.list shows allowed, disabled and active invasion from the host descr
   hosted(env, { allowed: true }, true);
   const rows = list(env);
   assert.deepEqual(rows.map((r) => [r.invasion, r.invadable]),
-    [['allowed', true], ['active', false], ['disabled', false], ['allowed', true]]);
+    [['allowed', false], ['active', false], ['disabled', false], ['allowed', true]]);
 });
 
 test('a room that does not describe itself as the game does carries no invasion fields', () => {
@@ -139,7 +140,7 @@ test('only a verified Normal character may invade', () => {
   assert.equal(greeted(env, 'NoLogin').call('room.join', { room: id, role: 'invader' }).code, 'not_eligible');
   assert.equal(signedIn(env, 'Unknown', { integrity: 4 }).call('room.join', { room: id, role: 'invader' }).code, 'not_eligible');
   assert.equal(signedIn(env, 'Cheated', { integrity: 1 }).call('room.join', { room: id, role: 'invader' }).code, 'not_eligible');
-  assert.equal(signedIn(env, 'Hard', { mode: 'hardcore' }).call('room.join', { room: id, role: 'invader' }).code, 'mode_mismatch');
+  assert.equal(signedIn(env, 'Hard', { mode: 'hardcore' }).call('room.join', { room: id, role: 'invader' }).code, 'not_normal');
 });
 
 test('a full room refuses the invader as full; an unknown role is a bad request', () => {
@@ -304,23 +305,30 @@ test('a database made before the invasion role gains the role and the encounter 
   env.host.sql.run('DROP TABLE invasion_encounters');
   env.host.sql.run(`UPDATE meta SET v = '13' WHERE k = 'schema'`);
   const upgraded = new Lobby(env.host);
-  assert.equal(upgraded.meta('schema'), '17');
+  assert.equal(upgraded.meta('schema'), '18');
   assert.deepEqual(env.host.sql.all('SELECT role FROM members WHERE room = ?', Number(id)).map((r) => r.role), ['', '']);
   assert.equal(env.host.sql.all('SELECT score FROM unx_scores WHERE board = 2')[0].score, 40);
   assert.equal(env.host.sql.all('SELECT account FROM invasion_encounters').length, 0);
-  assert.equal(new Lobby(env.host).meta('schema'), '17');
+  assert.equal(new Lobby(env.host).meta('schema'), '18');
 });
 
-test('Hardcore squads can be invaded by a Hardcore character only; Normal and Hardcore never mix', () => {
+// INV-M4C872: the game's Invade Mission tests Data.game_mode == 'normal' (all three builds), and its room list holds only
+// rooms of the viewer's own mode, so no character ever invades a Hardcore squad.
+test('only a Normal character invades, only a Normal squad; Hardcore squads are listed but not invadable', () => {
   const env = makeLobby({ log: () => {} });
   const { id: hard } = hosted(env, {}, true);
   const { id: normal } = hosted(env, {}, false);
-  const [hardRow] = list(env).filter((r) => r.id === hard || r.room === hard);
-  assert.equal(list(env).length, 2);
+  const rows = list(env);
+  assert.equal(rows.length, 2);
+  const hardRow = rows.find((r) => r.ints.some(([attr, value]) => attr === 0x4d && value === 1));
+  const normalRow = rows.find((r) => r !== hardRow);
+  assert.equal(hardRow.invasion, 'allowed');
+  assert.equal(hardRow.invadable, false);
+  assert.equal(normalRow.invadable, true);
   assert.equal(signedIn(env, 'NormalOne').call('room.join', { room: hard, role: 'invader' }).code, 'mode_mismatch');
-  assert.equal(signedIn(env, 'HardOne', { mode: 'hardcore' }).call('room.join', { room: normal, role: 'invader' }).code, 'mode_mismatch');
-  assert.equal(signedIn(env, 'HardTwo', { mode: 'hardcore' }).call('room.join', { room: hard, role: 'invader' }).code, 'ok');
-  assert.equal(hardRow === undefined || hardRow.invasion !== 'disabled', true);
+  assert.equal(signedIn(env, 'HardOne', { mode: 'hardcore' }).call('room.join', { room: normal, role: 'invader' }).code, 'not_normal');
+  assert.equal(signedIn(env, 'HardTwo', { mode: 'hardcore' }).call('room.join', { room: hard, role: 'invader' }).code, 'not_normal');
+  assert.equal(signedIn(env, 'HardMate', { mode: 'hardcore' }).call('room.join', { room: hard }).code, 'ok');
 });
 
 test('the invader may record the Invasion board and a defender the Defense board, not the other way round', () => {
@@ -334,4 +342,33 @@ test('the invader may record the Invasion board and a defender the Defense board
   assert.deepEqual(score(invader, 13, 10).result, { recorded: false, encounter: false });
   assert.equal(score(mate, 13, 10).result.recorded, true);
   assert.deepEqual(score(mate, 12, 10).result, { recorded: false, encounter: false });
+});
+
+// INV-R6E819: Invade Mission's own per-build conditions, the same for the launcher's Invade and Find Invasion.
+test('1.00 and CUSA04430 seat an invader only beside fewer than three members, and list such squads only', () => {
+  for (const build of ['CUSA00062-1.00', 'CUSA04430-1.00']) {
+    const env = makeLobby({ log: () => {} });
+    const { id } = hosted(env, {}, false, PUBLIC, { build });
+    assert.equal(signedIn(env, 'Mate', { build }).call('room.join', { room: id }).code, 'ok');
+    const reader = (name) => greeted(env, name, build).call('rooms.list').rooms[0];
+    assert.equal(reader('ReaderTwo').invadable, true);
+    assert.equal(signedIn(env, 'MateTwo', { build }).call('room.join', { room: id }).code, 'ok');
+    assert.equal(reader('ReaderThree').invadable, false);
+    assert.equal(signedIn(env, 'Invader', { build }).call('room.join', { room: id, role: 'invader' }).code, 'squad_size', build);
+  }
+});
+
+test('1.06 seats an invader only with the host known and at most one level above the host', () => {
+  const env = makeLobby({ log: () => {} });
+  const { id } = hosted(env, {}, false, PUBLIC, { level: 10 });
+  assert.equal(signedIn(env, 'TooHigh', { level: 12 }).call('room.join', { room: id, role: 'invader' }).code, 'level_gap');
+  assert.equal(signedIn(env, 'OneAbove', { level: 11 }).call('room.join', { room: id, role: 'invader' }).code, 'ok');
+  const unknownHost = greeted(env, 'Anonymous');
+  const created = unknownHost.call('room.create', { ...room({}), flags: PUBLIC });
+  assert.equal(created.code, 'ok');
+  assert.equal(signedIn(env, 'Lower', { level: 3 }).call('room.join', { room: created.room.id, role: 'invader' }).code,
+    'host_unknown');
+  const three = hosted(env, {}, false, PUBLIC, { level: 10 });
+  for (const mate of ['MateA', 'MateB']) assert.equal(signedIn(env, mate).call('room.join', { room: three.id }).code, 'ok');
+  assert.equal(signedIn(env, 'Fourth', { level: 10 }).call('room.join', { room: three.id, role: 'invader' }).code, 'ok');
 });

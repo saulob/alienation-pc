@@ -15,6 +15,7 @@
 
 #include "exit_game_script.h"
 #include "online_status_script.h"
+#include "room_leave_script.h"
 #include "script_hook.h"
 #include "store_shortcut_script.h"
 #include "ultrawide_script.h"
@@ -74,14 +75,26 @@ bool PatchAll(const char* build, std::vector<uint8_t>& block, bool with_unx) {
   const ExitGameScriptSite* exit_site = exit_game_script_site(build);
   const ScriptBuild* script = script_hook_build(build);
   const size_t original = block.size();
-  block.resize(original + exit_game_script_extra(exit_site) + online_status_script_extra());
+  block.resize(original + exit_game_script_extra(exit_site) + online_status_script_extra() + room_leave_script_extra() +
+               stale_missions_script_extra());
   const unsigned cheats = script_sites_verify(block.data(), original, script, script_build_cheats(script), &why);
+  const unsigned wanted = script_build_invasion(script) | script_build_hosting(script);
+  const unsigned online = script_sites_verify(block.data(), original, script, script_build_invasion(script), &why) |
+                          script_sites_verify(block.data(), original, script, script_build_hosting(script), &why);
   bool ok = cheats != 0 && ultrawide_script_patch(block.data(), original, build, &why) == 1 &&
             store_shortcut_script_patch(block.data(), original, build, &why) != STORE_SHORTCUT_FAILED;
   if (with_unx) ok = ok && unx_assignments_script_patch(block.data(), original, build, &why) == 1;
   size_t size = ok ? exit_game_script_patch(block.data(), block.size(), exit_site, &why) : 0;
   size = size ? online_status_script_patch(block.data(), size, block.size(), &why) : 0;
+  size = size ? room_leave_script_patch(block.data(), size, block.size(), &why) : 0;
+  size = size ? stale_missions_script_patch(block.data(), size, block.size(), &why) : 0;
   size = size && unx_assignments_event_patch(block.data(), original, build, &why) ? size : 0;
+  // Online play traps the Invasion and Hosting groups, observers included, on the block the other patches rewrote.
+  if (size) {
+    std::vector<uint8_t> trapped = block;
+    ok = ok && online == wanted && script_sites_apply(trapped.data(), size, script, online) == wanted;
+    script_traps_reset();
+  }
   ok = ok && size && script_sites_apply(block.data(), size, script, cheats) != 0;
   block.resize(size);
   return ok;
@@ -226,12 +239,167 @@ void TestBuild(const char* build, int& run) {
               static_cast<unsigned long long>(capacity), DeflatedSize(without));
 }
 
+// INV-N8F247: the squad host's Leave branch sends Network_Manager's own update_room_filters, as its join path does.
+struct RoomLeaveExpected {
+  const char* build;
+  uint32_t leave_jump, loop, join_send, helper;
+};
+constexpr RoomLeaveExpected kRoomLeave[] = {
+    {"CUSA00062-1.00", 0x156d84u, 0x156c7au, 0x159096u, 0x155b18u},
+    {"CUSA00062-1.06", 0x193c30u, 0x193b26u, 0x196010u, 0x192919u},
+    {"CUSA04430-1.00", 0x160fe5u, 0x160edbu, 0x16330au, 0x15fd4bu},
+};
+
+void Put32(std::vector<uint8_t>& out, uint8_t op, uint32_t value) {
+  out.push_back(op);
+  for (int i = 0; i < 4; ++i) out.push_back(uint8_t(value >> (8 * i)));
+}
+
+void TestRoomLeave(const RoomLeaveExpected& want) {
+  std::vector<uint8_t> original;
+  if (!LoadBlock(want.build, original)) return;
+  RoomLeaveSites s;
+  CHECK(room_leave_script_sites(original.data(), original.size(), &s) == nullptr);
+  CHECK(s.base == Get32(original.data() + 0x14) && s.leave_jump == want.leave_jump && s.loop == want.loop &&
+        s.join_send == want.join_send && s.helper == want.helper);
+  const uint8_t* code = original.data() + s.base;
+  // The join path: self, the message name, a new table, then the helper with a return address.
+  CHECK(code[s.join_send] == 0x42 && code[s.join_send + 1] == 0x08 && code[s.join_send + 4] == 0x13 &&
+        code[s.join_send + 5] == 0x09 && code[s.join_send + 10] == 0x1b && Get32(code + s.join_send + 11) == s.helper);
+  CHECK(uint16_t(code[s.join_send + 2] | code[s.join_send + 3] << 8) == s.update_room_filters);
+  CHECK(code[s.leave_jump] == 0x1b && Get32(code + s.leave_jump + 1) == s.loop);
+
+  const char* why = "";
+  std::vector<uint8_t> patched = original;
+  patched.resize(original.size() + room_leave_script_extra());
+  const size_t size = room_leave_script_patch(patched.data(), original.size(), patched.size(), &why);
+  CHECK(size > original.size());
+  if (size <= original.size()) return;
+  const uint32_t start = uint32_t(original.size()) - s.base;
+  CHECK(patched[s.base + s.leave_jump] == 0x1b && Get32(patched.data() + s.base + s.leave_jump + 1) == start);
+  size_t outside = 0;
+  for (size_t i = 0; i < original.size(); ++i)
+    if (original[i] != patched[i] && (i <= s.base + s.leave_jump || i > s.base + s.leave_jump + 4)) ++outside;
+  CHECK(outside == 0);
+
+  std::vector<uint8_t> want_code = {0x00, 0x05};
+  Put32(want_code, 0x16, 0x111036b9u);
+  Put32(want_code, 0x1d, start + 34 - 5);
+  want_code.insert(want_code.end(), {0x42, 0x08, uint8_t(s.update_room_filters), uint8_t(s.update_room_filters >> 8), 0x13});
+  Put32(want_code, 0x09, start + 27);
+  Put32(want_code, 0x1b, s.helper);
+  want_code.insert(want_code.end(), {0x0f, 0x01});
+  Put32(want_code, 0x1b, s.loop);
+  CHECK(size - original.size() == want_code.size() && size - original.size() <= room_leave_script_extra());
+  CHECK(std::equal(want_code.begin(), want_code.end(), patched.begin() + long(original.size())));
+
+  std::vector<uint8_t> again = patched;
+  again.resize(size + room_leave_script_extra());
+  const std::vector<uint8_t> kept = again;
+  CHECK(room_leave_script_patch(again.data(), size, again.size(), &why) == 0 && again == kept);
+
+  std::vector<uint8_t> small = original;
+  small.resize(original.size() + room_leave_script_extra() - 1);
+  CHECK(room_leave_script_patch(small.data(), original.size(), small.size(), &why) == 0 &&
+        std::equal(original.begin(), original.end(), small.begin()));
+
+  const uint32_t leave_at = s.base + s.leave_jump - 11;
+  for (const uint32_t spot : {leave_at + 1, leave_at + 5, leave_at + 10, s.base + s.join_send - 9, s.base + s.join_send + 2,
+                              s.base + s.join_send + 4, s.base + s.helper + 4, s.base + s.helper + 40, s.base + s.loop + 4}) {
+    std::vector<uint8_t> tampered = original;
+    tampered[spot] ^= 0x01;
+    tampered.resize(original.size() + room_leave_script_extra());
+    const std::vector<uint8_t> before = tampered;
+    CHECK(room_leave_script_patch(tampered.data(), original.size(), tampered.size(), &why) == 0 && tampered == before);
+  }
+
+  const ScriptBuild* script = script_hook_build(want.build);
+  const unsigned invasion = script_build_invasion(script);
+  CHECK(invasion != 0 && script_sites_verify(patched.data(), size, script, invasion, &why) == invasion);
+  std::printf("%s: room leave patch appends %zu bytes at code offset 0x%x\n", want.build, size - original.size(), start);
+}
+
+// FIX-B8E472: a reset of a logged-in connection clears the Battles map's online missions with the login path's own send.
+struct StaleMissionsExpected {
+  const char* build;
+  uint32_t store, login_send, helper;
+};
+constexpr StaleMissionsExpected kStaleMissions[] = {
+    {"CUSA00062-1.00", 0x7296u, 0x5289u, 0x2b39u},
+    {"CUSA00062-1.06", 0x8572u, 0x628eu, 0x2b81u},
+    {"CUSA04430-1.00", 0x72adu, 0x5290u, 0x2b40u},
+};
+
+void TestStaleMissions(const StaleMissionsExpected& want) {
+  std::vector<uint8_t> original;
+  if (!LoadBlock(want.build, original)) return;
+  StaleMissionsSites s;
+  CHECK(stale_missions_script_sites(original.data(), original.size(), &s) == nullptr);
+  CHECK(s.base == Get32(original.data() + 0x14) && s.store == want.store && s.login_send == want.login_send &&
+        s.helper == want.helper);
+  const uint8_t* code = original.data() + s.base;
+  CHECK(code[s.store - 1] == 0x03 && code[s.store] == 0x19 && Get32(code + s.store + 1) == 0xbfded186u);
+
+  const char* why = "";
+  std::vector<uint8_t> patched = original;
+  patched.resize(original.size() + stale_missions_script_extra());
+  const size_t size = stale_missions_script_patch(patched.data(), original.size(), patched.size(), &why);
+  CHECK(size > original.size());
+  if (size <= original.size()) return;
+  const uint32_t start = uint32_t(original.size()) - s.base;
+  CHECK(patched[s.base + s.store] == 0x1b && Get32(patched.data() + s.base + s.store + 1) == start);
+  size_t outside = 0;
+  for (size_t i = 0; i < original.size(); ++i)
+    if (original[i] != patched[i] && (i < s.base + s.store || i > s.base + s.store + 4)) ++outside;
+  CHECK(outside == 0);
+
+  std::vector<uint8_t> want_code = {0x00, 0x05};
+  Put32(want_code, 0x18, 0xbfded186u);
+  Put32(want_code, 0x1d, start + 31);
+  want_code.insert(want_code.end(), {0x08, uint8_t(s.data), uint8_t(s.data >> 8)});
+  want_code.insert(want_code.end(), {0x08, uint8_t(s.remove_all), uint8_t(s.remove_all >> 8), 0x13});
+  Put32(want_code, 0x09, start + 29);
+  Put32(want_code, 0x1b, s.helper);
+  want_code.insert(want_code.end(), {0x0f, 0x01});
+  Put32(want_code, 0x19, 0xbfded186u);
+  Put32(want_code, 0x1b, s.store + 5);
+  CHECK(size - original.size() == want_code.size() && size - original.size() <= stale_missions_script_extra());
+  CHECK(std::equal(want_code.begin(), want_code.end(), patched.begin() + long(original.size())));
+
+  std::vector<uint8_t> again = patched;
+  again.resize(size + stale_missions_script_extra());
+  const std::vector<uint8_t> kept = again;
+  CHECK(stale_missions_script_patch(again.data(), size, again.size(), &why) == 0 && again == kept);
+
+  std::vector<uint8_t> small = original;
+  small.resize(original.size() + stale_missions_script_extra() - 1);
+  CHECK(stale_missions_script_patch(small.data(), original.size(), small.size(), &why) == 0 &&
+        std::equal(original.begin(), original.end(), small.begin()));
+
+  for (const uint32_t spot : {s.base + s.store - 1, s.base + s.store + 1, s.base + s.store + 7, s.base + s.login_send + 1,
+                              s.base + s.login_send + 4, s.base + s.login_send + 6, s.base + s.helper}) {
+    std::vector<uint8_t> tampered = original;
+    tampered[spot] ^= 0x01;
+    tampered.resize(original.size() + stale_missions_script_extra());
+    const std::vector<uint8_t> before = tampered;
+    CHECK(stale_missions_script_patch(tampered.data(), original.size(), tampered.size(), &why) == 0 && tampered == before);
+  }
+  std::printf("%s: stale missions patch appends %zu bytes at code offset 0x%x\n", want.build, size - original.size(), start);
+}
+
 }  // namespace
 
 int main() {
   int run = 0;
   TestTable();
   for (const char* build : {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"}) TestBuild(build, run);
+  for (const RoomLeaveExpected& want : kRoomLeave) TestRoomLeave(want);
+  for (const StaleMissionsExpected& want : kStaleMissions) TestStaleMissions(want);
+  const char* why = "";
+  uint8_t scrap[64] = {};
+  RoomLeaveSites none;
+  CHECK(room_leave_script_sites(scrap, sizeof(scrap), &none) != nullptr &&
+        !room_leave_script_patch(scrap, sizeof(scrap), sizeof(scrap), &why));
   std::printf("unx assignments script tests: %d checks, %d builds run, %d failures\n", g_checks, run, g_failures);
   return g_failures ? 1 : 0;
 }

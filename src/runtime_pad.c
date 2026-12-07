@@ -11,6 +11,7 @@
 #include "aln_options_shortcut.h"
 #include "aln_pad_axes.h"
 #include "aln_pad_diag.h"
+#include "aln_pad_trace.h"
 #include "aln_pad_mapping.h"
 #include "aln_sdl_compat.h"
 #include "script_hook.h"
@@ -19,6 +20,7 @@
 #include <math.h>
 #include <string.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <time.h>
 #include <SDL3/SDL.h>
 #include <sys/stat.h>
@@ -76,6 +78,8 @@ typedef struct {
     AlnShortcutLatch options_shortcut;
     AlnNoClipReset noclip_reset;
     AlnPadDiag stick_diag;
+    AlnPadTrace trace;
+    uint32_t key_buttons;
 } PadSlot;
 static PadSlot slots[MAX_PADS]; /* slots[N-1]: player N, pad handle N */
 
@@ -311,7 +315,14 @@ static uint32_t options_shortcut_hidden(int slot, SDL_Gamepad *g) {
         if ((shortcut & ALN_PAD_BIT(button)) && SDL_GetGamepadButton(g,(SDL_GamepadButton)button)) held|=ALN_PAD_BIT(button);
     return aln_options_shortcut_hide(&slots[slot].options_shortcut,shortcut,held);
 }
-static void sample_host(int slot, PadData *d) {
+/* SDL drops new presses without keyboard focus but keeps what was already held, so an unfocused window reads nothing.
+ * SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 asks for background play; under Gamescope the one game is never held back. */
+static bool input_away(void) {
+    if (!alngpu_window_unfocused() || SDL_GetHintBoolean(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,false)) return false;
+    const char *gamescope=getenv("GAMESCOPE_WAYLAND_DISPLAY"), *desktop=getenv("XDG_CURRENT_DESKTOP");
+    return !(gamescope && *gamescope) && !(desktop && strstr(desktop,"gamescope"));
+}
+static void sample_host(int slot, PadData *d, bool away) {
     memset(d,0,sizeof(*d));
     d->left_x=d->left_y=d->right_x=d->right_y=128;
     d->orientation[3]=1.0f;
@@ -321,7 +332,9 @@ static void sample_host(int slot, PadData *d) {
     d->connected=slot_connected(slot);
     d->connected_count=slots[slot].connected_count ? slots[slot].connected_count : d->connected;
     uint32_t hidden=g ? options_shortcut_hidden(slot,g) : 0;
+    slots[slot].key_buttons=0;
     if (alngpu_overlay_captures_input()) return; /* settings menu open: neutral input */
+    if (away) return;
     const bool *k=slot==0 && SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     load_button_maps();
     /* Player 1 asks for No Clip's manual ground reset; only the accepted LB + RB chord is kept from the game. */
@@ -372,7 +385,8 @@ static void sample_host(int slot, PadData *d) {
     /* The keyboard works with or without a gamepad: its buttons add to the pad's, and a stick
      * follows the keys only while one of them is held. */
     if (!k) return;
-    for (size_t i=0;i<key_map.count;++i) if (k[key_map.entries[i].source]) d->buttons|=key_map.entries[i].ps;
+    for (size_t i=0;i<key_map.count;++i) if (k[key_map.entries[i].source]) slots[slot].key_buttons|=key_map.entries[i].ps;
+    d->buttons|=slots[slot].key_buttons;
     if (k[keys.scancode[ALN_KEY_TOUCHPAD_LEFT]]) touch_click(d,0);
     if ((d->buttons & BTN_TOUCHPAD) && !d->touch_count) touch_click(d,0); /* a remapped touchpad key */
     if (k[keys.scancode[ALN_KEY_TOUCHPAD_RIGHT]]) touch_click(d,1);
@@ -540,17 +554,54 @@ static void sample_player1_scripts(PadData *d) {
     for (int i=0;i<4;++i) if (injected.stick[i]>=0) *axes[i]=(uint8_t)injected.stick[i];
 }
 
-static void sample(int slot, PadData *d) {
+static void sample_state(int slot, PadData *d, bool away) {
     PadSlot *s=&slots[slot];
-    sample_host(slot,d);
-    /* After the menu or the text dialog closes, buttons still held (the Cross that accepted a
+    sample_host(slot,d,away);
+    /* After the menu, the text dialog or another window had the input, buttons still held (the Cross that accepted a
      * name) stay hidden until released: the game would take them as a new press. */
     if (alngpu_overlay_captures_input()) { s->hold_after_capture=1; return; }
     if (slot==0) sample_player1_scripts(d);
+    if (away) { s->hold_after_capture=1; return; }
     if (s->hold_after_capture) {
-        if (d->buttons) d->buttons=0;
+        if (d->buttons) { d->buttons=0; d->l2=d->r2=0; }
         else s->hold_after_capture=0;
     }
+}
+
+/* Two instances on one PC share the monotonic clock, so their lines can be laid side by side. */
+static void trace_buttons(int slot, const PadData *d) {
+    PadSlot *s=&slots[slot];
+    const uint64_t now=now_us()/1000;
+    const bool unfocused=alngpu_window_unfocused()!=0;
+    if (aln_pad_trace_due(&s->trace,now,unfocused)) {
+        char line[ALN_PAD_TRACE_LINE];
+        aln_pad_trace_line(&s->trace,now,(long)getpid(),slot+1,line,sizeof(line));
+        diag_log(line);
+    }
+    if (d->buttons==s->trace.last) return;
+    char device[48]="no gamepad";
+    if (s->gamepad) {
+        const unsigned vendor=SDL_GetGamepadVendor(s->gamepad), product=SDL_GetGamepadProduct(s->gamepad);
+        const int n=snprintf(device,sizeof(device),"device #%u index %d",(unsigned)SDL_GetGamepadID(s->gamepad),
+                             SDL_GetGamepadPlayerIndex(s->gamepad));
+        if ((vendor || product) && n>0 && (size_t)n<sizeof(device))
+            snprintf(device+n,sizeof(device)-(size_t)n," %04x:%04x",vendor,product);
+    }
+    aln_pad_trace_add(&s->trace,now,d->buttons,s->key_buttons,unfocused,device);
+}
+
+static void sample(int slot, PadData *d) {
+    static bool was_away;
+    const bool away=input_away();
+    if (away!=was_away) {
+        char line[160];
+        was_away=away;
+        snprintf(line,sizeof(line),"PadDiag: t=%llu ms, the game window %s",(unsigned long long)(now_us()/1000),
+                 away ? "lost the focus: controller and keyboard input held neutral" : "has the focus again");
+        diag_log(line);
+    }
+    sample_state(slot,d,away);
+    trace_buttons(slot,d);
 }
 
 /* ALN_INPUT_LATENCY_TRACE=1: from the host press the window thread saw to the game's first read of it. */

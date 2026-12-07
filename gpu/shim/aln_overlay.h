@@ -55,6 +55,9 @@ void RenderOpenGL(u32 width, u32 height);
 /// The window's display content scale (DPI): the menus grow with it.
 void SetDisplayScale(float scale);
 
+/// The game window does not have the keyboard focus (any thread).
+bool WindowUnfocused();
+
 /// The Options menu or a game dialog is shown: the game's input is held neutral.
 bool CapturesInput();
 

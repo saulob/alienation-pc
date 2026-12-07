@@ -18,7 +18,15 @@ export const MAX_INVADERS = 1;
 
 export const INVADER = 'invader';
 export const INVASION_REFUSALS = ['invasion_unknown', 'invasion_disabled', 'invader_present', 'mode_mismatch', 'not_public',
-  'not_eligible'];
+  'not_eligible', 'not_normal', 'squad_size', 'host_unknown', 'level_gap'];
+
+// Invade Mission's own conditions per build (Missions.Mission_Details): CUSA00062 1.00 and CUSA04430 1.00 offer it only for
+// a squad of fewer than three; 1.06 only when the host's player data is known and the invader is at most one level above
+// the host. The level each side reports at its UNX login is that same value, the armor's upgrade level.
+const SMALL_SQUAD_BUILDS = new Set(['CUSA00062-1.00', 'CUSA04430-1.00']);
+const HOST_LEVEL_BUILDS = new Set(['CUSA00062-1.06']);
+export const SMALL_SQUAD_LIMIT = 3;
+const squadTooLarge = (room, members) => SMALL_SQUAD_BUILDS.has(room.build) && members.length >= SMALL_SQUAD_LIMIT;
 
 // An attribute shorter than the structure, or one with a byte that is not hexadecimal, is ambiguous: no invasion.
 const DESCRIPTION_BYTES = 0x3c;
@@ -38,21 +46,24 @@ function hardcore(ints) {
 }
 
 // The game lists rooms of the viewer's own game mode only and refuses a join of the other; Normal and Hardcore never mix.
-const modeOf = (ints) => (hardcore(ints) ? 'hardcore' : 'normal');
+// Its Invade Mission is offered only to a Normal character, so a Hardcore squad is never invaded.
+export const modeOf = (ints) => (hardcore(ints) ? 'hardcore' : 'normal');
 
 // What the launcher's room list shows: null when the room does not describe itself the way the game does.
 export function invasionOf(room, members, isPublic) {
   const description = readDescription(JSON.parse(room.bin_ext));
   if (!description) return null;
   const invaders = Math.max(description.invaders, members.filter((m) => m.role === INVADER).length);
-  const state = invaders > 0 ? 'active' : description.invasionAllowed ? 'allowed' : 'disabled';
-  const invadable = state === 'allowed' && isPublic && members.length < room.slots;
+  const allowed = description.invasionAllowed;
+  const state = invaders > 0 ? 'active' : allowed ? 'allowed' : 'disabled';
+  const normal = modeOf(JSON.parse(room.ints)) === 'normal';
+  const invadable = state === 'allowed' && isPublic && normal && members.length < room.slots && !squadTooLarge(room, members);
   return { state, invadable };
 }
 
 // The character the account last signed in to UNX with, as the competitive services judge it.
-function characterOf(sql, account) {
-  const row = sql.get(`SELECT c.integrity AS integrity, c.mode AS mode FROM unx_players p
+export function characterOf(sql, account) {
+  const row = sql.get(`SELECT c.integrity AS integrity, c.mode AS mode, c.level AS level FROM unx_players p
     JOIN unx_characters c ON c.account = p.account AND c.character = p.character WHERE p.account = ?`, account);
   return row ?? null;
 }
@@ -67,7 +78,15 @@ export function invaderRefusal(sql, account, room, members, isPublic) {
   if (description.invaders >= MAX_INVADERS || members.some((m) => m.role === INVADER)) return 'invader_present';
   const character = characterOf(sql, account);
   if (!character || !competitive(character.integrity)) return 'not_eligible';
+  if (character.mode !== 'normal') return 'not_normal';
   if (character.mode !== modeOf(JSON.parse(room.ints))) return 'mode_mismatch';
+  if (squadTooLarge(room, members)) return 'squad_size';
+  if (HOST_LEVEL_BUILDS.has(room.build)) {
+    const owner = members.find((m) => m.member === room.owner) ?? members[0];
+    const host = owner ? characterOf(sql, owner.account) : null;
+    if (!host) return 'host_unknown';
+    if (character.level > host.level + 1) return 'level_gap';
+  }
   return null;
 }
 

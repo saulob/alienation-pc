@@ -2,6 +2,7 @@
 // Connection test, the stored test result, friends, invitations and public rooms as the lobby lists them.
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -25,6 +26,8 @@ int g_failures = 0;
     } while (0)
 
 using Mark = net::ConnectionReport::Mark;
+
+const std::string kBuild100 = "CUSA00062-1.00", kBuild106 = "CUSA00062-1.06", kBuildKr = "CUSA04430-1.00";
 
 net::ConnectionFacts ReadyFacts() {
     net::ConnectionFacts f;
@@ -219,24 +222,73 @@ void Invasion() {
     CHECK(rooms[5].invasion.empty() && !rooms[5].invadable);
     CHECK(!rooms[7].invadable);
 
-    CHECK(InvadeBlocker(rooms[0], 1).empty());
-    CHECK(InvadeBlocker(rooms[0], 0) == "The lobby does not offer Invasion yet.");
-    CHECK(InvadeBlocker(rooms[1], 1) == "The host does not allow invasion.");
-    CHECK(InvadeBlocker(rooms[2], 1) == "The squad already has an invader.");
-    CHECK(InvadeBlocker(rooms[3], 1).empty());
-    CHECK(InvadeBlocker(rooms[4], 1) == "The host's game does not say whether it allows invasion.");
-    CHECK(InvadeBlocker(rooms[5], 1) == "The host's game does not say whether it allows invasion.");
-    CHECK(InvadeBlocker(rooms[6], 1) == "The squad is full or closed.");
-    CHECK(InvadeBlocker(rooms[7], 1) == "The host does not allow invasion.");
+    CHECK(InvadeBlocker(rooms[0], 1, kBuild106).empty());
+    CHECK(InvadeBlocker(rooms[0], 0, kBuild106) == "The lobby does not offer Invasion yet.");
+    CHECK(InvadeBlocker(rooms[1], 1, kBuild106) == "The host does not allow invasion.");
+    CHECK(InvadeBlocker(rooms[2], 1, kBuild106) == "The squad already has an invader.");
+    // INV-M4C872: the game offers Invade Mission to Normal characters only, in rooms of their own mode.
+    CHECK(InvadeBlocker(rooms[3], 1, kBuild106) == "Hardcore squads cannot be invaded.");
+    CHECK(InvadeBlocker(rooms[4], 1, kBuild106) == "The host's game does not say whether it allows invasion.");
+    CHECK(InvadeBlocker(rooms[5], 1, kBuild106) == "The host's game does not say whether it allows invasion.");
+    CHECK(InvadeBlocker(rooms[6], 1, kBuild106) == "The squad is full or closed.");
+    CHECK(InvadeBlocker(rooms[7], 1, kBuild106) == "The host does not allow invasion.");
     PublicRoom hidden = rooms[0];
     hidden.session.clear();
-    CHECK(InvadeBlocker(hidden, 1) == "This squad cannot be entered from the launcher.");
+    CHECK(InvadeBlocker(hidden, 1, kBuild106) == "This squad cannot be entered from the launcher.");
     PublicRoom stale = rooms[0];
     stale.invadable = false;
-    CHECK(InvadeBlocker(stale, 1) == "This squad cannot be invaded now.");
+    CHECK(InvadeBlocker(stale, 1, kBuild106) == "This squad cannot be invaded now.");
 
     CHECK(PendingJoinText("s-1", "", 7, true) == "session=s-1\ninvitation=\ntime=7\nmode=invade\n");
     CHECK(PendingJoinText("s-1", "", 7, false) == "session=s-1\ninvitation=\ntime=7\n");
+}
+
+// INV-R6E819: Find Invasion judges every room as Invade does, per build.
+void FindInvasion() {
+    const auto rooms = ReadPublicRooms(Parse(R"([
+        {"host":"Trio","players":3,"slots":4,"joinable":true,"session":"s-1","ints":[[77,0],[79,2]],"invasion":"allowed","invadable":true},
+        {"host":"Pair","players":2,"slots":4,"joinable":true,"session":"s-2","ints":[[77,0],[79,2]],"invasion":"allowed","invadable":true},
+        {"host":"Solo","players":1,"slots":4,"joinable":true,"session":"s-3","ints":[[77,0],[79,3]],"invasion":"allowed","invadable":true},
+        {"host":"Hard","players":1,"slots":4,"joinable":true,"session":"s-4","ints":[[77,1],[79,2]],"invasion":"allowed","invadable":true},
+        {"host":"Shut","players":1,"slots":4,"joinable":true,"session":"s-5","ints":[[77,0]],"invasion":"disabled","invadable":false},
+        {"host":"Taken","players":2,"slots":4,"joinable":true,"session":"s-6","ints":[[77,0]],"invasion":"active","invadable":false}])"));
+    CHECK(rooms.size() == 6);
+    // 1.00 and CUSA04430 offer Invade Mission only beside fewer than three players; 1.06 has no such limit.
+    const std::string small = "This game version lets an invader enter only a squad of one or two players.";
+    CHECK(InvadeBlocker(rooms[0], 1, kBuild100) == small && InvadeBlocker(rooms[0], 1, kBuildKr) == small);
+    CHECK(InvadeBlocker(rooms[0], 1, kBuild106).empty());
+    CHECK(InvadeBlocker(rooms[1], 1, kBuild100).empty() && InvadeBlocker(rooms[1], 1, kBuildKr).empty());
+
+    // INV-N8F247: the launcher lists the eligible rooms in list order for the player to choose; it never picks one.
+    const auto sessions = [](const std::vector<PublicRoom>& list) {
+        std::vector<std::string> out;
+        for (const PublicRoom& room : list) out.push_back(room.session);
+        return out;
+    };
+    CHECK((sessions(InvadableRooms(rooms, 1, kBuild106)) == std::vector<std::string>{"s-1", "s-2", "s-3"}));
+    CHECK((sessions(InvadableRooms(rooms, 1, kBuild100)) == std::vector<std::string>{"s-2", "s-3"}));
+    CHECK((sessions(InvadableRooms(rooms, 1, kBuildKr)) == std::vector<std::string>{"s-2", "s-3"}));
+    // Nothing eligible, or a lobby without Invasion: an empty list, never a cooperative fallback.
+    const std::vector<PublicRoom> none(rooms.begin() + 3, rooms.end());
+    CHECK(InvadableRooms(none, 1, kBuild106).empty());
+    CHECK(InvadableRooms(rooms, 0, kBuild106).empty());
+    CHECK(InvadableRooms({}, 1, kBuild106).empty());
+
+    // The filtered Lobby: only rows hosting an eligible squad, each with its own room (mission, world level, session),
+    // the host's listing kept; listed players without a squad and the ineligible squads are not shown.
+    const auto players = ReadLobbyPlayers(Parse(R"([
+        {"player":"p1","name":"Pair","version":"0.2.2","state":"friend","country":"br"},
+        {"player":"p9","name":"Idle","version":"0.2.2","state":"none","country":"pt"}])"));
+    std::vector<PublicRoom> listed = rooms;
+    listed[1].host_player = "p1";
+    const std::vector<LobbyEntry> found = InvasionLobby(players, listed, 1, kBuild106);
+    CHECK(found.size() == 3);
+    for (const LobbyEntry& entry : found) CHECK(entry.hosting && InvadeBlocker(entry.room, 1, kBuild106).empty());
+    const auto pair = std::find_if(found.begin(), found.end(), [](const LobbyEntry& e) { return e.room.session == "s-2"; });
+    CHECK(pair != found.end() && pair->player == "p1" && pair->country == "br" && pair->relation == LobbyRelation::kFriend);
+    CHECK(std::none_of(found.begin(), found.end(), [](const LobbyEntry& e) { return e.name == "Idle" || e.room.session == "s-6"; }));
+    CHECK(InvasionLobby(players, none, 1, kBuild106).empty());
+    CHECK(MergeLobby(players, listed).size() == 7);
 }
 
 // INV-B4F826: players and public rooms are one list, joined by the host's listing handle and never by the shown name.
@@ -275,7 +327,7 @@ void UnifiedLobby() {
     for (const LobbyEntry& e : entries) if (e.name == "SauloA" && e.room.session == "s-1") first = &e;
     CHECK(first && first->listed && first->hosting && first->country == "br" && first->version == "0.2.2");
     CHECK(LobbyEntryStatus(*first).find("In a squad") == 0 && LobbyEntryStatus(*first).find("Invasion Allowed") != std::string::npos);
-    const LobbyEntryActions merged = LobbyEntryActionsOf(*first, 1);
+    const LobbyEntryActions merged = LobbyEntryActionsOf(*first, 1, kBuild106);
     CHECK(merged.join_blocker.empty() && merged.invade_blocker.empty() && merged.friend_action.enabled);
     CHECK(std::string(merged.friend_action.text) == "Add Friend" && merged.friend_blocker.empty());
 
@@ -283,7 +335,7 @@ void UnifiedLobby() {
     const LobbyEntry* quiet = nullptr;
     for (const LobbyEntry& e : entries) if (e.name == "Quiet") quiet = &e;
     CHECK(quiet && quiet->listed && !quiet->hosting && LobbyEntryStatus(*quiet) == "Online \xC2\xB7 v0.2.2");
-    const LobbyEntryActions idle = LobbyEntryActionsOf(*quiet, 1);
+    const LobbyEntryActions idle = LobbyEntryActionsOf(*quiet, 1, kBuild106);
     CHECK(!idle.join_blocker.empty() && !idle.invade_blocker.empty() && !idle.friend_action.enabled);
     CHECK(std::string(idle.friend_action.text) == "Friend");
 
@@ -291,17 +343,17 @@ void UnifiedLobby() {
     const LobbyEntry* stranger = nullptr;
     for (const LobbyEntry& e : entries) if (e.name == "Stranger") stranger = &e;
     CHECK(stranger && !stranger->listed && stranger->hosting && stranger->player.empty());
-    const LobbyEntryActions blind = LobbyEntryActionsOf(*stranger, 1);
+    const LobbyEntryActions blind = LobbyEntryActionsOf(*stranger, 1, kBuild106);
     CHECK(!blind.friend_action.enabled && !blind.friend_blocker.empty());
     CHECK(blind.join_blocker == "The squad is full or closed.");
 
     // An incoming request keeps Accept and Decline, and sorts first.
     CHECK(entries.front().relation == LobbyRelation::kIncoming && entries.front().name == "Asker");
-    const LobbyEntryActions asked = LobbyEntryActionsOf(entries.front(), 1);
+    const LobbyEntryActions asked = LobbyEntryActionsOf(entries.front(), 1, kBuild106);
     CHECK(asked.friend_action.enabled && asked.friend_action.decline);
 
-    // The Hardcore host is invadable; the lobby does not offer Invasion yet when its version is 0.
-    CHECK(!LobbyEntryActionsOf(*first, 0).invade_blocker.empty());
+    // The lobby does not offer Invasion yet when its version is 0.
+    CHECK(!LobbyEntryActionsOf(*first, 0, kBuild106).invade_blocker.empty());
 
     // Nothing to merge: players alone and rooms alone keep one entry each.
     CHECK(MergeLobby(players, {}).size() == 4 && MergeLobby({}, rooms).size() == 4);
@@ -401,6 +453,7 @@ int main() {
     Invitations();
     Invasion();
     UnifiedLobby();
+    FindInvasion();
     LobbyStatusLines();
     StatusOffline();
     StatusWithoutTest();

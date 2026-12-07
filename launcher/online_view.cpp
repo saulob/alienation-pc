@@ -234,15 +234,22 @@ std::string PublicRoomStatus(const PublicRoom& room) {
     return text;
 }
 
-std::string InvadeBlocker(const PublicRoom& room, int invasion_version) {
+net::InvasionRoom InvasionRoomOf(const PublicRoom& room) {
+    net::InvasionRoom judged{room.session, room.host, room.players, room.slots, room.joinable, {}, room.invasion, room.invadable};
+    if (room.game_mode >= 0) judged.ints.emplace_back(net::kGameModeAttr, uint32_t(room.game_mode));
+    return judged;
+}
+
+std::string InvadeBlocker(const PublicRoom& room, int invasion_version, const std::string& build) {
     if (invasion_version < 1) return "The lobby does not offer Invasion yet.";
-    if (room.session.empty()) return "This squad cannot be entered from the launcher.";
-    if (room.invasion.empty()) return "The host's game does not say whether it allows invasion.";
-    if (room.invasion == "disabled") return "The host does not allow invasion.";
-    if (room.invasion == "active") return "The squad already has an invader.";
-    if (!room.joinable) return "The squad is full or closed.";
-    if (!room.invadable) return "This squad cannot be invaded now.";
-    return {};
+    return net::invasion_blocker(InvasionRoomOf(room), build);
+}
+
+std::vector<PublicRoom> InvadableRooms(const std::vector<PublicRoom>& rooms, int invasion_version, const std::string& build) {
+    std::vector<PublicRoom> invadable;
+    for (const PublicRoom& room : rooms)
+        if (InvadeBlocker(room, invasion_version, build).empty()) invadable.push_back(room);
+    return invadable;
 }
 
 std::string FriendRequestText(const OnlinePlayer& sender) {
@@ -390,6 +397,13 @@ std::vector<LobbyEntry> MergeLobby(const std::vector<LobbyPlayer>& players, cons
     return entries;
 }
 
+std::vector<LobbyEntry> InvasionLobby(const std::vector<LobbyPlayer>& players, const std::vector<PublicRoom>& rooms,
+                                      int invasion_version, const std::string& build) {
+    std::vector<LobbyEntry> entries = MergeLobby(players, InvadableRooms(rooms, invasion_version, build));
+    entries.erase(std::remove_if(entries.begin(), entries.end(), [](const LobbyEntry& e) { return !e.hosting; }), entries.end());
+    return entries;
+}
+
 std::string RoomOpenedText(int minutes) {
     if (minutes < 1) return "Room just opened";
     if (minutes < 60) return "Room opened " + std::to_string(minutes) + " min ago";
@@ -427,14 +441,14 @@ std::string LobbyEntryStatus(const LobbyEntry& entry) {
     return text;
 }
 
-LobbyEntryActions LobbyEntryActionsOf(const LobbyEntry& entry, int invasion_version) {
+LobbyEntryActions LobbyEntryActionsOf(const LobbyEntry& entry, int invasion_version, const std::string& build) {
     LobbyEntryActions actions;
     if (!entry.hosting) {
         actions.join_blocker = actions.invade_blocker = "This player is not in a public squad.";
     } else {
         if (entry.room.session.empty()) actions.join_blocker = "This squad cannot be entered from the launcher.";
         else if (!entry.room.joinable) actions.join_blocker = "The squad is full or closed.";
-        actions.invade_blocker = InvadeBlocker(entry.room, invasion_version);
+        actions.invade_blocker = InvadeBlocker(entry.room, invasion_version, build);
     }
     actions.friend_action = LobbyActionOf(entry.relation);
     if (entry.player.empty()) {

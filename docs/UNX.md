@@ -55,7 +55,7 @@ by `tests/unx_static_tests.py`); **ASSUMED** is an inference.
 | UNX assignments / bounties | `getBounties` | yes (replacement rotation, see Assignments) | the original catalogue lived on the discontinued server |
 | Server info | `getServerInfo` | no (`bad_req`) | only sets the game's secure clock |
 | Global and weekly missions | `getGlobalMissions`, `startGlobalMission`, `completeGlobalMission` | no | same |
-| Online missions | create/get/update/join/leave/stats, start/stopViewing | no | the squads of this port use Matching2 rooms |
+| Online missions | `createOnlineMission`, `updateOnlineMission`, `joinOnlineMission`, `leaveOnlineMission`, `startViewingOnlineMissions`, `stopViewingOnlineMissions`, events `onlineMissionAvailable/Created/Updated/Deleted` | yes (Worker) | one record per public lobby room, see Online missions; `getOnlineMissions` and the mission statistics are not served |
 | Country ranking | `subscribeToCountryStatsReports`, `unsubscribeFromCountryStatsReports`, event `countryStatsReport` | yes (Worker) | totals of the missions players submitted, per chosen country |
 | Leagues (1.06 only) | `getCurrentLeagueGroupData`, `joinLeague`, `submitMissionEndStats` | yes (Worker) | groups of ten, seven-day rounds on the Worker's clock, ranked by the XP of finished missions |
 | Ark Ship and Invasion boards (NpScore) | `sceNpScoreRecordScoreAsync`, `...GetRankingByRangeAsync`, `...GetFriendsRankingAsync`, `...GetRankingByNpIdAsync`, `...GetBoardInfoAsync`, request and poll calls | yes (Worker) | `src/score/np_score.cpp`; the two game-data calls are still answered "signed out" |
@@ -257,6 +257,81 @@ Receiver or Pinger threads can mark the socket dead, and the port ends a connect
 it logs. The cause is not established. Every shutdown or abort the game makes logs `UNX: the game shut down connection N after X ms:
 Y ms since it last wrote, Z ms since the port last wrote, R requests, P pings`, which separates an inactivity limit from a fixed age.
 Rotation refresh does not depend on a connection staying open: each connection schedules its own refresh from its own `getBounties`.
+
+In the 2026-12-07 invasion test (INV-C7A946) every abort followed a Matching2 room change of that client (an invader
+admitted, the room left after `leaveOnlineMission`, a new room created), 0.9 to 28.9 s after the game's last write, so it
+is neither an inactivity limit nor a fixed age. The game handles it itself: its reset clears the connection, the login
+phase and the queues and marks the map as not viewing, then it reconnects, logs in, empties its online-mission list and
+views again. The port adds no ping reply, timeout or keepalive. Missions stay registered by room, not by connection, so
+the Worker neither duplicates nor drops one.
+
+The game's reset keeps the missions UNX had listed until the next login, while its room search, which it accepts again as
+soon as the connection counts as offline, lists the same squads under their owners' names. A script patch
+(`launcher/room_leave_script.c`) makes the reset of a logged-in connection send Data the
+`remove_all_online_missions` that a login sends, so the map holds one source at a time. A retry that never logged in
+sends nothing and leaves the room search's list alone.
+
+## Online missions
+
+How the Battles map lists other players' squads while UNX is online (the same code in 1.00, 1.06 and KR, except the text
+of the error the game prints for a broken record).
+
+- **Host.** After creating its Matching2 room the host's game sends `createOnlineMission {Data}`: `host_platform`,
+  `base_type`, `base_id` (a string), `max_members`, `random_seed`, `difficulty`, `world_level`, `current_level`,
+  `level_phase`, `active_challenges` (a bit mask), `invasion_allowed`, `friends_only`, `is_private`, `matchmaking_value`
+  and `metadata` (the room description, `test_mode` and `owner_id`). The answer's `{id}` names the mission in the host's
+  later `updateOnlineMission {id, current_level, level_phase, random_seed}` and `leaveOnlineMission`.
+- **Viewer.** The map sends `startViewingOnlineMissions {matchmaking_value, world_level}` and `stopViewingOnlineMissions`
+  when it leaves. The server answers with `onlineMissionAvailable` for each record it lists, then `onlineMissionCreated`,
+  `onlineMissionUpdated` and `onlineMissionDeleted {id}` as squads change.
+- **What the game needs in a record** (its event helper, run in the game's own interpreter): `id`, `base_type`, `base_id`,
+  `metadata`, `host_platform` equal to the viewer's platform, `metadata.test_mode` equal to its own, and `host_player_id`.
+  Missing `id`, `metadata`, `host_platform` or `host_player_id` prints "broken online mission..." and drops the record;
+  missing `base_type` or `base_id`, another platform or another `test_mode` drops it silently. The helper turns
+  `host_player_id`/`host_user_id` into `host_id {id, login}` and each member `{player_id, user_id}` into `{id, login}`
+  (other member fields stay), reduces `difficulty` to its last digit (when `world_level` is absent it is the tens) and makes
+  `base_id` a number for story missions. Data then ignores an id already listed for the same `base_type`, refuses a mission
+  when more than 50 of its base mission are listed, and refuses a record marked `psn` while UNX is online. Only a record
+  with `lifetime` ages out; a server record has none and stays until `onlineMissionDeleted`.
+- **Player ids are strings** (INV-F8C293). Data's add path, the squad list and Invade Mission look the host up with
+  `player_info_get(known_players, host_id.id)`, and that native accepts only a string key: a number is a native error that
+  silently ends the handler before the mission is listed (no log line of the game's own). The Worker therefore sends
+  `host_player_id` and each member's `player_id` as decimal strings, and `getOtherPlayerData` (whose answer the game stores
+  with `player_info_add` under each `id`) takes ids as strings or numbers and answers string ids.
+- **Joining** uses the record's `metadata` (the host's room description) for the game's own room join; the
+  `joinOnlineMission {id, is_invader}` it also sends is only acknowledged.
+- **The Worker** (`server/lobby/src/online_missions.js`) keeps one record per room, created by the room's owner, never for
+  a private squad, and replaced when the owner creates again. Identity, host, members (`is_invader` for the invader),
+  seats and Friends Only are read from the room each time. The host is `host_id` only: `members` are the other players
+  (INV-C7A946), because the squad screens seat the host from `host_id` and offer Join only while `members` has fewer than
+  three entries (1.06 0x551774, 1.00 0x6d477c, KR 0x6e6aff), and Invade Mission counts the invader among `members`. A
+  host listed among them showed twice, counted 2/4 alone and closed a squad of three to a fourth player. Invasion Allowed
+  is the room description's bit: the host's Network_Manager admits an invader by `help_call.invasion_allowed` (1.06 and
+  KR) and rewrites the description from it after every option change, while `createOnlineMission` sent one copy of
+  `help_call` and `updateOnlineMission` sends only `id`, `current_level`, `level_phase` and `random_seed`. The copy is
+  used only while the room has no description. The lobby's invader admission and `rooms.list` read the same bit. The stored part is only what the host's game
+  sent, without the fields the server owns (`id`, `host_player_id`, `host_user_id`, `members`, `psn`, `lifetime`). A
+  viewer is sent the public, not full, compatible rooms of its own game mode and requested world level (a Friends Only
+  room only to friends), never its own, at most 50. The mission ends when the host leaves it, the room closes or the
+  room's owner changes (a host who drops keeps it through the lobby's reconnect grace). Events are differences per
+  viewer, sent after the answer to the request that caused them. A view belongs to one game connection, as on the
+  original server: when the game ends a connection that was viewing, the port tells the Worker, and the next
+  `startViewingOnlineMissions` gets the whole list again (log: `UNX: connection N ended while viewing online missions`).
+  A successful UNX login also starts the next view from the whole list: the game's login reply handler sends Data
+  `remove_all_online_missions` (1.06 0x6276, 1.00 0x5279, KR 0x5280), so the differences kept for the earlier view would
+  leave the new list empty.
+- **Evidence.** The event helper, Data's add path and their refusals were run in Unicorn on the real bytecode of all three
+  builds with Worker-shaped records (development only). INV-F8C293 also ran the game's own story-mission builder (22
+  missions; 1201 is `Barrow_M01`, `TITLE_21`) and Data's lookup, insertion and the `new_mission` send with the production
+  record, and the real x86 `player_info_get` on a number and a string key. Simulated there: string constants, natives
+  other than that one, new tables, the integer remainder and list growth; not run there: the map's drawing.
+- **Log lines for one squad.** The host logs `createOnlineMission data from the game` (field names, wire types and short values);
+  the viewer logs `onlineMission... sent over connection N (bytes, ms after the Worker's event): {fields}` and then
+  `... read by the game's recv` when the game's own recv took the last byte of that frame (or `was never read` when the
+  connection closed first). `Invasion: the game lists online mission` and `the game refused an online mission` come from the
+  game's own add path; a record dropped silently by the event helper (another `host_platform` or `test_mode`, no `base_type`
+  or `base_id`) leaves none of them.
+- **Not verified in a running game**, and the Worker needs its schema 18 deployed.
 
 ## Character integrity
 

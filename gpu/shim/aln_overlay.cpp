@@ -913,7 +913,15 @@ void SetChoiceInput(uint32_t (*buttons)()) {
     choice_input = buttons;
 }
 
+std::atomic<bool> window_unfocused{false};
+
+bool WindowUnfocused() {
+    return window_unfocused.load(std::memory_order_relaxed);
+}
+
 bool HandleEvent(const SDL_Event& event) {
+    if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) window_unfocused.store(true, std::memory_order_relaxed);
+    if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) window_unfocused.store(false, std::memory_order_relaxed);
     std::scoped_lock lock{imgui_mutex};
     if (!initialized) {
         return false;

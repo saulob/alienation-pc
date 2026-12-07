@@ -582,7 +582,9 @@ export const ADMIN_JS = String.raw`(function () {
   var JOIN_FAILED = { not_found: 'Room not found', full: 'Room full', closed: 'Room closed', incompatible: 'Incompatible room',
     invasion_unknown: 'Invasion: room not described', invasion_disabled: 'Invasion: disabled by host',
     invader_present: 'Invasion: invader present', hardcore: 'Invasion: Hardcore room', not_public: 'Invasion: private room',
-    not_eligible: 'Invasion: character not verified', not_normal: 'Invasion: character not Normal' };
+    not_eligible: 'Invasion: character not verified', not_normal: 'Invasion: character not Normal',
+    squad_size: 'Invasion: squad of three or more', host_unknown: 'Invasion: host level unknown',
+    level_gap: 'Invasion: invader level above host + 1' };
 
   function readStored(key) {
     try { return sessionStorage.getItem(key) || ''; } catch (e) { return ''; }
@@ -783,7 +785,7 @@ export const ADMIN_JS = String.raw`(function () {
     node.appendChild(root);
   }
 
-  function rows(node, title, items, name) {
+  function rows(node, title, items, name, limit) {
     var box = el('div', 'dist');
     box.appendChild(el('h3', '', title));
     var total = items.reduce(function (a, b) { return a + b.count; }, 0);
@@ -793,7 +795,7 @@ export const ADMIN_JS = String.raw`(function () {
       return;
     }
     var top = Math.max.apply(null, items.map(function (i) { return i.count; }));
-    items.slice(0, 12).forEach(function (item) {
+    items.slice(0, limit || 12).forEach(function (item) {
       var row = el('div', 'row');
       var label = name ? name(item.value) : item.value;
       row.appendChild(el('span', 'name', label)).title = label;
@@ -932,7 +934,8 @@ export const ADMIN_JS = String.raw`(function () {
     clear(refused);
     rows(occ, 'Largest party reached', ordered(dim(history, 'occupancy'), OCCUPANCY), function (v) { return OCCUPANCY[v]; });
     rows(life, 'Room lifetime', ordered(dim(history, 'lifetime'), LIFETIME), function (v) { return LIFETIME[v]; });
-    rows(refused, 'Failed joins by reason', ordered(dim(history, 'join_failed'), JOIN_FAILED), function (v) { return JOIN_FAILED[v]; });
+    rows(refused, 'Failed joins by reason', ordered(dim(history, 'join_failed'), JOIN_FAILED), function (v) { return JOIN_FAILED[v]; },
+      Object.keys(JOIN_FAILED).length);
     platformRooms(history);
   }
 

@@ -475,10 +475,16 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
     video_side_fill_enable(ultrawide);
     wanted |= ALN_SCRIPT_STORE_SHORTCUT | ALN_SCRIPT_UNX_EVENT;
     if (unx_assignments_early) wanted |= ALN_SCRIPT_UNX_ASSIGNMENTS;
+    if (online) wanted |= ALN_SCRIPT_ROOM_LEAVE | ALN_SCRIPT_STALE_MISSIONS;
     AlnScriptPatches patches;
     aln_script_stream_install(app0, build_key, wanted, &patches);
     printf("Store shortcut: %s\n", patches.store_shortcut);
     printf("UNX Assignments event: %s%s\n", patches.applied & ALN_SCRIPT_UNX_EVENT ? "" : "unavailable: ", patches.unx_event);
+    if (wanted & ALN_SCRIPT_ROOM_LEAVE)
+        printf("Squad description: %s%s\n", patches.applied & ALN_SCRIPT_ROOM_LEAVE ? "" : "unavailable: ", patches.room_leave);
+    if (wanted & ALN_SCRIPT_STALE_MISSIONS)
+        printf("Battles map missions: %s%s\n", patches.applied & ALN_SCRIPT_STALE_MISSIONS ? "" : "unavailable: ",
+               patches.stale_missions);
     if (!unx_assignments_early)
         printf("UNX Assignments: early unlock off; the game's own World Level 2 requirement is kept\n");
     else if (patches.applied & ALN_SCRIPT_UNX_ASSIGNMENTS)

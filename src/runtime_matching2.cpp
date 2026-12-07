@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "net/invasion_find.h"
 #include "net/json.h"
 #include "net/lobby_link.h"
 #include "net/online_version.h"
@@ -30,6 +31,7 @@
 #include "online_status.h"
 #include "runtime_invasion.h"
 #include "runtime_online.h"
+#include "runtime_unx.h"
 #include "startup_phase.h"
 
 #define ALN_SYSV __attribute__((sysv_abi))
@@ -61,6 +63,7 @@ constexpr int32_t kErrServiceDown = int32_t(0x80550d02), kErrBusy = int32_t(0x80
 constexpr int32_t kErrNoRoom = int32_t(0x80550d13), kErrRoomGone = int32_t(0x80550d15), kErrFull = int32_t(0x80550d19);
 constexpr int32_t kErrRefused = int32_t(0x80550ca2), kErrInvalid = int32_t(0x80550cb1), kErrNotStarted = int32_t(0x80550cb2);
 constexpr int32_t kErrNoMember = int32_t(0x80550cb4);
+constexpr size_t kLoggedRoomIds = 8;
 
 constexpr uint64_t kEndpointWaitMs = 5000;  // STUN and UPnP get this long after the bind before we report anyway
 constexpr uint64_t kEstablishWaitMs = 8000; // a peer is linked even if our own report is not confirmed
@@ -173,6 +176,8 @@ struct State {
     bool udp_inflight = false, udp_acked = false;
     uint64_t udp_retry_ms = 0;
     std::string last_external;
+    std::string search_logged; // the last room search and answer the log named: the map repeats them
+    std::string found_logged;
     std::string join_code; // ALN_JOIN_CODE: the game's room search finds only this room
 };
 
@@ -231,6 +236,21 @@ std::vector<uint8_t> Unhex(const Json& j) {
     std::vector<uint8_t> v;
     net::hex_decode(j.as_string(), v);
     return v;
+}
+
+// The room description (attr 0x55) as network_room_compress_binary_attribute packs it: byte 0 version, byte 1 bit 0
+// friends only, bit 1 invasion allowed, bits 2-3 invaders. Empty when the request carries none.
+std::string DescriptionNote(const Json& bin_ext) {
+    for (const Json& pair : bin_ext.items()) {
+        if (pair.items().size() != 2 || pair.items()[0].as_int() != 0x55) continue;
+        const std::vector<uint8_t> d = Unhex(pair.items()[1]);
+        if (d.size() < 2) return ", description too short";
+        char text[112];
+        std::snprintf(text, sizeof(text), ", description version %u: friends only %d, invasion allowed %d, invaders %u",
+                      unsigned(d[0]), d[1] & 1, (d[1] >> 1) & 1, (d[1] >> 2) & 3);
+        return text;
+    }
+    return std::string();
 }
 
 // ---- response structs for the game ----
@@ -510,9 +530,20 @@ uint8_t* SearchResponse(Block& b, const Json& body, uint32_t from, bool random) 
     Wr<uint32_t>(response, 4, uint32_t(body["total"].as_int()));
     Wr<uint32_t>(response, 8, uint32_t(rooms.size()));
     Wr<uint8_t*>(response, 0x10, head);
-    if (body["incompatible"].as_int())
-        std::printf("Online: search left out %lld room(s) of another game build or online version\n",
-                    (long long)body["incompatible"].as_int());
+    runtime_invasion_map_search_done(unsigned(rooms.size()));
+    char head_text[160];
+    std::snprintf(head_text, sizeof(head_text), "Matching2: search found %zu room(s), %lld of another game build or online version left out",
+                  rooms.size(), (long long)body["incompatible"].as_int());
+    std::vector<uint64_t> ids; // sorted: a shuffled answer of the same rooms is the same answer
+    for (const Json* r : rooms) ids.push_back((*r)["id"].as_u64());
+    std::sort(ids.begin(), ids.end());
+    std::string found = head_text;
+    for (size_t i = 0; i < ids.size() && i < kLoggedRoomIds; ++i) found += (i ? ", " : ": room ") + net::u64_text(ids[i]);
+    if (ids.size() > kLoggedRoomIds) found += ", ...";
+    if (g.found_logged != found) {
+        g.found_logged = found;
+        std::printf("%s\n", found.c_str());
+    }
     return response;
 }
 
@@ -708,7 +739,6 @@ void OnResponse(const net::LobbyMessage& m) {
         if (p.kind == Kind::kMembersExternal) data = MembersExternalResponse(*block, m.body);
         if (p.kind == Kind::kSearch) {
             data = SearchResponse(*block, m.body, uint32_t(m.body["from"].as_int(1)), p.random);
-            std::printf("Matching2: search found %u room(s)\n", Rd<uint32_t>(data, 8));
         }
         if (p.kind == Kind::kLeave) {
             uint8_t* left = block->alloc(0x10);
@@ -778,6 +808,10 @@ void OnEvent(const net::LobbyMessage& m) {
         return;
     }
     if (m.event == "chat") return;
+    if (m.event == "unx.event") {
+        unx_mission_event(b["event"].as_string(), b["data"]);
+        return;
+    }
     if (m.event == "relay.closed") {
         std::printf("Matching2: the lobby stopped relaying for this connection (%s)\n", b["reason"].as_string().c_str());
         if (const std::shared_ptr<net::PeerSocket> socket = g.socket.lock()) socket->disable_relay();
@@ -1135,8 +1169,9 @@ ALN_SYSV int32_t m2_create_join_room(uint16_t context, const uint8_t* request, c
     body.set("bin_int", BinAttrs(Rd<const uint8_t*>(request, 0x60), Rd<uint64_t>(request, 0x68)));
     body.set("bin_ext", BinAttrs(Rd<const uint8_t*>(request, 0x90), Rd<uint64_t>(request, 0x98)));
     body.set("member_bin", BinAttrs(Rd<const uint8_t*>(request, 0xa0), Rd<uint64_t>(request, 0xa8)));
-    std::printf("Matching2: create room (slots %u%s, flags 0x%08llx, search attributes %s)\n", wanted,
-                wanted > 4 ? ", the lobby gives 4" : "", (unsigned long long)body["flags"].as_int(), body["ints"].dump().c_str());
+    std::printf("Matching2: create room (slots %u%s, flags 0x%08llx, search attributes %s%s)\n", wanted,
+                wanted > 4 ? ", the lobby gives 4" : "", (unsigned long long)body["flags"].as_int(), body["ints"].dump().c_str(),
+                DescriptionNote(body["bin_ext"]).c_str());
     const uint32_t r = Issue(Kind::kCreateJoin, "room.create", std::move(body), opt, kEvCreateJoin);
     if (id) *id = r;
     return 0;
@@ -1151,8 +1186,12 @@ ALN_SYSV int32_t m2_join_room(uint16_t context, const uint8_t* request, const vo
     const uint64_t room = Rd<uint64_t>(request, 0);
     const int role = runtime_invasion_take_role(room);
     if (role == INVASION_ROLE_REFUSED) {
+        // Answered like a refusal of the lobby, so the game's own room error handling (retries, then giving up) runs.
         std::printf("Matching2: join room %llu not sent: the invasion cannot be matched to this room\n", (unsigned long long)room);
-        return kErrRefused;
+        const Pending refused = GamePending(Kind::kCreateJoin, opt, kEvJoin);
+        Complete(refused, kErrRefused);
+        if (id) *id = refused.request;
+        return 0;
     }
     Json body = Json::Object();
     body.set("room", net::u64_text(room));
@@ -1187,7 +1226,11 @@ ALN_SYSV int32_t m2_leave_room(uint16_t context, const uint8_t* request, const v
 // int filters @0x20/@0x28 (16 bytes: operator u8 @0, attr u16 @8, value u32 @0xc).
 ALN_SYSV int32_t m2_search_room(uint16_t context, const uint8_t* request, const void* opt, uint32_t* id) {
     (void)context;
-    if (!request) return kErrInvalid;
+    if (!request) {
+        static std::atomic_flag said = ATOMIC_FLAG_INIT;
+        if (!said.test_and_set()) std::printf("Matching2: a room search without a request is refused\n");
+        return kErrInvalid;
+    }
     std::lock_guard<std::mutex> lock(g_mutex);
     const uint32_t start = std::max<uint32_t>(1, Rd<uint32_t>(request, 0x10));
     Json body = Json::Object();
@@ -1198,6 +1241,7 @@ ALN_SYSV int32_t m2_search_room(uint16_t context, const uint8_t* request, const 
         body.set("code", g.join_code);
         std::printf("Matching2: search for the room with code %s\n", g.join_code.c_str());
     } else {
+        runtime_invasion_map_searched();
         body.set("world", int64_t(Rd<uint32_t>(request, 4)));
         body.set("flag_mask", int64_t(Rd<uint32_t>(request, 0x18)));
         body.set("flag_value", int64_t(Rd<uint32_t>(request, 0x1c)));
@@ -1212,9 +1256,18 @@ ALN_SYSV int32_t m2_search_room(uint16_t context, const uint8_t* request, const 
             f.push(int64_t(op));
             f.push(int64_t(Rd<uint32_t>(list, size_t(i * 16 + 0xc))));
             filters.push(std::move(f));
+            if (op == 1 && Rd<uint16_t>(list, size_t(i * 16 + 8)) == aln::net::kWorldLevelAttr)
+                runtime_invasion_map_world(Rd<uint32_t>(list, size_t(i * 16 + 0xc)));
         }
-        std::printf("Matching2: search %s (flags 0x%08llx under 0x%08llx)\n", filters.dump().c_str(),
-                    (unsigned long long)body["flag_value"].as_int(), (unsigned long long)body["flag_mask"].as_int());
+        char flags[64];
+        std::snprintf(flags, sizeof(flags), " (flags 0x%08llx under 0x%08llx)", (unsigned long long)body["flag_value"].as_int(),
+                      (unsigned long long)body["flag_mask"].as_int());
+        const std::string search = filters.dump() + flags;
+        if (g.search_logged != search) {
+            g.search_logged = search;
+            g.found_logged.clear();
+            std::printf("Matching2: search %s\n", search.c_str());
+        }
         body.set("filters", std::move(filters));
     }
     Pending p = GamePending(Kind::kSearch, opt, kEvSearch);
@@ -1259,6 +1312,8 @@ ALN_SYSV int32_t m2_set_room_external(uint16_t context, const uint8_t* request, 
         r = p.request;
     } else {
         g.last_external = text;
+        const std::string note = DescriptionNote(body["bin_ext"]);
+        if (!note.empty()) std::printf("Matching2: room data changed%s\n", note.c_str());
         r = Issue(Kind::kGame, "room.set_external", std::move(body), opt, kEvSetExternal);
     }
     if (id) *id = r;

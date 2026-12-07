@@ -38,6 +38,7 @@ typedef enum {
     SCRIPT_ACTION_STEALTH,          /* the player's stealth `invisible` store: enemies skip local humans */
     SCRIPT_ACTION_INVADER_JOIN,     /* setvar join_game_invader: Invasion, online only (runtime_invasion.h); not a cheat */
     SCRIPT_ACTION_INVADER_REQUEST,  /* setf is_invader of the Join_Invite client_join_game_request: Invasion, online only */
+    SCRIPT_ACTION_INVADER_CHOICE,   /* setf join_invader of the stop_scan a mission screen sends: the player's role */
     SCRIPT_ACTION_INVADER_MISSION,  /* the menu manager's run_game copy of the mission: an admitted invader's invitation
                                        mission gets the game's own Invade flag (selected_mission.invade = true) */
     SCRIPT_ACTION_INVADER_REQUEST_MENU,     /* setf is_invader of the menu manager's join requests: observed */
@@ -50,6 +51,13 @@ typedef enum {
     SCRIPT_ACTION_INVASION_KILLED_DEFENDER, /* the game counts a defender killed by the invader: observed */
     SCRIPT_ACTION_INVASION_INVADER_DIED,    /* the invader died: observed */
     SCRIPT_ACTION_INVASION_DEFENDER_DIED,   /* a defender died to the invader (host side): observed */
+    SCRIPT_ACTION_INVITE_TIMEOUT,           /* the Join_Invite screen's join timeout test: taken at once for its failed
+                                               invader join */
+    SCRIPT_ACTION_ONLINE_MISSION_ADDED,     /* Network_Manager adds a searched room to the map's missions: observed */
+    SCRIPT_ACTION_ONLINE_MISSION_LISTED,    /* Data adds an online mission to the Battles map's list: observed */
+    SCRIPT_ACTION_ONLINE_MISSION_TOO_MANY,  /* Data refuses one past its 50: observed */
+    SCRIPT_ACTION_ONLINE_MISSION_PSN_REFUSED, /* Data refuses a Matching2 room while UNX is connected: observed */
+    SCRIPT_ACTION_ONLINE_MISSION_BROKEN,    /* the UNX event helper refuses a server record: observed */
     SCRIPT_ACTION_HOSTING_RESTORE_INVASION, /* the mission screen's restore of its saved options: invasion_allowed */
     SCRIPT_ACTION_HOSTING_RESTORE_PRIVATE,  /* ... is_private */
     SCRIPT_ACTION_HOSTING_RESTORE_FRIENDS,  /* ... friends_only */
@@ -58,12 +66,37 @@ typedef enum {
     SCRIPT_ACTION_HOSTING_SQUAD_INVASION,   /* ... invasion_allowed */
     SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, /* the player picks a visibility in the mission screen */
     SCRIPT_ACTION_HOSTING_TOUCH_INVASION,   /* the player switches invasion in the mission screen */
+    /* The UNX online-mission event path, observed only: each reports the operands the game's own instruction is about
+     * to read, per stage (runtime_invasion_unx_stage). */
+    SCRIPT_ACTION_UNX_RECV_MESSAGE,         /* the receive loop's `Event` test of a server message */
+    SCRIPT_ACTION_UNX_EVENT_NAME,           /* an event-name comparison of the event chain */
+    SCRIPT_ACTION_UNX_EVENT_TABLE,          /* is_table(Data) of onlineMissionAvailable / Created */
+    SCRIPT_ACTION_UNX_EVENT_USER,           /* user_idx == 0 gate of that handler (1.06 only) */
+    SCRIPT_ACTION_UNX_HELPER_ENTRY,         /* the event helper's entry: the record as the game decoded it */
+    SCRIPT_ACTION_UNX_BASE_TYPE,            /* the helper's presence test of base_type */
+    SCRIPT_ACTION_UNX_BASE_ID,              /* ... of base_id */
+    SCRIPT_ACTION_UNX_PLATFORM,             /* host_platform == platform() */
+    SCRIPT_ACTION_UNX_TEST_PROP,            /* global_settings.test_mode of this machine */
+    SCRIPT_ACTION_UNX_TEST_META,            /* metadata.test_mode of the record */
+    SCRIPT_ACTION_UNX_DROP_RECORD,          /* the helper's printed refusal: not a table or no id */
+    SCRIPT_ACTION_UNX_DROP_TEST,            /* the helper drops the record: test_mode differs */
+    SCRIPT_ACTION_UNX_DROP_PLATFORM,        /* ... host_platform differs */
+    SCRIPT_ACTION_UNX_DROP_BASE,            /* ... base_type or base_id missing */
+    SCRIPT_ACTION_UNX_TO_DATA,              /* the helper sends add_online_mission to Data */
+    SCRIPT_ACTION_UNX_DATA_ENTRY,           /* Data's add_online_mission handler starts */
+    SCRIPT_ACTION_UNX_DATA_DUPLICATE,       /* Data ignores a mission whose id is already listed */
+    SCRIPT_ACTION_UNX_MAP_NEW,              /* the Battles map receives new_mission */
+    SCRIPT_ACTION_UNX_MAP_NO_TYPE,          /* ... and refuses a mission without a type */
+    SCRIPT_ACTION_UNX_DATA_NO_BASE,         /* Data finds no base mission with the record's base_id: observed */
 } ScriptAction;
 
 /* The bit of the Invasion sites in the masks of script_sites_verify and script_sites_apply; no aln_cheats.h bit. */
 #define SCRIPT_INVASION_BIT (1u << 30)
 /* The bit of the Hosting Preferences sites (runtime_hosting.h); no aln_cheats.h bit. */
 #define SCRIPT_HOSTING_BIT (1u << 29)
+/* The bit of the observe-only UNX online-mission sites: verified and trapped on their own, so a failed one never
+ * withholds the invasion sites. */
+#define SCRIPT_UNX_DIAG_BIT (1u << 28)
 
 typedef struct {
     ScriptAction action;
@@ -110,6 +143,8 @@ unsigned script_build_cheats(const ScriptBuild *build);
 unsigned script_build_invasion(const ScriptBuild *build);
 /* SCRIPT_HOSTING_BIT when the build has the Hosting Preferences sites, else 0. */
 unsigned script_build_hosting(const ScriptBuild *build);
+/* SCRIPT_UNX_DIAG_BIT when the build has UNX online-mission observer sites, else 0. */
+unsigned script_build_unx_diag(const ScriptBuild *build);
 
 /* Checks the inflated bytecode: header, names, an instruction sweep (every site on an instruction boundary, the trap
  * opcode never emitted), each window exact and unique, sites distinct. Returns the cheats of `wanted` whose every site

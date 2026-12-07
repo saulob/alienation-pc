@@ -795,6 +795,16 @@ bool ValidUtf8(std::string_view text) {
     return true;
 }
 
+void TestPadTraceBoundedInReport() {
+    std::string log = "Error: before the traces\n";
+    for (int i = 0; i < 2000; ++i) log += "PadTrace: t=" + std::to_string(100000 + i) + " ms, pid 1, player 1, window focused: +0 down r1\n";
+    log += "Error: after the traces\n";
+    const std::string_view no_blocks[] = {std::string_view(), std::string_view()};
+    const std::string text = ComposeReportLog(log, "", "", "", no_blocks, kMostLogBytes);
+    CHECK(Has(text, "Error: before the traces") && text.ends_with("Error: after the traces\n"));
+    CHECK(Has(text, "t=101999 ms") && !Has(text, "t=100000 ms") && text.size() < 9 * 1024);
+}
+
 // Exactly below, at and above both report sizes. The production builder and its 64 KiB fallback
 // must keep whole lines and valid UTF-8, never more than their limits.
 void TestReportExactByteBoundaries() {
@@ -2636,6 +2646,7 @@ int main() {
     TestTimelineInReport();
     TestTimelineMissingAndAbsent();
     TestComposeOrderAndBudget();
+    TestPadTraceBoundedInReport();
     TestReportNamesTheSessionBuild();
     TestNewestFiveFirst();
     TestBuildSectionBeforeTheSession();

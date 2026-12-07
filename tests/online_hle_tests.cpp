@@ -1458,21 +1458,31 @@ void InvaderRole(const char* url, const fs::path& base, uint16_t ctx, void* cons
     const Seen::Request* refused = JoinAsGame(ctx, opt, room);
     CHECK(refused && refused->error == int32_t(0x80550ca2));
     CHECK(runtime_invasion_take_role(room) == INVASION_ROLE_REFUSED);
+    // INV-M4C872: the game's own Invade Mission names the room by its room-list entry, with no session and no launcher
+    // intent. Its join reaches the lobby as the invader; the game's retries are refused, its cooperative choice is not.
+    runtime_invasion_reset();
+    CHECK(runtime_invasion_join(nullptr, INVASION_FLAG_TRUE) == 1);
+    const Seen::Request* direct = JoinAsGame(ctx, opt, room);
+    CHECK(direct && direct->error == int32_t(0x80550ca2));
+    const Seen::Request* retry = JoinAsGame(ctx, opt, room);
+    CHECK(retry && retry->error == int32_t(0x80550ca2));
+    CHECK(runtime_invasion_join(nullptr, INVASION_FLAG_FALSE) == 0);
+    CHECK(runtime_invasion_take_role(room) == INVASION_ROLE_COOPERATIVE);
+    runtime_invasion_reset();
     // A room other than the squad's is never joined, as the invader or cooperatively.
     CHECK(runtime_invasion_join("squad", INVASION_FLAG_TRUE) == 1);
     CHECK(runtime_invasion_session_join("squad") == 1);
     runtime_invasion_session_room("squad", room + 1);
-    uint8_t request[0x28] = {};
-    Wr<uint64_t>(request, 0, room);
-    uint32_t id = 0;
-    CHECK(Fn<Request>("sceNpMatching2JoinRoom")(ctx, request, opt, &id) == int32_t(0x80550ca2));
+    // INV-M4C872: refused here, answered through the callback as the lobby's refusals are.
+    const Seen::Request* mismatch = JoinAsGame(ctx, opt, room);
+    CHECK(mismatch && mismatch->error == int32_t(0x80550ca2));
     CHECK(runtime_invasion_take_role(room) == INVASION_ROLE_COOPERATIVE);
     const Seen::Request* joined = JoinAsGame(ctx, opt, room);
     CHECK(joined && joined->error == 0 && joined->me == 0x20);
     if (joined && !joined->error) LeaveAsGame(ctx, opt, room);
     host.Leave(room);
     runtime_invasion_reset();
-    std::printf("online-hle: INV-D8C742 invader role: refused for an invasion-disabled room, cooperative join seated\n");
+    std::printf("online-hle: INV-D8C742/M4C872 invader role: refused for an invasion-disabled room (session and Invade Mission joins), cooperative join seated\n");
 }
 
 // INV-B4F826: the observed runtime sequence against the real Matching2 join. The invitation's early session join passes,
@@ -1514,11 +1524,11 @@ void InvadeStaysFailed(const char* url, const fs::path& base, uint16_t ctx, void
     CHECK(runtime_invasion_session_join("squad-x") == 0);
     CHECK(runtime_invasion_session_join("squad-x") == 0);
     runtime_invasion_session_room("squad-x", room);
-    uint8_t request[0x28] = {};
-    Wr<uint64_t>(request, 0, room);
-    uint32_t id = 0;
-    CHECK(Fn<Request>("sceNpMatching2JoinRoom")(ctx, request, opt, &id) == int32_t(0x80550ca2));
-    CHECK(Fn<Request>("sceNpMatching2JoinRoom")(ctx, request, opt, &id) == int32_t(0x80550ca2));
+    const auto refused = [&] {
+        const Seen::Request* answer = JoinAsGame(ctx, opt, room);
+        return answer && answer->error == int32_t(0x80550ca2);
+    };
+    CHECK(refused() && refused());
     CHECK(members() == 1);
 
     // INV-C9F274: a new Invade of the squad through the invitation's sequence, whose game never passes the stop_scan store.
@@ -1527,7 +1537,7 @@ void InvadeStaysFailed(const char* url, const fs::path& base, uint16_t ctx, void
     runtime_invasion_dispatched();
     CHECK(runtime_invasion_session_join("squad-x") == 1);
     runtime_invasion_session_room("squad-x", room);
-    CHECK(Fn<Request>("sceNpMatching2JoinRoom")(ctx, request, opt, &id) == int32_t(0x80550ca2));
+    CHECK(refused());
     CHECK(runtime_invasion_pending() == 0 && runtime_invasion_request(0) == 0);
 
     // An explicit cooperative join of the same squad is a new action: nothing refuses it (InvaderRole seats one on the wire).
@@ -2147,10 +2157,19 @@ int main() {
     Wr<uint32_t>(search_request, 0x10, 1);
     Wr<uint32_t>(search_request, 0x14, 20);
     Wr<uint32_t>(search_request, 0x18, 0x60000000);
+    uint8_t world_filter[16] = {1}; // ==, as the game's room scan asks for its world level
+    Wr<uint16_t>(world_filter, 8, 0x4f);
+    Wr<uint32_t>(world_filter, 0xc, 2);
+    Wr<const uint8_t*>(search_request, 0x20, world_filter);
+    Wr<uint64_t>(search_request, 0x28, 1);
+    runtime_invasion_reset();
+    runtime_invasion_map_viewing(1, -1);
     uint32_t searched = 0;
+    CHECK(Fn<Request>("sceNpMatching2SearchRoom")(ctx, nullptr, opt, &searched) != 0);
     CHECK(Fn<Request>("sceNpMatching2SearchRoom")(ctx, search_request, opt, &searched) == 0);
     CHECK(PumpUntil([&] { return RequestById(searched); }));
     CHECK(RequestById(searched) && RequestById(searched)->error == 0 && RequestById(searched)->count == 0);
+    runtime_invasion_reset();
     uint8_t join_request[0x28] = {};
     Wr<uint64_t>(join_request, 0, korea_room_id);
     uint32_t refused = 0;

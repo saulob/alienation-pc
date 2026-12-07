@@ -6,7 +6,8 @@ import { PROTECTION, RateLimiter } from './abuse.js';
 import { ipGroup } from './edge.js';
 import { DUMP_FRAME, INCIDENT, INCIDENT_LIMITED, IncidentDesk, isMinidump, sessionEndOf, readClaim, readClaims, readFeedback, readIncident } from './incidents.js';
 import { CAPABILITIES, Relay } from './relay.js';
-import { Unx, UNX_CAPABILITY, UNX_MIGRATION, PROFILE_MIGRATION } from './unx.js';
+import { Unx, ONLINE_MISSION_REQUESTS, UNX_CAPABILITY, UNX_MIGRATION, PROFILE_MIGRATION } from './unx.js';
+import { OnlineMissions, ONLINE_MISSIONS_MIGRATION } from './online_missions.js';
 import { RANKINGS_MIGRATION, RUNS_MIGRATION, resolvePolicy } from './rankings.js';
 import { BOUNTIES_MIGRATION, BOUNTIES_CATALOGUE_MIGRATION } from './bounties.js';
 import { INVADER, INVASION_CAPABILITY, invaderRefusal, invasionOf, requestedRole } from './invasion.js';
@@ -152,6 +153,7 @@ const MIGRATIONS = [
   INVASION_ENCOUNTER_MIGRATION,
   [repairEncounters],
   [settleEncounterSides],
+  ONLINE_MISSIONS_MIGRATION,
 ];
 
 // ---- input validation ----
@@ -312,6 +314,7 @@ export class Lobby {
       rejects: new RateLimiter({ burst: 1, perSecond: 1000 / PROTECTION.rejectWindowMs }),
     };
     this.relays = new Relay(this);
+    this.missions = new OnlineMissions(this);
     this.reconcileSeats();
   }
 
@@ -334,6 +337,8 @@ export class Lobby {
     this.host.sql.run('DELETE FROM rooms');
     this.host.sql.run('DELETE FROM invitations');
     this.host.sql.run('DELETE FROM room_sessions');
+    this.host.sql.run('DELETE FROM online_missions');
+    this.host.sql.run('DELETE FROM online_mission_viewers');
     return rooms;
   }
 
@@ -571,6 +576,7 @@ export class Lobby {
   closed(conn) {
     const att = conn.attachment();
     if (att) this.relays.forgetConnection(att.cid);
+    if (att) this.missions.forget(att.cid);
     if (!att?.hello) return;
     this.index = null;
     if (att.room) {
@@ -759,6 +765,14 @@ export class Lobby {
   }
 
   // ---- rooms ----
+  isCompatible(att, room) {
+    return compatible(att, room);
+  }
+
+  isPublic(room) {
+    return publicRoom(room);
+  }
+
   roomRow(id) {
     return this.host.sql.get('SELECT * FROM rooms WHERE id = ?', id) ?? null;
   }
@@ -847,6 +861,7 @@ export class Lobby {
       this.host.sql.run('DELETE FROM rooms WHERE id = ?', roomId);
       this.dropSessions(roomId);
       this.relays.forgetRoom(roomId);
+      this.missions.roomGone(roomId);
       return;
     }
     const id = String(roomId);
@@ -854,6 +869,9 @@ export class Lobby {
       const next = (rest.find((m) => m.conn) ?? rest[0]).member;
       this.host.sql.run('UPDATE rooms SET owner = ? WHERE id = ?', next, roomId);
       this.toRoom(roomId, { ev: 'room.owner', room: id, from: memberId, to: next });
+      this.missions.ownerChanged(roomId);
+    } else {
+      this.missions.changed();
     }
     this.toRoom(roomId, { ev: 'peer.gone', room: id, member: memberId });
     this.toRoom(roomId, { ev: 'room.member_left', room: id, member: memberId, why });
@@ -1025,6 +1043,7 @@ export class Lobby {
     this.host.sql.run('INSERT OR IGNORE INTO friends (account, friend, since) VALUES (?, ?, ?)', b, a, now);
     this.host.sql.run('DELETE FROM friend_requests WHERE (sender = ? AND target = ?) OR (sender = ? AND target = ?)', a, b, b, a);
     this.tally('activity', 'friendships');
+    this.missions.changed();
   }
 
   // Counted after the secret matched, so nobody can lock out another account by guessing at it.
@@ -1380,7 +1399,11 @@ const HANDLERS = {
       this.guards.unxAddress.take(group, now);
     }
     this.diagnose('unx_request');
-    return this.unx.handle(att, msg);
+    if (ONLINE_MISSION_REQUESTS.includes(msg.req)) return this.missions.handle(att, msg);
+    const answer = this.unx.handle(att, msg);
+    // A successful login empties the game's own list (remove_all_online_missions): its next view needs the whole list.
+    if (msg.req === 'login' && answer?.status === 'ok') this.missions.forget(att.cid);
+    return answer;
   },
 
   worlds(att) {
@@ -1543,6 +1566,7 @@ const HANDLERS = {
         memberId);
       this.exchangeEndpoints(roomId, memberId);
     });
+    this.missions.changed();
     this.track(() => this.metrics.count('room_joins'));
     return answer;
   },
@@ -1628,6 +1652,7 @@ const HANDLERS = {
     const count = this.memberRows(room.id).length;
     this.toRoom(room.id, { ev: 'room.internal', room: String(room.id), flags: this.roomFlags({ ...room, flags }, count),
       bin_int: changed }, att.member);
+    this.missions.changed();
     return {};
   },
 
@@ -1641,6 +1666,7 @@ const HANDLERS = {
     if (intsText === room.ints && binExtText === room.bin_ext) return {};
     this.limitWrite(att, 'state');
     this.host.sql.run('UPDATE rooms SET ints = ?, bin_ext = ? WHERE id = ?', intsText, binExtText, room.id);
+    this.missions.changed();
     return {};
   },
 
@@ -1891,6 +1917,7 @@ const HANDLERS = {
     this.host.sql.run('DELETE FROM friend_requests WHERE (sender = ? AND target = ?) OR (sender = ? AND target = ?)', other,
       att.account, att.account, other);
     if (were) this.notifyAccount(other, { ev: 'friend.removed', account: att.account });
+    if (were) this.missions.changed();
     return {};
   },
 

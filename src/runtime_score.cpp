@@ -27,8 +27,9 @@ score::NpScore& Engine() {
                 std::printf("NpScore: %s failed (%s)\n", req.c_str(), code.empty() ? "no answer" : code.c_str());
                 return false;
             }
-            std::printf("NpScore: %s board %lld -> %s\n", req.c_str(), (long long)request["board"].as_int(-1),
-                        reply["status"].as_string().c_str());
+            const char* outcome = req == "score.record" ? score::RecordOutcome(reply) : "";
+            std::printf("NpScore: %s board %lld -> %s%s%s\n", req.c_str(), (long long)request["board"].as_int(-1),
+                        reply["status"].as_string().c_str(), *outcome ? ", " : "", outcome);
             *answer = std::move(reply);
             return true;
         },

@@ -152,6 +152,17 @@ int32_t NpScore::Result(const net::Json& answer, bool answered, const std::funct
     return use(answer["result"]);
 }
 
+const char* RecordOutcome(const net::Json& answer) {
+    const net::Json& result = answer["result"];
+    if (answer["status"].as_string() != "ok" || !result.is_object()) return "";
+    if (result["recorded"].as_bool()) return "stored";
+    if (result["excluded"].as_bool()) return "not stored: this character is excluded from the boards";
+    if (!result["encounter"].is_null() && !result["encounter"].as_bool())
+        return "not stored: the online service admitted no invasion of this side";
+    if (result["private"].as_bool()) return "not stored: ranking statistics are private";
+    return "not stored: the board already holds a score at least as high";
+}
+
 int32_t NpScore::RecordScore(int32_t request, int32_t board, int64_t score, const void* game_info, uint32_t* tmp_rank) {
     if (board < 0 || score < 0) return kInvalidArgument;
     std::string info;

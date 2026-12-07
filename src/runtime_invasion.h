@@ -1,9 +1,10 @@
 /* Invasion (docs/ONLINE.md, Invasion): the game's own invader join. The trap at the store of join_game_invader
  * (script_hook.cpp) reports every join the game starts; the launcher's Invade turns the join of its room into an invader
- * join, at that trap or, when an invitation never passes it, at the room.join. The trap at the store of is_invader in the
+ * join, at that trap or, for an invitation, whose message carries no flag, at the room.join. The trap at the store of is_invader in the
  * Join_Invite request then makes the request to the host an invader request; an invitation into a running mission gets
  * the game's own Invade flag at the menu manager's run_game, so its request, spawn and results are the invader's. The decision follows the squad's NP session id through the game's session join and its room lookup to the
- * room.join, which carries the role. An invasion that fails stays failed for that squad until an explicit cooperative
+ * room.join, which carries the role; the game's own Invade Mission joins its room-list entry directly, so its decision
+ * binds the next room.join. An invasion that fails stays failed for that squad until an explicit cooperative
  * join of it; it is never joined cooperatively by a retry. */
 #ifndef ALN_RUNTIME_INVASION_H
 #define ALN_RUNTIME_INVASION_H
@@ -77,6 +78,61 @@ void runtime_invasion_room_result(uint64_t room, int admitted, const char *code)
 /* While a failed invader join is still refused, logs `what` the game did next with the time since the failure (the
  * failed-join screen's evidence); 0 otherwise. */
 int runtime_invasion_after_failure(const char *what);
+/* At the Join_Invite screen's join timeout test (`session`: the screen's session_id): 1 while the invader join of that
+ * session has failed, so the screen takes its own timeout branch now instead of waiting out its 45 s. */
+int runtime_invasion_invite_failed(const char *session);
+/* The Battles map started (1) or stopped (0) showing online missions, with the world level the game sent (-1: none): its
+ * startViewingOnlineMissions and stopViewingOnlineMissions. Logged with the room searches made meanwhile. */
+void runtime_invasion_map_viewing(int viewing, int64_t world_level);
+/* The world level the game's own room search asks for. */
+void runtime_invasion_map_world(int64_t world_level);
+/* The game issued a Matching2 room search of its own (a join code's search is not one). */
+void runtime_invasion_map_searched(void);
+/* A room search of the game's own answered with `rooms` rooms. */
+void runtime_invasion_map_search_done(unsigned rooms);
+/* Network_Manager listed a searched room among the map's missions: its owner, the mission's level and its
+ * invasion_allowed (INVASION_FLAG_*); NULL for what could not be read. Logged once per room and mission while shown. */
+void runtime_invasion_map_listed(const char *owner, const char *level, int invasion);
+/* Data's add_online_mission listed mission `id` (a UNX record's number, a Matching2 room's owner) with its host_id.login
+ * and level; psn INVASION_FLAG_TRUE for a Matching2 room. Logged once per mission while shown. */
+void runtime_invasion_map_mission(const char *id, const char *host, const char *level, int psn);
+enum {
+    INVASION_MISSION_TOO_MANY = 0, /* more than 50 of the same base mission already listed */
+    INVASION_MISSION_PSN_REFUSED,  /* a Matching2 room while UNX is connected */
+    INVASION_MISSION_BROKEN,       /* the UNX event helper's broken-record branch */
+    INVASION_MISSION_REFUSAL_COUNT
+};
+/* The game refused an online mission (INVASION_MISSION_*): the first of each kind is logged, all are counted. */
+void runtime_invasion_map_mission_refused(int why);
+
+enum {
+    INVASION_UNX_RECV_EVENT = 0,   /* the game's script read an event message the receive thread decoded */
+    INVASION_UNX_RECV_RESPONSE,    /* it read a response (seq) message */
+    INVASION_UNX_DISPATCH,         /* an event-name comparison of the dispatcher matched */
+    INVASION_UNX_DATA_TABLE,       /* the dispatcher's is_table(Data) test */
+    INVASION_UNX_USER,             /* the user_idx == 0 gate (1.06) */
+    INVASION_UNX_HELPER,           /* the mission conversion helper was entered with an event record */
+    INVASION_UNX_PLATFORM,         /* host_platform compared with the game's platform() */
+    INVASION_UNX_TEST_PROP,        /* property_set_get_value("test_mode") */
+    INVASION_UNX_TEST_META,        /* the record's metadata.test_mode */
+    INVASION_UNX_BASE_ID,          /* presence of base_id */
+    INVASION_UNX_BASE_TYPE,        /* presence of base_type */
+    INVASION_UNX_DROP_RECORD,      /* silent drop: the record is not a table */
+    INVASION_UNX_DROP_TEST,        /* silent drop: test_mode mismatch */
+    INVASION_UNX_DROP_PLATFORM,    /* silent drop: host_platform mismatch */
+    INVASION_UNX_DROP_BASE,        /* silent drop: base_type or base_id missing */
+    INVASION_UNX_TO_DATA,          /* the helper sends add_online_mission to Data */
+    INVASION_UNX_DATA_ENTRY,       /* Data's add_online_mission handler ran */
+    INVASION_UNX_DATA_DUPLICATE,   /* Data already lists a mission with this id: the new one is ignored */
+    INVASION_UNX_DATA_NO_BASE,     /* Data's "unknown base mission": no base mission has the record's base_id */
+    INVASION_UNX_MAP_NEW,          /* the Battles map's new_mission screen message */
+    INVASION_UNX_MAP_NO_TYPE,      /* the map's "target type missing" refusal */
+    INVASION_UNX_COUNT
+};
+/* A step of the game's own online-mission event path ran for `mission` (NULL: unknown); `detail` is what it read there.
+ * Counted per stage; logged when the mission or detail differs from the stage's last logged one, bounded per stage. */
+void runtime_invasion_unx_stage(int stage, const char *mission, const char *detail);
+unsigned runtime_invasion_unx_stage_count(int stage);
 /* The game left (or lost) room `room`. */
 void runtime_invasion_room_left(uint64_t room);
 /* A message for the player about an invasion that did not start, once; 0 when there is none. */

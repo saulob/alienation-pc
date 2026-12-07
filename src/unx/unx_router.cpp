@@ -21,15 +21,23 @@ constexpr const char* kSupported[] = {
     "joinLeague",
     "submitMissionEndStats",
     "getBounties",
+    "createOnlineMission",
+    "updateOnlineMission",
+    "joinOnlineMission",
+    "leaveOnlineMission",
+    "startViewingOnlineMissions",
+    "stopViewingOnlineMissions",
 };
 
 // Every other request the game's scripts send, none of which this port serves yet.
 constexpr const char* kUnsupported[] = {
-    "getServerInfo",           "getGlobalMissions",     "startGlobalMission",
-    "completeGlobalMission",
-    "createOnlineMission",     "getOnlineMissions",    "getOnlineMissionStats", "joinOnlineMission",
-    "leaveOnlineMission",      "updateOnlineMission",  "incrementOnlineMissionStats",
-    "startViewingOnlineMissions", "stopViewingOnlineMissions",
+    "getServerInfo",     "getGlobalMissions",     "startGlobalMission",         "completeGlobalMission",
+    "getOnlineMissions", "getOnlineMissionStats", "incrementOnlineMissionStats",
+};
+
+// The events of the online-mission service the Worker pushes (docs/UNX.md, Online missions).
+constexpr const char* kMissionEvents[] = {
+    "onlineMissionAvailable", "onlineMissionCreated", "onlineMissionUpdated", "onlineMissionDeleted",
 };
 
 // Well inside the lobby's frame limit, whose overruns count against the socket that also carries the rooms.
@@ -135,6 +143,20 @@ int64_t Router::now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+bool Router::end_viewing(bool tell_backend) {
+    if (!viewing_.exchange(false)) return false;
+    if (facts_.viewing) facts_.viewing(false, -1);
+    if (!tell_backend) return true;
+    net::Json body = net::Json::Object();
+    body.set("req", "stopViewingOnlineMissions");
+    net::Json client = net::Json::Object();
+    client.set("country", facts_.country);
+    client.set("statistics", facts_.statistics);
+    body.set("client", std::move(client));
+    backend_(body);
+    return true;
+}
+
 std::optional<Value> Router::handle(const Value& request) {
     const Value* req_value = request.find(*name_hash("req"));
     if (!req_value || req_value->tag != Tag::kString) return Status("bad_req");
@@ -152,6 +174,15 @@ std::optional<Value> Router::handle(const Value& request) {
         Value reply = Status("ok");
         reply.set(*name_hash("result"), std::move(result));
         return reply;
+    }
+    if (facts_.viewing && (req == "startViewingOnlineMissions" || req == "stopViewingOnlineMissions")) {
+        const Value* data = request.find(*name_hash("data"));
+        const Value* level = data ? data->find(*name_hash("world_level")) : nullptr;
+        int64_t world = -1;
+        if (level && level->tag == Tag::kInt) world = level->integer;
+        if (level && level->tag == Tag::kFloat && level->number >= 0 && level->number == float(int64_t(level->number)))
+            world = int64_t(level->number);
+        facts_.viewing(req == "startViewingOnlineMissions", world);
     }
     if (!is_supported_request(req)) return Status("bad_req");
 
@@ -183,6 +214,9 @@ std::optional<Value> Router::handle(const Value& request) {
     }
     body.set("client", std::move(client));
     if (body.dump().size() > kMaxForwarded) return Status("bad_req");
+    // Set before the Worker is asked: its first events can arrive before this thread reads the answer.
+    if (req == "startViewingOnlineMissions") viewing_ = true;
+    if (req == "stopViewingOnlineMissions") viewing_ = false;
     const int64_t began = now_ms();
     const BackendReply answer = backend_(body);
     if (!answer.reachable) {
@@ -190,6 +224,7 @@ std::optional<Value> Router::handle(const Value& request) {
         return std::nullopt;
     }
     const std::string status = answer.body["status"].as_string();
+    if (req == "startViewingOnlineMissions" && status != "ok") viewing_ = false;
     if (status == "ok") {
         if (req == "subscribeToCountryStatsReports") subscribed_ = true, report_due_ = true;
         if (req == "unsubscribeFromCountryStatsReports") subscribed_ = false;
@@ -205,6 +240,20 @@ std::optional<Value> Router::handle(const Value& request) {
         reply.set(*name_hash("result"), std::move(result));
     }
     return reply;
+}
+
+bool is_mission_event(const std::string& event) {
+    return In(event, kMissionEvents, sizeof(kMissionEvents) / sizeof(*kMissionEvents));
+}
+
+std::optional<Value> Router::mission_event(const std::string& event, const net::Json& data) const {
+    if (!viewing_ || !is_mission_event(event) || !data.is_object()) return std::nullopt;
+    Value table;
+    if (!from_json(data, table)) return std::nullopt;
+    Value message = Value::Table();
+    message.set(*name_hash("event"), Value::String(event));
+    message.set(*name_hash("data"), std::move(table));
+    return message;
 }
 
 std::optional<Value> Router::country_report() {

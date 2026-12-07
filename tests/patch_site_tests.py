@@ -311,15 +311,23 @@ def table_row(source, build, count):
     return tuple(int(group, 16) for group in match.groups()) if match else None
 
 
+_REGISTERED = {}
+
+
 def registered_natives(image):
-    """function -> registered name, for every `lea rsi, fn; lea rcx, name; mov rdx, rbx; call` in the code."""
+    """function -> registered name, for every `lea rsi, fn; lea rcx, name; mov rdx, rbx; call` in the code. The image is
+    copied once and the result kept: copying it for every match took minutes."""
+    if id(image) in _REGISTERED and _REGISTERED[id(image)][0] is image:
+        return _REGISTERED[id(image)][1]
+    data = bytes(image)
     found = {}
-    for match in REGISTER_NATIVE.finditer(bytes(image[:0x1ea0000])):
+    for match in REGISTER_NATIVE.finditer(data, 0, 0x1ea0000):
         at = match.start()
-        name = rip(image, at + 10)
-        end = bytes(image).find(b'\0', name, name + 128)
+        name = rip(data, at + 10)
+        end = data.find(b'\0', name, name + 128)
         if end > 0:
-            found[rip(image, at + 3)] = bytes(image[name:end]).decode('latin-1')
+            found[rip(data, at + 3)] = data[name:end].decode('latin-1')
+    _REGISTERED[id(image)] = (image, found)
     return found
 
 

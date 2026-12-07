@@ -6,6 +6,7 @@
 #include "aln_noclip_input.h"
 #include "aln_pad_axes.h"
 #include "aln_pad_diag.h"
+#include "aln_pad_trace.h"
 #include "aln_pad_mapping.h"
 #include "aln_options_shortcut.h"
 #include <SDL3/SDL.h>
@@ -40,6 +41,8 @@ uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *n
 static int overlay_captures; /* the Options menu open, or closing while it still holds the game's input */
 static int options_shortcut=ALN_OPTIONS_SHORTCUT_DEFAULT;
 int alngpu_overlay_captures_input(void) { return overlay_captures; }
+static int window_unfocused;
+int alngpu_window_unfocused(void) { return window_unfocused; }
 uint32_t alngpu_options_shortcut_buttons(void) { return aln_options_shortcut(options_shortcut)->buttons; }
 static int visual_diag_key=SDL_SCANCODE_F3;
 int alngpu_visual_diag_key(void) { return visual_diag_key; }
@@ -114,6 +117,74 @@ static void left_stick(Virtual v, int x, int y) {
     CHECK(SDL_SetJoystickVirtualAxis(v.joystick,SDL_GAMEPAD_AXIS_LEFTX,(Sint16)x));
     CHECK(SDL_SetJoystickVirtualAxis(v.joystick,SDL_GAMEPAD_AXIS_LEFTY,(Sint16)y));
     SDL_UpdateJoysticks();
+}
+
+static uint8_t l2_of(int32_t handle) {
+    uint8_t state[120];
+    memset(state,0xcc,sizeof(state));
+    CHECK(((Read)pad("scePadReadState"))(handle,state)==0);
+    return state[8];
+}
+
+static void left_trigger(Virtual v, int value) {
+    CHECK(SDL_SetJoystickVirtualAxis(v.joystick,SDL_GAMEPAD_AXIS_LEFT_TRIGGER,(Sint16)value));
+    SDL_UpdateJoysticks();
+}
+
+/* The environment the runtime's getenv reads; an empty value counts as unset. */
+static void set_gamescope(const char *value) {
+#ifdef _WIN32
+    char entry[64];
+    snprintf(entry,sizeof(entry),"GAMESCOPE_WAYLAND_DISPLAY=%s",value);
+    CHECK(_putenv(entry)==0);
+#else
+    CHECK(setenv("GAMESCOPE_WAYLAND_DISPLAY",value,1)==0);
+#endif
+}
+
+/* Two game instances see one controller: the window without the focus reads nothing, and what is still held when the
+ * focus returns is not a new press. SDL itself filters nothing here (no window), so this is the runtime's own gate. */
+static void focus_tests(Virtual v, int32_t handle) {
+    const uint32_t r1=0x800u, l2=0x100u;
+    const Sticks centre={128,128,128,128};
+    SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","0");
+    press(v,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,true);
+    left_trigger(v,32767);
+    left_stick(v,30000,-30000);
+    const Sticks held=sticks(handle);
+    CHECK(buttons(handle,NULL)==(r1|l2) && l2_of(handle)>200 && !same_sticks(held,centre));
+
+    uint8_t connected=0;
+    window_unfocused=1;
+    CHECK(buttons(handle,&connected)==0 && connected==1 && l2_of(handle)==0 && same_sticks(sticks(handle),centre));
+    press(v,SDL_GAMEPAD_BUTTON_SOUTH,true);
+    CHECK(buttons(handle,NULL)==0);
+    press(v,SDL_GAMEPAD_BUTTON_SOUTH,false);
+
+    window_unfocused=0;
+    CHECK(buttons(handle,NULL)==0 && l2_of(handle)==0 && same_sticks(sticks(handle),held));
+    press(v,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,false);
+    CHECK(buttons(handle,NULL)==0 && l2_of(handle)==0);
+    left_trigger(v,-32768);
+    left_stick(v,0,0);
+    CHECK(buttons(handle,NULL)==0);
+    press(v,SDL_GAMEPAD_BUTTON_SOUTH,true);
+    CHECK(buttons(handle,NULL)==BTN_CROSS);
+    press(v,SDL_GAMEPAD_BUTTON_SOUTH,false);
+
+    set_gamescope("gamescope-0");
+    window_unfocused=1;
+    press(v,SDL_GAMEPAD_BUTTON_SOUTH,true);
+    CHECK(buttons(handle,NULL)==BTN_CROSS);
+    press(v,SDL_GAMEPAD_BUTTON_SOUTH,false);
+    set_gamescope("");
+
+    SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","1");
+    press(v,SDL_GAMEPAD_BUTTON_SOUTH,true);
+    CHECK(buttons(handle,NULL)==BTN_CROSS);
+    press(v,SDL_GAMEPAD_BUTTON_SOUTH,false);
+    window_unfocused=0;
+    CHECK(buttons(handle,NULL)==0);
 }
 
 static int sign(int v) { return v>0 ? 1 : v<0 ? -1 : 0; }
@@ -235,12 +306,53 @@ static void key_stick_tests(void) {
 /* Issue #2 diagnostics: the lines the runtime logs, and the real classifier fed synthetic pad reads. */
 static char diag_lines[512][400];
 static int diag_count;
-static void diag_sink(const char *line) { if (diag_count<512) snprintf(diag_lines[diag_count++],sizeof(diag_lines[0]),"%s",line); }
+static char trace_lines[8][400];
+static int trace_count;
+static void diag_sink(const char *line) {
+    if (!strncmp(line,"PadTrace:",9)) snprintf(trace_lines[trace_count++%8],sizeof(trace_lines[0]),"%s",line);
+    else if (diag_count<512) snprintf(diag_lines[diag_count++],sizeof(diag_lines[0]),"%s",line);
+}
 
 static int diag_lines_with(const char *player, const char *text) {
     int n=0;
     for (int i=0;i<diag_count;++i) n+=strstr(diag_lines[i],player) && strstr(diag_lines[i],text);
     return n;
+}
+
+static void pad_trace_batch_tests(void) {
+    static AlnPadTrace trace;
+    char line[ALN_PAD_TRACE_LINE];
+    aln_pad_trace_add(&trace,10,0,0,false,"no gamepad");
+    CHECK(!aln_pad_trace_due(&trace,1000000,false));
+    aln_pad_trace_add(&trace,1000,0x800u,0,false,"device #7 index 0");
+    aln_pad_trace_add(&trace,1040,0x4800u,0x4000u,false,"ignored");
+    CHECK(!aln_pad_trace_due(&trace,5999,false) && aln_pad_trace_due(&trace,6000,false) && aln_pad_trace_due(&trace,1041,true));
+    aln_pad_trace_line(&trace,6000,42,1,line,sizeof(line));
+    CHECK(!strcmp(line,"PadTrace: t=1000 ms, pid 42, player 1, device #7 index 0, window focused: +0 down r1; +40 down cross(key)"));
+    CHECK(!aln_pad_trace_due(&trace,1000000,true));
+    /* A burst fills one line per second at most and says what it left out; the longest line fits. */
+    for (int i=0;i<ALN_PAD_TRACE_ENTRIES+5;++i) aln_pad_trace_add(&trace,6001,i&1 ? 0u : 0x10ffffu,0x10ffffu,true,"device #7 index 0");
+    CHECK(!aln_pad_trace_due(&trace,6999,true) && aln_pad_trace_due(&trace,7000,true));
+    aln_pad_trace_line(&trace,7000,42,1,line,sizeof(line));
+    CHECK(strstr(line,"window unfocused:") && strstr(line," changes not written") && strlen(line)+1<sizeof(line));
+}
+
+/* The runtime traces without any setting: one line per batch, nothing while the buttons stay the same. */
+static void pad_trace_tests(Virtual v, int32_t handle) {
+    buttons(handle,NULL);
+    window_unfocused=1; buttons(handle,NULL);
+    window_unfocused=0; buttons(handle,NULL);
+    trace_count=0;
+    press(v,SDL_GAMEPAD_BUTTON_SOUTH,true);
+    for (int i=0;i<100;++i) CHECK(buttons(handle,NULL)==BTN_CROSS);
+    press(v,SDL_GAMEPAD_BUTTON_SOUTH,false);
+    CHECK(buttons(handle,NULL)==0 && trace_count==0);
+    window_unfocused=1;
+    for (int i=0;i<100;++i) buttons(handle,NULL);
+    CHECK(trace_count==1 && strstr(trace_lines[0],"player 1, device #") && strstr(trace_lines[0],"pid ") &&
+          strstr(trace_lines[0],"window focused:") && strstr(trace_lines[0],"down cross") && strstr(trace_lines[0],"up cross"));
+    window_unfocused=0;
+    buttons(handle,NULL);
 }
 
 typedef struct { int reports, stable, source, guest, lost; } DiagCount;
@@ -1030,12 +1142,15 @@ int main(int argc, char **argv) {
     noclip_reset_tests(a,p1,b,p2);
     /* Issue #2: left stick diagonals on player 1 and on another pad, each pad's stick its own. */
     left_stick_tests(a,p1);
+    focus_tests(a,p1);
     left_stick(b,-host_of(0.7071),-host_of(0.7071));
     CHECK(sticks(p1).lx==128 && sticks(p1).ly==128 && sticks(p2).lx<128 && sticks(p2).ly<128);
     left_stick(b,0,0);
     left_stick_tests(b,p2);
     key_stick_tests();
     diag_tests();
+    pad_trace_batch_tests();
+    pad_trace_tests(a,p1);
 
     /* The runtime's own lines: a 10,000-read diagonal logs one capture per pad, and the pads stay apart. */
     CHECK(diag_lines_with("player 1 connected","vid=0x054c")==1 && diag_lines_with("player 2 connected","name=Virtual pad 2")==1);

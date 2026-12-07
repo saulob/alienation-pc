@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -95,7 +96,11 @@ Bytes FromHex(const char* hex) {
     return out;
 }
 
-uint32_t H(const char* name) { return *name_hash(name); }
+uint32_t H(const char* name) {
+    if (const auto hash = name_hash(name)) return *hash;
+    std::printf("unlisted UNX field name: %s\n", name);
+    std::exit(1);
+}
 
 Value Request(const char* req, uint32_t seq, Value data = Value()) {
     Value v = Value::Table();
@@ -326,7 +331,7 @@ void TestRouter() {
         CHECK(accepted && accepted->find(H("status"))->text == "ok" && backend.calls == 0); // dropped, never forwarded
     }
     Value oversized = Value::Table();
-    oversized.set(H("note"), Value::String(std::string(20000, 'x')));
+    oversized.set(H("ids"), Value::String(std::string(20000, 'x')));
     const auto too_big = router.handle(Request("login", 0, std::move(oversized)));
     CHECK(too_big && too_big->find(H("status"))->text == "bad_req" && backend.calls == 0);
 
@@ -360,14 +365,99 @@ void TestRouter() {
     // the game's requests this port does not serve are refused as a bad request, without asking the Worker
     const int calls = backend.calls;
     for (const char* req : {"getServerInfo", "getGlobalMissions", "startGlobalMission", "completeGlobalMission",
-                            "createOnlineMission", "unknown", ""}) {
+                            "getOnlineMissions", "getOnlineMissionStats", "incrementOnlineMissionStats", "unknown", ""}) {
         const auto refused = router.handle(Request(req, 3));
         CHECK(refused && refused->find(H("status"))->text == "bad_req" && !refused->find(H("result")));
     }
     CHECK(backend.calls == calls);
     CHECK(is_known_unsupported_request("getServerInfo") && is_supported_request("getBounties") && !is_known_unsupported_request("login") && is_supported_request("getGlobalStats") &&
           is_supported_request("joinLeague") && is_supported_request("submitMissionEndStats") && !is_supported_request("getServerInfo"));
+    for (const char* req : {"createOnlineMission", "updateOnlineMission", "joinOnlineMission", "leaveOnlineMission",
+                            "startViewingOnlineMissions", "stopViewingOnlineMissions"})
+        CHECK(is_supported_request(req) && !is_known_unsupported_request(req));
+    CHECK(is_mission_event("onlineMissionCreated") && is_mission_event("onlineMissionAvailable") &&
+          is_mission_event("onlineMissionUpdated") && is_mission_event("onlineMissionDeleted") &&
+          !is_mission_event("onlineMissionStatsUpdated") && !is_mission_event("countryStatsReport"));
     CHECK(router.handle(Value::Table())->find(H("status"))->text == "bad_req"); // no req at all
+
+    // INV-N6F842: the Battles map's start and stop of its online missions are reported with the game's world level and
+    // go to the Worker; the connection is viewing from the moment the start is sent until it is refused or stopped.
+    {
+        std::vector<std::pair<bool, int64_t>> seen;
+        ClientFacts viewing = facts;
+        viewing.viewing = [&](bool on, int64_t level) { seen.emplace_back(on, level); };
+        FakeBackend worker;
+        worker.reply.reachable = true;
+        worker.reply.body = *net::Json::parse("{\"status\":\"ok\"}");
+        Router map(worker.fn(), viewing);
+        const auto with_level = [](Value level) {
+            Value data = Value::Table();
+            data.set(H("matchmaking_value"), Value::Int(0));
+            data.set(H("world_level"), std::move(level));
+            return data;
+        };
+        const net::Json record = *net::Json::parse(
+            R"({"id":12,"base_type":"story_mission","base_id":"7","host_player_id":"3","host_user_id":"Host",)"
+            R"("members":[{"player_id":"3","user_id":"Host"},{"player_id":"4","user_id":"Inv","is_invader":true}],)"
+            R"("metadata":{"server_id":1,"test_mode":false,"0x7765a245":4097},"invasion_allowed":true})");
+        CHECK(!map.viewing() && !map.mission_event("onlineMissionCreated", record));
+        CHECK(map.handle(Request("startViewingOnlineMissions", 11, with_level(Value::Int(4))))->find(H("status"))->text == "ok");
+        CHECK(worker.calls == 1 && worker.last["req"].as_string() == "startViewingOnlineMissions" &&
+              worker.last["data"]["world_level"].as_int() == 4 && map.viewing());
+        const auto created = map.mission_event("onlineMissionCreated", record);
+        CHECK(created && created->find(H("event"))->text == "onlineMissionCreated");
+        const Value* data = created ? created->find(H("data")) : nullptr;
+        // Player ids stay strings: the game's player cache (player_info_get/add) takes no other key (INV-F8C293).
+        CHECK(data && data->find(H("id"))->integer == 12 && data->find(H("host_player_id"))->tag == Tag::kString &&
+              data->find(H("host_player_id"))->text == "3" && data->find(H("members"))->list[0].find(H("player_id"))->text == "3" &&
+              data->find(H("host_user_id"))->text == "Host" && data->find(H("members"))->list.size() == 2 &&
+              data->find(H("members"))->list[1].find(H("is_invader"))->integer == 1 &&
+              data->find(H("metadata"))->find(0x7765a245u)->integer == 4097);
+        CHECK(map.mission_event("onlineMissionDeleted", *net::Json::parse(R"({"id":12})")));
+        CHECK(!map.mission_event("onlineMissionStatsUpdated", record) && !map.mission_event("onlineMissionCreated", net::Json::Array()) &&
+              !map.mission_event("onlineMissionCreated", *net::Json::parse(R"({"id":12,"no_such_field":1})")));
+        map.handle(Request("startViewingOnlineMissions", 12, with_level(Value::Float(2.0f))));
+        map.handle(Request("startViewingOnlineMissions", 13, with_level(Value::Float(2.5f))));
+        map.handle(Request("startViewingOnlineMissions", 14, with_level(Value::String("3"))));
+        map.handle(Request("startViewingOnlineMissions", 15));
+        map.handle(Request("stopViewingOnlineMissions", 16));
+        CHECK(!map.viewing() && !map.mission_event("onlineMissionCreated", record));
+        Value game = Value::Table();
+        game.set(0xcdcd51cfu, Value::Int(7)); // matchmaking_value, as the game's scripts key it
+        game.set(0x372f710fu, Value::Int(0)); // world_level
+        worker.reply.body = *net::Json::parse("{\"status\":\"bad_req\"}");
+        CHECK(map.handle(Request("startViewingOnlineMissions", 17, std::move(game)))->find(H("status"))->text == "bad_req");
+        CHECK(!map.viewing() && worker.calls == 7);
+        CHECK((seen == std::vector<std::pair<bool, int64_t>>{{true, 4}, {true, 2}, {true, -1}, {true, -1}, {true, -1}, {false, -1}, {true, 0}}));
+
+        // A connection that ends while viewing ends its view: the Worker forgets it when no other connection views.
+        worker.reply.body = *net::Json::parse("{\"status\":\"ok\"}");
+        CHECK(!map.end_viewing(true) && worker.calls == 7);
+        map.handle(Request("startViewingOnlineMissions", 18, with_level(Value::Int(1))));
+        CHECK(map.viewing() && worker.calls == 8);
+        CHECK(map.end_viewing(true) && !map.viewing() && worker.calls == 9 &&
+              worker.last["req"].as_string() == "stopViewingOnlineMissions" && worker.last["client"].is_object());
+        CHECK(!map.end_viewing(true) && worker.calls == 9);
+        map.handle(Request("startViewingOnlineMissions", 19, with_level(Value::Int(1))));
+        CHECK(map.end_viewing(false) && !map.viewing() && worker.calls == 10 && !map.mission_event("onlineMissionCreated", record));
+        CHECK(seen.size() == 11 && seen[8] == std::make_pair(false, int64_t(-1)) && seen[10] == std::make_pair(false, int64_t(-1)));
+
+        // The host's help_call reaches the Worker by name, the room description it carries (metadata) included.
+        worker.reply.body = *net::Json::parse("{\"status\":\"ok\",\"result\":{\"id\":12}}");
+        Value help = Value::Table();
+        help.set(H("base_type"), Value::String("story_mission"));
+        help.set(H("base_id"), Value::String("7"));
+        help.set(H("is_private"), Value::Bool(false));
+        Value metadata = Value::Table();
+        metadata.set(H("server_id"), Value::Int(1));
+        metadata.set(0xe5368957u, Value::Int(2));
+        help.set(H("metadata"), std::move(metadata));
+        const auto made = map.handle(Request("createOnlineMission", 18, std::move(help)));
+        CHECK(made && made->find(H("status"))->text == "ok" && made->find(H("result"))->find(H("id"))->integer == 12);
+        CHECK(worker.last["req"].as_string() == "createOnlineMission" && worker.last["data"]["base_type"].as_string() == "story_mission" &&
+              worker.last["data"]["metadata"]["server_id"].as_int() == 1 && worker.last["data"]["metadata"]["0xe5368957"].as_int() == 2 &&
+              !worker.last["data"]["is_private"].as_bool(true));
+    }
 
     backend.reply.body = *net::Json::parse("{\"status\":\"bad_req\"}");
     const auto no = router.handle(Request("getGlobalStats", 1));
@@ -607,6 +697,94 @@ void TestEndpoint() {
     fd = online::unx_socket();
     CHECK(online::unx_connect(fd, good.data(), 16) == kRefused);
     online::unx_close(fd);
+}
+
+std::optional<Value> ReadMessage(int32_t fd, ClientCodec& client) {
+    const Bytes head = ReadExactly(fd, 4);
+    if (head.size() != 4) return std::nullopt;
+    const size_t length = size_t(head[0]) << 24 | size_t(head[1]) << 16 | size_t(head[2]) << 8 | head[3];
+    Bytes all = head;
+    const Bytes body = ReadExactly(fd, length);
+    all.insert(all.end(), body.begin(), body.end());
+    auto messages = client.read(all.data(), all.size());
+    if (messages.size() != 1) return std::nullopt;
+    return std::move(messages[0]);
+}
+
+size_t Pending(int32_t fd) {
+    uint8_t info[0xa8] = {};
+    online::unx_getsockinfo(fd, info);
+    int32_t queued = 0;
+    std::memcpy(&queued, info + 0x2c, 4);
+    return size_t(queued);
+}
+
+// INV-N6F842: the Worker's online-mission events reach the game over the connection whose Battles map is viewing, after
+// the answer to its startViewingOnlineMissions, and never once it stopped.
+void TestMissionEventEndpoint() {
+    g_ready = true;
+    const uint8_t nonce[8] = {1, 3, 5, 7, 9, 11, 13, 15};
+    ClientCodec* client = nullptr;
+    std::unique_ptr<ClientCodec> holder;
+    const int32_t fd = Connected(nonce, client, holder);
+    CHECK(fd > 0);
+    if (fd < 0) return;
+    const net::Json record = *net::Json::parse(
+        R"({"id":21,"base_type":"story_mission","base_id":"7","host_player_id":"3","host_user_id":"Host",)"
+        R"("members":[{"player_id":"3","user_id":"Host"}],"metadata":{"server_id":1}})");
+    online::unx_mission_event("onlineMissionCreated", record);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK(Pending(fd) == 0); // not viewing: nothing is sent
+
+    // the event arrives while the start is still with the Worker: the game reads the answer first, then the event
+    g_worker_delay_ms = 250;
+    const Bytes start = client->frame(Request("startViewingOnlineMissions", 5));
+    CHECK(online::unx_send(fd, start.data(), start.size()) == int64_t(start.size()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    online::unx_mission_event("onlineMissionAvailable", record);
+    const auto answer = ReadMessage(fd, *client);
+    g_worker_delay_ms = 0;
+    CHECK(answer && answer->find(H("seq")) && answer->find(H("seq"))->integer == 5 && answer->find(H("status"))->text == "ok");
+    const auto available = ReadMessage(fd, *client);
+    CHECK(available && available->find(H("event"))->text == "onlineMissionAvailable" &&
+          available->find(H("data"))->find(H("id"))->integer == 21 &&
+          available->find(H("data"))->find(H("host_user_id"))->text == "Host");
+
+    online::unx_mission_event("onlineMissionUpdated", record);
+    online::unx_mission_event("onlineMissionDeleted", *net::Json::parse(R"({"id":21})"));
+    const auto updated = ReadMessage(fd, *client);
+    const auto deleted = ReadMessage(fd, *client);
+    CHECK(updated && updated->find(H("event"))->text == "onlineMissionUpdated");
+    CHECK(deleted && deleted->find(H("event"))->text == "onlineMissionDeleted" && deleted->find(H("data"))->find(H("id"))->integer == 21);
+
+    const auto stopped = Exchange(fd, *client, Request("stopViewingOnlineMissions", 6));
+    CHECK(stopped && stopped->find(H("status"))->text == "ok");
+    online::unx_mission_event("onlineMissionCreated", record);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK(Pending(fd) == 0);
+    online::unx_close(fd);
+
+    // The game ends a connection while its map is viewing (alpha 021: aborted, shut down, closed): the Worker is told the
+    // view ended, so the next connection's startViewingOnlineMissions gets the whole list again.
+    const uint8_t again[8] = {2, 4, 6, 8, 10, 12, 14, 16};
+    ClientCodec* second = nullptr;
+    std::unique_ptr<ClientCodec> second_holder;
+    const int32_t viewer = Connected(again, second, second_holder);
+    CHECK(viewer > 0);
+    if (viewer < 0) return;
+    const auto viewing = Exchange(viewer, *second, Request("startViewingOnlineMissions", 7));
+    CHECK(viewing && viewing->find(H("status"))->text == "ok");
+    const auto stops = [] {
+        std::lock_guard<std::mutex> lock(g_seen_mutex);
+        return std::count_if(g_seen.begin(), g_seen.end(),
+                             [](const net::Json& b) { return b["req"].as_string() == "stopViewingOnlineMissions"; });
+    };
+    const auto before = stops();
+    online::unx_abort(viewer);
+    online::unx_shutdown(viewer);
+    online::unx_close(viewer);
+    for (int i = 0; i < 100 && stops() == before; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(stops() == before + 1);
 }
 
 // ---- assignments: the rotation boundary refresh (docs/UNX.md, Assignments) ----
@@ -1166,6 +1344,7 @@ int main() {
     TestRouter();
     TestRankingRequests();
     TestEndpoint();
+    TestMissionEventEndpoint();
     TestBountyClockAndSchedule();
     TestBountyRouter();
     TestBountyEndpoint();

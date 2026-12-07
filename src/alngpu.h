@@ -49,6 +49,8 @@ int alngpu_choice_poll(void);
 void alngpu_choice_set_input(uint32_t (*buttons)(void));
 /* 1 while the settings menu is open: the game's pad input should be held neutral. */
 int alngpu_overlay_captures_input(void);
+/* 1 while the game window does not have the keyboard focus. */
+int alngpu_window_unfocused(void);
 /* The SDL gamepad buttons (bit N: button N) of the Options menu's controller shortcut; 0 when it is Off. */
 uint32_t alngpu_options_shortcut_buttons(void);
 /* The SDL scancode of the Visual Diagnostics shortcut; 0 when it is Off. */

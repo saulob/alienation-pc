@@ -3,6 +3,8 @@
 // as the server refused a bad request, so no feature is ever reported as working that is not.
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -39,6 +41,9 @@ struct ClientFacts {
     bool statistics = true;     // the player lets other players see their statistics
     // The integrity flags (unx_integrity.h) of a character id as this PC knows them; -1 unknown.
     std::function<int(const std::string& character)> integrity;
+    // The game's Battles map started (true, with the world level it sent; -1 when it sent none) or stopped showing
+    // online missions: startViewingOnlineMissions and stopViewingOnlineMissions, before they go to the Worker.
+    std::function<void(bool viewing, int64_t world_level)> viewing;
 };
 
 class Router {
@@ -55,6 +60,17 @@ public:
     bool report_due() const { return report_due_; }
     // One `countryStatsReport` event from the Worker; nothing while the game is not subscribed or the Worker cannot answer.
     std::optional<Value> country_report();
+
+    // The game's Battles map asked for online missions over this connection (startViewingOnlineMissions sent and not
+    // refused) and has not stopped since: the Worker's online-mission events go to it. Read from the lobby's thread.
+    bool viewing() const { return viewing_; }
+    // The connection ended while viewing: its view ends with it, as on the original server, where a view belonged to one
+    // connection. `tell_backend` asks the Worker to forget it too, so the next startViewingOnlineMissions gets the whole
+    // list rather than the differences to one the game never received. False when nothing was viewing.
+    bool end_viewing(bool tell_backend);
+    // One online-mission event the Worker pushed, as the game reads it ({event, data}); nothing when this connection is not
+    // viewing, the name is not one of the service's events or the data does not convert.
+    std::optional<Value> mission_event(const std::string& event, const net::Json& data) const;
 
     // The game has a list of assignments: the owner asks the Worker again once its rotation boundary has passed and
     // pushes the answer as the original `bountiesUpdated` event (bounty_refresh.h). Nothing while the game never asked.
@@ -77,6 +93,7 @@ private:
     int pings_ = 0, requests_ = 0;
     bool subscribed_ = false;
     bool report_due_ = false;
+    std::atomic<bool> viewing_{false};
     BountyRefresh bounties_;
     std::string summary_, before_, after_;
 };
@@ -84,5 +101,6 @@ private:
 // Requests the Worker implements and requests the game knows but this port does not.
 bool is_supported_request(const std::string& req);
 bool is_known_unsupported_request(const std::string& req);
+bool is_mission_event(const std::string& event);
 
 } // namespace aln::unx

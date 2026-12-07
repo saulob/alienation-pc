@@ -358,6 +358,10 @@ extern "C" int alngpu_overlay_captures_input(void) {
     return AlnOverlay::CapturesInput() ? 1 : 0;
 }
 
+extern "C" int alngpu_window_unfocused(void) {
+    return AlnOverlay::WindowUnfocused() ? 1 : 0;
+}
+
 extern "C" uint32_t alngpu_options_shortcut_buttons(void) {
     return aln_options_shortcut(AlnSettings::Get().options_shortcut)->buttons;
 }

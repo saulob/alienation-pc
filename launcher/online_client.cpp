@@ -82,6 +82,35 @@ void OnlineClient::Update(bool on, const net::OnlineConfig& config, const std::s
     SyncLobby(config.lobby_visible, now);
     SyncRooms(now);
     SyncStatistics(now);
+    if (find_ != Find::kIdle && now >= find_deadline_) FinishFind(false);
+}
+
+void OnlineClient::FindInvasion(double now) {
+    if (find_ != Find::kIdle || state_.invasion_filter) {
+        find_ = Find::kIdle;
+        state_.invasion_filter = false;
+        state_.find_status.clear();
+        std::printf("Online: Find Invasion off, the Lobby lists every squad\n");
+        return;
+    }
+    if (state_.link != Link::kUp || build_.empty()) return;
+    find_ = Find::kWaiting;
+    find_deadline_ = now + kFindSeconds;
+    state_.find_status = "Searching for an invasion...";
+}
+
+// The lobby judges the squad again when the player's Invade joins it, so a list a few seconds old is only a stale row,
+// never a wrong admission. A read refused (the lobby's rate limit) or unanswered falls back to the list already read.
+void OnlineClient::FinishFind(bool read) {
+    find_ = Find::kIdle;
+    if (!read && !state_.rooms_fetched) {
+        state_.find_status = "Could not read the public rooms.";
+        return;
+    }
+    state_.invasion_filter = true;
+    const size_t eligible = InvadableRooms(state_.rooms, state_.invasion_version, build_).size();
+    state_.find_status = eligible ? "Squads you can invade. Choose one and press Invade." : "No eligible missions found.";
+    std::printf("Online: Find Invasion lists %zu of %zu public squads\n", eligible, state_.rooms.size());
 }
 
 void OnlineClient::TrackStatistics(bool wanted) {
@@ -102,9 +131,11 @@ void OnlineClient::SyncStatistics(double now) {
 
 void OnlineClient::SyncRooms(double now) {
     const bool watched = now - lobby_watched_at_ < kLobbyWatchSeconds;
-    if (state_.link != Link::kUp || build_.empty() || !watched || rooms_busy_ || now < rooms_at_) return;
+    const bool finding = find_ == Find::kWaiting;
+    if (state_.link != Link::kUp || build_.empty() || rooms_busy_ || (!finding && (!watched || now < rooms_at_))) return;
     rooms_busy_ = true;
     rooms_at_ = now + kRoomsSeconds;
+    if (finding) find_ = Find::kSent;
     net::Json body = net::Json::Object();
     if (!rooms_rev_.empty()) body.set("rev", rooms_rev_);
     Send("rooms.list", std::move(body), Purpose::kRooms);
@@ -377,6 +408,7 @@ void OnlineClient::Answer(Purpose purpose, const net::LobbyMessage& message, dou
         } else if (message.code != net::kLinkLost) {
             state_.rooms_problem = "Could not read the public rooms.";
         }
+        if (find_ == Find::kSent) FinishFind(ok);
         break;
     }
 }

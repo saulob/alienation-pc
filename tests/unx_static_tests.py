@@ -37,6 +37,34 @@ def names():
     return {m.group(1): int(m.group(2), 16) for m in re.finditer(r'UNX_NAME\((\w+), (0x[0-9a-f]+)\)', text)}
 
 
+def check_names_listed(ours):
+    """name_hash() of a name the table lacks is empty, and the router dereferences it."""
+    for path in sorted((ROOT / 'src' / 'unx').glob('*.cpp')):
+        text = path.read_text(encoding='utf8')
+        for name in re.findall(r'(?:name_hash|\bnumber)\("(\w+)"\)', text):
+            check(name in ours, f'{path.name}: the field name "{name}" is in src/unx/unx_names.inc')
+
+
+def check_viewing_requests(build, block, table):
+    """The Battles map's startViewingOnlineMissions always carries a world level: a request without one on the port's side
+    is a field the port failed to read, never a value of the game."""
+    code_base = struct.unpack_from('<I', block, 0x14)[0]
+    code = block[code_base:code_base + struct.unpack_from('<I', block, 0x18)[0]]
+
+    def sets(field):
+        return [b'\x14' + struct.pack('<I', h) for h in table[field]]
+
+    name = struct.pack('<H', string_index(block, b'startViewingOnlineMissions')[0])
+    sends = [at for req in sets('req') for at in
+             (m.start() for m in re.finditer(re.escape(b'\x08' + name + b'\x0b\x01' + req), code))]
+    check(len(sends) == 5, f'{build}: five places send startViewingOnlineMissions ({len(sends)})')
+    for at in sends:
+        ends = [e for e in (code.find(d, at, at + 200) for d in sets('data')) if e >= 0]
+        body = code[at:min(ends)] if ends else b''
+        for field in ('matchmaking_value', 'world_level'):
+            check(any(s in body for s in sets(field)), f'{build}: the viewing request at {at + code_base:#x} sets {field}')
+
+
 def map_countries():
     text = (ROOT / 'src' / 'net' / 'countries.cpp').read_text(encoding='utf8')
     return re.findall(r'\{"([a-z]{2})", "([^"]+)"\}', text)
@@ -245,10 +273,67 @@ def check_unlock_is_no_cheat():
     check('{kUnlockUnxAssignmentsEarlyKey, "0"}' in settings, 'the early unlock is Off by default')
 
 
+def check_player_cache_keys(build, block):
+    # The squad list and Invade Mission read a squad's host as player_info_get(known_players, host_id.id); that native
+    # refuses a key that is not a string, which silently aborts Data's add_online_mission (INV-F8C293).
+    read = bytes([OP_GET]) + struct.pack('<I', 0x5c68a405) + bytes([OP_GET]) + struct.pack('<I', 0xecad18b7)
+    check(block.count(read) >= 2, f'{build}: the squad screens look a host up by host_id.id')
+    check(b'player_info_get\0' in block and b'player_info_add\0' in block, f'{build}: the player cache natives are named')
+
+
+def code_of(block):
+    base = struct.unpack_from('<I', block, 0x14)[0]
+    return block[base:base + struct.unpack_from('<I', block, 0x18)[0]]
+
+
+def push(block, text):
+    return [b'\x08' + struct.pack('<H', i) for i in string_index(block, text)]
+
+
+def check_online_mission_contract(build, block):
+    """INV-C7A946, what the Worker's records follow: members never include the host (Enter needs fewer than three of them
+    beside host_id), a successful login empties the game's list, and help_call.invasion_allowed reaches the room description
+    after every change while updateOnlineMission never carries it."""
+    code = code_of(block)
+    h = lambda v: struct.pack('<I', v)
+    members, help_call, invasion, req, data = h(0x63f66f11), h(0x321a45f2), h(0x32988ef9), h(0x721a4ece), h(0x349e4fe4)
+    seats = re.findall(re.escape(bytes([OP_GET]) + members) + rb'\x1f..\x06\x03\x31', code, re.S)
+    check(len(seats) >= 2, f'{build}: the squad screens offer Enter only below three members besides the host ({len(seats)})')
+    either = lambda pushes: b'(?:' + b'|'.join(re.escape(p) for p in pushes) + b')'
+    stored = re.escape(bytes([OP_GETQ]) + h(0xecad18b7) + b'\x19' + h(0x1094b63e))
+    cleared = stored + rb'.{0,30}?' + either(push(block, b'Data')) + either(push(block, b'remove_all_online_missions'))
+    check(len(re.findall(cleared, code, re.S)) == 1, f'{build}: a successful UNX login empties the online-mission list')
+    mirrored = b'\x17' + help_call + bytes([OP_GET]) + invasion + b'\x0b\x01\x14' + invasion
+    check(code.count(mirrored) >= 1, f'{build}: the room description takes invasion_allowed from help_call')
+    admission = b'\x18' + help_call + bytes([OP_GETQ]) + invasion + b'\x04' + bytes([OP_EQ, OP_JUMP_IF_FALSE])
+    check(code.count(admission) == (0 if build == 'CUSA00062-1.00' else 2),
+          f'{build}: the host admits an invader only when help_call.invasion_allowed is true (1.06 and KR)')
+    for text, carries in ((b'createOnlineMission', True), (b'updateOnlineMission', False)):
+        sends = [m.start() for p in push(block, text) for m in re.finditer(re.escape(p + b'\x0b\x01\x14' + req), code)]
+        check(len(sends) >= 1, f'{build}: the script sends {text.decode()}')
+        for start in sends:
+            end = code.find(b'\x14' + data, start, start + 120)
+            body = code[start:end]
+            check(end > 0 and ((help_call in body) == carries) and invasion not in body,
+                  f'{build}: {text.decode()} at {start:#x} {"copies help_call" if carries else "carries only its level fields"}')
+
+
+def check_worker_player_ids():
+    worker = ROOT / 'server' / 'lobby' / 'src'
+    unx = (worker / 'unx.js').read_text(encoding='utf8')
+    missions = (worker / 'online_missions.js').read_text(encoding='utf8')
+    check('export const wirePlayerId = (id) => String(id);' in unx, 'the Worker sends player ids as strings')
+    check('id: wirePlayerId(p.player_id)' in unx, 'getOtherPlayerData answers string player ids')
+    check('player_id: wirePlayerId(playerId)' in missions and 'host_player_id: wirePlayerId(hostId)' in missions,
+          'an online-mission record carries string player ids')
+
+
 def main():
     check_unlock_is_no_cheat()
+    check_worker_player_ids()
     check_no_temporary_debug()
     ours = names()
+    check_names_listed(ours)
     check(len(ours) >= 30 and len(set(ours.values())) == len(ours), 'the names table is large and has no duplicate hash')
     seen = 0
     for build, (offset, zsize) in BLOCKS.items():
@@ -268,8 +353,11 @@ def main():
         check(struct.unpack_from('<I', block, 0)[0] == 0x214e0403, f'{build}: the Stated block is where the table says')
         check_assignment_gates(build, block)
         table = string_table(block)
+        check_viewing_requests(build, block, table)
         check_bounties_updated_event(build, block, table)
         check_event_user_read(build, block, data)
+        check_player_cache_keys(build, block)
+        check_online_mission_contract(build, block)
         check_assignment_vocabulary(build, table, block)
         for name, h in ours.items():
             check(h in table.get(name, set()), f'{build}: hash of "{name}" is {h:#010x}')

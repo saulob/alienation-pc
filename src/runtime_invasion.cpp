@@ -1,10 +1,12 @@
 #include "runtime_invasion.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -19,17 +21,24 @@ struct Intent {
     bool dispatched = false, early = false, trap_ran = false;
 };
 
-// The invader join the trap decided, followed to the lobby's answer.
+// The invader join the trap decided, followed to the lobby's answer. `direct`: the game's Invade Mission named its room by
+// its room-list entry, not by a session, so the Network_Manager's next room join is this one.
 struct Encounter {
     std::string session;
     Phase phase = Phase::kDecided;
     uint64_t room = 0, deadline = 0;
+    bool direct = false;
 };
 
 // An invasion that did not start: retries for the same squad stay refused until `until` or an explicit cooperative join.
+// `direct`: an Invade Mission's failure, bound to its room (or to the next room join when it failed before one), not
+// to a session.
+// `gone`: the squad stopped being invadable (another invader, invasion off, full): the game's own failed-join screen
+// says so, and no notice repeats it.
 struct Failure {
     std::string session, reason;
     uint64_t room = 0, until = 0, at = 0;
+    bool direct = false, screen_ended = false, gone = false;
 };
 
 std::mutex g_mutex;
@@ -45,6 +54,30 @@ std::string g_notice;
 const char *(*g_blocker)(void) = nullptr;
 uint64_t (*g_clock)(void) = nullptr;
 
+// What the Battles map showed of online missions, for the log.
+struct MapState {
+    bool viewing = false;
+    int64_t world_level = -1;
+    unsigned searches = 0, finished = 0, rooms = 0;
+    std::vector<std::string> listed;
+    unsigned listed_more = 0;
+    std::vector<std::string> missions;
+    unsigned missions_more = 0;
+    unsigned refused[INVASION_MISSION_REFUSAL_COUNT] = {};
+};
+MapState g_map;
+constexpr size_t kListedLogged = 32;
+
+constexpr const char *kUnxStageNames[INVASION_UNX_COUNT] = {
+    "event read",    "response read",  "event dispatched", "is_table(Data)", "user_idx",      "helper entered",
+    "platform",      "test_mode prop", "test_mode record", "base_id",         "base_type",     "dropped: not a table",
+    "dropped: test_mode", "dropped: platform", "dropped: base", "sent to Data", "Data add",     "Data duplicate", "dropped: unknown base mission",
+    "map new_mission", "map no type"};
+constexpr unsigned kUnxStageLogLines = 24;
+unsigned g_unx_count[INVASION_UNX_COUNT] = {}, g_unx_logged[INVASION_UNX_COUNT] = {};
+std::string g_unx_last[INVASION_UNX_COUNT];
+uint64_t g_unx_t0 = 0;
+
 struct Refusal {
     const char *code, *text;
 };
@@ -57,7 +90,20 @@ constexpr Refusal kRefusals[] = {
     {"mode_mismatch", "the squad plays another game mode (Normal and Hardcore never mix)"},
     {"not_public", "the squad is not public"},
     {"not_eligible", "only a verified character without cheats may invade"},
+    {"not_normal", "only a Normal mode character may invade"},
+    {"squad_size", "this game version lets an invader enter only a squad of one or two players"},
+    {"host_unknown", "the online service does not know the host's level"},
+    {"level_gap", "the invader may be at most one level above the host"},
 };
+
+// The squad stopped being invadable since it was listed: the game's own failed-join screen says enough. Every other
+// code (the invader's eligibility, this build's rule, a service error) needs the notice.
+bool SquadGone(const char *code) {
+    for (const char *c : {"invasion_unknown", "invasion_disabled", "invader_present", "mode_mismatch", "not_public", "full",
+                          "closed", "not_found"})
+        if (code && !std::strcmp(code, c)) return true;
+    return false;
+}
 
 constexpr const char *kVerifiedHelp = " Use a verified character: one created on this PC with Online play on and no cheats.";
 
@@ -85,16 +131,17 @@ void DropEncounter() {
     g_has_enc = false;
 }
 
-void Fail(const std::string &session, uint64_t room, const std::string &reason) {
-    g_fail = Failure{session, reason, room, Now() + kFailedMs, Now()};
+void Fail(const std::string &session, uint64_t room, const std::string &reason, bool direct = false, bool gone = false) {
+    g_fail = Failure{session, reason, room, Now() + kFailedMs, Now(), direct, false, gone};
     g_has_fail = true;
     DropEncounter();
     if (g_intent.session == session) g_intent = Intent{};
+    if (gone) return;
     g_notice = "Invasion not started: " + reason + "." + (NeedsVerifiedCharacter(reason) ? kVerifiedHelp : "");
 }
 
 bool Failed(const std::string &session) {
-    return g_has_fail && (g_fail.session.empty() || g_fail.session == session);
+    return g_has_fail && !g_fail.direct && (g_fail.session.empty() || g_fail.session == session);
 }
 
 void Expire() {
@@ -105,7 +152,7 @@ void Expire() {
     }
     if (g_has_enc && now >= g_enc.deadline) {
         std::printf("Invasion: the invader join did not finish in time; it is cancelled\n");
-        Fail(g_enc.session, g_enc.room, "joining took too long; choose Invade again");
+        Fail(g_enc.session, g_enc.room, "joining took too long; choose Invade again", g_enc.direct);
     }
     if (g_has_fail && now >= g_fail.until) {
         g_fail = Failure{};
@@ -198,7 +245,15 @@ extern "C" int runtime_invasion_join(const char *session, int flag) {
     if (!g_intent.session.empty() && !asked && !text.empty())
         std::printf("Invasion: the game joined another squad; the launcher's Invade is kept\n");
     if (!asked && !native) {
-        if (g_has_enc && g_enc.phase == Phase::kDecided && g_enc.session != text) {
+        // join_invader false is the player's own cooperative choice (Enter Mission): it ends a failed invasion of any
+        // squad and any invader join still waiting for its room, whose session the room list may not name.
+        const bool chosen = flag == INVASION_FLAG_FALSE;
+        if (chosen && g_has_fail) {
+            std::printf("Invasion: the game starts a cooperative join; the earlier invasion failure is cleared\n");
+            g_fail = Failure{};
+            g_has_fail = false;
+        }
+        if (g_has_enc && g_enc.phase == Phase::kDecided && (chosen || g_enc.session != text)) {
             std::printf("Invasion: the game started another join; the pending invader join is dropped\n");
             DropEncounter();
         }
@@ -208,15 +263,18 @@ extern "C" int runtime_invasion_join(const char *session, int flag) {
     if (asked)
         std::printf("Invasion: the game's join of the Invade squad reached the trap (%s)\n",
                     flag == INVASION_FLAG_ABSENT ? "invitation, no invader flag" : native ? "invader flag set" : "invader flag clear");
+    const bool direct = !asked && text.empty();
     const char *blocked = g_blocker ? g_blocker() : nullptr;
     if (blocked) {
         std::printf("Invasion: refused here: %s; the squad is not joined\n", blocked);
-        Fail(text, 0, blocked);
+        Fail(text, 0, blocked, direct);
         return 1;
     }
     if (asked) g_intent = Intent{};
-    std::printf("Invasion: the game joins as the invader (%s)\n", asked ? "Invade" : "chosen in game");
+    std::printf("Invasion: the game joins as the invader (%s)\n",
+                asked ? "Invade" : direct ? "Invade Mission, the room it names is joined next" : "chosen in game");
     Decide(text, Phase::kDecided);
+    g_enc.direct = direct;
     return 1;
 }
 
@@ -259,11 +317,16 @@ extern "C" int runtime_invasion_take_role(uint64_t room) {
     std::lock_guard<std::mutex> lock(g_mutex);
     Expire();
     if (g_has_enc) {
+        if (g_enc.direct && g_enc.phase == Phase::kDecided && room) {
+            std::printf("Invasion: the game's Invade Mission joins room %llu\n", static_cast<unsigned long long>(room));
+            g_enc.phase = Phase::kRoom;
+            g_enc.room = room;
+        }
         const bool known = (g_enc.phase == Phase::kRoom || g_enc.phase == Phase::kSent) && g_enc.room == room;
         if (!known) {
             std::printf("Invasion: session identifier mismatch: the game joins a room that is not the Invade squad's; "
                         "the invader join is cancelled\n");
-            Fail(g_enc.session, g_enc.room, "the game ended up in another squad; choose Invade again");
+            Fail(g_enc.session, g_enc.room, "the game ended up in another squad; choose Invade again", g_enc.direct);
             return INVASION_ROLE_REFUSED;
         }
         g_enc.phase = Phase::kSent;
@@ -286,6 +349,12 @@ extern "C" int runtime_invasion_take_role(uint64_t room) {
         g_enc.room = room;
         return INVASION_ROLE_INVADER;
     }
+    if (room && g_has_fail && g_fail.direct && !g_fail.room) {
+        std::printf("Invasion: room %llu, which the failed Invade Mission named, is not joined cooperatively\n",
+                    static_cast<unsigned long long>(room));
+        g_fail.room = room;
+        return INVASION_ROLE_REFUSED;
+    }
     if (room && g_has_fail && g_fail.room == room) {
         std::printf("Invasion: the room of the squad whose Invade failed is not joined cooperatively\n");
         return INVASION_ROLE_REFUSED;
@@ -297,6 +366,7 @@ extern "C" void runtime_invasion_room_result(uint64_t room, int admitted, const 
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_has_enc || g_enc.phase != Phase::kSent || g_enc.room != room) return;
     const std::string session = g_enc.session;
+    const bool direct = g_enc.direct;
     if (admitted) {
         DropEncounter();
         g_has_fail = false;
@@ -308,8 +378,10 @@ extern "C" void runtime_invasion_room_result(uint64_t room, int admitted, const 
     for (const Refusal &r : kRefusals)
         if (code && !std::strcmp(code, r.code)) reason = r.text;
     if (code && !std::strcmp(code, "full")) reason = "the squad is full";
-    std::printf("Invasion: the lobby refused the invader join: %s\n", reason.c_str());
-    Fail(session, room, reason);
+    const bool gone = SquadGone(code);
+    std::printf("Invasion: the lobby refused the invader join: %s%s\n", reason.c_str(),
+                gone ? " (the game's own failed-join screen tells the player)" : "");
+    Fail(session, room, reason, direct, gone);
 }
 
 extern "C" int runtime_invasion_after_failure(const char *what) {
@@ -317,6 +389,19 @@ extern "C" int runtime_invasion_after_failure(const char *what) {
     Expire();
     if (!g_has_fail) return 0;
     std::printf("Invasion: %s, %.1f s after the invader join failed\n", what, double(Now() - g_fail.at) / 1000.0);
+    return 1;
+}
+
+extern "C" int runtime_invasion_invite_failed(const char *session) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    Expire();
+    const std::string text = Clip(session);
+    if (text.empty() || !g_has_fail || g_fail.session != text) return 0;
+    if (!g_fail.screen_ended) {
+        g_fail.screen_ended = true;
+        std::printf("Invasion: the invitation screen ends its wait %.1f s after the invader join failed (the game's own join "
+                    "timeout)\n", double(Now() - g_fail.at) / 1000.0);
+    }
     return 1;
 }
 
@@ -410,6 +495,112 @@ extern "C" int runtime_invasion_take_notice(char *text, size_t size) {
     return 1;
 }
 
+static std::string WorldText(int64_t level) {
+    return level < 0 ? std::string("unknown") : std::to_string(level);
+}
+
+// Every stage of the event path that ran since startup, in path order: the first one missing is where a mission stopped.
+static void PrintUnxSummary() {
+    std::string text;
+    for (int i = 0; i < INVASION_UNX_COUNT; ++i)
+        if (g_unx_count[i]) text += std::string(text.empty() ? "" : "; ") + kUnxStageNames[i] + " " + std::to_string(g_unx_count[i]);
+    std::printf("Invasion: UNX online mission path so far: %s\n", text.empty() ? "no stage ran" : text.c_str());
+}
+
+extern "C" void runtime_invasion_map_viewing(int viewing, int64_t world_level) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (viewing) g_map.world_level = world_level;
+    if (g_map.viewing == (viewing != 0)) return;
+    g_map.viewing = viewing != 0;
+    if (!viewing) {
+        std::printf("Invasion: the Battles map no longer shows online missions (%zu listed by the game; %u room searches, "
+                    "%u answered, last %u room(s); %zu squad(s) from them; refused %u too many, %u Matching2 while UNX "
+                    "is connected, %u broken)\n",
+                    g_map.missions.size() + g_map.missions_more, g_map.searches, g_map.finished, g_map.rooms,
+                    g_map.listed.size() + g_map.listed_more, g_map.refused[INVASION_MISSION_TOO_MANY],
+                    g_map.refused[INVASION_MISSION_PSN_REFUSED], g_map.refused[INVASION_MISSION_BROKEN]);
+        PrintUnxSummary();
+        return;
+    }
+    const int64_t level = g_map.world_level;
+    g_map = MapState{};
+    g_map.viewing = true;
+    g_map.world_level = level;
+    std::printf("Invasion: the Battles map shows online missions (world level %s)\n", WorldText(g_map.world_level).c_str());
+}
+
+extern "C" void runtime_invasion_map_mission(const char *id, const char *host, const char *level, int psn) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const std::string key = std::string(id ? id : "?") + '\n' + (host ? host : "?");
+    if (std::find(g_map.missions.begin(), g_map.missions.end(), key) != g_map.missions.end()) return;
+    if (g_map.missions.size() >= kListedLogged) {
+        if (++g_map.missions_more == 1) std::printf("Invasion: the game lists more online missions; further ones are not logged\n");
+        return;
+    }
+    g_map.missions.push_back(key);
+    std::printf("Invasion: the game lists online mission %s on the Battles map: host %s, level %s, %s\n", id ? id : "unreadable",
+                host ? host : "unreadable", level ? level : "unreadable",
+                psn == INVASION_FLAG_TRUE ? "a Matching2 room" : "from UNX");
+}
+
+extern "C" void runtime_invasion_map_mission_refused(int why) {
+    static const char *const kWhy[] = {"more than 50 of its base mission listed", "a Matching2 room while UNX is connected",
+                                       "a broken record from the server"};
+    if (why < 0 || why >= INVASION_MISSION_REFUSAL_COUNT) return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (++g_map.refused[why] == 1) std::printf("Invasion: the game refused an online mission: %s\n", kWhy[why]);
+}
+
+extern "C" void runtime_invasion_unx_stage(int stage, const char *mission, const char *detail) {
+    if (stage < 0 || stage >= INVASION_UNX_COUNT) return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ++g_unx_count[stage];
+    const std::string key = std::string(mission ? mission : "?") + '\n' + (detail ? detail : "");
+    if (key == g_unx_last[stage] || g_unx_logged[stage] >= kUnxStageLogLines) return;
+    g_unx_last[stage] = key;
+    ++g_unx_logged[stage];
+    const uint64_t now = Now();
+    if (!g_unx_t0) g_unx_t0 = now;
+    std::printf("Invasion: UNX online mission %s: %s, %s (t+%llu ms, #%u)\n", mission ? mission : "unidentified",
+                kUnxStageNames[stage], detail && detail[0] ? detail : "-", (unsigned long long)(now - g_unx_t0), g_unx_count[stage]);
+}
+
+extern "C" unsigned runtime_invasion_unx_stage_count(int stage) {
+    if (stage < 0 || stage >= INVASION_UNX_COUNT) return 0;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_unx_count[stage];
+}
+
+extern "C" void runtime_invasion_map_world(int64_t world_level) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_map.world_level = world_level;
+}
+
+extern "C" void runtime_invasion_map_searched(void) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ++g_map.searches;
+}
+
+extern "C" void runtime_invasion_map_search_done(unsigned rooms) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ++g_map.finished;
+    g_map.rooms = rooms;
+}
+
+extern "C" void runtime_invasion_map_listed(const char *owner, const char *level, int invasion) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const char *allowed = invasion == INVASION_FLAG_TRUE ? "allowed" : invasion == INVASION_FLAG_FALSE ? "not allowed" : "not said";
+    const std::string key = std::string(owner ? owner : "?") + '\n' + (level ? level : "?") + '\n' + allowed;
+    if (std::find(g_map.listed.begin(), g_map.listed.end(), key) != g_map.listed.end()) return;
+    if (g_map.listed.size() >= kListedLogged) {
+        if (++g_map.listed_more == 1) std::printf("Invasion: the Battles map lists more public squads; further ones are not logged\n");
+        return;
+    }
+    g_map.listed.push_back(key);
+    std::printf("Invasion: the Battles map lists a public squad: host %s, mission %s, invasion %s\n", owner ? owner : "unreadable",
+                level ? level : "unreadable", allowed);
+}
+
 extern "C" const char *runtime_invasion_refusal(const char *code) {
     if (!code) return nullptr;
     for (const Refusal &r : kRefusals)
@@ -432,4 +623,9 @@ extern "C" void runtime_invasion_reset(void) {
     g_blocker = nullptr;
     g_clock = nullptr;
     g_notice.clear();
+    g_map = MapState{};
+    std::memset(g_unx_count, 0, sizeof(g_unx_count));
+    std::memset(g_unx_logged, 0, sizeof(g_unx_logged));
+    for (std::string &last : g_unx_last) last.clear();
+    g_unx_t0 = 0;
 }
