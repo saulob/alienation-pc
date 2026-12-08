@@ -441,6 +441,14 @@ target_include_directories(aln-shader-interface-tests PRIVATE gpu/shim gpu/shadp
     gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
 target_link_libraries(aln-shader-interface-tests PRIVATE alngpu)
 
+# Which DMA sources are read from a render target's image, and which texel (tools/test.ps1); not part of the default build.
+add_executable(aln-texel-readback-tests EXCLUDE_FROM_ALL tests/texel_readback_tests.cpp)
+set_target_properties(aln-texel-readback-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-texel-readback-tests PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
+    gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+target_compile_options(aln-texel-readback-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-texel-readback-tests PRIVATE alngpu)
+
 # Focused tests of buffer arenas: sparse arenas and their barrier tracking, fully resident arenas without sparse buffers
 # (tools/test.ps1); not part of the default build.
 add_executable(aln-buffer-arena-tests EXCLUDE_FROM_ALL tests/buffer_arena_tests.cpp)

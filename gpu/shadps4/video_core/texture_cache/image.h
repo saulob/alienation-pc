@@ -199,6 +199,8 @@ public:
     u64 image_uid{};
     /// aln: order of the last GPU write, to sync images sharing memory (texture_cache.h).
     u64 alias_generation{};
+    /// aln: same order, of the last buffer write over it (texel_readback.h).
+    u64 buffer_write_generation{};
 
     ImageInfo info;
     Vulkan::Runtime* runtime;

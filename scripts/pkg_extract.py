@@ -31,6 +31,7 @@ try:
 except ImportError:
     sys.exit("The 'cryptography' package is required (run tools/setup.ps1 -InstallPython).")
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pkg_keys  # noqa: E402
 

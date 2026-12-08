@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "launcher" / "controller_prompts_data.c"
 

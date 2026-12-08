@@ -27,6 +27,7 @@ const rows = (sql) => sql.all('SELECT account, side, at FROM invasion_encounters
 const columns = (sql) => sql.all('PRAGMA table_info(invasion_encounters)').map((c) => c.name);
 
 function atSchema(sql, step) {
+  sql.run('ALTER TABLE members DROP COLUMN admission');
   sql.run(`UPDATE meta SET v = ? WHERE k = 'schema'`, String(step));
 }
 
@@ -60,7 +61,7 @@ test('schema 15 as first deployed: each row keeps its time under an unknown side
   unsided(env.host.sql, [[ann.account, now - 1000], [bob.account, now]]);
   atSchema(env.host.sql, 15);
   const before = otherTables(env.host.sql);
-  assert.equal(new Lobby(env.host).meta('schema'), '18');
+  assert.equal(new Lobby(env.host).meta('schema'), '19');
   assert.deepEqual(otherTables(env.host.sql), before);
   assert.deepEqual(columns(env.host.sql), ['account', 'side', 'at']);
   assert.deepEqual(rows(env.host.sql), [{ account: ann.account, side: UNKNOWN_SIDE, at: now - 1000 },
@@ -103,13 +104,13 @@ test('schema 15 with the side-aware table and schema 14 without the table reach 
   const t = env.clock.now;
   sided(env.host.sql, [[ann.account, INVADER_SIDE, t]]);
   atSchema(env.host.sql, 15);
-  assert.equal(new Lobby(env.host).meta('schema'), '18');
+  assert.equal(new Lobby(env.host).meta('schema'), '19');
   assert.deepEqual(rows(env.host.sql), [{ account: ann.account, side: INVADER_SIDE, at: t }]);
   assert.equal(score(ann, 12, 10).recorded, true);
 
   env.host.sql.run('DROP TABLE invasion_encounters');
   atSchema(env.host.sql, 14);
-  assert.equal(new Lobby(env.host).meta('schema'), '18');
+  assert.equal(new Lobby(env.host).meta('schema'), '19');
   assert.deepEqual(columns(env.host.sql), ['account', 'side', 'at']);
   assert.deepEqual(rows(env.host.sql), []);
 });
@@ -124,7 +125,7 @@ test('step 17 is idempotent and an unknown row never blocks a later real encount
   const once = rows(env.host.sql);
   for (let i = 0; i < 2; i++) env.host.sql.transaction(() => settleEncounterSides(env.host.sql));
   atSchema(env.host.sql, 16);
-  assert.equal(new Lobby(env.host).meta('schema'), '18');
+  assert.equal(new Lobby(env.host).meta('schema'), '19');
   assert.deepEqual(rows(env.host.sql), once);
   env.host.sql.run('INSERT INTO invasion_encounters VALUES (?, ?, ?)', ann.account, DEFENDER_SIDE, env.clock.now);
   assert.deepEqual([score(ann, 12, 10), score(ann, 13, 10).recorded], [refused, true]);
@@ -146,6 +147,6 @@ test('a migration step that fails leaves the database and its schema number as t
   env.host.sql = sql;
   assert.equal(sql.get(`SELECT v FROM meta WHERE k = 'schema'`).v, '16');
   assert.equal(rows(sql).length, 2);
-  assert.equal(new Lobby(env.host).meta('schema'), '18');
+  assert.equal(new Lobby(env.host).meta('schema'), '19');
   assert.deepEqual(rows(sql), [{ account: 'copied', side: UNKNOWN_SIDE, at: t }]);
 });

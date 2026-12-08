@@ -28,6 +28,7 @@
 #include "video_core/texture_cache/image_gc.h"
 #include "video_core/texture_cache/image_reuse.h"
 #include "video_core/texture_cache/recheck_range.h"
+#include "video_core/texture_cache/texel_readback.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
 
@@ -439,6 +440,156 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     }
 }
 
+static TexelTarget DescribeTexelTarget(const Image& image) {
+    return {
+        .address = image.info.guest_address,
+        .guest_bytes = image.info.guest_size,
+        .bits = image.info.num_bits,
+        .samples = image.info.num_samples,
+        .levels = image.info.resources.levels,
+        .layers = image.info.resources.layers,
+        .depth = image.info.size.depth,
+        .color = !image.info.props.is_depth,
+        .block = image.info.props.is_block != 0,
+        .render_target = image.usage.render_target != 0,
+        .holds_gpu_data = image.SafeToDownload(),
+    };
+}
+
+static TexelSurface DescribeTexelSurface(const ImageInfo& info) {
+    return {
+        .tiling = {info.tile_mode, info.array_mode, info.num_bits, info.num_samples, info.alt_tile,
+                   info.bank_swizzle},
+        .pitch = info.mips_layout[0].pitch,
+        .rows = info.mips_layout[0].height,
+        .tiled = info.props.is_tiled != 0,
+    };
+}
+
+namespace {
+
+struct TexelReport {
+    u64 offset;
+    u64 image_uid;
+    u32 x, y, width, height, pitch;
+    vk::Format format;
+    AmdGpu::TileMode tile_mode;
+};
+
+TexelReport DescribeTexelRead(const Image& image, u64 offset, TexelPosition position) {
+    return {offset,
+            image.image_uid,
+            position.x,
+            position.y,
+            image.info.size.width,
+            image.info.size.height,
+            image.info.mips_layout[0].pitch,
+            image.info.pixel_format,
+            image.info.tile_mode};
+}
+
+void ReportTargetTexel(const TexelReport& read, u32 texel) {
+    static std::atomic<u32> last{~0u};
+    static std::atomic<u32> lines{0};
+    if (last.exchange(texel) != texel && lines.fetch_add(1) < 128) {
+        std::printf("GPU: render target texel read %u,%u,%u,%u at %u,%u of %ux%u (pitch %u, %s, tile mode %u, "
+                    "image %llu, offset 0x%llx)\n",
+                    texel & 0xff, (texel >> 8) & 0xff, (texel >> 16) & 0xff, texel >> 24, read.x, read.y,
+                    read.width, read.height, read.pitch, vk::to_string(read.format).c_str(),
+                    static_cast<u32>(read.tile_mode), static_cast<unsigned long long>(read.image_uid),
+                    static_cast<unsigned long long>(read.offset));
+    }
+}
+
+void ReportRefusedTexel(const Image& image, u64 offset, TexelRefusal refusal) {
+    static std::atomic<u64> last{~0ull};
+    static std::atomic<u32> lines{0};
+    const u64 key = image.image_uid << 8 | static_cast<u32>(refusal);
+    if (last.exchange(key) != key && lines.fetch_add(1) < 32) {
+        std::printf("GPU: 4-byte copy inside a render target not read from its image: %s (%ux%u, image %llu, "
+                    "offset 0x%llx)\n",
+                    TexelRefusalText(refusal), image.info.size.width, image.info.size.height,
+                    static_cast<unsigned long long>(image.image_uid), static_cast<unsigned long long>(offset));
+    }
+}
+
+} // namespace
+
+bool TextureCache::ReadTargetTexel(VAddr dst, VAddr src) {
+    ImageId found{};
+    TexelRefusal refusal = TexelRefusal::NotTarget;
+    {
+        std::scoped_lock lock{mutex};
+        ForEachImageInRegion(src, TexelReadbackBytes, [&](ImageId image_id, Image& image) {
+            const TexelRefusal why = CheckTexel(DescribeTexelTarget(image), src);
+            if (why == TexelRefusal::NotTarget) {
+                return;
+            }
+            if (!found ||
+                PreferTexelTarget(image.alias_generation, why, slot_images[found].alias_generation, refusal)) {
+                found = image_id;
+                refusal = why;
+            }
+        });
+    }
+    if (!found) {
+        return false;
+    }
+    runtime.BeforeImageAccess();
+    Image& image = slot_images[found];
+    const u64 offset = src - image.info.guest_address;
+    if (refusal == TexelRefusal::None &&
+        !TargetOwnsTexel(buffer_cache.IsRegionGpuModified(src, TexelReadbackBytes), image.alias_generation,
+                         image.buffer_write_generation)) {
+        refusal = TexelRefusal::BufferWritten;
+    }
+    std::optional<TexelPosition> position;
+    if (refusal == TexelRefusal::None) {
+        position = LocateTexel(DescribeTexelSurface(image.info), offset);
+        if (!position || position->x >= image.info.size.width || position->y >= image.info.size.height) {
+            refusal = TexelRefusal::Padding;
+        }
+    }
+    if (refusal != TexelRefusal::None) {
+        ReportRefusedTexel(image, offset, refusal);
+        return false;
+    }
+    const auto texel =
+        runtime.GetStagingPool().Request(TexelReadbackBytes, MemoryType::HostCached, 16, true);
+    vk::BufferImageCopy copy{
+        .bufferOffset = texel.offset,
+        .imageSubresource{
+            .aspectMask = image.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
+            .layerCount = 1,
+        },
+        .imageOffset = {static_cast<s32>(position->x), static_cast<s32>(position->y), 0},
+        .imageExtent = {1, 1, 1},
+    };
+    runtime.DownloadImage(&image, texel.buffer, std::span{&copy, 1});
+    const TexelReport read = DescribeTexelRead(image, offset, *position);
+    // A destination the buffer cache holds must receive the value there too, or a later download of its
+    // old contents replaces what is written to guest memory below.
+    if (buffer_cache.IsRegionGpuModified(dst, TexelReadbackBytes)) {
+        InvalidateMemoryFromGPU(dst, TexelReadbackBytes);
+        const auto [buffer, buffer_offset] = buffer_cache.ObtainBuffer(dst, TexelReadbackBytes, true, true);
+        const vk::BufferCopy forward{
+            .srcOffset = texel.offset,
+            .dstOffset = buffer_offset,
+            .size = TexelReadbackBytes,
+        };
+        runtime.CopyBuffer(texel.buffer, buffer, std::span{&forward, 1});
+    }
+    scheduler.DeferPriorityOperation([this, dst, texel, read] {
+        texel.Invalidate();
+        u32 value;
+        std::memcpy(&value, texel.mapped, sizeof(value));
+        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(dst), &value, sizeof(value));
+        ReportTargetTexel(read, value);
+        runtime.GetStagingPool().FreeDeferred(texel);
+    });
+    return true;
+}
+
 // aln: images sharing guest memory (aliases), ported from cuesta4/shadPS4 (eltutz) commit
 // 189ca3b6. A write to one is copied into the others before they are read, as on the PS4,
 // where they are the same memory.
@@ -692,11 +843,24 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
     });
 }
 
+void TextureCache::StampBufferWrite(Image& image, VAddr address, size_t size) {
+    if (image.usage.render_target && image.Overlaps(address, size)) {
+        image.buffer_write_generation = ++alias_generation;
+    }
+}
+
+void TextureCache::NoteBufferWrite(VAddr address, size_t size) {
+    std::scoped_lock lock{mutex};
+    ForEachImageInRegion(address, size,
+                         [&](ImageId, Image& image) { StampBufferWrite(image, address, size); });
+}
+
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
     // Partial buffer writes still need the image's untouched bytes in guest memory.
     ResolveReadbacks(address, max_size, true, ReadbackSource::GpuPartialWrite);
     std::scoped_lock lock{mutex};
     ForEachImageInRegion(address, max_size, [&](ImageId, Image& image) {
+        StampBufferWrite(image, address, max_size);
         // Only consider images that match base address.
         // TODO: Maybe also consider subresources
         if (image.info.guest_address != address) {

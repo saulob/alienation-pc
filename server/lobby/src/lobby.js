@@ -10,8 +10,9 @@ import { Unx, ONLINE_MISSION_REQUESTS, UNX_CAPABILITY, UNX_MIGRATION, PROFILE_MI
 import { OnlineMissions, ONLINE_MISSIONS_MIGRATION } from './online_missions.js';
 import { RANKINGS_MIGRATION, RUNS_MIGRATION, resolvePolicy } from './rankings.js';
 import { BOUNTIES_MIGRATION, BOUNTIES_CATALOGUE_MIGRATION } from './bounties.js';
-import { INVADER, INVASION_CAPABILITY, invaderRefusal, invasionOf, requestedRole } from './invasion.js';
+import { INVADER, INVASION_CAPABILITY, invaderRefusal, invasionOf, readDescription, requestedRole } from './invasion.js';
 import { DEFENDER_SIDE, INVADER_SIDE, INVASION_ENCOUNTER_MIGRATION, recordEncounter, repairEncounters,
+  revokeEncounters,
   settleEncounterSides } from './encounters.js';
 import { Metrics, countryCode, platformBit, platformCategory, sampleBucket, versionCategory, SAMPLE_MS } from './metrics.js';
 import { sha256Hex, toHex } from './sha256.js';
@@ -46,6 +47,8 @@ export const LIMITS = {
   socketsPerIp: 16,
   heldEvents: 32,
   graceMs: 30000,
+  // An unannounced invader admission given up later than this keeps what it recorded.
+  cancelAdmissionMs: 20000,
   versionChars: 16,
   platformChars: 16,
   lobbyPlayers: 100,
@@ -154,7 +157,11 @@ const MIGRATIONS = [
   [repairEncounters],
   [settleEncounterSides],
   ONLINE_MISSIONS_MIGRATION,
+  [`ALTER TABLE members ADD COLUMN admission TEXT NOT NULL DEFAULT ''`],
 ];
+
+// {seq: the room.join, at, written: what it recorded while it can still be taken back}
+const admissionOf = (member) => (member.admission ? JSON.parse(member.admission) : null);
 
 // ---- input validation ----
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -416,7 +423,9 @@ export class Lobby {
       if (!any) this.slowDown();
       att.ra = any;
       if (att.lobby) att.lobby.seen = now;
-      if (ROOM_OPS.has(msg.op)) {
+      // Leaving the held seat is free: a counted create or join took it, and a refused leave would keep it.
+      const releases = msg.op === 'room.leave' && att.room > 0 && msg.room === String(att.room);
+      if (ROOM_OPS.has(msg.op) && !releases) {
         const room = takeToken(att.rr, BUCKETS.room, now);
         if (!room) this.slowDown();
         att.rr = room;
@@ -848,10 +857,61 @@ export class Lobby {
     if (s) this.send(s.conn, this.peerEvent(roomId, about, to));
   }
 
+  saveAdmission(roomId, memberId, admission) {
+    this.host.sql.run('UPDATE members SET admission = ? WHERE room = ? AND member = ?', JSON.stringify(admission), roomId, memberId);
+  }
+
+  // The squad's own game counts an invader only after letting it in: nothing recorded for it is taken back from then on.
+  establishInvasion(roomId) {
+    for (const member of this.memberRows(roomId)) {
+      const admission = admissionOf(member);
+      if (admission?.written) this.saveAdmission(roomId, member.member, { seq: admission.seq });
+    }
+  }
+
+  // An invader given up before that leaves no board open: its own, the squad's, or a player's seated beside it.
+  forfeitAdmission(roomId, seat, lostAt) {
+    const own = seat.role === INVADER ? admissionOf(seat) : null;
+    if (!own?.written || lostAt - own.at > LIMITS.cancelAdmissionMs) return;
+    const admissions = this.memberRows(roomId).map(admissionOf).filter((a) => a?.written && a.at >= own.at);
+    this.host.sql.transaction(() => {
+      for (const { at, written } of admissions.sort((a, b) => b.at - a.at)) revokeEncounters(this.host.sql, at, written);
+    });
+  }
+
+  // The socket may still look open: it loses its seat before another connection acts on it.
+  unseat(found) {
+    this.relays.forgetConnection(found.att.cid);
+    found.att.room = 0;
+    found.conn.setAttachment(found.att);
+    try {
+      found.conn.close(4001, 'seat taken by a new connection');
+    } catch {
+      // Already closing.
+    }
+  }
+
+  // The sender never received the answer to its invader join, so it can neither resume nor otherwise leave that seat.
+  releaseAbandoned(att, msg) {
+    const roomId = Number(decimalId(msg.room));
+    const seat = this.memberRows(roomId).find((m) => m.account === att.account && m.role === INVADER && m.conn !== att.cid
+      && admissionOf(m)?.seq === msg.abandoned);
+    if (!seat) return {};
+    const old = this.socketByCid(seat.conn);
+    if (old) this.unseat(old);
+    this.removeMember(roomId, seat.member, 'disconnect');
+    this.tally('activity', 'room_leaves');
+    return {};
+  }
+
   removeMember(roomId, memberId, why) {
     const room = this.roomRow(roomId);
     const member = room && this.memberRow(roomId, memberId);
     if (!member) return;
+    if (why === 'disconnect') {
+      const lostAt = member.grace_until === null ? this.host.now() : member.grace_until - LIMITS.graceMs;
+      this.forfeitAdmission(roomId, member, lostAt);
+    }
     this.host.sql.run('DELETE FROM members WHERE room = ? AND member = ?', roomId, memberId);
     this.relays.forgetMember(roomId, memberId);
     const rest = this.memberRows(roomId);
@@ -1541,16 +1601,18 @@ const HANDLERS = {
     const memberBin = binAttrs(msg.member_bin);
     this.limitRoomJoin(att);
     const roomId = room.id;
+    const now = this.host.now();
     // One transaction: a failure part way must leave no seat, no encounter and no room change behind.
     const { joined, answer } = this.stage('admission', () => this.host.sql.transaction(() => {
       this.insertMember(att, roomId, memberId, memberBin, role);
-      const now = this.host.now();
+      let written = [];
       if (role === INVADER) {
-        recordEncounter(this.host.sql, now, INVADER_SIDE, [att.account]);
-        recordEncounter(this.host.sql, now, DEFENDER_SIDE, members.map((m) => m.account));
+        written = [...recordEncounter(this.host.sql, now, INVADER_SIDE, [att.account]),
+          ...recordEncounter(this.host.sql, now, DEFENDER_SIDE, members.map((m) => m.account))];
       } else if (members.some((m) => m.role === INVADER)) {
-        recordEncounter(this.host.sql, now, DEFENDER_SIDE, [att.account]);
+        written = recordEncounter(this.host.sql, now, DEFENDER_SIDE, [att.account]);
       }
+      if (role === INVADER || written.length) this.saveAdmission(roomId, memberId, { seq: msg.seq, at: now, written });
       this.host.sql.run('UPDATE rooms SET peak_members = MAX(peak_members, ?) WHERE id = ? AND peak_members > 0', members.length + 1,
         roomId);
       this.host.sql.run('UPDATE rooms SET platforms = platforms | ? WHERE id = ? AND platforms > 0', platformBit(att.platform), roomId);
@@ -1591,7 +1653,14 @@ const HANDLERS = {
   },
 
   'room.leave'(att, msg) {
+    if (msg.abandoned !== undefined) return this.releaseAbandoned(att, msg);
     if (!att.room || Number(decimalId(msg.room)) !== att.room) return {};
+    // `cancel` names the room.join its sender no longer waits for; the seat of any other join stays.
+    if (msg.cancel !== undefined) {
+      const seat = this.memberRow(att.room, att.member);
+      if (!seat || admissionOf(seat)?.seq !== msg.cancel) return {};
+      this.forfeitAdmission(att.room, seat, this.host.now());
+    }
     const { room, member } = att;
     att.room = 0;
     att.member = 0;
@@ -1613,16 +1682,7 @@ const HANDLERS = {
     const old = found && found.att.cid !== att.cid ? found : null;
     if (!old && member.grace_until === null && member.conn !== null) fail('not_found');
     this.relays.forgetMember(roomId, msg.member);
-    if (old) {
-      this.relays.forgetConnection(old.att.cid);
-      old.att.room = 0;
-      old.conn.setAttachment(old.att);
-      try {
-        old.conn.close(4001, 'seat taken by a new connection');
-      } catch {
-        // Already closing.
-      }
-    }
+    if (old) this.unseat(old);
     const udp = memberEndpoint(att);
     this.host.sql.run(`UPDATE members SET conn = ?, grace_until = NULL, held = '[]', name = ?, ip = ?, public_ip = ?, port = ?,
       lan = ? WHERE room = ? AND member = ?`, att.cid, att.name, udp.ip, udp.public_ip, udp.port, JSON.stringify(udp.lan), roomId,
@@ -1660,7 +1720,10 @@ const HANDLERS = {
     const room = this.requireRoom(att, msg.room);
     this.requireOwner(att, room);
     const ints = merge(JSON.parse(room.ints), intAttrs(msg.ints), LIMITS.intAttrsPerRoom);
-    const binExt = merge(JSON.parse(room.bin_ext), binAttrs(msg.bin_ext), LIMITS.binAttrsPerArray);
+    const sent = binAttrs(msg.bin_ext);
+    const binExt = merge(JSON.parse(room.bin_ext), sent, LIMITS.binAttrsPerArray);
+    // Counted before the write budget, which must not lose it, and never from the invader should it own the room.
+    if (readDescription(sent)?.invaders && this.memberRow(room.id, att.member).role !== INVADER) this.establishInvasion(room.id);
     const intsText = JSON.stringify(ints);
     const binExtText = JSON.stringify(binExt);
     if (intsText === room.ints && binExtText === room.bin_ext) return {};

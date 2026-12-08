@@ -313,8 +313,6 @@ constexpr ScriptSite kKr100Sites[] = {
     {SCRIPT_ACTION_STEALTH, 0x196d3fu, 0x14, 8, "be06002f00010b03145fb351560b"},
 };
 
-// The store of join_game_invader in the Network_Manager's stop_scan handler, the same instructions in every build.
-constexpr char kInvaderJoinWindow[] = "01129817b7a61f0000199817b7a60b0112d6bd5ed31f000019d6bd5ed30b011264c5b6db1987575656";
 // `mission.invade == true` stored as join_invader beside join_game: the mission screen's three stop_scan builders, told
 // apart by the instruction that follows.
 constexpr char kInvaderChoiceWindowCall[] = "12171d6943042c0b011464c5b6db09";
@@ -339,7 +337,6 @@ struct GroupSite {
     ScriptSite site;
 };
 constexpr GroupSite kInvasionSites[] = {
-    {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_JOIN, 0x155d8au, 0x19, 36, kInvaderJoinWindow}},
     {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_CHOICE, 0x253063u, 0x14, 9, kInvaderChoiceWindowCall}},
     {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_CHOICE, 0x25651bu, 0x14, 9, kInvaderChoiceWindowJump}},
     {"CUSA00062-1.00", {SCRIPT_ACTION_INVADER_CHOICE, 0x6e45e1u, 0x14, 9, kInvaderChoiceWindowMap}},
@@ -367,7 +364,6 @@ constexpr GroupSite kInvasionSites[] = {
     {"CUSA00062-1.00", {SCRIPT_ACTION_ONLINE_MISSION_LISTED, 0x123cf7u, 0x14, 5, "130b040b0114730950ad091b3412000c04041b4507110000020b"}},
     {"CUSA00062-1.00", {SCRIPT_ACTION_ONLINE_MISSION_LISTED, 0x123eedu, 0x14, 5, "130b040b0114730950ad091b3412000c04041b450711000001"}},
     {"CUSA00062-1.00", {SCRIPT_ACTION_ONLINE_MISSION_LISTED, 0x123f28u, 0x14, 5, "130b040b0114730950ad091b3412000c04041b45071100000208"}},
-    {"CUSA00062-1.06", {SCRIPT_ACTION_INVADER_JOIN, 0x192b8bu, 0x19, 36, kInvaderJoinWindow}},
     {"CUSA00062-1.06", {SCRIPT_ACTION_INVADER_CHOICE, 0x253700u, 0x14, 9, kInvaderChoiceWindowCall}},
     {"CUSA00062-1.06", {SCRIPT_ACTION_INVADER_CHOICE, 0x258007u, 0x14, 9, kInvaderChoiceWindowJump}},
     {"CUSA00062-1.06", {SCRIPT_ACTION_INVADER_CHOICE, 0x563f7au, 0x14, 9, kInvaderChoiceWindowMap}},
@@ -394,7 +390,6 @@ constexpr GroupSite kInvasionSites[] = {
     {"CUSA00062-1.06", {SCRIPT_ACTION_ONLINE_MISSION_LISTED, 0x15683bu, 0x14, 5, "130b040b0114730950ad090e5f15000c04041bccda120000020b"}},
     {"CUSA00062-1.06", {SCRIPT_ACTION_ONLINE_MISSION_LISTED, 0x156a31u, 0x14, 5, "130b040b0114730950ad090e5f15000c04041bccda12000001"}},
     {"CUSA00062-1.06", {SCRIPT_ACTION_ONLINE_MISSION_LISTED, 0x156a6cu, 0x14, 5, "130b040b0114730950ad090e5f15000c04041bccda1200000208"}},
-    {"CUSA04430-1.00", {SCRIPT_ACTION_INVADER_JOIN, 0x15ffbdu, 0x19, 36, kInvaderJoinWindow}},
     {"CUSA04430-1.00", {SCRIPT_ACTION_INVADER_CHOICE, 0x25a43du, 0x14, 9, kInvaderChoiceWindowCall}},
     {"CUSA04430-1.00", {SCRIPT_ACTION_INVADER_CHOICE, 0x25da9au, 0x14, 9, kInvaderChoiceWindowJump}},
     {"CUSA04430-1.00", {SCRIPT_ACTION_INVADER_CHOICE, 0x6f6de8u, 0x14, 9, kInvaderChoiceWindowMap}},
@@ -1766,7 +1761,6 @@ extern "C" unsigned script_site_cheat_bit(ScriptAction action) {
     case SCRIPT_ACTION_NOCLIP_STEP:
     case SCRIPT_ACTION_NOCLIP_FALL: return aln::cheats::Bit(Cheat::NoClip);
     case SCRIPT_ACTION_STEALTH: return aln::cheats::Bit(Cheat::Stealth);
-    case SCRIPT_ACTION_INVADER_JOIN:
     case SCRIPT_ACTION_INVADER_REQUEST:
     case SCRIPT_ACTION_INVADER_CHOICE:
     case SCRIPT_ACTION_INVADER_MISSION:
@@ -2154,41 +2148,21 @@ extern "C" size_t script_hook_stub_bytes(void) {
 namespace {
 
 constexpr uint32_t kJoinGameHash = 0xa6b71798u;
-constexpr uint32_t kJoinInvaderHash = 0xdbb6c564u;
-
-// setvar join_game_invader after `pick 1; getf join_invader`: the flag at top - 8, the stop_scan message at top - 24, a
-// Msg machine's handle. The message must hold that same flag, so a different stack is never written. An invitation's
-// message has no flag: its Invade is decided at the room.join and the game's value stays.
-Outcome InvaderJoin(const VmContext &vm) {
-    const uint64_t flag = Load<uint64_t>(vm.top - 8);
-    const uint64_t value = Load<uint64_t>(vm.top - 24);
-    const uint64_t message = g_resolver_ready ? ResolveValue(vm.resolver_context, value) : TableOf(value);
-    const uint64_t flag_slot = FieldSlot(message, kJoinInvaderHash);
-    if (!flag_slot || Load<uint64_t>(flag_slot) != flag) {
-        runtime_invasion_join(nullptr, INVASION_FLAG_ABSENT);
-        if (message && !flag_slot) return Outcome::Unchanged;
-        static std::atomic_flag said = ATOMIC_FLAG_INIT;
-        if (!said.test_and_set()) std::printf("Invasion: the join trap could not read the join message\n");
-        return Outcome::Stack;
-    }
-    char session[129] = {};
-    const uint64_t session_slot = FieldSlot(message, kJoinGameHash);
-    if (const char *text = session_slot ? StringText(Load<uint64_t>(session_slot)) : nullptr)
-        std::memcpy(session, text, strnlen(text, sizeof(session) - 1));
-    const int native = flag == kTrue ? INVASION_FLAG_TRUE : INVASION_FLAG_FALSE;
-    const int invader = runtime_invasion_join(session[0] ? session : nullptr, native);
-    if (invader == (native == INVASION_FLAG_TRUE)) return Outcome::Unchanged;
-    Store<uint64_t>(vm.top - 8, invader ? kTrue : kFalse);
-    return Outcome::Applied;
-}
 
 // setf join_invader of the stop_scan table: the comparison's result at top - 16, the table at top - 8. This is where the
-// player's Invade becomes known, before the game opens the squad's session and room.
+// player's Invade becomes known, before the game opens the squad's session and room. The Network_Manager's later copy of
+// the field is no substitute: read from the message's machine it carries the VM's foreign-read bit.
 Outcome InvaderChoice(const VmContext &vm) {
     const uint64_t table = TableOf(Load<uint64_t>(vm.top - 8));
     const uint64_t flag = Load<uint64_t>(vm.top - 16);
-    if (!table || !FieldSlot(table, kJoinGameHash) || (flag != kTrue && flag != kFalse)) return Outcome::Stack;
-    runtime_invasion_join(nullptr, flag == kTrue ? INVASION_FLAG_TRUE : INVASION_FLAG_FALSE);
+    if (!table || !FieldSlot(table, kJoinGameHash) || (flag != kTrue && flag != kFalse)) {
+        static std::atomic_flag said = ATOMIC_FLAG_INIT;
+        if (!said.test_and_set())
+            std::printf("Invasion: the mission screen's join choice could not be read; an Invade chosen there joins "
+                        "as co-op\n");
+        return Outcome::Stack;
+    }
+    runtime_invasion_choose(flag == kTrue);
     return Outcome::Unchanged;
 }
 
@@ -2589,7 +2563,6 @@ Outcome Apply(ScriptAction action, const VmContext &vm) {
     case SCRIPT_ACTION_NOCLIP_STEP: return NoClipStep(vm);
     case SCRIPT_ACTION_NOCLIP_FALL: return NoClipFall(vm);
     case SCRIPT_ACTION_STEALTH: return StealthInvisible(vm);
-    case SCRIPT_ACTION_INVADER_JOIN: return InvaderJoin(vm);
     case SCRIPT_ACTION_INVADER_CHOICE: return InvaderChoice(vm);
     case SCRIPT_ACTION_INVADER_REQUEST: return InvaderRequest(vm);
     case SCRIPT_ACTION_INVITE_TIMEOUT: return InviteTimeout(vm);
@@ -2689,9 +2662,8 @@ extern "C" void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs) {
     vm.base = Load<uint64_t>(vm.machine + kMachineStackBaseOffset);
     vm.constants = Load<uint64_t>(regs->rbp + kConstantsFrameOffset);
     vm.resolver_context = regs->rbp + kResolverFrameOffset;
-    if (trap->action == SCRIPT_ACTION_INVADER_JOIN || trap->action == SCRIPT_ACTION_INVADER_REQUEST ||
-        trap->action == SCRIPT_ACTION_INVADER_CHOICE) {
-        if (vm.top >= vm.base + (trap->action == SCRIPT_ACTION_INVADER_JOIN ? 24 : 16)) Apply(trap->action, vm);
+    if (trap->action == SCRIPT_ACTION_INVADER_REQUEST || trap->action == SCRIPT_ACTION_INVADER_CHOICE) {
+        if (vm.top >= vm.base + 16) Apply(trap->action, vm);
         return;
     }
     if (trap->action == SCRIPT_ACTION_INVITE_TIMEOUT) {

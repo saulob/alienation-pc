@@ -512,7 +512,10 @@ ALN_SYSV int32_t web_parse_np_id(const char* text, uint8_t* np_id) {
 }
 
 // ---- session invitation events ----
-void PushSessionEvent(const std::string& session, const std::string& invitation) {
+// Every call is a join the player asked for; the game's own retries push no event.
+void PushSessionEvent(const std::string& session, const std::string& invitation, bool invade = false) {
+    // Before the push: the game may join on its own thread as soon as the event is queued.
+    if (!invade) runtime_invasion_cooperative_request(session.c_str());
     uint8_t event[0xc0] = {};
     Wr<uint32_t>(event, 0, kSessionInvitationEvent);
     std::memcpy(event + 4, session.data(), std::min(session.size(), kSessionIdChars));
@@ -863,7 +866,7 @@ void sessions_pump() {
     if (join) {
         std::printf("Online: joining the squad chosen in the launcher (%s)\n",
                     invade ? "Invade" : join->invitation.empty() ? "Join" : "invitation accepted");
-        PushSessionEvent(join->session, join->invitation);
+        PushSessionEvent(join->session, join->invitation, invade);
         if (invade) runtime_invasion_dispatched();
     }
     if (answered) AnswerPrompt(*answered, choice);

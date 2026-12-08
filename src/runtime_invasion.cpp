@@ -18,10 +18,10 @@ enum class Phase { kDecided, kJoining, kRoom, kSent };
 struct Intent {
     std::string session;
     uint64_t deadline = 0, room = 0;
-    bool dispatched = false, early = false, trap_ran = false;
+    bool dispatched = false, early = false;
 };
 
-// The invader join the trap decided, followed to the lobby's answer. `direct`: the game's Invade Mission named its room by
+// A decided invader join, followed to the lobby's answer. `direct`: the game's Invade Mission named its room by
 // its room-list entry, not by a session, so the Network_Manager's next room join is this one.
 struct Encounter {
     std::string session;
@@ -30,7 +30,7 @@ struct Encounter {
     bool direct = false;
 };
 
-// An invasion that did not start: retries for the same squad stay refused until `until` or an explicit cooperative join.
+// An invasion that did not start: retries for the same squad stay refused until `until` or a player's own new join of it.
 // `direct`: an Invade Mission's failure, bound to its room (or to the next room join when it failed before one), not
 // to a session.
 // `gone`: the squad stopped being invadable (another invader, invasion off, full): the game's own failed-join screen
@@ -41,7 +41,14 @@ struct Failure {
     bool direct = false, screen_ended = false, gone = false;
 };
 
+// The squad of the player's latest cooperative join request: an earlier invasion's refusal never applies to its room.
+struct Cooperative {
+    std::string session;
+    uint64_t room = 0, deadline = 0;
+};
+
 std::mutex g_mutex;
+Cooperative g_coop;
 Intent g_intent;
 Encounter g_enc;
 Failure g_fail;
@@ -131,6 +138,11 @@ void DropEncounter() {
     g_has_enc = false;
 }
 
+void ClearFailure() {
+    g_fail = Failure{};
+    g_has_fail = false;
+}
+
 void Fail(const std::string &session, uint64_t room, const std::string &reason, bool direct = false, bool gone = false) {
     g_fail = Failure{session, reason, room, Now() + kFailedMs, Now(), direct, false, gone};
     g_has_fail = true;
@@ -141,7 +153,7 @@ void Fail(const std::string &session, uint64_t room, const std::string &reason, 
 }
 
 bool Failed(const std::string &session) {
-    return g_has_fail && !g_fail.direct && (g_fail.session.empty() || g_fail.session == session);
+    return g_has_fail && !g_fail.direct && g_fail.session == session;
 }
 
 void Expire() {
@@ -154,10 +166,8 @@ void Expire() {
         std::printf("Invasion: the invader join did not finish in time; it is cancelled\n");
         Fail(g_enc.session, g_enc.room, "joining took too long; choose Invade again", g_enc.direct);
     }
-    if (g_has_fail && now >= g_fail.until) {
-        g_fail = Failure{};
-        g_has_fail = false;
-    }
+    if (g_has_fail && now >= g_fail.until) ClearFailure();
+    if (!g_coop.session.empty() && now >= g_coop.deadline) g_coop = Cooperative{};
 }
 
 } // namespace
@@ -177,10 +187,8 @@ extern "C" void runtime_invasion_set_intent(const char *session) {
     g_intent = Intent{};
     const std::string text = Clip(session);
     if (text.empty()) return;
-    if (g_has_fail && g_fail.session == text) {
-        g_fail = Failure{};
-        g_has_fail = false;
-    }
+    g_coop = Cooperative{};
+    if (g_has_fail && g_fail.session == text) ClearFailure();
     g_intent = Intent{text, Now() + kUndispatchedMs, 0, false, false};
     std::printf("Invasion: Invade chosen in the launcher; waiting for the game's join\n");
 }
@@ -214,68 +222,60 @@ extern "C" void runtime_invasion_set_clock(uint64_t (*now_ms)(void)) {
     g_clock = now_ms;
 }
 
-extern "C" int runtime_invasion_join(const char *session, int flag) {
+extern "C" void runtime_invasion_choose(int invade) {
     std::lock_guard<std::mutex> lock(g_mutex);
     Expire();
-    const std::string text = Clip(session);
-    if (!g_intent.session.empty() && !g_intent.trap_ran) {
-        g_intent.trap_ran = true;
-        std::printf("Invasion: the game's join trap ran for the pending Invade (session %s, invader flag %s)\n",
-                    text.empty() ? "unreadable" : text == g_intent.session ? "matches" : "differs",
-                    flag == INVASION_FLAG_ABSENT ? "absent" : flag == INVASION_FLAG_TRUE ? "set" : "clear");
-    }
-    if (!text.empty() && Failed(text)) {
-        if (flag == INVASION_FLAG_FALSE) {
-            std::printf("Invasion: the game starts a cooperative join of the squad whose Invade failed; the failure is cleared\n");
-            g_fail = Failure{};
-            g_has_fail = false;
-            return 0;
-        }
-        if (flag == INVASION_FLAG_ABSENT) {
-            std::printf("Invasion: the game retries the join of the squad whose Invade failed (%s); it stays refused\n",
-                        g_fail.reason.c_str());
-            g_fail.until = Now() + kFailedMs;
-            return 1;
-        }
-        g_fail = Failure{};
-        g_has_fail = false;
-    }
-    const bool native = flag == INVASION_FLAG_TRUE;
-    const bool asked = !g_intent.session.empty() && text == g_intent.session;
-    if (!g_intent.session.empty() && !asked && !text.empty())
-        std::printf("Invasion: the game joined another squad; the launcher's Invade is kept\n");
-    if (!asked && !native) {
-        // join_invader false is the player's own cooperative choice (Enter Mission): it ends a failed invasion of any
-        // squad and any invader join still waiting for its room, whose session the room list may not name.
-        const bool chosen = flag == INVASION_FLAG_FALSE;
-        if (chosen && g_has_fail) {
+    g_coop = Cooperative{};
+    if (!invade) {
+        // Enter Mission: the room list may not name a session, so it ends a failed or waiting invasion of any squad.
+        if (g_has_fail) {
             std::printf("Invasion: the game starts a cooperative join; the earlier invasion failure is cleared\n");
-            g_fail = Failure{};
-            g_has_fail = false;
+            ClearFailure();
         }
-        if (g_has_enc && g_enc.phase == Phase::kDecided && (chosen || g_enc.session != text)) {
-            std::printf("Invasion: the game started another join; the pending invader join is dropped\n");
+        if (g_has_enc) {
+            std::printf("Invasion: the game starts a cooperative join; the pending invader join is dropped\n");
             DropEncounter();
         }
-        return 0;
+        return;
     }
-    if (g_has_enc && g_enc.phase == Phase::kDecided && g_enc.session == text) return 1;
-    if (asked)
-        std::printf("Invasion: the game's join of the Invade squad reached the trap (%s)\n",
-                    flag == INVASION_FLAG_ABSENT ? "invitation, no invader flag" : native ? "invader flag set" : "invader flag clear");
-    const bool direct = !asked && text.empty();
     const char *blocked = g_blocker ? g_blocker() : nullptr;
     if (blocked) {
         std::printf("Invasion: refused here: %s; the squad is not joined\n", blocked);
-        Fail(text, 0, blocked, direct);
-        return 1;
+        Fail(std::string(), 0, blocked, true);
+        return;
     }
-    if (asked) g_intent = Intent{};
-    std::printf("Invasion: the game joins as the invader (%s)\n",
-                asked ? "Invade" : direct ? "Invade Mission, the room it names is joined next" : "chosen in game");
-    Decide(text, Phase::kDecided);
-    g_enc.direct = direct;
-    return 1;
+    std::printf("Invasion: the game joins as the invader (Invade Mission, the room it names is joined next)\n");
+    Decide(std::string(), Phase::kDecided);
+    g_enc.direct = true;
+}
+
+extern "C" void runtime_invasion_cooperative_request(const char *session) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    Expire();
+    const std::string text = Clip(session);
+    if (text.empty()) return;
+    g_coop = Cooperative{text, 0, Now() + kChainMs};
+    // Choosing another squad abandons an unfinished Invade; its late retries still must not join cooperatively.
+    constexpr const char *kElsewhere = "the player joined another squad";
+    if (g_has_enc && g_enc.session == text) {
+        std::printf("Invasion: the player's cooperative join replaces the unfinished invader join of the squad\n");
+        DropEncounter();
+    } else if (g_has_enc) {
+        std::printf("Invasion: the player joins another squad; the unfinished invader join is dropped\n");
+        Fail(g_enc.session, g_enc.room, kElsewhere, g_enc.direct, true);
+    }
+    if (g_intent.session == text) {
+        std::printf("Invasion: the player's cooperative join replaces the launcher's Invade of the squad\n");
+        g_intent = Intent{};
+    } else if (!g_intent.session.empty()) {
+        std::printf("Invasion: the player joins another squad; the launcher's Invade is dropped\n");
+        Fail(g_intent.session, g_intent.room, kElsewhere, false, true);
+    }
+    if (g_has_fail && g_fail.session == text) {
+        std::printf("Invasion: the player's cooperative join of the squad ends its failed invasion, %.1f s after: %s\n",
+                    double(Now() - g_fail.at) / 1000.0, g_fail.reason.c_str());
+        ClearFailure();
+    }
 }
 
 extern "C" int runtime_invasion_session_join(const char *session) {
@@ -303,6 +303,10 @@ extern "C" void runtime_invasion_session_room(const char *session, uint64_t room
     std::lock_guard<std::mutex> lock(g_mutex);
     Expire();
     const std::string text = Clip(session);
+    if (!text.empty() && g_coop.session == text) {
+        g_coop.room = room;
+        g_coop.deadline = Now() + kChainMs;
+    }
     if (g_has_enc && g_enc.session == text && (g_enc.phase == Phase::kJoining || g_enc.phase == Phase::kDecided)) {
         g_enc.phase = Phase::kRoom;
         g_enc.room = room;
@@ -316,6 +320,10 @@ extern "C" void runtime_invasion_session_room(const char *session, uint64_t room
 extern "C" int runtime_invasion_take_role(uint64_t room) {
     std::lock_guard<std::mutex> lock(g_mutex);
     Expire();
+    if (room && room == g_coop.room) {
+        if (g_has_fail && g_fail.room == room) ClearFailure();
+        return INVASION_ROLE_COOPERATIVE;
+    }
     if (g_has_enc) {
         if (g_enc.direct && g_enc.phase == Phase::kDecided && room) {
             std::printf("Invasion: the game's Invade Mission joins room %llu\n", static_cast<unsigned long long>(room));
@@ -334,9 +342,7 @@ extern "C" int runtime_invasion_take_role(uint64_t room) {
     }
     if (room && !g_intent.session.empty() && g_intent.room == room) {
         const std::string session = g_intent.session;
-        std::printf("Invasion: the game joins the room of the Invade squad without an invader decision (join trap %s); "
-                    "the launcher's Invade decides it\n",
-                    g_intent.trap_ran ? "ran without a decision" : "did not run");
+        std::printf("Invasion: the game joins the room of the Invade squad; the launcher's Invade decides it\n");
         const char *blocked = g_blocker ? g_blocker() : nullptr;
         if (blocked) {
             std::printf("Invasion: refused here: %s; the squad is not joined\n", blocked);
@@ -382,6 +388,19 @@ extern "C" void runtime_invasion_room_result(uint64_t room, int admitted, const 
     std::printf("Invasion: the lobby refused the invader join: %s%s\n", reason.c_str(),
                 gone ? " (the game's own failed-join screen tells the player)" : "");
     Fail(session, room, reason, direct, gone);
+}
+
+extern "C" int runtime_invasion_join_wanted(uint64_t room) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    Expire();
+    return g_has_enc && g_enc.phase == Phase::kSent && g_enc.room == room ? 1 : 0;
+}
+
+extern "C" void runtime_invasion_join_abandoned(uint64_t room) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_has_enc || g_enc.phase != Phase::kSent || (room && g_enc.room != room)) return;
+    std::printf("Invasion: the game gave up the unanswered invader join; its retries stay refused\n");
+    Fail(g_enc.session, g_enc.room, "the game gave up joining", g_enc.direct, true);
 }
 
 extern "C" int runtime_invasion_after_failure(const char *what) {
@@ -479,6 +498,7 @@ extern "C" unsigned runtime_invasion_native_count(int event) {
 
 extern "C" void runtime_invasion_room_left(uint64_t room) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_coop.room == room) g_coop = Cooperative{};
     if (g_request_room == room) g_request_room = 0;
     if (g_mission_room == room) g_mission_room = 0;
     if (g_active_room && g_active_room == room) {
@@ -610,10 +630,10 @@ extern "C" const char *runtime_invasion_refusal(const char *code) {
 
 extern "C" void runtime_invasion_reset(void) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    g_coop = Cooperative{};
     g_intent = Intent{};
     DropEncounter();
-    g_fail = Failure{};
-    g_has_fail = false;
+    ClearFailure();
     g_active_room = 0;
     g_request_room = 0;
     g_mission_room = 0;

@@ -303,13 +303,14 @@ test('a database made before the invasion role gains the role and the encounter 
   assert.equal(score(mate, 2, 40).result.recorded, true);
   env.host.sql.run('ALTER TABLE members DROP COLUMN role');
   env.host.sql.run('DROP TABLE invasion_encounters');
+  env.host.sql.run('ALTER TABLE members DROP COLUMN admission');
   env.host.sql.run(`UPDATE meta SET v = '13' WHERE k = 'schema'`);
   const upgraded = new Lobby(env.host);
-  assert.equal(upgraded.meta('schema'), '18');
+  assert.equal(upgraded.meta('schema'), '19');
   assert.deepEqual(env.host.sql.all('SELECT role FROM members WHERE room = ?', Number(id)).map((r) => r.role), ['', '']);
   assert.equal(env.host.sql.all('SELECT score FROM unx_scores WHERE board = 2')[0].score, 40);
   assert.equal(env.host.sql.all('SELECT account FROM invasion_encounters').length, 0);
-  assert.equal(new Lobby(env.host).meta('schema'), '18');
+  assert.equal(new Lobby(env.host).meta('schema'), '19');
 });
 
 // INV-M4C872: the game's Invade Mission tests Data.game_mode == 'normal' (all three builds), and its room list holds only

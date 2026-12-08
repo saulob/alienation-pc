@@ -17,6 +17,13 @@
 
 #include <zlib.h>
 
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "aln_cheats.h"
 #include "aln_move_speed.h"
 #include "aln_noclip.h"
@@ -2214,11 +2221,11 @@ void TestStealth() {
 }
 
 // The prepared builds' own bytecode, when game\prepared holds them: every site verifies, and the traps go in.
-// INV-D8C742: the store of join_game_invader, the real window at the real 1.06 offset in a synthetic block named as
-// that build; the stack as the game leaves it there: the stop_scan message, the copied join_game_id, the flag.
-constexpr uint32_t kInvasionSite = 0x192b8bu;
-constexpr uint32_t kJoinGame = 0xa6b71798u, kJoinInvader = 0xdbb6c564u;
-const char kInvasionWindow[] = "01129817b7a61f0000199817b7a60b0112d6bd5ed31f000019d6bd5ed30b011264c5b6db1987575656";
+// The real windows at the real 1.06 offsets in a synthetic block named as that build. The Network_Manager's store of
+// join_game_invader (the stop_scan handler) is in the block and is not a site.
+constexpr uint32_t kStopScanStore = 0x192b8bu, kChoiceSite = 0x253700u;
+constexpr uint32_t kJoinGame = 0xa6b71798u;
+const char kStopScanWindow[] = "01129817b7a61f0000199817b7a60b0112d6bd5ed31f000019d6bd5ed30b011264c5b6db1987575656";
 constexpr uint32_t kRequestSite = 0x53a590u, kParagonLevel = 0xfa951185u;
 const char kRequestWindow[] = "0001010c020100010b0114723255a0030b01144d1ba48f099fa553001b1e9a5300";
 
@@ -2244,7 +2251,6 @@ const InvasionWindow kInvasionWindows[] = {
     {0x15683bu, 5, "130b040b0114730950ad090e5f15000c04041bccda120000020b"},
     {kListedSite, 5, "130b040b0114730950ad090e5f15000c04041bccda12000001"},
     {0x156a6cu, 5, "130b040b0114730950ad090e5f15000c04041bccda1200000208"},
-    {kInvasionSite, 36, kInvasionWindow},
     {kMissionAddedSite, 5, "0a041f7b0008e8001308e500"},
     {0x1961bcu, 5, "0003084b12089712"},
     {0x1961d9u, 5, "0003084b12089812"},
@@ -2300,7 +2306,6 @@ int g_cheat_notes = 0;
 struct InvasionVm {
   Fixture bytecode;
   ScriptBuild build{};
-  Table message;
   std::array<uint8_t, 0x100> machine{};
   std::array<uint64_t, 8> stack{};
   std::array<uint8_t, 0x400> frame{};
@@ -2314,6 +2319,8 @@ struct InvasionVm {
       if (code.size() < start + bytes.size()) code.resize(start + bytes.size(), 0x01);
       std::copy(bytes.begin(), bytes.end(), code.begin() + start);
     }
+    const std::vector<uint8_t> stop_scan_bytes = Unhex(kStopScanWindow);
+    std::copy(stop_scan_bytes.begin(), stop_scan_bytes.end(), code.begin() + kStopScanStore - 36);
     bytecode = MakeBytecode(code);
     build = {"CUSA00062-1.06", 0, 0, 0, bytecode.code_base, bytecode.code_size, 1, nullptr, 0, 0, 0, 0, 0, 0};
     const uint64_t base = reinterpret_cast<uint64_t>(stack.data());
@@ -2324,25 +2331,14 @@ struct InvasionVm {
     regs.r10 = reinterpret_cast<uint64_t>(machine.data());
   }
 
-  // The join message: its session and, unless `flag` is 0 (the launcher's invitation join sends none), its flag.
-  void Join(const std::string& session, uint64_t flag, uint64_t on_stack) {
-    std::vector<Entry> fields{{kJoinGame, 0, HeapString(session, 0)}};
-    if (flag) fields.push_back({kJoinInvader, 0, flag});
-    message.Set(fields);
-    stack = {message.Value(), HeapString("id", 0), on_stack};
-    const uint64_t top = reinterpret_cast<uint64_t>(stack.data() + 3);
-    std::memcpy(machine.data() + 0x98, &top, 8);
-  }
-
-  // The Invade Mission's join message: join_game is the squad's room-list entry, a table, not a session.
-  void JoinEntry(uint64_t flag) {
+  // A mission screen's join as the game leaves it at the join_invader store: the comparison's result, then the
+  // stop_scan table naming the squad's room record.
+  uint64_t Choose(uint64_t flag) {
     entry.Set({});
-    message.Set({{kJoinGame, 0, entry.Value()}, {kJoinInvader, 0, flag}});
-    stack = {message.Value(), HeapString("id", 0), flag};
-    const uint64_t top = reinterpret_cast<uint64_t>(stack.data() + 3);
-    std::memcpy(machine.data() + 0x98, &top, 8);
+    stop_scan.Set({{kJoinGame, 0, entry.Value()}});
+    return At(kChoiceSite, {flag, stop_scan.Value()});
   }
-  Table entry;
+  Table entry, stop_scan;
 
   // The running machine's self table, as the Join_Invite screen's: its session_id.
   void Self(const std::string& session) {
@@ -2351,13 +2347,6 @@ struct InvasionVm {
     std::memcpy(machine.data() + 0x80, &value, 8);
   }
   Table self;
-
-  uint64_t Run() {
-    regs.r11 = reinterpret_cast<uint64_t>(bytecode.data.data() + bytecode.code_base + kInvasionSite);
-    regs.rbx = SCRIPT_TRAP_OPCODE;
-    script_trap_handler(&regs);
-    return regs.rbx;
-  }
 
   // The Join_Invite request as the game leaves it at the is_invader store: the pushed value, then the request table.
   uint64_t Request(uint64_t value, bool paragon = true) {
@@ -2390,7 +2379,6 @@ struct InvasionVm {
 };
 
 void TestInvasionSiteTables() {
-  CHECK(script_site_cheat_bit(SCRIPT_ACTION_INVADER_JOIN) == SCRIPT_INVASION_BIT);
   CHECK(script_site_cheat_bit(SCRIPT_ACTION_INVADER_REQUEST) == SCRIPT_INVASION_BIT);
   CHECK(script_site_cheat_bit(SCRIPT_ACTION_INVADER_CHOICE) == SCRIPT_INVASION_BIT);
   for (int a = SCRIPT_ACTION_INVADER_MISSION; a <= SCRIPT_ACTION_ONLINE_MISSION_BROKEN; ++a)
@@ -2424,7 +2412,8 @@ void TestInvasionSiteApply() {
   constexpr unsigned kBoth = SCRIPT_INVASION_BIT | SCRIPT_UNX_DIAG_BIT;
   CHECK(script_sites_apply(vm.bytecode.data.data(), vm.bytecode.data.size(), &vm.build, kBoth) == kBoth);
   CHECK(script_traps_active() == kBoth);
-  CHECK(vm.bytecode.data[vm.bytecode.code_base + kInvasionSite] == SCRIPT_TRAP_OPCODE);
+  CHECK(vm.bytecode.data[vm.bytecode.code_base + kChoiceSite] == SCRIPT_TRAP_OPCODE);
+  CHECK(vm.bytecode.data[vm.bytecode.code_base + kStopScanStore] == 0x19);
   unsigned late = 99;
   const unsigned invasion_traps = script_traps_of(SCRIPT_INVASION_BIT, &late);
   const unsigned observer_traps = script_traps_of(SCRIPT_UNX_DIAG_BIT, nullptr);
@@ -2446,7 +2435,7 @@ void TestInvasionSiteApply() {
     if (left == SCRIPT_INVASION_BIT) {
       ++observer_only;
       CHECK(script_sites_apply(one.bytecode.data.data(), one.bytecode.data.size(), &one.build, left) == SCRIPT_INVASION_BIT);
-      CHECK(one.bytecode.data[one.bytecode.code_base + kInvasionSite] == SCRIPT_TRAP_OPCODE);
+      CHECK(one.bytecode.data[one.bytecode.code_base + kChoiceSite] == SCRIPT_TRAP_OPCODE);
       CHECK(script_traps_of(SCRIPT_UNX_DIAG_BIT, nullptr) == 0);
       script_traps_reset();
     }
@@ -2454,7 +2443,7 @@ void TestInvasionSiteApply() {
   CHECK(observer_only > 0 && observer_only <= observer_traps);
 
   InvasionVm changed;
-  changed.bytecode.data[changed.bytecode.code_base + kInvasionSite - 2] ^= 0xff;
+  changed.bytecode.data[changed.bytecode.code_base + kChoiceSite - 2] ^= 0xff;
   CHECK(script_sites_verify(changed.bytecode.data.data(), changed.bytecode.data.size(), &changed.build, SCRIPT_INVASION_BIT,
                             &why) == 0);
 
@@ -2465,12 +2454,53 @@ void TestInvasionSiteApply() {
                             SCRIPT_INVASION_BIT, &why) == 0);
   CHECK(script_sites_apply(no_request.bytecode.data.data(), no_request.bytecode.data.size(), &no_request.build,
                            SCRIPT_INVASION_BIT) == 0);
-  CHECK(no_request.bytecode.data[no_request.bytecode.code_base + kInvasionSite] != SCRIPT_TRAP_OPCODE);
+  CHECK(no_request.bytecode.data[no_request.bytecode.code_base + kChoiceSite] != SCRIPT_TRAP_OPCODE);
   script_traps_reset();
 }
 
 const char* g_blocked = nullptr;
 uint64_t g_now = 0;
+
+// What `fn` prints.
+template <class Fn>
+std::string Printed(Fn&& fn) {
+#ifdef _WIN32
+  const auto dup_fd = _dup;
+  const auto dup2_fd = _dup2;
+  const auto close_fd = _close;
+  const auto fd_of = _fileno;
+  const int process = _getpid();
+#else
+  const auto dup_fd = dup;
+  const auto dup2_fd = dup2;
+  const auto close_fd = close;
+  const auto fd_of = fileno;
+  const int process = getpid();
+#endif
+  const std::filesystem::path path =
+      std::filesystem::temp_directory_path() / ("aln-script-hook-" + std::to_string(process) + ".txt");
+  std::fflush(stdout);
+  const int saved = dup_fd(fd_of(stdout));
+  FILE* capture = std::fopen(path.string().c_str(), "wb");
+  const bool redirected = saved >= 0 && capture && dup2_fd(fd_of(capture), fd_of(stdout)) >= 0;
+  fn();
+  std::fflush(stdout);
+  if (redirected) dup2_fd(saved, fd_of(stdout));
+  if (saved >= 0) close_fd(saved);
+  if (capture) std::fclose(capture);
+  std::ifstream in(path, std::ios::binary);
+  const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  in.close();
+  std::error_code ignored;
+  std::filesystem::remove(path, ignored);
+  CHECK(redirected);
+  std::fputs(text.c_str(), stdout);
+  return text;
+}
+
+bool Says(const std::string& text, const char* line) {
+  return text.find(line) != std::string::npos;
+}
 
 std::string TakeNotice() {
   char text[512] = {};
@@ -2486,58 +2516,73 @@ void TestInvasionHandler() {
   InvasionVm vm;
   CHECK(script_sites_apply(vm.bytecode.data.data(), vm.bytecode.data.size(), &vm.build, SCRIPT_INVASION_BIT) ==
         SCRIPT_INVASION_BIT);
+  auto joins = [](const char* session, uint64_t room) {
+    CHECK(runtime_invasion_session_join(session) == 1);
+    runtime_invasion_session_room(session, room);
+    return runtime_invasion_take_role(room);
+  };
 
-  vm.Join("squad-A", kFalse, kFalse);
-  CHECK(vm.Run() == 0x19);
-  CHECK(vm.stack[2] == kFalse && runtime_invasion_take_role(7) == INVASION_ROLE_COOPERATIVE);
+  CHECK(vm.Choose(kFalse) == 0x14 && vm.stack[0] == kFalse);
+  CHECK(runtime_invasion_take_role(7) == INVASION_ROLE_COOPERATIVE);
 
-  // The invitation's join message carries no invader flag: the game's value stays and the Invade is decided at the room.join.
-  runtime_invasion_set_intent("squad-A");
-  vm.Join("squad-A", 0, 0);
-  vm.Run();
-  CHECK(vm.stack[2] == 0 && runtime_invasion_pending() == 1);
-  CHECK(runtime_invasion_session_join("squad-A") == 1);
-  runtime_invasion_session_room("squad-A", 7);
-  CHECK(runtime_invasion_take_role(7) == INVASION_ROLE_INVADER);
-  runtime_invasion_room_result(7, 1, nullptr);
+  // The launcher's Invade passes no mission screen: the room.join decides it, and a successful admission says so without
+  // a word of an unreadable join.
+  const std::string launcher = Printed([&] {
+    runtime_invasion_set_intent("squad-A");
+    runtime_invasion_dispatched();
+    CHECK(joins("squad-A", 7) == INVASION_ROLE_INVADER);
+    runtime_invasion_room_result(7, 1, nullptr);
+  });
+  CHECK(Says(launcher, "the launcher's Invade decides it") && Says(launcher, "admitted to the squad as the invader"));
+  CHECK(!Says(launcher, "could not") && !Says(launcher, "join trap"));
   CHECK(runtime_invasion_take_role(7) == INVASION_ROLE_COOPERATIVE);
   runtime_invasion_room_left(7);
 
-  // The game's own Invade Mission is kept and reaches the lobby as the invader role.
-  vm.Join("squad-A", kTrue, kTrue);
-  vm.Run();
-  CHECK(vm.stack[2] == kTrue);
-  CHECK(runtime_invasion_session_join("squad-A") == 1);
-  runtime_invasion_session_room("squad-A", 9);
-  CHECK(runtime_invasion_take_role(9) == INVASION_ROLE_INVADER);
+  // The game's own Invade reaches the lobby as the invader role, with the same silence.
+  const std::string native = Printed([&] {
+    CHECK(vm.Choose(kTrue) == 0x14 && vm.stack[0] == kTrue);
+    CHECK(runtime_invasion_take_role(9) == INVASION_ROLE_INVADER);
+    runtime_invasion_room_result(9, 1, nullptr);
+  });
+  CHECK(Says(native, "Invade Mission, the room it names is joined next") && Says(native, "admitted to the squad"));
+  CHECK(!Says(native, "could not"));
   runtime_invasion_reset();
 
-  // A blocked character is not turned into a cooperative join, and the game's retries stay refused.
+  // A blocked character is not turned into a cooperative join, the failure is reported, and the retries stay refused.
   runtime_invasion_set_blocker([]() -> const char* { return g_blocked; });
   g_blocked = "the selected character is not verified";
-  runtime_invasion_set_intent("squad-A");
-  vm.Join("squad-A", 0, 0);
-  vm.Run();
-  CHECK(vm.stack[2] == 0 && runtime_invasion_session_join("squad-A") == 1);
-  runtime_invasion_session_room("squad-A", 7);
-  CHECK(runtime_invasion_take_role(7) == INVASION_ROLE_REFUSED && runtime_invasion_take_role(7) == INVASION_ROLE_REFUSED);
-  vm.Join("squad-A", 0, 0);
-  vm.Run();
-  CHECK(vm.stack[2] == 0 && runtime_invasion_session_join("squad-A") == 0);
+  const std::string refused = Printed([&] {
+    runtime_invasion_set_intent("squad-A");
+    CHECK(joins("squad-A", 7) == INVASION_ROLE_REFUSED && runtime_invasion_take_role(7) == INVASION_ROLE_REFUSED);
+  });
+  CHECK(Says(refused, "refused here: the selected character is not verified"));
+  CHECK(runtime_invasion_session_join("squad-A") == 0);
   CHECK(TakeNotice().find("Use a verified character") != std::string::npos && TakeNotice().empty());
-  // An explicit cooperative join of the same squad works normally.
-  vm.Join("squad-A", kFalse, kFalse);
-  vm.Run();
-  CHECK(vm.stack[2] == kFalse && runtime_invasion_session_join("squad-A") == 1);
-  CHECK(runtime_invasion_take_role(7) == INVASION_ROLE_COOPERATIVE);
+  // An explicit cooperative join works normally.
+  vm.Choose(kFalse);
+  CHECK(joins("squad-A", 7) == INVASION_ROLE_COOPERATIVE);
   g_blocked = nullptr;
   runtime_invasion_reset();
 
-  // A stack that is not the one the site leaves is never written; the intent stays for the game's own join.
+  // A lobby refusal of a real invader join is still reported.
+  const std::string lobby = Printed([&] {
+    vm.Choose(kTrue);
+    CHECK(runtime_invasion_take_role(8) == INVASION_ROLE_INVADER);
+    runtime_invasion_room_result(8, 0, "not_eligible");
+  });
+  CHECK(Says(lobby, "the lobby refused the invader join"));
+  runtime_invasion_reset();
+
+  // A choice that cannot be read changes nothing, keeps the launcher's Invade, and is reported once.
   runtime_invasion_set_intent("squad-A");
-  vm.Join("squad-A", kTrue, kFalse);
-  vm.Run();
-  CHECK(vm.stack[2] == kFalse);
+  Table other;
+  other.Set({});
+  const std::string unreadable = Printed([&] {
+    CHECK(vm.At(kChoiceSite, {kTrue, other.Value()}) == 0x14 && vm.stack[0] == kTrue);
+    CHECK(vm.At(kChoiceSite, {I(1), vm.stop_scan.Value()}) == 0x14 && vm.stack[0] == I(1));
+  });
+  const size_t first = unreadable.find("join choice could not be read");
+  CHECK(first != std::string::npos && unreadable.find("join choice could not be read", first + 1) == std::string::npos);
   CHECK(runtime_invasion_pending() == 1);
 
   CHECK(g_cheat_notes == 0);
@@ -2550,7 +2595,7 @@ void TestInvasionHandler() {
 void AdmitInvader(const char* session, uint64_t room) {
   runtime_invasion_set_intent(session);
   runtime_invasion_dispatched();
-  CHECK(runtime_invasion_join(session, INVASION_FLAG_ABSENT) == 1);
+  CHECK(runtime_invasion_session_join(session) == 1);
   runtime_invasion_session_room(session, room);
   CHECK(runtime_invasion_take_role(room) == INVASION_ROLE_INVADER);
   runtime_invasion_room_result(room, 1, nullptr);
@@ -2651,35 +2696,36 @@ void TestInvasionObserved() {
 
 // The session id ties the launcher's Invade to the room the game joins (src/runtime_invasion.cpp).
 void TestInvasionLifecycle() {
-  runtime_invasion_reset();
-  runtime_invasion_set_clock([] { return g_now; });
+  auto fresh = [] {
+    runtime_invasion_reset();
+    runtime_invasion_set_clock([] { return g_now; });
+    runtime_invasion_set_blocker([]() -> const char* { return g_blocked; });
+  };
+  auto join = [](const char* session, uint64_t room) {
+    CHECK(runtime_invasion_session_join(session) == 1);
+    runtime_invasion_session_room(session, room);
+    return runtime_invasion_take_role(room);
+  };
+  fresh();
   g_now = 1000;
+  g_blocked = nullptr;
 
-  // Matching ids, as the real game orders them: the session join of the event comes first, the invitation screen's join
-  // message (no invader flag) later, then the session data and the room.join.
+  // As the real game orders them: the event's own session join comes first, then the script's, the data and the room.
   runtime_invasion_set_intent("squad-A");
   runtime_invasion_dispatched();
   CHECK(runtime_invasion_session_join("squad-A") == 1 && runtime_invasion_pending() == 1);
-  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1 && runtime_invasion_pending() == 0);
-  CHECK(runtime_invasion_session_join("squad-A") == 1);
-  runtime_invasion_session_room("squad-A", 4455);
-  CHECK(runtime_invasion_take_role(4455) == INVASION_ROLE_INVADER);
+  CHECK(join("squad-A", 4455) == INVASION_ROLE_INVADER && runtime_invasion_pending() == 0);
   runtime_invasion_room_result(4455, 1, nullptr);
   runtime_invasion_room_left(4455);
 
-  // The observed failure: early session join, character login (an unverified character), the game's retry, and a
-  // cooperative room.join. The cooperative membership is never created and the failure outlasts the retries.
-  runtime_invasion_reset();
-  runtime_invasion_set_clock([] { return g_now; });
-  runtime_invasion_set_blocker([]() -> const char* { return g_blocked; });
+  // An unverified character: no cooperative membership is created and the failure outlasts the game's retries.
+  fresh();
   g_blocked = "the selected character is not verified";
   runtime_invasion_set_intent("squad-A");
   runtime_invasion_dispatched();
-  CHECK(runtime_invasion_session_join("squad-A") == 1);
-  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1);
+  CHECK(join("squad-A", 4455) == INVASION_ROLE_REFUSED);
   CHECK(runtime_invasion_session_join("squad-A") == 0);
   g_now += 5000;
-  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1);
   CHECK(runtime_invasion_session_join("squad-A") == 0);
   runtime_invasion_session_room("squad-A", 4455);
   CHECK(runtime_invasion_take_role(4455) == INVASION_ROLE_REFUSED);
@@ -2687,72 +2733,48 @@ void TestInvasionLifecycle() {
   CHECK(runtime_invasion_take_role(4456) == INVASION_ROLE_COOPERATIVE);
   CHECK(!TakeNotice().empty());
   // The failure is scoped: another squad joins normally, and it ends with time.
-  CHECK(runtime_invasion_join("squad-B", INVASION_FLAG_ABSENT) == 0 && runtime_invasion_session_join("squad-B") == 1);
+  CHECK(runtime_invasion_session_join("squad-B") == 1);
   g_now += 121000;
-  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 0);
-  CHECK(runtime_invasion_session_join("squad-A") == 1);
+  CHECK(join("squad-A", 4455) == INVASION_ROLE_COOPERATIVE);
   g_blocked = nullptr;
 
   // A new Invade of the squad starts afresh.
   runtime_invasion_set_intent("squad-A");
-  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1 && runtime_invasion_session_join("squad-A") == 1);
-  runtime_invasion_session_room("squad-A", 4455);
-  CHECK(runtime_invasion_take_role(4455) == INVASION_ROLE_INVADER);
+  CHECK(join("squad-A", 4455) == INVASION_ROLE_INVADER);
   runtime_invasion_room_result(4455, 0, "invader_present");
   // The squad stopped being invadable: the game's own failed-join screen says so, no second notice.
   CHECK(TakeNotice().empty());
-  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1 && runtime_invasion_session_join("squad-A") == 0);
-  runtime_invasion_reset();
-  runtime_invasion_set_clock([] { return g_now; });
+  CHECK(runtime_invasion_session_join("squad-A") == 0);
 
-  // The Invade squad's room joined without any invader decision (the invitation never passed the store) is decided by the
-  // room.join itself: the invader, once, never a cooperative join.
+  // The room.join decides the launcher's Invade: the invader, once, never a cooperative join.
+  fresh();
   runtime_invasion_set_intent("squad-A");
-  CHECK(runtime_invasion_session_join("squad-A") == 1);
-  runtime_invasion_session_room("squad-A", 42);
-  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_INVADER && runtime_invasion_pending() == 0);
+  CHECK(join("squad-A", 42) == INVASION_ROLE_INVADER && runtime_invasion_pending() == 0);
   CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_INVADER);
   runtime_invasion_room_result(42, 1, nullptr);
   CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_COOPERATIVE);
   runtime_invasion_room_left(42);
 
-  // Unrelated callbacks keep the intent: another squad's join, an unreadable join, a session join of another squad.
-  runtime_invasion_reset();
-  runtime_invasion_set_clock([] { return g_now; });
+  // Unrelated callbacks keep the intent: a cooperative choice, another squad's session and room.
+  fresh();
   runtime_invasion_set_intent("squad-A");
-  CHECK(runtime_invasion_join("squad-B", INVASION_FLAG_FALSE) == 0 && runtime_invasion_pending() == 1);
-  CHECK(runtime_invasion_join(nullptr, INVASION_FLAG_ABSENT) == 0 && runtime_invasion_pending() == 1);
-  CHECK(runtime_invasion_session_join("squad-B") == 1 && runtime_invasion_pending() == 1);
-  CHECK(runtime_invasion_take_role(5) == INVASION_ROLE_COOPERATIVE && runtime_invasion_pending() == 1);
-  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1 && runtime_invasion_pending() == 0);
+  runtime_invasion_choose(0);
+  CHECK(runtime_invasion_pending() == 1);
+  CHECK(join("squad-B", 5) == INVASION_ROLE_COOPERATIVE && runtime_invasion_pending() == 1);
 
-  // A mismatched room cancels the invasion and keeps it cancelled; no room lookup seen: the join is refused.
-  runtime_invasion_session_join("squad-A");
-  runtime_invasion_session_room("squad-A", 42);
+  // A mismatched room cancels the invasion and keeps it cancelled.
+  CHECK(join("squad-A", 42) == INVASION_ROLE_INVADER);
   CHECK(runtime_invasion_take_role(43) == INVASION_ROLE_REFUSED);
   CHECK(runtime_invasion_session_join("squad-A") == 0);
-  runtime_invasion_reset();
-  runtime_invasion_set_clock([] { return g_now; });
-  runtime_invasion_set_intent("squad-A");
-  runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT);
-  runtime_invasion_session_join("squad-A");
-  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_REFUSED);
+  fresh();
+  runtime_invasion_choose(1);
+  CHECK(runtime_invasion_session_join("squad-A") == 1);
+  runtime_invasion_session_room("squad-A", 42);
+  CHECK(runtime_invasion_take_role(43) == INVASION_ROLE_REFUSED);
 
-  // Session data of another session does not name the room.
-  runtime_invasion_reset();
-  runtime_invasion_set_clock([] { return g_now; });
+  // Repeated callbacks: a retried session join and room.join are still the one invader join.
+  fresh();
   runtime_invasion_set_intent("squad-A");
-  runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT);
-  runtime_invasion_session_join("squad-A");
-  runtime_invasion_session_room("squad-B", 42);
-  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_REFUSED);
-
-  // Repeated callbacks: the same decision twice is one invader join; a retried session join and room.join still match.
-  runtime_invasion_reset();
-  runtime_invasion_set_clock([] { return g_now; });
-  runtime_invasion_set_intent("squad-A");
-  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1);
-  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_TRUE) == 1);
   CHECK(runtime_invasion_session_join("squad-A") == 1 && runtime_invasion_session_join("squad-A") == 1);
   runtime_invasion_session_room("squad-A", 42);
   runtime_invasion_session_room("squad-A", 42);
@@ -2761,52 +2783,199 @@ void TestInvasionLifecycle() {
   CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_COOPERATIVE);
 
   // An intent that was never started expires; its own squad's join is then refused, not joined cooperatively.
-  runtime_invasion_reset();
-  runtime_invasion_set_clock([] { return g_now; });
+  fresh();
   runtime_invasion_set_intent("squad-A");
   g_now += 600001;
-  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1);
-  CHECK(runtime_invasion_pending() == 0 && runtime_invasion_session_join("squad-A") == 0);
+  CHECK(runtime_invasion_session_join("squad-A") == 0 && runtime_invasion_pending() == 0);
 
-  // Dispatched: 60 s from the hand-over, and the chain after the trap 60 s more; a chain that ends fails the invasion.
-  runtime_invasion_reset();
-  runtime_invasion_set_clock([] { return g_now; });
+  // Dispatched: 60 s from the hand-over, and the sent room.join 60 s more; a join never answered fails the invasion.
+  fresh();
   runtime_invasion_set_intent("squad-A");
   g_now += 590000;
   runtime_invasion_dispatched();
   g_now += 59000;
-  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_ABSENT) == 1);
+  CHECK(join("squad-A", 42) == INVASION_ROLE_INVADER);
   g_now += 61000;
   CHECK(runtime_invasion_session_join("squad-A") == 0);
 
   // Explicit cancellation clears the intent; the squad's join is the game's own.
-  runtime_invasion_reset();
-  runtime_invasion_set_clock([] { return g_now; });
+  fresh();
   runtime_invasion_set_intent("squad-A");
   runtime_invasion_cancel("test");
   CHECK(runtime_invasion_pending() == 0 && runtime_invasion_session_join("squad-A") == 1);
   runtime_invasion_cancel("nothing pending");
 
-  // An unrelated cooperative join drops a pending native invader join; a new intent replaces the old one.
-  runtime_invasion_join("squad-A", INVASION_FLAG_TRUE);
-  CHECK(runtime_invasion_join("squad-B", INVASION_FLAG_FALSE) == 0);
+  // A cooperative choice drops a pending native invader join; a new intent replaces the old one.
+  runtime_invasion_choose(1);
+  runtime_invasion_choose(0);
   CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_COOPERATIVE);
   runtime_invasion_set_intent("squad-A");
   runtime_invasion_set_intent("squad-C");
-  CHECK(runtime_invasion_join("squad-A", INVASION_FLAG_FALSE) == 0 && runtime_invasion_pending() == 1);
+  CHECK(join("squad-A", 42) == INVASION_ROLE_COOPERATIVE && runtime_invasion_pending() == 1);
   runtime_invasion_set_intent(nullptr);
   CHECK(runtime_invasion_pending() == 0);
 
   // Session ids are compared as the game stores them: up to 0x2f characters.
   const std::string long_id(0x40, 'x');
   runtime_invasion_set_intent(long_id.c_str());
-  CHECK(runtime_invasion_join(std::string(0x2f, 'x').c_str(), INVASION_FLAG_ABSENT) == 1);
+  CHECK(join(std::string(0x2f, 'x').c_str(), 42) == INVASION_ROLE_INVADER);
   runtime_invasion_reset();
 }
 
-// INV-H8D462, the third real attempt (guest log lines 367-397): early session join, the join trap without a readable session,
-// the room from the session, the invader room.join. The decision lives until the request to the host is built, through
-// the lobby's admission, and a refusal never leaves the request flagged or the room joinable cooperatively.
+// FIX-E4B729: an accepted invitation or a Join is a new request of the player, unlike the retries of a failed Invade.
+void TestCooperativeRequestAfterFailure() {
+  auto fresh = [] {
+    runtime_invasion_reset();
+    runtime_invasion_set_clock([] { return g_now; });
+    runtime_invasion_set_blocker([]() -> const char* { return g_blocked; });
+    g_blocked = nullptr;
+  };
+  auto join = [](const char* session, uint64_t room) {
+    if (!runtime_invasion_session_join(session)) return int(INVASION_ROLE_REFUSED);
+    runtime_invasion_session_room(session, room);
+    return runtime_invasion_take_role(room);
+  };
+  auto fail_invade = [&](const char* code) {
+    runtime_invasion_set_intent("squad-A");
+    runtime_invasion_dispatched();
+    CHECK(join("squad-A", 42) == INVASION_ROLE_INVADER);
+    runtime_invasion_room_result(42, 0, code);
+  };
+  g_now = 1000;
+
+  for (const char* code : {"invasion_disabled", "invader_present", "not_eligible", "internal"}) {
+    fresh();
+    fail_invade(code);
+    // The game's own retries stay refused.
+    CHECK(join("squad-A", 42) == INVASION_ROLE_REFUSED);
+    CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_REFUSED && runtime_invasion_invite_failed("squad-A") == 1);
+    const std::string printed = Printed([] { runtime_invasion_cooperative_request("squad-A"); });
+    CHECK(Says(printed, "cooperative join of the squad ends its failed invasion"));
+    CHECK(runtime_invasion_invite_failed("squad-A") == 0);
+    CHECK(join("squad-A", 42) == INVASION_ROLE_COOPERATIVE && runtime_invasion_take_role(42) == INVASION_ROLE_COOPERATIVE);
+    CHECK(runtime_invasion_request(0) == 0 && runtime_invasion_mission(1, INVASION_FLAG_ABSENT, "normal") == 0);
+  }
+
+  // The character is still refused for a new Invade, and judged again once it may invade.
+  fresh();
+  g_blocked = "the selected character is not verified";
+  runtime_invasion_set_intent("squad-A");
+  CHECK(join("squad-A", 42) == INVASION_ROLE_REFUSED);
+  runtime_invasion_cooperative_request("squad-A");
+  CHECK(join("squad-A", 42) == INVASION_ROLE_COOPERATIVE);
+  runtime_invasion_set_intent("squad-A");
+  CHECK(join("squad-A", 42) == INVASION_ROLE_REFUSED);
+  g_blocked = nullptr;
+  runtime_invasion_set_intent("squad-A");
+  CHECK(join("squad-A", 42) == INVASION_ROLE_INVADER);
+
+  // Another squad is joined; the failed squad's retries stay refused.
+  fresh();
+  fail_invade("internal");
+  runtime_invasion_cooperative_request("squad-B");
+  CHECK(join("squad-B", 43) == INVASION_ROLE_COOPERATIVE);
+  CHECK(runtime_invasion_session_join("squad-A") == 0 && runtime_invasion_take_role(42) == INVASION_ROLE_REFUSED);
+
+  // The invader join is unanswered when the player asks again: its late answer changes nothing.
+  for (int admitted : {0, 1}) {
+    fresh();
+    runtime_invasion_set_intent("squad-A");
+    CHECK(join("squad-A", 42) == INVASION_ROLE_INVADER);
+    runtime_invasion_cooperative_request("squad-A");
+    runtime_invasion_room_result(42, admitted, admitted ? nullptr : "not_eligible");
+    CHECK(TakeNotice().empty() && runtime_invasion_request(0) == 0);
+    CHECK(join("squad-A", 42) == INVASION_ROLE_COOPERATIVE);
+  }
+
+  // A launcher Invade that has not joined yet does not turn the new request into an invasion.
+  fresh();
+  runtime_invasion_set_intent("squad-A");
+  runtime_invasion_cooperative_request("squad-A");
+  CHECK(runtime_invasion_pending() == 0 && join("squad-A", 42) == INVASION_ROLE_COOPERATIVE);
+
+  // Asking for another squad abandons it: no cooperative fallback for its retries, no late notice.
+  fresh();
+  runtime_invasion_set_intent("squad-A");
+  runtime_invasion_session_room("squad-A", 42);
+  runtime_invasion_cooperative_request("squad-B");
+  CHECK(runtime_invasion_pending() == 0 && join("squad-B", 43) == INVASION_ROLE_COOPERATIVE);
+  CHECK(runtime_invasion_session_join("squad-A") == 0 && runtime_invasion_take_role(42) == INVASION_ROLE_REFUSED);
+  g_now += 61000;
+  CHECK(TakeNotice().empty());
+
+  // An unanswered invader join of another squad does not capture the new one.
+  fresh();
+  runtime_invasion_set_intent("squad-A");
+  CHECK(join("squad-A", 42) == INVASION_ROLE_INVADER);
+  runtime_invasion_cooperative_request("squad-B");
+  CHECK(join("squad-B", 43) == INVASION_ROLE_COOPERATIVE);
+  runtime_invasion_room_result(42, 0, "internal");
+  CHECK(TakeNotice().empty() && runtime_invasion_session_join("squad-A") == 0);
+
+  // Invade Mission chosen but no room joined yet, then an invitation.
+  fresh();
+  runtime_invasion_choose(1);
+  runtime_invasion_cooperative_request("squad-B");
+  CHECK(join("squad-B", 43) == INVASION_ROLE_COOPERATIVE);
+  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_REFUSED);
+
+  // A failed Invade Mission names a room and no session: an invitation to that squad still joins it.
+  fresh();
+  runtime_invasion_choose(1);
+  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_INVADER);
+  runtime_invasion_room_result(42, 0, "invasion_disabled");
+  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_REFUSED);
+  runtime_invasion_cooperative_request("squad-A");
+  CHECK(join("squad-A", 42) == INVASION_ROLE_COOPERATIVE);
+
+  // Refused here before any room: the invitation's room is not taken for the failed Invade Mission's.
+  fresh();
+  g_blocked = "the selected character is not verified";
+  runtime_invasion_choose(1);
+  runtime_invasion_cooperative_request("squad-B");
+  CHECK(join("squad-B", 43) == INVASION_ROLE_COOPERATIVE && runtime_invasion_take_role(43) == INVASION_ROLE_COOPERATIVE);
+  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_REFUSED);
+
+  // A later Invade of the squad supersedes the request.
+  fresh();
+  runtime_invasion_cooperative_request("squad-A");
+  runtime_invasion_session_room("squad-A", 42);
+  runtime_invasion_choose(1);
+  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_INVADER);
+  runtime_invasion_room_result(42, 0, "invader_present");
+  CHECK(runtime_invasion_take_role(42) == INVASION_ROLE_REFUSED);
+
+  // Played, left, then invited back.
+  fresh();
+  runtime_invasion_set_intent("squad-A");
+  CHECK(join("squad-A", 42) == INVASION_ROLE_INVADER);
+  runtime_invasion_room_result(42, 1, nullptr);
+  CHECK(runtime_invasion_request(0) == 1);
+  runtime_invasion_room_left(42);
+  runtime_invasion_cooperative_request("squad-A");
+  CHECK(join("squad-A", 42) == INVASION_ROLE_COOPERATIVE && runtime_invasion_request(0) == 0);
+
+  // The request is bounded, and an empty one is none.
+  fresh();
+  g_blocked = "the selected character is not verified";
+  runtime_invasion_choose(1);
+  runtime_invasion_cooperative_request("squad-B");
+  runtime_invasion_session_room("squad-B", 43);
+  g_now += 61000;
+  CHECK(runtime_invasion_take_role(43) == INVASION_ROLE_REFUSED);
+  fresh();
+  fail_invade("internal");
+  runtime_invasion_cooperative_request(nullptr);
+  runtime_invasion_cooperative_request("");
+  CHECK(runtime_invasion_session_join("squad-A") == 0);
+
+  g_blocked = nullptr;
+  runtime_invasion_reset();
+}
+
+// INV-H8D462: early session join, the room from the session, the invader room.join. The decision lives until the request
+// to the host is built, through the lobby's admission, and a refusal never leaves the request flagged or the room
+// joinable cooperatively.
 void TestInvaderRequestLifecycle() {
   runtime_invasion_reset();
   runtime_invasion_set_clock([] { return g_now; });
@@ -2815,7 +2984,6 @@ void TestInvaderRequestLifecycle() {
   runtime_invasion_set_intent(session);
   runtime_invasion_dispatched();
   CHECK(runtime_invasion_session_join(session) == 1);
-  CHECK(runtime_invasion_join(nullptr, INVASION_FLAG_ABSENT) == 0);
   runtime_invasion_session_room(session, 4461);
   CHECK(runtime_invasion_request(0) == 0);
   CHECK(runtime_invasion_take_role(4461) == INVASION_ROLE_INVADER);
@@ -2851,8 +3019,8 @@ void TestInvaderRequestLifecycle() {
   runtime_invasion_reset();
 }
 
-// INV-C9F274: the second real failure. The invitation reaches the room.join without ever passing the stop_scan store (the
-// trap is installed but never runs), so the decision falls to the room.join, and the request to the host then carries it.
+// INV-C9F274: the invitation reaches the room.join without passing a mission screen, so the decision falls to the
+// room.join, and the request to the host then carries it.
 void TestInvasionInvitationSequence() {
   runtime_cheats_set_online(1);
   runtime_invasion_reset();
@@ -2936,47 +3104,40 @@ void TestNativeInvadeMission() {
   CHECK(script_sites_apply(vm.bytecode.data.data(), vm.bytecode.data.size(), &vm.build, SCRIPT_INVASION_BIT) ==
         SCRIPT_INVASION_BIT);
 
-  vm.JoinEntry(kTrue);
-  CHECK(vm.Run() == 0x19 && vm.stack[2] == kTrue && runtime_invasion_pending() == 0);
+  CHECK(vm.Choose(kTrue) == 0x14 && vm.stack[0] == kTrue && runtime_invasion_pending() == 0);
   CHECK(runtime_invasion_take_role(4470) == INVASION_ROLE_INVADER);
   runtime_invasion_room_result(4470, 1, nullptr);
   CHECK(runtime_invasion_take_role(4470) == INVASION_ROLE_COOPERATIVE);
   runtime_invasion_room_left(4470);
 
   // Refused by the lobby: the game's own retries of that room stay refused; other squads and sessions are untouched.
-  vm.JoinEntry(kTrue);
-  vm.Run();
+  vm.Choose(kTrue);
   CHECK(runtime_invasion_take_role(4471) == INVASION_ROLE_INVADER);
   runtime_invasion_room_result(4471, 0, "not_normal");
   CHECK(TakeNotice().find("Normal mode") != std::string::npos);
   CHECK(runtime_invasion_take_role(4471) == INVASION_ROLE_REFUSED && runtime_invasion_take_role(4471) == INVASION_ROLE_REFUSED);
   CHECK(runtime_invasion_take_role(4472) == INVASION_ROLE_COOPERATIVE);
-  CHECK(runtime_invasion_session_join("squad-B") == 1 && runtime_invasion_join("squad-B", INVASION_FLAG_ABSENT) == 0);
+  CHECK(runtime_invasion_session_join("squad-B") == 1);
   CHECK(runtime_invasion_invite_failed("squad-B") == 0);
 
   // Square again is a new Invade Mission; Enter Mission (join_invader false) is the player's cooperative choice and ends
   // the failure.
-  vm.JoinEntry(kTrue);
-  vm.Run();
-  CHECK(vm.stack[2] == kTrue && runtime_invasion_take_role(4471) == INVASION_ROLE_INVADER);
+  vm.Choose(kTrue);
+  CHECK(vm.stack[0] == kTrue && runtime_invasion_take_role(4471) == INVASION_ROLE_INVADER);
   runtime_invasion_room_result(4471, 0, "invader_present");
-  vm.JoinEntry(kFalse);
-  CHECK(vm.Run() == 0x19 && vm.stack[2] == kFalse);
+  CHECK(vm.Choose(kFalse) == 0x14 && vm.stack[0] == kFalse);
   CHECK(runtime_invasion_take_role(4471) == INVASION_ROLE_COOPERATIVE);
 
   // A cooperative choice before the room join drops the pending invader decision.
-  vm.JoinEntry(kTrue);
-  vm.Run();
-  vm.JoinEntry(kFalse);
-  vm.Run();
-  CHECK(vm.stack[2] == kFalse && runtime_invasion_take_role(4473) == INVASION_ROLE_COOPERATIVE);
+  vm.Choose(kTrue);
+  vm.Choose(kFalse);
+  CHECK(vm.stack[0] == kFalse && runtime_invasion_take_role(4473) == INVASION_ROLE_COOPERATIVE);
 
   // Blocked before any room: the room the game joins next is refused, never joined cooperatively.
   runtime_invasion_set_blocker([]() -> const char* { return g_blocked; });
   g_blocked = "the selected character is not verified";
-  vm.JoinEntry(kTrue);
-  vm.Run();
-  CHECK(vm.stack[2] == kTrue);
+  vm.Choose(kTrue);
+  CHECK(vm.stack[0] == kTrue);
   CHECK(runtime_invasion_take_role(4474) == INVASION_ROLE_REFUSED && runtime_invasion_take_role(4474) == INVASION_ROLE_REFUSED);
   CHECK(runtime_invasion_take_role(4475) == INVASION_ROLE_COOPERATIVE);
   CHECK(TakeNotice().find("Use a verified character") != std::string::npos);
@@ -2989,45 +3150,21 @@ void TestNativeInvadeMission() {
   runtime_cheats_set_online(0);
 }
 
-// FIX-B8E472: stop_scan is a Msg machine, so the stack holds its handle. The game's own Invade reaches the room.join as the
-// invader, its cooperative join does not, and an invitation's flagless message is still decided at the room.join.
-void TestInvaderJoinMessageHandle() {
+// FIX-D9C471: the Network_Manager's copy of the message's join_invader is not trapped: it changes no pending Invade and
+// writes no stack, whatever the message holds.
+void TestStopScanStoreNotTrapped() {
   runtime_cheats_set_online(1);
   runtime_invasion_reset();
   InvasionVm vm;
   CHECK(script_sites_apply(vm.bytecode.data.data(), vm.bytecode.data.size(), &vm.build, SCRIPT_INVASION_BIT) ==
         SCRIPT_INVASION_BIT);
-  script_resolver_set_verified(1);
-  Engine engine;
-  Table entry;
-  entry.Set({});
-  auto join = [&](const std::vector<Entry>& fields, uint64_t on_stack) {
-    engine.tables[4][0].Set(fields);
-    std::memcpy(vm.frame.data() + vm.frame.size() - 0xf0, engine.context.data(), engine.context.size());
-    vm.stack = {engine.Ref(4), HeapString("id", 0), on_stack};
-    const uint64_t top = reinterpret_cast<uint64_t>(vm.stack.data() + 3);
-    std::memcpy(vm.machine.data() + 0x98, &top, 8);
-    return vm.Run();
-  };
-
-  CHECK(join({{kJoinGame, 0, entry.Value()}, {kJoinInvader, 0, kTrue}}, kTrue) == 0x19 && vm.stack[2] == kTrue);
-  CHECK(runtime_invasion_session_join("squad-N") == 1);
-  runtime_invasion_session_room("squad-N", 4524);
-  CHECK(runtime_invasion_take_role(4524) == INVASION_ROLE_INVADER);
-  runtime_invasion_room_result(4524, 1, nullptr);
-  runtime_invasion_room_left(4524);
-
-  CHECK(join({{kJoinGame, 0, entry.Value()}, {kJoinInvader, 0, kFalse}}, kFalse) == 0x19 && vm.stack[2] == kFalse);
-  CHECK(runtime_invasion_session_join("squad-N") == 1);
-  runtime_invasion_session_room("squad-N", 4524);
-  CHECK(runtime_invasion_take_role(4524) == INVASION_ROLE_COOPERATIVE);
-
+  CHECK(vm.bytecode.data[vm.bytecode.code_base + kStopScanStore] == 0x19);
   runtime_invasion_set_intent("squad-I");
-  CHECK(join({{kJoinGame, 0, HeapString("squad-I", 0)}}, 0) == 0x19 && vm.stack[2] == 0);
-  CHECK(runtime_invasion_pending() == 1);
-  CHECK(runtime_invasion_session_join("squad-I") == 1);
-  runtime_invasion_session_room("squad-I", 4525);
-  CHECK(runtime_invasion_take_role(4525) == INVASION_ROLE_INVADER);
+  constexpr uint64_t kForeignTrue = kTrue | 0x0100000000000000ull;
+  const std::string printed = Printed([&] {
+    CHECK(vm.At(kStopScanStore, {I(0), I(0), kForeignTrue}) == SCRIPT_TRAP_OPCODE);
+  });
+  CHECK(printed.empty() && vm.stack[2] == kForeignTrue && runtime_invasion_pending() == 1);
 
   runtime_invasion_reset();
   script_traps_reset();
@@ -3142,7 +3279,7 @@ void TestInvasionFailureNotices() {
     runtime_invasion_set_clock([] { return g_now; });
     g_now = 5000;
     runtime_invasion_set_intent("squad-F");
-    CHECK(runtime_invasion_join("squad-F", INVASION_FLAG_ABSENT) == 1);
+    CHECK(runtime_invasion_session_join("squad-F") == 1);
     runtime_invasion_session_room("squad-F", 77);
     CHECK(runtime_invasion_take_role(77) == INVASION_ROLE_INVADER);
     runtime_invasion_room_result(77, 0, c.code);
@@ -3150,15 +3287,14 @@ void TestInvasionFailureNotices() {
     CHECK(notice.empty() != c.notice);
     CHECK(TakeNotice().empty());
     // Never joined cooperatively by the game's retry; the Join_Invite screen takes its failed branch at once.
-    CHECK(runtime_invasion_join("squad-F", INVASION_FLAG_ABSENT) == 1 && runtime_invasion_session_join("squad-F") == 0);
+    CHECK(runtime_invasion_session_join("squad-F") == 0);
     CHECK(runtime_invasion_invite_failed("squad-F") == 1);
     // Another squad's cooperative join is untouched.
-    CHECK(runtime_invasion_join("squad-G", INVASION_FLAG_ABSENT) == 0 && runtime_invasion_session_join("squad-G") == 1);
+    CHECK(runtime_invasion_session_join("squad-G") == 1);
   }
   runtime_invasion_reset();
   runtime_invasion_set_clock([] { return g_now; });
   runtime_invasion_set_intent("squad-F");
-  runtime_invasion_join("squad-F", INVASION_FLAG_ABSENT);
   runtime_invasion_session_room("squad-F", 78);
   runtime_invasion_take_role(78);
   runtime_invasion_room_result(78, 1, nullptr);
@@ -6760,10 +6896,11 @@ int main(int argc, char** argv) {
   TestInvaderMission();
   TestInvasionObserved();
   TestInvasionLifecycle();
+  TestCooperativeRequestAfterFailure();
   TestInvaderRequestLifecycle();
   TestInvasionInvitationSequence();
   TestNativeInvadeMission();
-  TestInvaderJoinMessageHandle();
+  TestStopScanStoreNotTrapped();
   TestInvaderChoice();
   TestInviteTimeout();
   TestInvasionRefusals();

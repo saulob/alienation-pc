@@ -510,6 +510,7 @@ struct Player {
     net::LobbyLink link;
     std::vector<net::LobbyMessage> inbox;
     std::string code;
+    bool game_runs = true; // false: waiting for this player's answers does not run the game's online loop
     static net::LobbyLink::Options Options(const std::string& url, const net::Identity& id, const char* name, const char* build) {
         net::LobbyLink::Options o;
         o.url = url;
@@ -528,7 +529,7 @@ struct Player {
     std::optional<net::LobbyMessage> Next(const std::function<bool(const net::LobbyMessage&)>& match, int seconds = 10) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
         while (std::chrono::steady_clock::now() < deadline) {
-            online::pump();
+            if (game_runs) online::pump();
             net::LobbyMessage m;
             while (link.poll(m)) inbox.push_back(std::move(m));
             for (size_t i = 0; i < inbox.size(); ++i) {
@@ -888,6 +889,14 @@ void Sessions(const char* url, const fs::path& base, uint16_t ctx, void* const* 
     net::Json to = net::Json::Array();
     to.push(net::u64_text(g_settings.identity.account));
     invite.set("to", to);
+    const std::string members_path = "/v1/sessions/" + private_session + "/members";
+    // FIX-E4B729: after a failed Invade of this squad the game's retry is refused; accepting its invitation is not.
+    runtime_invasion_reset();
+    runtime_invasion_set_blocker([]() -> const char* { return "the selected character is not verified"; });
+    runtime_invasion_set_intent(private_session.c_str());
+    runtime_invasion_session_room(private_session.c_str(), bravo_room);
+    CHECK(runtime_invasion_take_role(bravo_room) == INVASION_ROLE_REFUSED);
+    CHECK(Web(user, "sessionInvitation", members_path.c_str(), 1).status == 403);
     g_choices.clear();
     g_choice_answer = -1;
     g_system_events.clear();
@@ -908,7 +917,6 @@ void Sessions(const char* url, const fs::path& base, uint16_t ctx, void* const* 
     }
     const auto answered = bravo.Event("invite.answered");
     CHECK(answered && answered->body["accept"].as_bool());
-    const std::string members_path = "/v1/sessions/" + private_session + "/members";
     CHECK(Web(user, "sessionInvitation", members_path.c_str(), 1).status == 204);
     const std::string data_path = "/v1/sessions/" + private_session + "/sessionData";
     const WebReply session_data = Web(user, "sessionInvitation", data_path.c_str(), 0);
@@ -920,6 +928,7 @@ void Sessions(const char* url, const fs::path& base, uint16_t ctx, void* const* 
     const std::string used_path = "/v1/users/" + g_settings.online_id + "/invitations/" + invitation;
     CHECK(Web(user, "sessionInvitation", used_path.c_str(), 2, "{\"usedFlag\":true}").status == 204);
     LeaveAsGame(ctx, opt, bravo_room);
+    runtime_invasion_reset();
 
     // A declined invitation answers the inviter and closes nothing else.
     g_choices.clear();
@@ -955,6 +964,17 @@ void Sessions(const char* url, const fs::path& base, uint16_t ctx, void* const* 
     online::load_pending_join(profile.string());
     for (int i = 0; i < 5; ++i) online::pump();
     CHECK(g_system_events.empty());
+
+    // The launcher's Invade reaches the game as the same event and keeps its intent.
+    {
+        std::ofstream file(profile / "online_join.ini");
+        file << "session=" << private_session << "\ninvitation=\ntime=" << std::time(nullptr) << "\nmode=invade\n";
+    }
+    runtime_invasion_set_available(1);
+    online::load_pending_join(profile.string());
+    CHECK(PumpUntil([] { return !g_system_events.empty(); }));
+    CHECK(runtime_invasion_pending() == 1);
+    runtime_invasion_reset();
 
     // The launcher's Accept and play: the accepted invitation waits in online_join.ini while the game starts, reaches
     // the game as an accepted SESSION_INVITATION, and the session leads to Bravo's room.
@@ -1452,7 +1472,7 @@ void InvaderRole(const char* url, const fs::path& base, uint16_t ctx, void* cons
     host.Seat(made);
     const uint64_t room = made["room"]["id"].as_u64();
     runtime_invasion_reset();
-    CHECK(runtime_invasion_join("squad", INVASION_FLAG_TRUE) == 1);
+    runtime_invasion_choose(1);
     CHECK(runtime_invasion_session_join("squad") == 1);
     runtime_invasion_session_room("squad", room);
     const Seen::Request* refused = JoinAsGame(ctx, opt, room);
@@ -1461,16 +1481,16 @@ void InvaderRole(const char* url, const fs::path& base, uint16_t ctx, void* cons
     // INV-M4C872: the game's own Invade Mission names the room by its room-list entry, with no session and no launcher
     // intent. Its join reaches the lobby as the invader; the game's retries are refused, its cooperative choice is not.
     runtime_invasion_reset();
-    CHECK(runtime_invasion_join(nullptr, INVASION_FLAG_TRUE) == 1);
+    runtime_invasion_choose(1);
     const Seen::Request* direct = JoinAsGame(ctx, opt, room);
     CHECK(direct && direct->error == int32_t(0x80550ca2));
     const Seen::Request* retry = JoinAsGame(ctx, opt, room);
     CHECK(retry && retry->error == int32_t(0x80550ca2));
-    CHECK(runtime_invasion_join(nullptr, INVASION_FLAG_FALSE) == 0);
+    runtime_invasion_choose(0);
     CHECK(runtime_invasion_take_role(room) == INVASION_ROLE_COOPERATIVE);
     runtime_invasion_reset();
     // A room other than the squad's is never joined, as the invader or cooperatively.
-    CHECK(runtime_invasion_join("squad", INVASION_FLAG_TRUE) == 1);
+    runtime_invasion_choose(1);
     CHECK(runtime_invasion_session_join("squad") == 1);
     runtime_invasion_session_room("squad", room + 1);
     // INV-M4C872: refused here, answered through the callback as the lobby's refusals are.
@@ -1486,8 +1506,8 @@ void InvaderRole(const char* url, const fs::path& base, uint16_t ctx, void* cons
 }
 
 // INV-B4F826: the observed runtime sequence against the real Matching2 join. The invitation's early session join passes,
-// the trap sees no invader flag for an unverified character, the game's automatic retries are refused, and its cooperative
-// room.join of the squad's room is never sent, so the host never gains a member. Only an explicit cooperative action ends it.
+// an unverified character is refused at the room.join, the game's automatic retries are refused, and its cooperative
+// room.join of the squad's room is never sent, so the host never gains a member. Only the player's own action ends it.
 void InvadeStaysFailed(const char* url, const fs::path& base, uint16_t ctx, void* const* opt) {
     Mesh nodes;
     nodes.push_back(std::make_unique<MeshNode>(url, base / "invasion-failed-host", "InvFailHost"));
@@ -1520,14 +1540,14 @@ void InvadeStaysFailed(const char* url, const fs::path& base, uint16_t ctx, void
     runtime_invasion_set_intent("squad-x");
     runtime_invasion_dispatched();
     CHECK(runtime_invasion_session_join("squad-x") == 1);
-    CHECK(runtime_invasion_join("squad-x", INVASION_FLAG_ABSENT) == 1);
-    CHECK(runtime_invasion_session_join("squad-x") == 0);
-    CHECK(runtime_invasion_session_join("squad-x") == 0);
     runtime_invasion_session_room("squad-x", room);
     const auto refused = [&] {
         const Seen::Request* answer = JoinAsGame(ctx, opt, room);
         return answer && answer->error == int32_t(0x80550ca2);
     };
+    CHECK(refused());
+    CHECK(runtime_invasion_session_join("squad-x") == 0);
+    CHECK(runtime_invasion_session_join("squad-x") == 0);
     CHECK(refused() && refused());
     CHECK(members() == 1);
 
@@ -1540,15 +1560,280 @@ void InvadeStaysFailed(const char* url, const fs::path& base, uint16_t ctx, void
     CHECK(refused());
     CHECK(runtime_invasion_pending() == 0 && runtime_invasion_request(0) == 0);
 
-    // An explicit cooperative join of the same squad is a new action: nothing refuses it (InvaderRole seats one on the wire).
-    CHECK(runtime_invasion_join("squad-x", INVASION_FLAG_FALSE) == 0);
+    // The player's cooperative join of the same squad is a new request: seated at once.
+    runtime_invasion_cooperative_request("squad-x");
     CHECK(runtime_invasion_session_join("squad-x") == 1);
     runtime_invasion_session_room("squad-x", room);
-    CHECK(runtime_invasion_take_role(room) == INVASION_ROLE_COOPERATIVE);
     host.Leave(room);
     runtime_invasion_set_blocker(nullptr);
     runtime_invasion_reset();
-    std::printf("online-hle: INV-B4F826/C9F274 failed Invade stays failed, the invitation Invade is decided at the room.join, explicit cooperative join not refused\n");
+    std::printf("online-hle: INV-B4F826/C9F274 failed Invade stays failed, the invitation Invade is decided at the room.join, the player's cooperative join is seated\n");
+}
+
+net::Json VerifiedLogin(const char* name) {
+    net::Json character = net::Json::Object();
+    character.set("id", std::string("113216523-2026-12-04T10:00:00.00Z-Player-") + name);
+    character.set("armor", "x");
+    character.set("level", int64_t(10));
+    character.set("game_mode", "normal");
+    net::Json data = net::Json::Object();
+    data.set("character", character);
+    net::Json client = net::Json::Object();
+    client.set("country", "br");
+    client.set("statistics", true);
+    client.set("integrity", int64_t(0));
+    net::Json body = net::Json::Object();
+    body.set("req", "login");
+    body.set("build", "CUSA00062-1.00");
+    body.set("data", data);
+    body.set("client", client);
+    return body;
+}
+
+// Board 12 is the invader's, 13 the defender's: the lobby accepts a score only after an encounter on that side.
+net::Json Score(int board) {
+    net::Json body = net::Json::Object();
+    body.set("req", "score.record");
+    body.set("board", int64_t(board));
+    body.set("score", int64_t(5));
+    body.set("info", "");
+    return body;
+}
+
+// FIX-H8C392: the lobby seats the invader before the game hears of it, and the player or the game moves on meanwhile.
+// The game's online loop does not run until the host has seen the member, so the order of events is fixed.
+void AdmissionRace(const char* url, const fs::path& base, uint16_t ctx, void* const* opt) {
+    MeshNode host(url, base / "race-host", "RaceHost"), other(url, base / "race-other", "RaceOther");
+    CHECK(host.ok() && other.ok());
+    if (!host.ok() || !other.ok()) return;
+    std::string code;
+    host.player.Call("unx.request", VerifiedLogin("racehost"), &code);
+    CHECK(code == "ok");
+    CHECK(online::lobby_call("unx.request", VerifiedLogin("raceguest"), nullptr, &code) && code == "ok");
+
+    std::vector<uint8_t> description(0x70);
+    description[0] = 2;
+    description[1] = 2;
+    net::Json create = net::Json::Object();
+    create.set("world", 1);
+    create.set("slots", 4);
+    create.set("flags", int64_t(kPublic));
+    create.set("bin_ext", Attrs(0x55, description));
+    const net::Json made = host.player.Call("room.create", create, &code);
+    CHECK(code == "ok");
+    if (code != "ok") return;
+    host.Seat(made);
+    const uint64_t room = made["room"]["id"].as_u64();
+    const net::Json elsewhere = other.player.Call("room.create", create, &code);
+    CHECK(code == "ok");
+    if (code != "ok") return;
+    other.Seat(elsewhere);
+    const uint64_t second_room = elsewhere["room"]["id"].as_u64();
+
+    const auto members = [&code](MeshNode& node, uint64_t of) {
+        net::Json ask = net::Json::Object();
+        ask.set("room", net::u64_text(of));
+        return node.player.Call("room.members", ask, &code)["members"].items().size();
+    };
+    const auto joined_role = [&] {
+        const auto event = host.player.Event("room.member_joined");
+        return event ? event->body["member"]["role"].as_string() : std::string("no event");
+    };
+    const auto send_join = [&](uint64_t of) {
+        uint8_t request[0x28] = {};
+        Wr<uint64_t>(request, 0, of);
+        uint32_t id = 0;
+        CHECK(Fn<Request>("sceNpMatching2JoinRoom")(ctx, request, opt, &id) == 0);
+        return id;
+    };
+    // The invitation's Invade up to the point where the lobby holds the seat and the game has not heard.
+    const auto admitted_unheard = [&] {
+        runtime_invasion_reset();
+        runtime_invasion_set_intent("race");
+        runtime_invasion_dispatched();
+        CHECK(runtime_invasion_session_join("race") == 1);
+        runtime_invasion_session_room("race", room);
+        host.player.game_runs = false;
+        const uint32_t id = send_join(room);
+        CHECK(joined_role() == "invader");
+        CHECK(members(host, room) == 2);
+        CHECK(RequestById(id) == nullptr);
+        return id;
+    };
+    const auto accept_cooperative = [&](const char* session, uint64_t of) {
+        runtime_invasion_cooperative_request(session);
+        CHECK(runtime_invasion_session_join(session) == 1);
+        runtime_invasion_session_room(session, of);
+        return send_join(of);
+    };
+    const auto answered_refused = [&](uint32_t id) {
+        host.player.game_runs = true;
+        CHECK(PumpUntil([&] { return RequestById(id); }));
+        CHECK(RequestById(id) && RequestById(id)->error == int32_t(0x80550ca2));
+    };
+    const auto answered_seated = [&](uint32_t id) {
+        CHECK(PumpUntil([&] { return RequestById(id); }));
+        CHECK(RequestById(id) && RequestById(id)->error == 0 && RequestById(id)->me == 0x20);
+    };
+    const auto no_encounter = [&] {
+        net::Json answer;
+        CHECK(online::lobby_call("unx.request", Score(12), &answer, &code) && !answer["result"]["encounter"].as_bool(true));
+        CHECK(!host.player.Call("unx.request", Score(13), &code)["result"]["encounter"].as_bool(true));
+    };
+    const auto cancelled_and_gone = [&](uint32_t id) {
+        answered_refused(id);
+        CHECK(host.player.Event("room.member_left") != std::nullopt);
+        CHECK(members(host, room) == 1);
+        CHECK(runtime_invasion_request(0) == 0);
+        no_encounter();
+    };
+
+    // A cooperative invitation of another squad: seated there at once, nothing left behind here.
+    uint32_t invader = admitted_unheard();
+    uint32_t cooperative = accept_cooperative("race-elsewhere", second_room);
+    cancelled_and_gone(invader);
+    answered_seated(cooperative);
+    CHECK(members(other, second_room) == 2);
+    // The game's late retry of the abandoned invasion is still refused and never reaches the lobby.
+    const Seen::Request* retry = JoinAsGame(ctx, opt, room);
+    CHECK(retry && retry->error == int32_t(0x80550ca2));
+    CHECK(members(host, room) == 1);
+    LeaveAsGame(ctx, opt, second_room);
+
+    // A cooperative invitation of the very squad being invaded: the same seat, taken again without the invader role.
+    invader = admitted_unheard();
+    cooperative = accept_cooperative("race", room);
+    answered_refused(invader);
+    answered_seated(cooperative);
+    CHECK(host.player.Event("room.member_left") != std::nullopt);
+    CHECK(joined_role().empty());
+    CHECK(members(host, room) == 2);
+    no_encounter();
+    LeaveAsGame(ctx, opt, room);
+    CHECK(host.player.Event("room.member_left") != std::nullopt);
+
+    // Enter Mission instead, with no join after it: the answer finds nothing waiting for it.
+    invader = admitted_unheard();
+    runtime_invasion_choose(0);
+    cancelled_and_gone(invader);
+
+    // The game leaves the room it is still waiting for.
+    invader = admitted_unheard();
+    uint8_t leave[16] = {};
+    Wr<uint64_t>(leave, 0, room);
+    uint32_t left = 0;
+    CHECK(Fn<Request>("sceNpMatching2LeaveRoom")(ctx, leave, opt, &left) == 0);
+    cancelled_and_gone(invader);
+    CHECK(PumpUntil([&] { return RequestById(left); }));
+    retry = JoinAsGame(ctx, opt, room);
+    CHECK(retry && retry->error == int32_t(0x80550ca2));
+    CHECK(members(host, room) == 1);
+
+    // The game stops its context: the link stays up for presence, so only the cancel can free the seat.
+    const size_t contexts = g_seen.context.size();
+    invader = admitted_unheard();
+    CHECK(Fn<Stop>("sceNpMatching2ContextStop")(ctx) == 0);
+    cancelled_and_gone(invader);
+    CHECK(Fn<Start>("sceNpMatching2ContextStart")(ctx, 10000000) == 0);
+    CHECK(PumpUntil([&] { return g_seen.context.size() >= contexts + 2; }));
+    g_seen.context.resize(contexts);
+
+    // The answer comes after the invasion gave up waiting for it.
+    invader = admitted_unheard();
+    runtime_invasion_set_clock([]() -> uint64_t { return net::now_ms() + 61000; });
+    cancelled_and_gone(invader);
+
+    // The game creates a squad of its own instead.
+    invader = admitted_unheard();
+    host.player.game_runs = true;
+    const Seen::Request* own = CreateAsGame(ctx, opt, 4);
+    CHECK(own && own->error == 0);
+    const uint64_t own_room = own ? own->room : 0;
+    cancelled_and_gone(invader);
+    LeaveAsGame(ctx, opt, own_room);
+
+    // The connection dies between the lobby seating the invader and its answer: the next socket releases that seat.
+    CHECK(online::lobby_call("test.lose_join_answer", net::Json::Object(), nullptr, &code) && code == "ok");
+    invader = admitted_unheard();
+    host.player.game_runs = true;
+    CHECK(PumpUntil([&] { return RequestById(invader); }));
+    CHECK(RequestById(invader) && RequestById(invader)->error != 0);
+    const auto released = host.player.Event("room.member_left");
+    CHECK(released && released->body["why"].as_string() == "disconnect");
+    CHECK(members(host, room) == 1);
+    no_encounter();
+
+    // The squad's game announced the invader before this one gave it up: the seat goes, the eligibility stays.
+    invader = admitted_unheard();
+    std::vector<uint8_t> invaded = description;
+    invaded[1] = 6;
+    net::Json announce = net::Json::Object();
+    announce.set("room", net::u64_text(room));
+    announce.set("bin_ext", Attrs(0x55, invaded));
+    host.player.Call("room.set_external", announce, &code);
+    CHECK(code == "ok");
+    runtime_invasion_choose(0);
+    answered_refused(invader);
+    CHECK(host.player.Event("room.member_left") != std::nullopt);
+    CHECK(members(host, room) == 1);
+    net::Json answer;
+    CHECK(online::lobby_call("unx.request", Score(12), &answer, &code) && answer["result"]["recorded"].as_bool(false));
+    CHECK(host.player.Call("unx.request", Score(13), &code)["result"]["recorded"].as_bool(false));
+    announce.set("bin_ext", Attrs(0x55, description));
+    host.player.Call("room.set_external", announce, &code);
+    CHECK(code == "ok");
+
+    // An invader join the game still waits for is seated.
+    invader = admitted_unheard();
+    host.player.game_runs = true;
+    answered_seated(invader);
+    CHECK(members(host, room) == 2);
+    LeaveAsGame(ctx, opt, room);
+
+    host.Leave(room);
+    other.Leave(second_room);
+    runtime_invasion_reset();
+    std::printf("online-hle: FIX-K6D831 an unanswered invader join is cancelled or released with its seat and eligibility; an announced or wanted one is kept\n");
+}
+
+// The game exits while its invader join is unanswered. Its own process: the exit closes the lobby link for good.
+void ExitWhilePending(const char* url, const fs::path& base, uint16_t ctx, void* const* opt) {
+    MeshNode host(url, base / "pending-host", "PendHost");
+    CHECK(host.ok());
+    if (!host.ok()) return;
+    std::string code;
+    host.player.Call("unx.request", VerifiedLogin("pendhost"), &code);
+    CHECK(code == "ok");
+    CHECK(online::lobby_call("unx.request", VerifiedLogin("pendguest"), nullptr, &code) && code == "ok");
+    std::vector<uint8_t> description(0x70);
+    description[0] = description[1] = 2;
+    net::Json create = net::Json::Object();
+    create.set("world", 1);
+    create.set("slots", 4);
+    create.set("flags", int64_t(kPublic));
+    create.set("bin_ext", Attrs(0x55, description));
+    const net::Json made = host.player.Call("room.create", create, &code);
+    CHECK(code == "ok");
+    if (code != "ok") return;
+    host.Seat(made);
+    const uint64_t room = made["room"]["id"].as_u64();
+
+    runtime_invasion_set_intent("pending");
+    runtime_invasion_dispatched();
+    CHECK(runtime_invasion_session_join("pending") == 1);
+    runtime_invasion_session_room("pending", room);
+    host.player.game_runs = false;
+    uint8_t request[0x28] = {};
+    Wr<uint64_t>(request, 0, room);
+    uint32_t id = 0;
+    CHECK(Fn<Request>("sceNpMatching2JoinRoom")(ctx, request, opt, &id) == 0);
+    CHECK(host.player.Event("room.member_joined") != std::nullopt);
+    online::leave_for_exit();
+    const auto left = host.player.Event("room.member_left");
+    CHECK(left && left->body["why"].as_string() == "leave");
+    CHECK(!host.player.Call("unx.request", Score(13), &code)["result"]["encounter"].as_bool(true));
+    host.Leave(room);
+    std::printf("online-hle: exit with an unanswered invader join leaves no seat and no eligibility\n");
 }
 
 // The launcher while no game runs: the squad invitation arrives at the launcher's lobby link, Accept and play leaves the
@@ -1666,9 +1951,16 @@ void CleanExit(const char* url, const fs::path& base, uint16_t ctx, void* const*
     squad.set("flags", int64_t(kPublic));
     const uint64_t room = watcher.Call("room.create", squad, &code)["room"]["id"].as_u64();
     CHECK(code == "ok" && room != 0);
+    // The scenarios before this one share the game's socket and its room operation budget, which gains one a second.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
     const Seen::Request* joined = JoinAsGame(ctx, opt, room);
     CHECK(joined && joined->error == 0 && joined->me == 0x20);
     CHECK(watcher.Event("room.member_joined") != std::nullopt);
+    // FIX-H8C392: the exit's leave must free the seat even with that budget used up.
+    net::Json search = net::Json::Object();
+    search.set("world", 1);
+    for (int i = 0; i < 40 && code != "limit"; ++i) online::lobby_call("room.search", search, nullptr, &code);
+    CHECK(code == "limit");
 
     const auto start = std::chrono::steady_clock::now();
     online::leave_for_exit();
@@ -1857,7 +2149,8 @@ void UnxConnection() {
                 (long long)player);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool exit_pending = argc > 1 && std::strcmp(argv[1], "--exit-pending") == 0;
     Identities();
     const char* url = std::getenv("ALN_TEST_LOBBY");
     if (!url || !*url) {
@@ -1916,9 +2209,13 @@ int main() {
     CHECK(PumpUntil([&] { return RequestById(worlds); }));
     CHECK(RequestById(worlds) && RequestById(worlds)->error == 0 && RequestById(worlds)->worlds == 1 &&
           RequestById(worlds)->world == 1);
-    UnxConnection();
+    if (!exit_pending) UnxConnection();
     Fn<Register>("sceNpMatching2RegisterRoomEventCallback")(ctx, reinterpret_cast<void*>(&OnRoom), nullptr);
     Fn<Register>("sceNpMatching2RegisterSignalingCallback")(ctx, reinterpret_cast<void*>(&OnSignal), nullptr);
+    if (exit_pending) {
+        ExitWhilePending(url, base, ctx, opt);
+        return g_failures ? 1 : 0;
+    }
 
     // CreateJoinRoom as Online_Matching_NP builds it: hidden at first, compatibility byte 0x57, 0x70-byte room info,
     // searchable 0x4d..0x53, member attribute 0x59.
@@ -2189,6 +2486,7 @@ int main() {
     LateJoin(url, base, ctx, opt, sock);
     InvaderRole(url, base, ctx, opt);
     InvadeStaysFailed(url, base, ctx, opt);
+    AdmissionRace(url, base, ctx, opt);
 
     // Shutdown in the game's order: abort, shutdown, close; then the context stops.
     CHECK(Fn<Abort>("sceNetSocketAbort")(sock, 0) == 0);
@@ -2203,6 +2501,8 @@ int main() {
     CHECK(runtime_online_status() == ONLINE_STATUS_CONNECTING);
     CleanExit(url, base, ctx, opt);
     guest.stop();
+    std::fflush(stdout);
+    CHECK(std::system(("\"" + std::string(argv[0]) + "\" --exit-pending").c_str()) == 0);
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "OK", g_failures);
     return g_failures ? 1 : 0;
 }

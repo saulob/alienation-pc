@@ -6,7 +6,8 @@
 // Clients use ws://<host>:<port>/. Loopback clients are exempt from the per-address limits. With a --db file, accounts,
 // friend codes and friends survive restarts; rooms never do. With --test-observed-address a loopback client may connect to
 // /?observed=<address> and be treated as coming from it, which is how the tests stand in for a public network. With
-// --test-admin the dashboard API answers under /admin with ALN_TEST_ADMIN_TOKEN, so a test can act as the developer.
+// --test-admin the dashboard API answers under /admin with ALN_TEST_ADMIN_TOKEN, so a test can act as the developer, and a
+// client may send test.lose_join_answer: its next room.join is handled and the connection dies before the answer.
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
@@ -116,6 +117,7 @@ export function startLobbyServer({ host: address = '127.0.0.1', port = 8790, db 
       return;
     }
     let conn = null;
+    let loseJoinAnswer = false;
     const transport = upgrade(req, socket, {
       maxMessage: INCIDENT.frameChars,
       onText(text) {
@@ -124,6 +126,15 @@ export function startLobbyServer({ host: address = '127.0.0.1', port = 8790, db 
           return transport.send('pong');
         }
         if (verbose) log(`<- ${first.cid} ${describe(text)}`);
+        if (adminToken && text.includes('"test.lose_join_answer"')) {
+          loseJoinAnswer = true;
+          return transport.send(JSON.stringify({ re: JSON.parse(text).seq, code: 'ok' }));
+        }
+        if (loseJoinAnswer && text.includes('"room.join"')) {
+          transport.send = () => {};
+          lobby.message(conn, text);
+          return socket.destroy();
+        }
         lobby.message(conn, text);
       },
       onBinary(bytes) {

@@ -36,9 +36,9 @@ typedef enum {
     SCRIPT_ACTION_NOCLIP_STEP,      /* the instructions between it and the block's test: counted, never changed */
     SCRIPT_ACTION_NOCLIP_FALL,      /* free movement's fall_through branch (1.06, KR): its drop skipped while No Clip moves */
     SCRIPT_ACTION_STEALTH,          /* the player's stealth `invisible` store: enemies skip local humans */
-    SCRIPT_ACTION_INVADER_JOIN,     /* setvar join_game_invader: Invasion, online only (runtime_invasion.h); not a cheat */
     SCRIPT_ACTION_INVADER_REQUEST,  /* setf is_invader of the Join_Invite client_join_game_request: Invasion, online only */
-    SCRIPT_ACTION_INVADER_CHOICE,   /* setf join_invader of the stop_scan a mission screen sends: the player's role */
+    SCRIPT_ACTION_INVADER_CHOICE,   /* setf join_invader of the stop_scan a mission screen sends: the player's role
+                                       (runtime_invasion.h); not a cheat */
     SCRIPT_ACTION_INVADER_MISSION,  /* the menu manager's run_game copy of the mission: an admitted invader's invitation
                                        mission gets the game's own Invade flag (selected_mission.invade = true) */
     SCRIPT_ACTION_INVADER_REQUEST_MENU,     /* setf is_invader of the menu manager's join requests: observed */

@@ -1,5 +1,6 @@
-"""INV-D8C742: Invasion against each prepared build's Stated block (docs/ONLINE.md, Invasion). The invader-join site of
-src/script_hook.cpp is the store of join_game_invader, once, on an instruction, named by the same hashes; the host's own
+"""INV-D8C742: Invasion against each prepared build's Stated block (docs/ONLINE.md, Invasion). The player's invader
+choice is trapped where the mission screens store join_invader, the only stores of it; the Network_Manager's copy into
+join_game_invader is the game's own. The host's own
 admission strings and the [INVASION/DEFENSE] score submission are there; the refusal codes of the Worker and the runtime
 agree. A build that is not prepared is skipped; with none, the test fails."""
 import re
@@ -57,14 +58,16 @@ def names(data):
     return {s: h for s, h in zip(strings[1:], hashes[:-1])}, set(strings)
 
 
-def source_sites():
+def code_bases():
     source = (ROOT / 'src' / 'script_hook.cpp').read_text(encoding='utf-8')
-    window = re.search(r'kInvaderJoinWindow\[\] = "([0-9a-f]+)"', source)
-    rows = re.findall(r'\{"(CUSA\d{5}-\d\.\d\d)", \{SCRIPT_ACTION_INVADER_JOIN, (0x[0-9a-f]+)u, (0x[0-9a-f]+), (\d+), '
-                      r'kInvaderJoinWindow\}\}', source)
-    bases = dict(re.findall(r'\{"(CUSA\d{5}-\d\.\d\d)", 0x[0-9a-f]+u, 0x[0-9a-f]+u, 0x[0-9a-f]+u, (0x[0-9a-f]+)u, ', source))
-    return (bytes.fromhex(window.group(1)) if window else b''), {b: (int(o, 16), int(op, 16), int(n)) for b, o, op, n in rows}, \
-        {b: int(v, 16) for b, v in bases.items()}
+    bases = re.findall(r'\{"(CUSA\d{5}-\d\.\d\d)", 0x[0-9a-f]+u, 0x[0-9a-f]+u, 0x[0-9a-f]+u, (0x[0-9a-f]+)u, ', source)
+    return {b: int(v, 16) for b, v in bases}
+
+
+def invasion_offsets(build):
+    source = (ROOT / 'src' / 'script_hook.cpp').read_text(encoding='utf-8')
+    rows = re.findall(r'\{"(CUSA\d{5}-\d\.\d\d)", \{SCRIPT_ACTION_\w+, (0x[0-9a-f]+)u, ', source)
+    return {int(offset, 16) for b, offset in rows if b == build}
 
 
 def request_sites():
@@ -331,6 +334,17 @@ def check_wiring():
     check('encounterAllows(' in ranks and 'BOARD_SIDE' in read('server', 'lobby', 'src', 'encounters.js'), 'scores of boards 12/13 need no encounter of their side')
 
 
+def check_diagnostics():
+    """FIX-D9C471: the removed trap and its lines stay out; every genuine admission failure is still reported."""
+    hook, runtime = read('src', 'script_hook.cpp'), read('src', 'runtime_invasion.cpp')
+    for gone in ('SCRIPT_ACTION_INVADER_JOIN', 'could not read the join message', 'join trap'):
+        check(gone not in hook + runtime, f'{gone!r} is back')
+    check("the mission screen's join choice could not be read" in hook, 'an unreadable choice is not reported')
+    for line in ('refused here: %s', 'the lobby refused the invader join: %s', 'the invader join did not finish in time',
+                 'the game did not start the join in time', 'session identifier mismatch'):
+        check(line in runtime, f'{line!r} is not reported')
+
+
 def check_request(build, data, code, site):
     offset, opcode, before, window = site
     by_name, _ = names(data)
@@ -345,24 +359,21 @@ def check_request(build, data, code, site):
           f'{build}: the Join_Invite names are missing')
 
 
-def check_build(build, path, window, site, base, request):
+def check_build(build, path, base, request):
     with path.open('rb') as stream:
         data = inflate(stream, BLOCKS[build])
     code_base, code_size = struct.unpack_from('<II', data, 0x14)
     check(code_base == base, f'{build}: code base {code_base:#x}, script_hook.cpp says {base:#x}')
     code = data[code_base:code_base + code_size]
-    offset, opcode, before = site
-    check(code.count(window) == 1, f'{build}: the invader-join window occurs {code.count(window)} times')
-    check(code[offset - before:offset - before + len(window)] == window, f'{build}: the window is not at {offset:#x}')
-    check(code[offset] == opcode == 0x19, f'{build}: the site is not a setvar')
-    check(offset in starts(code), f'{build}: {offset:#x} is not an instruction')
     check_request(build, data, code, request)
     by_name, strings = names(data)
-    hashes = {name: struct.pack('<I', by_name.get(name, 0)) for name in
-              ('join_game', 'join_game_id', 'join_invader', 'join_game_invader')}
-    check(window[2:6] == hashes['join_game'] and window[17:21] == hashes['join_game_id'], f'{build}: copied names differ')
-    check(window[32:36] == hashes['join_invader'] and window[37:41] == hashes['join_game_invader'],
-          f'{build}: the flag names differ')
+    flag, stored = (struct.pack('<I', by_name.get(name, 0)) for name in ('join_invader', 'join_game_invader'))
+    at = starts(code)
+    copies = [pc for pc in at if code[pc] == 0x19 and code[pc + 1:pc + 5] == stored]
+    check(len(copies) == 1, f'{build}: join_game_invader is stored {len(copies)} times')
+    for pc in copies:
+        check(code[pc - 7:pc] == b'\x0b\x01\x12' + flag, f"{build}: join_game_invader is not the message's join_invader")
+        check(pc not in invasion_offsets(build), f"{build}: the Network_Manager's copy {pc:#x} is trapped")
     for text in ('game_mode', 'normal', 'hardcore', 'is_invader', 'another invader trying to join game', '[INVASION/DEFENSE] Score ', ' submit to board ',
                  'INVADERS_KILLED', 'DEFENDERS_KILLED'):
         check(text in strings, f'{build}: {text!r} is missing')
@@ -371,24 +382,25 @@ def check_build(build, path, window, site, base, request):
 
 
 def main():
-    window, sites, bases = source_sites()
+    bases = code_bases()
     requests = request_sites()
     natives = native_sites()
     unx = unx_sites()
     check(set(natives) == set(BLOCKS), f'script_hook.cpp: native invasion sites {sorted(natives)}')
     check(set(unx) == set(BLOCKS), f'script_hook.cpp: UNX event path sites {sorted(unx)}')
     check(set(requests) == set(BLOCKS), f'script_hook.cpp: invasion request sites {sorted(requests)}')
-    check(len(window) == 41 and set(sites) == set(BLOCKS), f'script_hook.cpp: invasion sites {sorted(sites)}')
+    check(set(bases) >= set(BLOCKS), f'script_hook.cpp: code bases {sorted(bases)}')
     check_refusal_codes()
     check_wiring()
+    check_diagnostics()
     prepared = 0
     for build in BLOCKS:
         path = ROOT / 'game' / 'prepared' / build / 'stream.dat'
-        if not path.exists() or build not in sites or build not in requests:
+        if not path.exists() or build not in requests:
             print(f'skipped {build}: not prepared')
             continue
         prepared += 1
-        check_build(build, path, window, sites[build], bases.get(build, -1), requests[build])
+        check_build(build, path, bases.get(build, -1), requests[build])
         with path.open('rb') as stream:
             data = inflate(stream, BLOCKS[build])
         code_base, code_size = struct.unpack_from('<II', data, 0x14)

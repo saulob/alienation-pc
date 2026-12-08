@@ -7,6 +7,7 @@ import stat
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / 'tests' / 'support'))
 from test_temp_dir import isolated_temp_directory, remove_owned_directory
 

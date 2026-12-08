@@ -121,6 +121,13 @@ public:
     /// Marks an image as dirty if it exists at the provided address.
     void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
 
+    /// aln: a buffer write that leaves overlapping images as they are (ReadTargetTexel ordering).
+    void NoteBufferWrite(VAddr address, size_t size);
+
+    /// aln: serves a texel read of a render target (texel_readback.h): `dst` receives the 4 bytes once
+    /// the GPU completes. False when `src` is not such a texel. Only from the GPU command thread.
+    bool ReadTargetTexel(VAddr dst, VAddr src);
+
     /// Evicts any images that overlap the unmapped range.
     void UnmapMemory(VAddr cpu_addr, size_t size);
 
@@ -203,6 +210,7 @@ public:
     /// aln: a GPU write to the image (render target, storage): images sharing its memory
     /// copy from it before their next read (from cuesta4/shadPS4, eltutz).
     void PublishAliasWrite(ImageId image_id);
+    void StampBufferWrite(Image& image, VAddr address, size_t size);
 
     /// Resolves overlap between existing cache image and pending merged image
     [[nodiscard]] std::tuple<ImageId, int, int> ResolveOverlap(const ImageInfo& info,

@@ -128,6 +128,8 @@ struct Pending {
     uint16_t event = 0;
     uint64_t room = 0;
     bool random = false;
+    bool cancelled = false;
+    uint32_t join = 0; // the invader join an internal room.leave releases
 };
 
 // A WebApi request waiting for the lobby's answer on its own thread.
@@ -158,6 +160,7 @@ struct State {
     bool lobby_on_lan = false;
     uint32_t next_request = 1;
     std::map<uint32_t, Pending> pending;
+    std::map<uint32_t, uint64_t> abandoned; // invader joins lost with the connection: request number to room
     std::vector<std::pair<std::string, std::function<void()>>> calls; // crash report label, game callback
     // the room we are in
     uint64_t room = 0;
@@ -636,6 +639,36 @@ uint32_t Issue(Kind kind, const std::string& op, Json body, const void* opt, uin
     return Issue(GamePending(kind, opt, event), op, std::move(body));
 }
 
+void LeaveInvaderSeat(uint64_t room, const char* field, uint32_t join, bool urgent = false) {
+    Json body = Json::Object();
+    body.set("room", net::u64_text(room));
+    body.set(field, int64_t(join));
+    Pending sent;
+    sent.kind = Kind::kInternal;
+    sent.room = room;
+    sent.join = join;
+    g.pending[g.link->request("room.leave", std::move(body), urgent)] = sent;
+}
+
+// The lobby may already have seated an invader whose join is unanswered. A leave naming that request follows it on the
+// same socket, so the seat and what its admission recorded are gone before anything sent later is handled.
+void CancelInvaderJoin(uint32_t seq, Pending& p, const char* why) {
+    p.cancelled = true;
+    if (!LinkUsable()) return;
+    LeaveInvaderSeat(p.room, "cancel", seq);
+    std::printf("Matching2: the unanswered invader join of room %llu is cancelled: %s\n", (unsigned long long)p.room, why);
+}
+
+// Among joins and creates, only invader joins carry a room.
+template <class Superseded> void CancelInvaderJoins(const char* why, Superseded superseded) {
+    for (auto& [seq, p] : g.pending)
+        if (p.kind == Kind::kCreateJoin && p.room && !p.cancelled && superseded(p.room)) CancelInvaderJoin(seq, p, why);
+}
+
+void CancelInvaderJoins(const char* why) {
+    CancelInvaderJoins(why, [](uint64_t) { return true; });
+}
+
 void PushRoomEvent(uint16_t event, std::shared_ptr<Block> block, const uint8_t* data) {
     if (!g.room_cb) return;
     const RoomCallback cb = g.room_cb;
@@ -700,9 +733,19 @@ void OnResponse(const net::LobbyMessage& m) {
     }
     auto it = g.pending.find(m.seq);
     if (it == g.pending.end()) return;
-    const Pending p = it->second;
+    Pending p = it->second;
     g.pending.erase(it);
+    // The lobby may have seated it, or not seen the cancel: the next socket releases that seat.
+    const bool invader_seat = p.join || (p.kind == Kind::kCreateJoin && p.room);
+    if (m.code == net::kLinkLost && invader_seat) g.abandoned[p.join ? p.join : m.seq] = p.room;
     const int32_t error = ErrorOf(m.code);
+    if (p.kind == Kind::kCreateJoin && p.room && !p.cancelled && !error && !runtime_invasion_join_wanted(p.room))
+        CancelInvaderJoin(m.seq, p, "nothing waits for it any more");
+    if (p.cancelled) {
+        std::printf("Matching2: the answer to a cancelled invader join is not applied (%s)\n", m.code.c_str());
+        Complete(p, kErrRefused);
+        return;
+    }
     switch (p.kind) {
     case Kind::kInternal: return;
     case Kind::kUdp:
@@ -899,6 +942,11 @@ void OnLink(const net::LobbyMessage& m) {
         NoteRelayCapability(m.body);
         NoteUnxCapability(m.body);
         NoteLobbyAddress(m.body["ip"].as_string());
+        for (const auto& [join, room] : g.abandoned) {
+            LeaveInvaderSeat(room, "abandoned", join, true);
+            std::printf("Matching2: the invader join of room %llu lost with the connection is released\n", (unsigned long long)room);
+        }
+        g.abandoned.clear();
         if (g.room) {
             Json body = Json::Object();
             body.set("room", net::u64_text(g.room));
@@ -1015,6 +1063,7 @@ bool StartLink() {
     FailWaiters(net::kUnreachable);
     SetRelayEnds(nullptr, g.socket.lock());
     g.link.reset();
+    g.abandoned.clear(); // Request numbers start over with the new link.
     g.down = g.up = g.lost = false;
     g.udp_inflight = g.udp_acked = false;
     g.reported_port = 0;
@@ -1107,6 +1156,8 @@ ALN_SYSV int32_t m2_context_stop(uint16_t context) {
     (void)context;
     runtime_invasion_after_failure("the game stops its Matching2 context");
     std::lock_guard<std::mutex> lock(g_mutex);
+    CancelInvaderJoins("the game stops its Matching2 context");
+    runtime_invasion_join_abandoned(0);
     if (g.room && LinkUsable()) {
         Json body = Json::Object();
         body.set("room", net::u64_text(g.room));
@@ -1172,6 +1223,8 @@ ALN_SYSV int32_t m2_create_join_room(uint16_t context, const uint8_t* request, c
     std::printf("Matching2: create room (slots %u%s, flags 0x%08llx, search attributes %s%s)\n", wanted,
                 wanted > 4 ? ", the lobby gives 4" : "", (unsigned long long)body["flags"].as_int(), body["ints"].dump().c_str(),
                 DescriptionNote(body["bin_ext"]).c_str());
+    CancelInvaderJoins("the game creates a room");
+    runtime_invasion_join_abandoned(0);
     const uint32_t r = Issue(Kind::kCreateJoin, "room.create", std::move(body), opt, kEvCreateJoin);
     if (id) *id = r;
     return 0;
@@ -1199,6 +1252,7 @@ ALN_SYSV int32_t m2_join_room(uint16_t context, const uint8_t* request, const vo
     const bool invader = role == INVASION_ROLE_INVADER;
     if (invader) body.set("role", "invader");
     std::printf("Matching2: join room %llu%s\n", (unsigned long long)room, invader ? " as the invader" : "");
+    CancelInvaderJoins("the game sends another room join");
     Pending pending = GamePending(Kind::kCreateJoin, opt, kEvJoin);
     pending.room = invader ? room : 0;
     const uint32_t r = Issue(pending, "room.join", std::move(body));
@@ -1214,6 +1268,8 @@ ALN_SYSV int32_t m2_leave_room(uint16_t context, const uint8_t* request, const v
     Json body = Json::Object();
     body.set("room", net::u64_text(room));
     std::printf("Matching2: leave room %llu\n", (unsigned long long)room);
+    CancelInvaderJoins("the game leaves that room", [room](uint64_t joining) { return joining == room; });
+    runtime_invasion_join_abandoned(room);
     Pending p = GamePending(Kind::kLeave, opt, kEvLeave);
     p.room = room;
     const uint32_t r = Issue(p, "room.leave", std::move(body));
@@ -1455,6 +1511,7 @@ void matching2_configure() {
 void leave_for_exit() {
     std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
     if (!lock.owns_lock() || !g.link) return;
+    CancelInvaderJoins("the game exits");
     if (g.room && LinkUsable()) {
         Json body = Json::Object();
         body.set("room", net::u64_text(g.room));
@@ -1473,6 +1530,7 @@ void pump() {
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         HandleLobbyMessages();
+        CancelInvaderJoins("the player or the game moved on", [](uint64_t room) { return !runtime_invasion_join_wanted(room); });
         const uint64_t now = net::now_ms();
         if (g.presence && (!g.link || g.down) && now >= g.retry_ms) {
             g.retry_ms = now + 30000;

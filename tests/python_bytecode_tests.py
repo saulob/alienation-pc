@@ -2,8 +2,10 @@
 """Verify that both isolated validation and its children leave no Python bytecode."""
 from __future__ import annotations
 
+import ast
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -52,8 +54,53 @@ def isolated_run_writes_no_bytecode() -> None:
         check(not list(root.rglob("__pycache__")), "a -B run created __pycache__")
 
 
+def local_modules_import_nothing_before_the_guard() -> None:
+    folders = ("scripts", "tests", "tools")
+    sources = [path for folder in folders for path in sorted((ROOT / folder).rglob("*.py"))]
+    modules = {path.stem for path in sources}
+    imported = set()
+    importers = {}
+    for path in sources:
+        lines = []
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            elif isinstance(node, ast.Attribute) and node.attr == "spec_from_file_location":
+                lines.append(node.lineno)
+                continue
+            else:
+                continue
+            found = [name for name in names if name in modules]
+            imported.update(found)
+            lines += [node.lineno] if found else []
+        if lines:
+            importers[path] = min(lines)
+    for path, first in importers.items():
+        # A module only ever imported runs under the flag its importing script set.
+        if path.stem in imported and "__main__" not in path.read_text(encoding="utf-8"):
+            continue
+        before = path.read_text(encoding="utf-8").splitlines()[: first - 1]
+        check("sys.dont_write_bytecode = True" in before,
+              f"{path.relative_to(ROOT).as_posix()}:{first} imports a repository module without disabling bytecode")
+    check(len(importers) >= 16, f"only {len(importers)} importing scripts found")
+
+
+def direct_run_writes_no_bytecode() -> None:
+    with isolated_temp_directory(ROOT, "aln-python-direct") as root:
+        shutil.copytree(ROOT / "scripts", root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
+        for name in ("pkg_info.py", "prepare_game.py", "prepare_image.py", "game_report.py", "gen_import_names.py"):
+            result = subprocess.run([sys.executable, str(root / "scripts" / name), "--help"],
+                                    capture_output=True, text=True, env=environment, timeout=60)
+            check(result.returncode == 0, f"{name} --help failed: {result.stderr.strip()[-200:]}")
+        check(not list(root.rglob("__pycache__")), "a script run with no arguments or variables created __pycache__")
+
+
 def every_isolated_invocation_disables_bytecode() -> None:
-    for name in ("tools/test.ps1", "tools/_common.ps1"):
+    powershell = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "tools").rglob("*.ps1"))
+    for name in powershell:
         text = (ROOT / name).read_text(encoding="utf-8")
         for number, line in enumerate(text.splitlines(), start=1):
             if "'-I'" in line:
@@ -79,6 +126,8 @@ def prompt_check_exports_nothing() -> None:
 
 def main() -> int:
     isolated_run_writes_no_bytecode()
+    local_modules_import_nothing_before_the_guard()
+    direct_run_writes_no_bytecode()
     every_isolated_invocation_disables_bytecode()
     prompt_check_exports_nothing()
     print(f"{checks} checks, {failures} failures")

@@ -48,10 +48,21 @@ export function settleEncounterSides(sql) {
 
 const BOARD_SIDE = { 12: INVADER_SIDE, 13: DEFENDER_SIDE };
 
+// Returns each row's earlier time (0: none), what revokeEncounters needs to take this write back.
 export function recordEncounter(sql, now, side, accounts) {
-  for (const account of new Set(accounts)) {
+  return [...new Set(accounts)].map((account) => {
+    const earlier = sql.all('SELECT * FROM invasion_encounters WHERE account = ?', account).find((r) => r.side === side)?.at ?? 0;
     sql.run(`INSERT INTO invasion_encounters (account, side, at) VALUES (?, ?, ?)
       ON CONFLICT(account, side) DO UPDATE SET at = excluded.at`, account, side, now);
+    return [account, side, earlier];
+  });
+}
+
+// A row a later admission wrote again is left to it.
+export function revokeEncounters(sql, at, written) {
+  for (const [account, side, earlier] of written) {
+    if (earlier) sql.run('UPDATE invasion_encounters SET at = ? WHERE account = ? AND side = ? AND at = ?', earlier, account, side, at);
+    else sql.run('DELETE FROM invasion_encounters WHERE account = ? AND side = ? AND at = ?', account, side, at);
   }
 }
 

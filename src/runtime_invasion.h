@@ -1,11 +1,11 @@
-/* Invasion (docs/ONLINE.md, Invasion): the game's own invader join. The trap at the store of join_game_invader
- * (script_hook.cpp) reports every join the game starts; the launcher's Invade turns the join of its room into an invader
- * join, at that trap or, for an invitation, whose message carries no flag, at the room.join. The trap at the store of is_invader in the
- * Join_Invite request then makes the request to the host an invader request; an invitation into a running mission gets
- * the game's own Invade flag at the menu manager's run_game, so its request, spawn and results are the invader's. The decision follows the squad's NP session id through the game's session join and its room lookup to the
- * room.join, which carries the role; the game's own Invade Mission joins its room-list entry directly, so its decision
- * binds the next room.join. An invasion that fails stays failed for that squad until an explicit cooperative
- * join of it; it is never joined cooperatively by a retry. */
+/* Invasion (docs/ONLINE.md, Invasion): the game's own invader join. The trap where a mission screen stores join_invader
+ * (script_hook.cpp) reports the player's choice; the game's own Invade Mission joins its room-list entry directly, so
+ * that decision binds the next room.join. The launcher's Invade is an invitation, which passes no mission screen: it is
+ * decided at the room.join of its squad, which the NP session's join and room lookup name. The trap at the store of
+ * is_invader in the Join_Invite request then makes the request to the host an invader request; an invitation into a
+ * running mission gets the game's own Invade flag at the menu manager's run_game, so its request, spawn and results are
+ * the invader's. An invasion that fails stays failed for that squad until the player's own new join of it (every session
+ * invitation event is one; the game's retries make none); it is never joined cooperatively by a retry. */
 #ifndef ALN_RUNTIME_INVASION_H
 #define ALN_RUNTIME_INVASION_H
 
@@ -34,10 +34,11 @@ void runtime_invasion_set_blocker(const char *(*blocker)(void));
 /* Millisecond clock, for tests; NULL restores the steady clock. */
 void runtime_invasion_set_clock(uint64_t (*now_ms)(void));
 
-/* At the game's store of join_game_invader: `session` is the join message's join_game (NULL when unreadable) and `flag`
- * its join_invader (INVASION_FLAG_*; ABSENT for the join of an invitation, which carries none). Returns the flag to
- * store: 1 invader, 0 cooperative. Only the launcher's own session is turned into an invader join. */
-int runtime_invasion_join(const char *session, int flag);
+/* A mission screen's join choice (1 Invade Mission, 0 Enter Mission); it names its room later, not a session. */
+void runtime_invasion_choose(int invade);
+/* The player asked to join the squad of NP session `session` cooperatively (an accepted invitation or a Join), before
+ * the game is told: it supersedes an unfinished or failed Invade of that squad. */
+void runtime_invasion_cooperative_request(const char *session);
 /* NpWebApi session join of `session`: 0 refuses it. Refused only for a squad whose invasion failed or is refused; the
  * join that precedes the game's own invader join is let through and waits for it. */
 int runtime_invasion_session_join(const char *session);
@@ -75,6 +76,10 @@ unsigned runtime_invasion_native_count(int event);
 
 /* The lobby's answer to the invader room.join of `room`: code is NULL when admitted. */
 void runtime_invasion_room_result(uint64_t room, int admitted, const char *code);
+/* 1 while the player and the game still wait for the answer to the invader room.join sent for `room`. */
+int runtime_invasion_join_wanted(uint64_t room);
+/* The game left `room` (0: any) or went offline before that answer: no notice, and its retries stay refused. */
+void runtime_invasion_join_abandoned(uint64_t room);
 /* While a failed invader join is still refused, logs `what` the game did next with the time since the failure (the
  * failed-join screen's evidence); 0 otherwise. */
 int runtime_invasion_after_failure(const char *what);

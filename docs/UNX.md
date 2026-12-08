@@ -7,7 +7,9 @@ ever sent to the original hosts or to Sony.
 
 Status: implemented and tested headlessly (protocol, router, virtual endpoint, Worker, integrity bookkeeping, and the
 real game entry points against a loopback lobby). Country statistics, leagues, mission statistics and the Ark Ship and
-Invasion boards are served. None of the on-screen behaviour has been played yet; see "Manual validation".
+Invasion boards are served. Played by hand so far: the Battles map's online missions and the storing of the Invasion and
+Defense scores (CUSA00062 1.06, Windows, two instances on one PC; docs/ONLINE.md, What has been played). The ranking
+screens are listed under "Manual validation".
 
 **CONFIRMED** below means read from the game's code or scripts (executables and `stream.dat` of all three builds, checked
 by `tests/unx_static_tests.py`); **ASSUMED** is an inference.
@@ -95,6 +97,26 @@ accepted mission by the country the player chose (`unx_country`); a player witho
 The table's AVERAGE XP column prints `score` and the ranking sorts by `score_ratio`, so the Worker sends both as the average
 XP per counted player (`score` rounded down); only the kill totals are sums. `score_ratio` as an average is a replacement
 rule: its original definition is not in the client. `previous_stats` is the newest snapshot at least five minutes old; snapshots are taken at most every ten minutes.
+
+### Country map selection
+
+The Country screen does not compute a country from the cursor's position. Its render script draws the map into a
+material target, and the engine's `Node_Read_Pixel` copies the 4 bytes under the cursor with a command processor DMA from
+that target's tiled guest address (CONFIRMED in the executables and scripts of all three builds). The value is the 1-based
+position in the screen's own list of 60 countries (the order of `src/net/countries.cpp`), which gives the name, flag,
+highlight and ranking row; China has no highlight in the original. The rendered contents exist only in the host image, so
+the GPU layer answers such a copy from it (`TextureCache::ReadTargetTexel`); copied from guest memory, the value was
+stale and named another country. Only the one texel is copied, and the render target keeps it unless a buffer wrote
+that memory after the target's last draw. The log names each value change (`GPU: render target texel read ...`) and each
+copy inside a render target that was not answered from it (`... not read from its image: <reason>`).
+
+The map is informational: the screen takes the left stick, the right stick (zoom) and the directional pad, and neither
+Cross / A nor Square / X does anything on it, as in the original (CONFIRMED in the scripts of all three builds).
+
+Checked statically and headlessly (`tests/country_map_static_tests.py`, `tests/texel_readback_tests.cpp`). Selection
+worked in a running game at 2560x1440 before any mission; after missions it named wrong countries at 1280x720, and the
+correction for that is **not yet verified in a running game**. Dark patches and lines seen on the map in the same run are
+not explained.
 
 ## Mission statistics and leagues
 
@@ -331,7 +353,8 @@ of the error the game prints for a broken record).
   connection closed first). `Invasion: the game lists online mission` and `the game refused an online mission` come from the
   game's own add path; a record dropped silently by the event helper (another `host_platform` or `test_mode`, no `base_type`
   or `base_id`) leaves none of them.
-- **Not verified in a running game**, and the Worker needs its schema 18 deployed.
+- Seen live on CUSA00062 1.06 (manual test, 2026-12-07, Windows, two instances on one PC): the map listed the other
+  instance's squad and Invade Mission entered it. The Worker needs its schema 18.
 
 ## Character integrity
 
@@ -431,8 +454,9 @@ The Worker's `unx_players.country` is the player's country; the launcher and the
 - Not verified on 1.00 and KR: the request manager's poll loop and the result callback (the entry converter and the call
   setup are byte-identical in all three builds, checked). The two game-data calls are not served.
 - Invasion: the mission screen's `INVASION: Allowed` is the original PvP setting. The invader's join is the game's own
-  (docs/ONLINE.md, Invasion); the lobby judges it and the two Invasion leaderboards are served. No invasion match has been
-  played yet.
+  (docs/ONLINE.md, Invasion); the lobby judges it and the two Invasion leaderboards are served. In the 2026-12-07 manual
+  test (CUSA00062 1.06, Windows, two instances on one PC) an invasion was played and boards 12 and 13 each stored a
+  score. Other builds, Linux and two PCs have not been played.
 
 ## How the port serves it
 
@@ -591,7 +615,8 @@ a character's integrity; `score.record`, `submitMissionEndStats`, `login` and `j
 2. Use a **verified** character: create a new one in this session (an older save is unknown and is kept apart, see
    Character integrity). Set the Country in the launcher's Online page first.
 3. Open RANKINGS > COUNTRY, ARK SHIP, INVASION and LEAGUES. Empty boards finish loading and show their empty state;
-   LEAGUES shows NO ACTIVE LEAGUE. The log shows `NpScore: score.range board N -> ok` lines for the boards.
+   LEAGUES shows NO ACTIVE LEAGUE. The log shows `NpScore: score.range board N -> ok` lines for the boards. On the
+   COUNTRY map, the cursor over a country shows that country's name and flag.
 4. Finish one normal mission with at least one alien killed. `UNX: submitMissionEndStats -> ok` appears and LEAGUES shows you
    alone with your XP; COUNTRY shows your country. A mission that failed to submit is resent with the same identity and
    counts once. Finish an Ark Ship run: `NpScore: score.record board N -> ok`, and the board lists your score; Friends Only

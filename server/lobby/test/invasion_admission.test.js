@@ -64,6 +64,7 @@ function invade(guest, session) {
 function unsidedEncounters(sql) {
   sql.run('DROP TABLE invasion_encounters');
   sql.run('CREATE TABLE invasion_encounters (account TEXT PRIMARY KEY, at INTEGER NOT NULL)');
+  sql.run('ALTER TABLE members DROP COLUMN admission');
   sql.run(`UPDATE meta SET v = '15' WHERE k = 'schema'`);
 }
 
@@ -90,7 +91,7 @@ test('the deployed database: the invader join failed at the encounter write and 
   const guest = verified(env, 'SauloB');
   assert.equal(invade(guest, session).code, 'internal');
   assertNothingAdmitted(env, host, guest, room);
-  assert.match(logs.join('\n'), /internal error in room\.join \d+: stage admission, schema 15\/18, nothing stored: Error: .*invasion_encounters has no column named side/);
+  assert.match(logs.join('\n'), /internal error in room\.join \d+: stage admission, schema 15\/19, nothing stored: Error: .*invasion_encounters has no column named side/);
   assert.doesNotMatch(logs.join('\n'), /SauloB|198\.51\.100|secret/);
 });
 
@@ -99,9 +100,10 @@ test('the Worker restarted on that database repairs the table and the same seque
   env.host.sql.run('DROP TABLE invasion_encounters');
   env.host.sql.run('CREATE TABLE invasion_encounters (account TEXT PRIMARY KEY, at INTEGER NOT NULL)');
   env.host.sql.run(`INSERT INTO invasion_encounters VALUES ('old', ?)`, env.clock.now);
+  env.host.sql.run('ALTER TABLE members DROP COLUMN admission');
   env.host.sql.run(`UPDATE meta SET v = '15' WHERE k = 'schema'`);
   const lobby = new Lobby(env.host);
-  assert.equal(lobby.meta('schema'), '18');
+  assert.equal(lobby.meta('schema'), '19');
   assert.deepEqual(encounters(env), [{ account: 'old', side: 'unknown' }]);
   env.lobby = lobby;
   const restarted = { ...env, connect: (ip) => Object.assign(env.connect(ip), { lobby }) };
@@ -114,7 +116,7 @@ test('the Worker restarted on that database repairs the table and the same seque
   assert.deepEqual(host.events('room.member_joined').map((e) => e.member.role), ['invader']);
   assert.equal(host.events('peer').length, 1);
   assert.deepEqual(encounters(env).filter((e) => e.account !== 'old').map((e) => e.side).sort(), ['defender', 'invader']);
-  assert.equal(new Lobby(env.host).meta('schema'), '18');
+  assert.equal(new Lobby(env.host).meta('schema'), '19');
 });
 
 test('a failure after the seat was written rolls the whole admission back; a retry then succeeds', () => {
@@ -142,7 +144,7 @@ test('a failure after the seat was written rolls the whole admission back; a ret
   assert.equal(sql.get('SELECT peak_members FROM rooms WHERE id = ?', Number(room)).peak_members, peak);
   assert.deepEqual(host.events('room.member_joined'), []);
   assert.deepEqual(mate.events('room.member_joined'), []);
-  assert.match(logs.join('\n'), /stage admission, schema 18\/18, nothing stored: Error: storage interrupted/);
+  assert.match(logs.join('\n'), /stage admission, schema 19\/19, nothing stored: Error: storage interrupted/);
   const again = guest.call('room.join', { room, role: 'invader' });
   assert.equal(again.code, 'ok');
   assert.equal(host.events('room.member_joined').length, 1);
@@ -193,7 +195,7 @@ test('a failing event after the answer is logged, the seat stays and the joiner 
   assert.equal(invade(guest, session).code, 'ok');
   assert.equal(guest.inbox.slice(before).filter((m) => 're' in m).length, 0);
   assert.deepEqual(seats(env, room).map((s) => s.role), ['', 'invader']);
-  assert.match(logs.join('\n'), /internal error in room\.join -: stage admission events, schema 18\/18, stored before the failure/);
+  assert.match(logs.join('\n'), /internal error in room\.join -: stage admission events, schema 19\/19, stored before the failure/);
 });
 
 test('a cooperative join of the same squad is unchanged and records no encounter', () => {
@@ -224,7 +226,7 @@ for (const side of ['invader', 'defender']) {
     const guest = verified(env, 'SauloB');
     assert.equal(invade(guest, session).code, 'internal');
     assertNothingAdmitted(env, host, guest, room);
-    assert.match(logs.join('\n'), /stage admission, schema 18\/18, nothing stored: Error: storage interrupted/);
+    assert.match(logs.join('\n'), /stage admission, schema 19\/19, nothing stored: Error: storage interrupted/);
     assert.equal(guest.call('room.join', { room, role: 'invader' }).code, 'ok');
     assert.deepEqual(host.events('room.member_joined').map((e) => e.member.role), ['invader']);
     assert.equal(host.events('peer').length, 1);

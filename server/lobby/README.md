@@ -55,10 +55,11 @@ node --test "test/*.test.js"              # protocol, rooms, builds, friends, re
 
 `node local/server.js --test-admin` also answers the `/admin` API on that loopback server, with the token in
 `ALN_TEST_ADMIN_TOKEN` (16 characters or more); `tools\test.ps1` and `tools/build.sh --test` set a random one per run so
-the launcher's bug report tests can act as the developer. The production Worker never reads that variable.
+the launcher's bug report tests can act as the developer. The production Worker never reads that variable. The same flag
+lets a test client send `test.lose_join_answer`, which drops its connection before its next `room.join` is answered.
 
 `node tests/worker_do_migration_tests.mjs <wrangler/bin/wrangler.js>` (run by `tools\test.ps1` and `tools/build.sh --test`
-when Wrangler is installed) checks the bug report tables on real workerd: `wrangler dev --local` from copies in a temporary
+when Wrangler is installed) checks the bug report tables, and an invasion's membership and ranking eligibility, on real workerd: `wrangler dev --local` from copies in a temporary
 folder files reports on the Worker from before Lote 11, then opens the same Durable Object storage with this one, twice.
 It deploys nothing and keeps Wrangler's configuration, logs and registry in that folder.
 
@@ -93,7 +94,7 @@ Every protection is invisible to a client that behaves; limits live in memory (`
 - **Connections**: 16 sockets and 20 new accounts per day per address group; frames of 32 KB (160 KB for a bug report).
 - **Sign-in**: per account 12 then 1 per 15 s, counted after the secret matched (nobody can lock another account out);
   an unknown lobby protocol (`proto`) or game (`wrong_game`) is refused and counted once per address per 10 minutes.
-- **Requests**: 60 burst then 20/s per socket; room operations 30 then 1/s; `room.create` 6 then 1 per 20 s per account
+- **Requests**: 60 burst then 20/s per socket; room operations 30 then 1/s (leaving the seat the socket holds is free); `room.create` 6 then 1 per 20 s per account
   (20 then 1 per 6 s per address); `room.join` 20 then 1 per 5 s per account; `rooms.list` 6 then 1 per 5 s per account
   (60 then 3/s per address).
 - **Writes**: unchanged `udp`, `room.set_internal`, `room.set_external`, `session.create`, `invite.answer` and `invite.used`
