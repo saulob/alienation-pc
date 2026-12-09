@@ -906,9 +906,11 @@ void TestKeyManagementFlow(const fs::path& base) {
 }
 
 void TestLauncherPieces(const fs::path& base) {
-    CHECK(std::size(kPageOrder) >= 5 && kPageOrder[std::size(kPageOrder) - 3] == PageId::kTrophies &&
-          kPageOrder[std::size(kPageOrder) - 2] == PageId::kBugReport && kPageOrder[std::size(kPageOrder) - 1] == PageId::kAbout &&
-          kPageOrder[std::size(kPageOrder) - 4] == PageId::kControls && kPageOrder[std::size(kPageOrder) - 5] == PageId::kOnline);
+    const std::vector<std::string> expected = {"Play",     "DLC",    "Display",  "Graphics", "Gameplay",   "Cheats",
+                                               "Online",   "Rankings", "Controls", "Trophies", "Bug Report", "About"};
+    std::vector<std::string> actual;
+    for (const PageId page : kPageOrder) actual.emplace_back(PageName(page));
+    CHECK(actual == expected);
     CHECK(std::string(PageName(PageId::kTrophies)) == "Trophies");
     AlnPng::Image image;
     CHECK(!AlnPng::LoadRgba((base / "missing.png").string().c_str(), image));

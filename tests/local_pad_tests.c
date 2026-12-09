@@ -43,6 +43,8 @@ static int options_shortcut=ALN_OPTIONS_SHORTCUT_DEFAULT;
 int alngpu_overlay_captures_input(void) { return overlay_captures; }
 static int window_unfocused;
 int alngpu_window_unfocused(void) { return window_unfocused; }
+static int session_always_focused;
+int alngpu_session_always_focused(void) { return session_always_focused; }
 uint32_t alngpu_options_shortcut_buttons(void) { return aln_options_shortcut(options_shortcut)->buttons; }
 static int visual_diag_key=SDL_SCANCODE_F3;
 int alngpu_visual_diag_key(void) { return visual_diag_key; }
@@ -131,17 +133,6 @@ static void left_trigger(Virtual v, int value) {
     SDL_UpdateJoysticks();
 }
 
-/* The environment the runtime's getenv reads; an empty value counts as unset. */
-static void set_gamescope(const char *value) {
-#ifdef _WIN32
-    char entry[64];
-    snprintf(entry,sizeof(entry),"GAMESCOPE_WAYLAND_DISPLAY=%s",value);
-    CHECK(_putenv(entry)==0);
-#else
-    CHECK(setenv("GAMESCOPE_WAYLAND_DISPLAY",value,1)==0);
-#endif
-}
-
 /* Two game instances see one controller: the window without the focus reads nothing, and what is still held when the
  * focus returns is not a new press. SDL itself filters nothing here (no window), so this is the runtime's own gate. */
 static void focus_tests(Virtual v, int32_t handle) {
@@ -172,14 +163,16 @@ static void focus_tests(Virtual v, int32_t handle) {
     CHECK(buttons(handle,NULL)==BTN_CROSS);
     press(v,SDL_GAMEPAD_BUTTON_SOUTH,false);
 
-    set_gamescope("gamescope-0");
+    session_always_focused=1;
     window_unfocused=1;
     press(v,SDL_GAMEPAD_BUTTON_SOUTH,true);
     CHECK(buttons(handle,NULL)==BTN_CROSS);
     press(v,SDL_GAMEPAD_BUTTON_SOUTH,false);
-    set_gamescope("");
+    session_always_focused=0;
+    CHECK(buttons(handle,NULL)==0);
 
     SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","1");
+    CHECK(buttons(handle,NULL)==0);
     press(v,SDL_GAMEPAD_BUTTON_SOUTH,true);
     CHECK(buttons(handle,NULL)==BTN_CROSS);
     press(v,SDL_GAMEPAD_BUTTON_SOUTH,false);

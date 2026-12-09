@@ -32,7 +32,9 @@ std::string ReadSource(const char* path) {
     std::ifstream file(std::string(ALN_SOURCE_DIR) + "/" + path, std::ios::binary);
     std::ostringstream text;
     text << file.rdbuf();
-    return text.str();
+    std::string result = text.str();
+    std::erase(result, '\r');
+    return result;
 }
 
 bool Contains(const std::string& text, const std::string& needle) {
@@ -575,6 +577,19 @@ void TestWindowAndVsyncRecreationsStayRequired() {
     CHECK(health != std::string::npos && !Contains(header.substr(health, header.find("/// Linux session facts") - health), "Gamescope()"));
 }
 
+void TestSessionAlwaysFocused() {
+    using AlnPresent::SessionAlwaysFocused;
+    CHECK(SessionAlwaysFocused("gamescope-0", nullptr));
+    CHECK(SessionAlwaysFocused(nullptr, "gamescope"));
+    CHECK(SessionAlwaysFocused("", "KDE:gamescope"));
+    CHECK(!SessionAlwaysFocused(nullptr, nullptr));
+    CHECK(!SessionAlwaysFocused("", "KDE"));
+    // The controller focus gate asks that one answer.
+    CHECK(Contains(ReadSource("gpu/shim/alngpu.cpp"), "return AlnPresent::SessionAlwaysFocused() ? 1 : 0;"));
+    CHECK(InOrder(ReadSource("src/runtime_pad.c"), "static bool input_away(void) {",
+                  "return !alngpu_session_always_focused();"));
+}
+
 void TestPadSamplingUntouched() {
     const std::string pad = ReadSource("src/runtime_pad.c");
     CHECK(!Contains(pad, "Gamescope") && !Contains(pad, "gamescope"));
@@ -715,6 +730,7 @@ int main() {
     TestAcquiredImageIsAlwaysConsumed();
     TestLoadingFrameHonorsPendingRecreation();
     TestWindowAndVsyncRecreationsStayRequired();
+    TestSessionAlwaysFocused();
     TestPadSamplingUntouched();
     TestBctmsrReportSizes();
     TestBctmsrUltrawide();

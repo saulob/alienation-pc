@@ -47,7 +47,9 @@ std::string ReadSource(const char* path) {
     std::ifstream file(std::string(ALN_SOURCE_DIR) + "/" + path, std::ios::binary);
     std::ostringstream text;
     text << file.rdbuf();
-    return text.str();
+    std::string result = text.str();
+    std::erase(result, '\r');
+    return result;
 }
 
 bool Contains(const std::string& text, const std::string& needle) {

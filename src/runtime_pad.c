@@ -316,11 +316,10 @@ static uint32_t options_shortcut_hidden(int slot, SDL_Gamepad *g) {
     return aln_options_shortcut_hide(&slots[slot].options_shortcut,shortcut,held);
 }
 /* SDL drops new presses without keyboard focus but keeps what was already held, so an unfocused window reads nothing.
- * SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 asks for background play; under Gamescope the one game is never held back. */
+ * SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 asks for background play. */
 static bool input_away(void) {
     if (!alngpu_window_unfocused() || SDL_GetHintBoolean(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,false)) return false;
-    const char *gamescope=getenv("GAMESCOPE_WAYLAND_DISPLAY"), *desktop=getenv("XDG_CURRENT_DESKTOP");
-    return !(gamescope && *gamescope) && !(desktop && strstr(desktop,"gamescope"));
+    return !alngpu_session_always_focused();
 }
 static void sample_host(int slot, PadData *d, bool away) {
     memset(d,0,sizeof(*d));
