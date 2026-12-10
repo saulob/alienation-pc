@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdlib>
+#include "aln_draw_load.h"
 #include "aln_threads.h"
 
 #include <array>
@@ -118,6 +119,7 @@ public:
             }
         }
         const u64 waited = __rdtsc() - start;
+        AlnDrawLoad::draw_recording_wait_ticks.fetch_add(waited, std::memory_order_relaxed);
         drain_cycles += waited;
         cycles_by_reason[slot] += waited;
     }
@@ -137,7 +139,7 @@ public:
     /// Statistics (stage A): packets, drains that had to wait, cycles waited, cycles stage B
     /// spent running packets.
     u64 packets = 0, drains = 0, drain_cycles = 0;
-    std::atomic<u64> busy_cycles{0};
+    std::atomic<u64>& busy_cycles = AlnDrawLoad::draw_recording_busy_ticks;
 
 private:
     struct Header {

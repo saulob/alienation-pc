@@ -21,6 +21,7 @@
 #include "aln_fault_mark.h"
 #include "aln_frame_pacing.h"
 #include "aln_flip_stall.h"
+#include "aln_draw_load.h"
 #include "aln_frame_report.h"
 #include "aln_latency_trace.h"
 #include "aln_perf_counters.h"
@@ -797,6 +798,10 @@ AlnPerf::Metrics PerfMetrics() {
     m[AlnPerf::BatchedWaits] = load(readbacks.batched_waits);
     m[AlnPerf::FullOverwrites] = load(readbacks.full_overwrites);
     m[AlnPerf::EarlySubmits] = load(readbacks.early_submits);
+    m[AlnPerf::EarlySubmitNs] = load(readbacks.early_submit_ns);
+    m[AlnPerf::DrawRecordingBusyNs] = AlnDrawLoad::TicksToNs(load(AlnDrawLoad::draw_recording_busy_ticks));
+    m[AlnPerf::DrawRecordingWaitNs] = AlnDrawLoad::TicksToNs(load(AlnDrawLoad::draw_recording_wait_ticks));
+    m[AlnPerf::RecorderBusyNs] = load(AlnDrawLoad::recorder_busy_ns);
     m[AlnPerf::ImageUploadBytes] = load(AlnStats::image_upload_bytes);
     m[AlnPerf::BufferUploadBytes] = load(AlnStats::buffer_upload_bytes);
     m[AlnPerf::PipelinesBuilt] = load(AlnStats::pipelines_built);

@@ -12,6 +12,7 @@
 #include <functional>
 
 #include "aln_copy_pool.h"
+#include "aln_draw_load.h"
 #include "aln_flip_stall.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "aln_toggles.h"
@@ -401,7 +402,9 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
             recorder_busy = true;
         }
         // current_cmdbuf only changes after SyncRecording(), which waits for this thread.
+        const u64 executing = AlnDrawLoad::SteadyNs();
         chunk->Execute(current_cmdbuf);
+        AlnDrawLoad::recorder_busy_ns.fetch_add(AlnDrawLoad::SteadyNs() - executing, std::memory_order_relaxed);
         {
             std::scoped_lock lk{recorder_mutex};
             free_chunks.push_back(std::move(chunk));

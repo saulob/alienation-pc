@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "aln_draw_load.h"
 #include "aln_perf_monitor.h"
 
 namespace {
@@ -46,7 +47,7 @@ constexpr std::uint64_t Ms = 1000000;
 // What a frame costs on top of a healthy one, in the units of the monitor's counters.
 struct Extra {
     double readback_ms = 0, present_slot_ms = 0, acquire_ms = 0, upload_ms = 0, pipeline_ms = 0, background_ms = 0,
-           file_ms = 0, save_ms = 0, idle_ms = 0, gpu_cpu_ms = 0;
+           file_ms = 0, save_ms = 0, idle_ms = 0, gpu_cpu_ms = 0, early_ms = 0, draw_busy_ms = 0;
     std::uint64_t evictions = 0, recreations = 0, uploads = 0, pipelines = 0, saves = 0;
 };
 
@@ -120,6 +121,9 @@ struct Sim {
         m[FileReadNs] += N(extra.file_ms);
         m[SaveOps] += extra.saves;
         m[SaveNs] += N(extra.save_ms);
+        m[DrawRecordingBusyNs] += N(3.0 + extra.draw_busy_ms);
+        m[RecorderBusyNs] += N(2.0);
+        m[EarlySubmitNs] += N(extra.early_ms);
         monitor.OnFrame(ns, frame++, target, ctx | FrameContext(), m);
     }
 
@@ -332,6 +336,27 @@ void TestCausesMeasured() {
         const std::string unknown = Block(other.Finish(), "P1");
         CHECK(Has(unknown, "likely cause: unknown") && Has(unknown, "not counted as the cause"));
     }
+    {
+        // ALN-XALW6H: flushes of early submission, or the draw recording thread, hold the frames back: said as the
+        // draw pipeline threads', with the costs listed.
+        Sim sim;
+        sim.Run(10, 60);
+        sim.extra.early_ms = 12;
+        sim.Run(1, 30);
+        sim.extra = {};
+        sim.Run(10, 60);
+        const std::string block = Block(sim.Finish(), "P1");
+        CHECK(Has(block, "likely cause: early submissions (waits above included) (measured on the draw pipeline threads") &&
+              Has(block, "early submissions (waits above included) 0.00 -> "));
+        Sim busy;
+        busy.Run(10, 60);
+        busy.extra.draw_busy_ms = 12;
+        busy.Run(1, 30);
+        busy.extra = {};
+        busy.Run(10, 60);
+        const std::string recording = Block(busy.Finish(), "P1");
+        CHECK(Has(recording, "likely cause: draw recording thread work (measured on the draw pipeline threads"));
+    }
 }
 
 void TestStallsWithoutFrames() {
@@ -482,6 +507,130 @@ void TestCommandThreadMetrics() {
     CHECK(Has(block, "GPU thread CPU"));
 }
 
+namespace Load = AlnDrawLoad;
+
+// One draw in eight is sampled; shaders are counted, ordered by samples, bounded to a fixed table.
+void TestShaderSampler() {
+    Load::ShaderSampler sampler;
+    std::uint32_t due = 0;
+    for (int i = 0; i < 800; ++i) {
+        if (sampler.Due()) {
+            ++due;
+            sampler.Add(due % 4 ? Load::Kind::Draw : Load::Kind::GdsDispatch, 0x1000 + due % 4 / 2, 0x2000, 100 + due % 4);
+        }
+    }
+    CHECK(due == 100 && sampler.Samples() == 100 && sampler.Dropped() == 0);
+    const auto top = sampler.Top(8);
+    CHECK(top.size() == 3);
+    CHECK(top.size() == 3 && top[0].samples >= top[1].samples && top[1].samples >= top[2].samples);
+    std::uint64_t total = 0;
+    for (const auto& e : top) total += e.samples;
+    CHECK(total == 100);
+    sampler.Reset();
+    CHECK(sampler.Samples() == 0 && sampler.Top(8).empty());
+
+    // A scene with far more shaders than slots keeps its counts bounded and says how many it did not count.
+    Load::ShaderSampler many;
+    std::uint64_t added = 0;
+    for (std::uint64_t shader = 0; shader < 4000; ++shader) {
+        for (std::uint32_t i = 0; i < Load::ShaderSampler::Every; ++i) {
+            if (many.Due()) {
+                many.Add(Load::Kind::Draw, shader * 7919, shader * 104729, 3);
+                ++added;
+            }
+        }
+    }
+    CHECK(added == 4000 && many.Samples() + many.Dropped() == added);
+    CHECK(many.Dropped() > 0 && many.Top(1000).size() <= Load::ShaderSampler::Slots);
+}
+
+Load::Totals Heavy(std::uint64_t frames) {
+    Load::Totals t;
+    t.frames = frames;
+    t.draws = frames * 4275;
+    t.dispatches = frames * 63;
+    t.indirect_draws = frames * 12;
+    t.gds_dispatches = frames * 41;
+    t.early_submits = frames / 2;
+    t.early_ns = frames * 19'000;
+    t.readbacks = frames;
+    t.readback_waits = frames - 100;
+    t.readback_wait_ns = frames * 570'000;
+    t.draw_busy_ns = frames * 14'000'000;
+    t.draw_wait_ns = frames * 1'600'000;
+    t.recorder_busy_ns = frames * 7'200'000;
+    return t;
+}
+
+// The line a minute and the heavy-scene profile: exact text, quiet when nothing ran, profile bounded and only heavy.
+void TestDrawLoadReporter() {
+    using Clock = Load::Reporter::Clock;
+    Load::Reporter reporter;
+    Load::ShaderSampler sampler;
+    const Clock::time_point start{};
+    CHECK(reporter.Due(start));
+    CHECK(reporter.OnSubmit(start, {}, sampler, "").empty());
+    CHECK(!reporter.Due(start + std::chrono::seconds(59)) && reporter.Due(start + std::chrono::seconds(60)));
+    CHECK(reporter.OnSubmit(start + std::chrono::seconds(59), Heavy(3000), sampler, "").empty());
+
+    for (std::uint32_t i = 0; i < 64; ++i) {
+        if (sampler.Due()) sampler.Add(Load::Kind::Draw, 0xAAAA, 0xBBBB, 600);
+    }
+    for (std::uint32_t i = 0; i < 24; ++i) {
+        if (sampler.Due()) sampler.Add(Load::Kind::GdsDispatch, 0xCCCC, 0, 4);
+    }
+    const auto lines = reporter.OnSubmit(start + std::chrono::seconds(60), Heavy(3300), sampler, "Fort_Itaipu_M01 (1401)");
+    CHECK(lines.size() == 2);
+    if (lines.size() == 2) {
+        CHECK(lines[0] ==
+              "Draw pipeline, last 60 s: 3300 frames, 4275 draws a frame (12.0 indirect), 63 dispatches a frame (41.0 "
+              "with GDS); draw recording thread busy 77%, Vulkan recording thread busy 40%, GPU command thread waited "
+              "for the draw recording thread 9%; early submissions 1650 (62.7 ms, 0.1% of the time); readbacks 3300 "
+              "(3200 GPU waits, 1881.0 ms, 3.1%); mission Fort_Itaipu_M01 (1401); the map being open is not identified");
+        CHECK(lines[1].rfind("Heavy scene draw profile, last 60 s: 4275 draws a frame, one in 8 sampled (11 samples, 0 "
+                             "not counted); mission Fort_Itaipu_M01 (1401); top shaders: draw VS 000000000000aaaa PS "
+                             "000000000000bbbb 72.7% (600 vertices); GDS dispatch CS 000000000000cccc 27.3% (4 groups);",
+                             0) == 0);
+        std::printf("  %s\n  %s\n", lines[0].c_str(), lines[1].c_str());
+    }
+    CHECK(sampler.Samples() == 0);
+
+    // A light minute reports the load without a profile, whatever the sampler holds; no frames, no lines.
+    sampler.Add(Load::Kind::Draw, 1, 2, 3);
+    Load::Totals light = Heavy(3300);
+    light.draws = 3300 * 1590;
+    const auto quiet = reporter.OnSubmit(start + std::chrono::seconds(120), light, sampler, "");
+    CHECK(quiet.empty());
+    Load::Totals next = Heavy(6600);
+    next.draws = light.draws + 3300 * 1590;
+    const auto lightLines = reporter.OnSubmit(start + std::chrono::seconds(180), next, sampler, "");
+    CHECK(lightLines.size() == 1 && lightLines[0].find("1590 draws a frame") != std::string::npos &&
+          lightLines[0].find("mission not known") != std::string::npos);
+    CHECK(reporter.OnSubmit(start + std::chrono::seconds(240), next, sampler, "").empty());
+
+    // At most MaxProfiles profiles in a session.
+    std::uint64_t frames = 6600;
+    std::size_t profiles = 0;
+    for (std::uint32_t minute = 5; minute < 40; ++minute) {
+        frames += 3300;
+        for (std::uint32_t i = 0; i < 16; ++i) {
+            if (sampler.Due()) sampler.Add(Load::Kind::Draw, 5, 6, 7);
+        }
+        Load::Totals t = Heavy(frames);
+        for (const auto& line : reporter.OnSubmit(start + std::chrono::seconds(60 * minute), t, sampler, "")) {
+            profiles += line.rfind("Heavy scene draw profile", 0) == 0;
+        }
+    }
+    CHECK(profiles + 1 == Load::Reporter::MaxProfiles);
+}
+
+void TestTickClock() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    const double ns_per_tick = Load::tick_clock.NsPerTick();
+    CHECK(ns_per_tick > 0.05 && ns_per_tick < 5.0);
+    CHECK(Load::TicksToNs(0) == 0);
+}
+
 void TestSources() {
     const std::string header = ReadSource("gpu/shim/aln_perf_monitor.h");
     CHECK(!Has(header, "scheduler") && !Has(header, "fopen") && !Has(header, "vk::"));
@@ -499,6 +648,23 @@ void TestSources() {
     CHECK(Has(liverpool, "GetThreadTimes(GetCurrentThread()") && !Has(liverpool, "seq != NoSeq && AlnStats::enabled"));
     CHECK(Has(liverpool, "QueryThreadCycleTime(GetCurrentThread()"));
     CHECK(Has(ReadSource("gpu/shim/aln_early_submit.h"), "MaxFlushesPerSubmission"));
+    // ALN-XALW6H: the draw pipeline's load is counted where the threads work and read where the monitor samples.
+    CHECK(Has(driver, "m[AlnPerf::DrawRecordingBusyNs] = AlnDrawLoad::TicksToNs(") &&
+          Has(driver, "m[AlnPerf::RecorderBusyNs] = load(AlnDrawLoad::recorder_busy_ns);") &&
+          Has(driver, "m[AlnPerf::EarlySubmitNs] = load(readbacks.early_submit_ns);"));
+    CHECK(Has(ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h"),
+              "AlnDrawLoad::draw_recording_wait_ticks.fetch_add(waited") &&
+          Has(ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h"),
+              "& busy_cycles = AlnDrawLoad::draw_recording_busy_ticks"));
+    const std::string scheduler = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp");
+    CHECK(scheduler.find("AlnDrawLoad::SteadyNs();\n        chunk->Execute(current_cmdbuf);") != std::string::npos &&
+          Has(scheduler, "AlnDrawLoad::recorder_busy_ns.fetch_add("));
+    const std::string raster = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp");
+    CHECK(Count(raster, "if (draw_profile.Due()) {") == 4);
+    CHECK(Has(raster, "draw_load_report.Due(now)") && Has(raster, "draw_load_report.OnSubmit(now, DrawLoadTotals()"));
+    CHECK(Has(ReadSource("src/runtime_unx.cpp"), "extern \"C\" size_t runtime_mission_name(") &&
+          Has(ReadSource("src/runtime_unx.cpp"), "NoteMission(request[\"data\"][\"current_level\"].as_string()") &&
+          Has(ReadSource("src/aln_runtime_perf.h"), "size_t runtime_mission_name("));
     CHECK(Has(ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_swapchain.cpp"),
               "AlnPerfCounters::Scoped timing{AlnPerfCounters::acquire};"));
     CHECK(Has(ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp"), "AlnPerfCounters::queue_submit"));
@@ -525,6 +691,9 @@ int main() {
     TestRetention();
     TestSlowLogAndOverhead();
     TestCommandThreadMetrics();
+    TestShaderSampler();
+    TestDrawLoadReporter();
+    TestTickClock();
     TestSources();
     std::printf("perf monitor tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

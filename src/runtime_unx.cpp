@@ -14,6 +14,7 @@
 #include <mutex>
 #include <thread>
 
+#include "aln_runtime_perf.h"
 #include "net/lobby_link.h"
 #include "runtime_invasion.h"
 #include "runtime_online.h"
@@ -86,6 +87,15 @@ std::shared_ptr<Conn> Find(int32_t fd) {
 
 void DescribeShape(const net::Json& json, std::string& out, int depth);
 
+std::mutex g_mission_mutex;
+std::string g_mission;
+
+// The level and mission id the game announced last: the performance diagnostics name the mission with it.
+void NoteMission(const std::string& level, const std::string& base_id) {
+    std::lock_guard<std::mutex> lock(g_mission_mutex);
+    g_mission = level.empty() ? std::string() : level + (base_id.empty() ? "" : " (" + base_id + ")");
+}
+
 // One Worker call for the router. A transport failure (no answer, the link lost) makes the connection end, so the game's
 // own login retry starts over; an answer from the Worker, even a refusal, is the Worker's.
 unx::BackendReply AskWorker(const net::Json& request) {
@@ -96,6 +106,7 @@ unx::BackendReply AskWorker(const net::Json& request) {
     std::string code;
     const std::string req = request["req"].as_string();
     if (req == "createOnlineMission") {
+        NoteMission(request["data"]["current_level"].as_string(), request["data"]["base_id"].as_string());
         std::string shape;
         DescribeShape(request["data"], shape, 0);
         std::printf("UNX: createOnlineMission data from the game: %s\n", shape.substr(0, 900).c_str());
@@ -556,3 +567,12 @@ ALN_SYSV int32_t unx_resolve_ntoa(int32_t resolver, const char* host, uint8_t* a
 }
 
 } // namespace aln::online
+
+extern "C" size_t runtime_mission_name(char* out, size_t capacity) {
+    std::lock_guard<std::mutex> lock(aln::online::g_mission_mutex);
+    if (!out || capacity == 0) return 0;
+    const size_t length = std::min(aln::online::g_mission.size(), capacity - 1);
+    std::memcpy(out, aln::online::g_mission.data(), length);
+    out[length] = '\0';
+    return length;
+}

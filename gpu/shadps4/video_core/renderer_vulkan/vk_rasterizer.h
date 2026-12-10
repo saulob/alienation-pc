@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "aln_draw_load.h"
 #include "aln_early_submit.h"
 #include "aln_visual_diag.h"
 #include "common/recursive_lock.h"
@@ -521,6 +522,8 @@ private:
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
     std::unique_ptr<DrawPipe> draw_pipe;
     AlnEarlySubmit::Policy early_submit;
+    AlnDrawLoad::ShaderSampler draw_profile;
+    AlnDrawLoad::Reporter draw_load_report;
     AlnVisualDiag::Collector visual_diag;
 };
 

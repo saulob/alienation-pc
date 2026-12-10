@@ -22,7 +22,8 @@ struct Counters {
     // and invalidate_downloads. wait_ns is scheduler.Finish alone; each report resets wait_max_ns. blocked_waits counts
     // the waits that actually held the GPU command thread.
     std::atomic<std::uint64_t> write_fault_downloads{0}, invalidate_downloads{0}, wait_ns{0}, wait_max_ns{0},
-        batched_waits{0}, full_overwrites{0}, full_overwrite_bytes{0}, early_submits{0};
+        batched_waits{0}, full_overwrites{0}, full_overwrite_bytes{0}, early_submits{0}, early_submit_ns{0},
+        early_submit_limited{0};
 };
 
 inline void AddWait(Counters& c, std::uint64_t ns) {
@@ -39,7 +40,8 @@ struct Snapshot {
                   download_bytes = 0, download_ns = 0, write_throughs = 0, write_through_bytes = 0,
                   write_through_ns = 0, source_fallbacks = 0, other_fallbacks = 0;
     std::uint64_t write_fault_downloads = 0, invalidate_downloads = 0, wait_ns = 0, batched_waits = 0,
-                  full_overwrites = 0, full_overwrite_bytes = 0, early_submits = 0;
+                  full_overwrites = 0, full_overwrite_bytes = 0, early_submits = 0, early_submit_ns = 0,
+                  early_submit_limited = 0;
 
     bool Empty() const {
         return write_faults == 0 && downloads == 0 && write_throughs == 0 && source_fallbacks == 0 &&
@@ -59,7 +61,7 @@ inline Snapshot Take(const Counters& c) {
             load(c.write_through_ns),     load(c.source_fallbacks),      load(c.other_fallbacks),
             load(c.write_fault_downloads), load(c.invalidate_downloads), load(c.wait_ns),
             load(c.batched_waits),        load(c.full_overwrites),       load(c.full_overwrite_bytes),
-            load(c.early_submits)};
+            load(c.early_submits),        load(c.early_submit_ns),       load(c.early_submit_limited)};
 }
 
 inline Snapshot Since(const Snapshot& now, const Snapshot& before) {
@@ -81,7 +83,9 @@ inline Snapshot Since(const Snapshot& now, const Snapshot& before) {
             now.batched_waits - before.batched_waits,
             now.full_overwrites - before.full_overwrites,
             now.full_overwrite_bytes - before.full_overwrite_bytes,
-            now.early_submits - before.early_submits};
+            now.early_submits - before.early_submits,
+            now.early_submit_ns - before.early_submit_ns,
+            now.early_submit_limited - before.early_submit_limited};
 }
 
 /// Adds the time from construction to destruction to `total`.
@@ -130,18 +134,20 @@ inline std::string ReadbackLine(bool window_closed, int seconds, const Snapshot&
     const auto u = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
     const double avg_ms = window.download_waits ? window.wait_ns / 1e6 / double(window.download_waits) : 0.0;
     const std::uint64_t empty = window.downloads > window.download_waits ? window.downloads - window.download_waits : 0;
-    char text[768];
+    char text[1024];
     std::snprintf(text, sizeof(text),
                   "GPU buffer readbacks, %slast %d s: %llu requests (%llu write faults, %llu reads, %llu invalidations), "
                   "%llu GPU waits (%llu blocked, %.1f ms, max %.2f ms, avg %.2f ms), %.1f KiB, %llu without GPU data, "
-                  "%llu batched, %llu full overwrites (%.1f KiB), %llu early submissions; session: %llu requests, %llu "
-                  "GPU waits (%.1f ms, max %.2f ms), %llu full overwrites, %llu early submissions",
+                  "%llu batched, %llu full overwrites (%.1f KiB), %llu early submissions (%.1f ms submitting, %llu "
+                  "guest submissions at the time budget); session: %llu requests, %llu GPU waits (%.1f ms, max %.2f "
+                  "ms), %llu full overwrites, %llu early submissions (%.1f ms submitting)",
                   window_closed ? "window closed, " : "", seconds, u(window.downloads), u(window.write_fault_downloads),
                   u(window.read_downloads), u(window.invalidate_downloads), u(window.download_waits),
                   u(window.blocked_waits), window.wait_ns / 1e6, window_max_ns / 1e6, avg_ms, window.download_bytes / 1024.0,
                   u(empty), u(window.batched_waits), u(window.full_overwrites), window.full_overwrite_bytes / 1024.0,
-                  u(window.early_submits), u(session.downloads), u(session.download_waits), session.wait_ns / 1e6,
-                  session_max_ns / 1e6, u(session.full_overwrites), u(session.early_submits));
+                  u(window.early_submits), window.early_submit_ns / 1e6, u(window.early_submit_limited),
+                  u(session.downloads), u(session.download_waits), session.wait_ns / 1e6, session_max_ns / 1e6,
+                  u(session.full_overwrites), u(session.early_submits), session.early_submit_ns / 1e6);
     return text;
 }
 

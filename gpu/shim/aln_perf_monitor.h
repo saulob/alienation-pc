@@ -81,6 +81,10 @@ enum Metric : unsigned {
     SaveNs,
     VideoStarts,
     GpuCpuCycles, // exact thread cycles (Windows QueryThreadCycleTime); 0 elsewhere
+    DrawRecordingBusyNs, // draw recording thread running packets
+    DrawRecordingWaitNs, // GPU command thread waiting for the draw recording thread
+    RecorderBusyNs,      // Vulkan recording thread executing chunks
+    EarlySubmitNs,       // flushes of early submission, their waits included
     MetricCount
 };
 
@@ -215,7 +219,7 @@ struct Span {
 };
 
 // Measured time a frame, grouped by the thread it holds back.
-enum class Group { GpuThread, GameThread, PresentThread, Background };
+enum class Group { GpuThread, GameThread, PresentThread, Background, DrawPipeline };
 
 struct Cost {
     const char* name;
@@ -239,6 +243,8 @@ inline std::vector<Cost> Costs(const Span& b, const Span& d) {
     return {
         {"GPU buffer readback waits", Group::GpuThread, ms(b, ReadbackWaitNs), ms(d, ReadbackWaitNs)},
         {"other GPU tick waits", Group::GpuThread, other_waits(b), other_waits(d)},
+        {"waits for the draw recording thread", Group::GpuThread, ms(b, DrawRecordingWaitNs),
+         ms(d, DrawRecordingWaitNs)},
         {"host copy waits", Group::GpuThread, ms(b, HostCopyWaitNs), ms(d, HostCopyWaitNs)},
         {"recording thread waits", Group::GpuThread, ms(b, RecordingWaitNs), ms(d, RecordingWaitNs)},
         {"presentation slot waits", Group::GpuThread, ms(b, PresentWaitNs), ms(d, PresentWaitNs)},
@@ -249,6 +255,9 @@ inline std::vector<Cost> Costs(const Span& b, const Span& d) {
         {"texture upload preparation", Group::GpuThread, ms(b, UploadNs), ms(d, UploadNs)},
         {"queue submission", Group::GpuThread, ms(b, QueueSubmitNs), ms(d, QueueSubmitNs)},
         {"other GPU command thread CPU", Group::GpuThread, other_cpu(b), other_cpu(d)},
+        {"early submissions (waits above included)", Group::DrawPipeline, ms(b, EarlySubmitNs), ms(d, EarlySubmitNs)},
+        {"draw recording thread work", Group::DrawPipeline, ms(b, DrawRecordingBusyNs), ms(d, DrawRecordingBusyNs)},
+        {"Vulkan recording thread work", Group::DrawPipeline, ms(b, RecorderBusyNs), ms(d, RecorderBusyNs)},
         {"simulation stepper", Group::GameThread, PerFrameMs(b, StepperUs, 1e-3), PerFrameMs(d, StepperUs, 1e-3)},
         {"file reads (asset streaming)", Group::GameThread, ms(b, FileReadNs), ms(d, FileReadNs)},
         {"save data operations", Group::GameThread, ms(b, SaveNs), ms(d, SaveNs)},
@@ -270,7 +279,7 @@ inline Attribution Attribute(const Span& before, const Span& slow, double expect
     Attribution a;
     const std::vector<Cost> costs = Costs(before, slow);
     const double excess = std::max(0.0, slow.FrameMs() - expected_ms);
-    const Cost* best[4] = {};
+    const Cost* best[5] = {};
     for (const Cost& c : costs) {
         if (c.before > 0.005 || c.during > 0.005)
             a.costs += Fmt("%s%s %.2f -> %.2f", a.costs.empty() ? "" : ", ", c.name, c.before, c.during);
@@ -278,6 +287,12 @@ inline Attribution Attribute(const Span& before, const Span& slow, double expect
         if (!b || c.Growth() > b->Growth()) b = &c;
     }
     const Cost* gpu = best[unsigned(Group::GpuThread)];
+    const char* where = "the GPU command thread";
+    if (const Cost* pipe = best[unsigned(Group::DrawPipeline)];
+        pipe && pipe->Growth() > std::max(0.0, gpu ? gpu->Growth() : 0.0)) {
+        gpu = pipe;
+        where = "the draw pipeline threads";
+    }
     const Cost* game = best[unsigned(Group::GameThread)];
     const Cost* present = best[unsigned(Group::PresentThread)];
     const Cost* background = best[unsigned(Group::Background)];
@@ -285,9 +300,9 @@ inline Attribution Attribute(const Span& before, const Span& slow, double expect
     if (excess <= 0) {
         a.cause = "unknown (the frames did not run over on average)";
     } else if (gpu && gpu->Growth() >= 0.5 * excess) {
-        a.cause = Fmt("%s (measured on the GPU command thread: +%.2f ms a slow frame, at least half of the %.2f ms "
+        a.cause = Fmt("%s (measured on %s: +%.2f ms a slow frame, at least half of the %.2f ms "
                       "they ran over)",
-                      gpu->name, gpu->Growth(), excess);
+                      gpu->name, where, gpu->Growth(), excess);
     } else if (gpu && gpu->Growth() >= 0.2 * excess) {
         a.cause = Fmt("%s suspected (+%.2f ms of the %.2f ms over; the rest is not measured)", gpu->name, gpu->Growth(),
                       excess);

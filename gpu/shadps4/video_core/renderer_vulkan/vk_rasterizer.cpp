@@ -4,6 +4,7 @@
 #include <chrono>
 #include <memory>
 #include <xxhash.h>
+#include "aln_runtime_perf.h"
 #include "aln_toggles.h"
 #include "aln_write_through_stats.h"
 #include "log_line.h"
@@ -1029,6 +1030,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const u32 first_vertex = vertex_offset;
     const u32 first_instance = instance_offset;
     pipeline->TraceUse();
+    if (draw_profile.Due()) {
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        draw_profile.Add(AlnDrawLoad::Kind::Draw, vs_info.pgm_hash, ps ? ps->pgm_hash : 0,
+                         u64(num_indices) * num_instances);
+    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         const auto draw = [&] {
             if (is_indexed) {
@@ -1183,6 +1189,10 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
     const u64 counts_offset = count_address != 0 ? count_offset : 0;
     pipeline->TraceUse();
+    if (draw_profile.Due()) {
+        draw_profile.Add(AlnDrawLoad::Kind::IndirectDraw, stage_hash(Shader::SwStage::Vertex),
+                         stage_hash(Shader::SwStage::Fragment), max_count);
+    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         const auto draw = [&] {
             if (is_indexed) {
@@ -1278,6 +1288,10 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                               Common::GpuTrace::PackGroups(dim_x, dim_y, dim_z));
     }
     const bool bind_pipeline = scheduler.GetBoundState().BindComputePipeline(handle);
+    if (draw_profile.Due()) {
+        draw_profile.Add(UsesGds(cs) ? AlnDrawLoad::Kind::GdsDispatch : AlnDrawLoad::Kind::Dispatch, cs.pgm_hash, 0,
+                         u64(dim_x) * dim_y * dim_z);
+    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (bind_pipeline) {
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
@@ -1346,6 +1360,9 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     const u64 args_offset = base;
     pipeline->TraceUse(Common::GpuTrace::IndirectGroups);
     const bool bind_pipeline = scheduler.GetBoundState().BindComputePipeline(handle);
+    if (draw_profile.Due()) {
+        draw_profile.Add(UsesGds(cs) ? AlnDrawLoad::Kind::GdsDispatch : AlnDrawLoad::Kind::Dispatch, cs.pgm_hash, 0, 0);
+    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (bind_pipeline) {
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
@@ -1371,6 +1388,32 @@ void Rasterizer::Finish() {
     scheduler.Finish();
 }
 
+namespace {
+AlnDrawLoad::Totals DrawLoadTotals() {
+    const auto load = [](const auto& value) { return std::uint64_t(value.load(std::memory_order_relaxed)); };
+    const auto& readbacks = AlnWriteThroughStats::counters;
+    const auto& visual = AlnVisualDiag::counters;
+    return {load(AlnStats::guest_flip_requests),
+            load(AlnStats::draws),
+            load(AlnStats::dispatches),
+            load(visual[std::size_t(AlnVisualDiag::Count::IndirectDraws)]),
+            load(visual[std::size_t(AlnVisualDiag::Count::GdsDispatches)]),
+            load(readbacks.early_submits),
+            load(readbacks.early_submit_ns),
+            load(readbacks.downloads),
+            load(readbacks.download_waits),
+            load(readbacks.wait_ns),
+            AlnDrawLoad::TicksToNs(load(AlnDrawLoad::draw_recording_busy_ticks)),
+            AlnDrawLoad::TicksToNs(load(AlnDrawLoad::draw_recording_wait_ticks)),
+            load(AlnDrawLoad::recorder_busy_ns)};
+}
+
+std::string MissionName() {
+    char name[96];
+    return std::string(name, runtime_mission_name(name, sizeof(name)));
+}
+} // namespace
+
 void Rasterizer::EndRecordedCommand() {
     scheduler.KickRecording();
     if (AlnToggle::Disabled(AlnToggle::EarlySubmit)) {
@@ -1380,8 +1423,14 @@ void Rasterizer::EndRecordedCommand() {
         AlnWriteThroughStats::counters.wait_ns.load(std::memory_order_relaxed);
     if (early_submit.OnCommand(scheduler.CurrentTick(), readback_wait_ns,
                                [] { return AlnEarlySubmit::Clock::now(); })) {
+        const auto begin = AlnEarlySubmit::Clock::now();
         scheduler.Flush();
-        AlnWriteThroughStats::counters.early_submits.fetch_add(1, std::memory_order_relaxed);
+        const auto spent = std::uint64_t(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(AlnEarlySubmit::Clock::now() - begin).count());
+        early_submit.OnFlushed(spent);
+        auto& counters = AlnWriteThroughStats::counters;
+        counters.early_submits.fetch_add(1, std::memory_order_relaxed);
+        counters.early_submit_ns.fetch_add(spent, std::memory_order_relaxed);
     }
 }
 
@@ -1389,6 +1438,13 @@ void Rasterizer::OnSubmit() {
     DrainDrawPipe();
     early_submit.EndGuestSubmission(
         AlnWriteThroughStats::counters.wait_ns.load(std::memory_order_relaxed));
+    AlnWriteThroughStats::counters.early_submit_limited.store(early_submit.GetStats().budget_limited,
+                                                              std::memory_order_relaxed);
+    if (const auto now = std::chrono::steady_clock::now(); draw_load_report.Due(now)) {
+        for (const auto& line : draw_load_report.OnSubmit(now, DrawLoadTotals(), draw_profile, MissionName())) {
+            aln_log_line(stdout, line.c_str());
+        }
+    }
     if (fault_process_pending) {
         fault_process_pending = false;
         buffer_cache.ProcessFaultBuffer();
