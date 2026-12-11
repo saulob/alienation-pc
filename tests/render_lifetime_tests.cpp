@@ -1183,6 +1183,232 @@ void LiveBudgetBelowCriticalKeepsUsageUnderIt() {
     CHECK(live_marks.peak_total < startup_marks.peak_total && live_marks.peak_total < live + 64 * kMiB);
 }
 
+// ALN-8JRN3K (RTX 3060 Laptop, CachyOS, 3440x1440): the summary line's "pressure ... of 2722 MiB (critical 3072)" is
+// the startup marks of a ~4282 MiB driver budget less its 1/8 reserve, under a live budget of 4267 MiB; usage 3520 MiB,
+// device images 2041 MiB. The live marks drop that second reserve and follow the budget both ways.
+constexpr u64 Report8jStartupBudget = 4282 * kMiB, Report8jBudget = 4267 * kMiB, Report8jUsage = 3520 * kMiB,
+              Report8jImages = 2041 * kMiB;
+
+void DiscreteMarksFollowTheLiveBudget() {
+    const GcMemoryThresholds startup = ComputeGcThresholds(DiscreteGcBudget(Report8jStartupBudget));
+    const u64 fixed = Report8jUsage - Report8jImages;
+    const GcLimits old = GcLimitsWithinBudget({GcPressureWithFixedUsage(startup, fixed), startup.critical},
+                                              Report8jBudget);
+    CHECK(old.pressure / kMiB == 2722 && old.critical / kMiB == 3072);
+    CHECK(Report8jUsage > old.critical);
+
+    const GcPassMarks live = DiscreteGcMarks(startup, Report8jBudget, Report8jUsage, Report8jImages);
+    std::printf("  ALN-8JRN3K: startup marks %llu/%llu MiB, live marks %llu/%llu MiB (trigger %llu) of a %llu MiB "
+                "budget\n",
+                (unsigned long long)(old.pressure / kMiB), (unsigned long long)(old.critical / kMiB),
+                (unsigned long long)(live.limits.pressure / kMiB), (unsigned long long)(live.limits.critical / kMiB),
+                (unsigned long long)(live.trigger / kMiB), (unsigned long long)(Report8jBudget / kMiB));
+    const GcMemoryThresholds t = ComputeGcThresholds(s64(Report8jBudget));
+    const GcLimits composed = GcLimitsWithinBudget({GcPressureWithFixedUsage(t, fixed), t.critical, t.trigger},
+                                                   Report8jBudget);
+    CHECK(live.limits.pressure == composed.pressure && live.limits.critical == composed.critical &&
+          live.limits.aggressive == composed.aggressive && live.trigger == t.trigger);
+    CHECK(live.limits.pressure / kMiB == 3185 && live.limits.critical / kMiB == 3413);
+    CHECK(live.limits.critical <= Report8jBudget - Report8jBudget / 10);
+    CHECK(live.limits.pressure <= Report8jBudget - Report8jBudget / 4);
+
+    // No budget reported: the startup marks, raised and unclamped exactly as before.
+    const GcPassMarks unknown = DiscreteGcMarks(startup, 0, Report8jUsage, Report8jImages);
+    CHECK(unknown.limits.pressure == GcPressureWithFixedUsage(startup, fixed) &&
+          unknown.limits.critical == startup.critical && unknown.limits.aggressive == 0);
+
+    // Started while another process held video memory (budget 2800 MiB): the startup marks stay pressured at 1536 MiB
+    // for the whole run after the budget came back; the live ones return to the marks of a fresh start.
+    const GcMemoryThresholds low = ComputeGcThresholds(DiscreteGcBudget(2800 * kMiB));
+    const GcLimits stuck = GcLimitsWithinBudget({GcPressureWithFixedUsage(low, fixed), low.critical}, Report8jBudget);
+    CHECK(stuck.pressure / kMiB == 1536);
+    const GcPassMarks back = DiscreteGcMarks(low, Report8jBudget, Report8jUsage, Report8jImages);
+    CHECK(back.limits.pressure == live.limits.pressure && back.limits.critical == live.limits.critical);
+
+    // A budget that shrinks during play still pulls the marks under it.
+    const GcPassMarks shrunk = DiscreteGcMarks(startup, 2800 * kMiB, Report8jUsage, Report8jImages);
+    CHECK(shrunk.limits.critical <= 2520 * kMiB && shrunk.limits.pressure <= 2100 * kMiB);
+}
+
+// Low-, mid- and high-memory budgets: the live marks never pass the clamps under the budget and rise over the startup
+// marks by at most the reserve they no longer take twice.
+void DiscreteMarksPerBudget() {
+    for (const u64 mib : {2048ull, 3072ull, 4096ull, 4267ull, 5226ull, 6144ull, 8192ull, 12288ull, 16384ull, 24576ull}) {
+        const u64 budget = mib * kMiB;
+        const GcMemoryThresholds startup = ComputeGcThresholds(DiscreteGcBudget(budget));
+        for (const u64 fixed : {u64{0}, 900 * kMiB, 1800 * kMiB}) {
+            const u64 images = 600 * kMiB;
+            const GcPassMarks live = DiscreteGcMarks(startup, budget, fixed + images, images);
+            const GcLimits old =
+                GcLimitsWithinBudget({GcPressureWithFixedUsage(startup, fixed), startup.critical}, budget);
+            CHECK(live.limits.pressure <= live.limits.critical && live.limits.critical < budget);
+            CHECK(live.limits.critical <= budget - budget / 10 && live.limits.pressure <= budget - budget / 4);
+            CHECK(live.limits.pressure >= old.pressure && live.limits.critical >= old.critical);
+            const u64 reserve = std::min<u64>(budget / 8, 1ull << 30);
+            CHECK(live.limits.critical - old.critical <= reserve && live.limits.pressure - old.pressure <= reserve);
+        }
+    }
+}
+
+struct ReportCacheRun {
+    size_t evictions = 0, recreated = 0, recreated_last_quarter = 0, critical_passes = 0, over_budget_passes = 0,
+           live_targets = 0;
+    u64 peak_total = 0;
+};
+
+// A synthetic cache beside the report's 1479 MiB of buffers and 305 MiB of other images: ten 3440x1440 RGBA16F render
+// targets the GC may never evict, 200 textures reused every 90-150 GC ticks and streamed ones, about 1.3 GiB in all,
+// between the startup and the live pressure marks (the report's own working set is not known). `budget_at(tick)` is
+// the driver's budget; `live_marks` selects DiscreteGcMarks, otherwise the startup marks clamped to it as before.
+template <typename BudgetAt>
+ReportCacheRun RunReportCache(bool live_marks, u64 startup_budget, BudgetAt&& budget_at, u64 ticks, u64 seed) {
+    constexpr u64 buffers = 1479 * kMiB, other_images = 305 * kMiB;
+    constexpr u64 target_bytes = 3440ull * 1440 * 8;
+    const GcMemoryThresholds startup = ComputeGcThresholds(DiscreteGcBudget(startup_budget));
+    ImageCache cache;
+    std::mt19937_64 random{seed};
+    constexpr u64 start = 2 * GcMinimumAge(false, false);
+    for (int i = 0; i < 10; ++i) {
+        cache.Add(target_bytes, true, start);
+    }
+    struct Reuse {
+        u32 id;
+        u64 bytes, period, next;
+    };
+    std::vector<Reuse> working_set;
+    std::vector<u64> used_until(cache.images.size(), ~0ull);
+    for (int i = 0; i < 200; ++i) {
+        const u64 bytes = 2 * kMiB + (random() % 4) * kMiB;
+        working_set.push_back({cache.Add(bytes, false, start), bytes, 90 + random() % 61, start + 1 + random() % 90});
+        used_until.push_back(0);
+    }
+    ReportCacheRun run;
+    for (u64 tick = start + 1; tick <= start + ticks; ++tick) {
+        for (Reuse& image : working_set) {
+            if (tick < image.next) {
+                continue;
+            }
+            image.next = tick + image.period;
+            if (!cache.images[image.id].alive) {
+                image.id = cache.Add(image.bytes, false, tick);
+                used_until.push_back(0);
+                ++run.recreated;
+                run.recreated_last_quarter += tick > start + ticks - ticks / 4;
+            } else {
+                cache.lru.Touch(cache.images[image.id].lru_id, tick);
+            }
+        }
+        if (tick % 4 == 0) {
+            cache.Add(kMiB + (random() % 2048) * 1024, false, tick);
+            used_until.push_back(tick + 30 + random() % 570);
+        }
+        for (u32 id = 0; id < cache.images.size(); ++id) {
+            if (cache.images[id].alive && used_until[id] >= tick && (cache.images[id].pinned || (random() & 7) == 0)) {
+                cache.lru.Touch(cache.images[id].lru_id, tick);
+            }
+        }
+        const u64 budget = budget_at(tick);
+        const u64 total = buffers + other_images + cache.usage;
+        const GcLimits limits =
+            live_marks ? DiscreteGcMarks(startup, budget, total, other_images + cache.usage).limits
+                       : GcLimitsWithinBudget({GcPressureWithFixedUsage(startup, buffers), startup.critical}, budget);
+        run.critical_passes += total >= limits.critical;
+        const auto offset = [&](u64 mark) { return mark > buffers + other_images ? mark - buffers - other_images : 0; };
+        const GcLimits cache_limits{offset(limits.pressure), offset(limits.critical), 0,
+                                    limits.aggressive ? offset(limits.aggressive) : 0};
+        run.evictions += cache.Collect(tick, cache_limits).evicted;
+        const u64 after = buffers + other_images + cache.usage;
+        run.peak_total = std::max(run.peak_total, after);
+        run.over_budget_passes += after > budget;
+    }
+    run.live_targets = cache.Live(true);
+    return run;
+}
+
+// A working set that fits under the live marks but not the startup ones: with the startup marks every pass is
+// pressured and the reused textures are evicted and created again each cycle (the log: 890 of 1049 evictions
+// re-created); with the live marks they stay, the render targets are never touched and the total stays under the
+// driver's budget.
+void ReportWorkingSetStaysResident() {
+    const auto steady = [](u64) { return Report8jBudget; };
+    const ReportCacheRun old = RunReportCache(false, Report8jStartupBudget, steady, 6000, 0x8e);
+    const ReportCacheRun live = RunReportCache(true, Report8jStartupBudget, steady, 6000, 0x8e);
+    std::printf("  ALN-8JRN3K working set: startup marks %zu evictions, %zu re-created, %zu/6000 over critical, peak "
+                "%llu MiB; live marks %zu evictions, %zu re-created, %zu over critical, peak %llu MiB of %llu\n",
+                old.evictions, old.recreated, old.critical_passes, (unsigned long long)(old.peak_total / kMiB),
+                live.evictions, live.recreated, live.critical_passes, (unsigned long long)(live.peak_total / kMiB),
+                (unsigned long long)(Report8jBudget / kMiB));
+    CHECK(old.recreated > 1000);
+    CHECK(live.recreated * 10 < old.recreated);
+    CHECK(live.over_budget_passes == 0 && live.peak_total < Report8jBudget - Report8jBudget / 10 + 64 * kMiB);
+    CHECK(old.live_targets == 10 && live.live_targets == 10);
+}
+
+// Another process takes 1.5 GiB of video memory for a while, then frees it: the live marks follow it down (the total
+// goes under the smaller budget) and back up (the re-creation rate returns to the steady state's), so a temporary
+// shortage leaves no lasting eviction pressure. Started during such a shortage, the startup marks never recover.
+void TemporaryShortageRecovers() {
+    const u64 shortage = Report8jBudget - 1536 * kMiB;
+    const auto dip = [shortage](u64 tick) { return tick >= 2500 && tick < 4500 ? shortage : Report8jBudget; };
+    const ReportCacheRun first = RunReportCache(true, Report8jStartupBudget, dip, 2100, 0x51);
+    const ReportCacheRun whole = RunReportCache(true, Report8jStartupBudget, dip, 8000, 0x51);
+    const ReportCacheRun steady = RunReportCache(true, Report8jStartupBudget, [](u64) { return Report8jBudget; }, 8000,
+                                                 0x51);
+    std::printf("  ALN-8JRN3K shortage: %zu re-created over 8000 ticks with a 2000-tick dip (%zu without), %zu passes "
+                "over the budget\n",
+                whole.recreated, steady.recreated, whole.over_budget_passes);
+    CHECK(first.over_budget_passes == 0);
+    CHECK(whole.over_budget_passes < 200);
+    CHECK(whole.live_targets == 10);
+    CHECK(whole.recreated > steady.recreated);
+    CHECK(whole.recreated_last_quarter <= steady.recreated_last_quarter + 10);
+
+    const auto later = [](u64) { return Report8jBudget; };
+    const ReportCacheRun started_low_old = RunReportCache(false, 2800 * kMiB, later, 6000, 0x52);
+    const ReportCacheRun started_low_live = RunReportCache(true, 2800 * kMiB, later, 6000, 0x52);
+    std::printf("  ALN-8JRN3K started at 2800 MiB: startup marks %zu re-created, live marks %zu\n",
+                started_low_old.recreated, started_low_live.recreated);
+    CHECK(started_low_live.recreated * 10 < started_low_old.recreated);
+}
+
+// What a performance incident quotes: measured driver and allocation figures, the estimates named as differences, the
+// live marks and their state, evictions by content and the last images created again.
+void MemorySnapshotLine() {
+    GcSessionLog log;
+    log.Evicted(EvictedContent::GuestMemory);
+    log.Evicted(EvictedContent::GuestMemory);
+    log.Evicted(EvictedContent::GpuOnlyDropped);
+    for (u64 i = 0; i < 6; ++i) {
+        log.Recreated({0x1000000 + i * 0x100000, 4 * kMiB, 7});
+    }
+    const GcPassMarks marks = DiscreteGcMarks(ComputeGcThresholds(DiscreteGcBudget(Report8jStartupBudget)),
+                                              Report8jBudget, Report8jUsage, Report8jImages);
+    const GcMemorySnapshot snapshot{.heap_bytes = 6144 * kMiB,
+                                    .budget_bytes = Report8jBudget,
+                                    .usage_bytes = Report8jUsage,
+                                    .device_image_bytes = Report8jImages,
+                                    .cache_images = 2400,
+                                    .cache_image_bytes = 1736 * kMiB,
+                                    .awaiting_release_bytes = 12 * kMiB,
+                                    .backing_device_local_bytes = 419 * kMiB,
+                                    .backing_system_bytes = 0,
+                                    .marks = marks};
+    const std::string line = GcMemoryText(snapshot, log, [](u32 format) { return "fmt" + std::to_string(format); });
+    std::printf("  ALN-8JRN3K memory line (%zu bytes): %s\n", line.size(), line.c_str());
+    CHECK(line.find("heaps 6144 MiB; driver budget 4267 MiB, usage 3520 MiB") == 0);
+    CHECK(line.find("texture cache 2400 images 1736 MiB, other images 305 MiB by difference") != std::string::npos);
+    CHECK(line.find("buffers and other driver memory 1479 MiB by difference (sparse backing 419 MiB device-local, 0 MiB "
+                    "system memory)") != std::string::npos);
+    CHECK(line.find("pressure 3185, critical 3413 MiB, over the critical mark") != std::string::npos);
+    CHECK(line.find("evicted guest 2, GPU buffers 0, CPU overwritten 0, GPU-only dropped 1, written back 0; 6 "
+                    "re-created (last: 0x1500000 4096 KiB fmt7, 0x1400000") != std::string::npos);
+    CHECK(line.find("0x1100000") == std::string::npos && line.size() < 900);
+    const std::string unreported = GcMemoryText(GcMemorySnapshot{.heap_bytes = 2048 * kMiB}, GcSessionLog{},
+                                                [](u32) { return std::string{}; });
+    CHECK(unreported.find("driver budget and usage not reported") != std::string::npos &&
+          unreported.find("usage unknown") != std::string::npos && unreported.find("(last:") == std::string::npos);
+}
+
 // A recovery pass after device memory was found full evicts every unpinned image a critical pass could, at once.
 void RecoveryPassEvictsEverythingOldEnough() {
     ImageCache cache;
@@ -1226,8 +1452,15 @@ void CollectorUsesTheLiveBudget() {
     CHECK(gc.find("instance.GetDeviceMemoryState()") != std::string::npos);
     CHECK(gc.find("GetDeviceMemoryBudgetNow") == std::string::npos);
     CHECK(gc.find("memory_recovery_requested.exchange(false") < gc.find("if (total_used_memory < trigger_gc_memory && !recovery)"));
-    CHECK(gc.find("limits = GcLimitsWithinBudget(limits, budget_now);") > gc.find("GcPressureWithFixedUsage("));
-    CHECK(gc.find("limits = GcRecoveryLimits();") > gc.find("GcLimitsWithinBudget("));
+    // ALN-8JRN3K: discrete GPUs take DiscreteGcMarks (fixed-usage raise, then the live-budget clamp) from the same
+    // query; integrated GPUs keep their own budget percentages.
+    const auto discrete = gc.find("if (reports_usage && !instance.IsIntegrated()) {");
+    CHECK(discrete != std::string::npos && gc.find("instance.IsIntegrated() && budget_now != 0") < discrete);
+    CHECK(gc.find("DiscreteGcMarks(startup_gc_thresholds, budget_now, total_used_memory,") > discrete);
+    CHECK(gc.find("GcPressureWithFixedUsage(") == std::string::npos && gc.find("GcLimitsWithinBudget(") == std::string::npos);
+    CHECK(gc.find("PublishMemorySnapshot(budget_now, limits);") > gc.find("DiscreteGcMarks("));
+    CHECK(gc.find("PublishMemorySnapshot(budget_now, limits);") < gc.find("memory_recovery_requested.exchange(false"));
+    CHECK(gc.find("limits = GcRecoveryLimits();") > gc.find("DiscreteGcMarks("));
     CHECK(gc.find("limits = GcRecoveryLimits();") < gc.find("CollectUnused("));
     CHECK(gc.find("GcEffectiveUsage(") < gc.find("gc_schedule.Due("));
     CHECK(gc.find("gc_schedule.Due(") < gc.find("CollectUnused("));
@@ -2060,6 +2293,11 @@ int main() {
     RaisedMarkKeepsTheBudgetUnderStreaming();
     RestoredSrtWalkersAreFaultHandled();
     GcLimitsFollowTheLiveBudget();
+    DiscreteMarksFollowTheLiveBudget();
+    DiscreteMarksPerBudget();
+    ReportWorkingSetStaysResident();
+    TemporaryShortageRecovers();
+    MemorySnapshotLine();
     LiveBudgetBelowCriticalKeepsUsageUnderIt();
     RecoveryPassEvictsEverythingOldEnough();
     PressureSummaryNamesBackingAndRecoveries();

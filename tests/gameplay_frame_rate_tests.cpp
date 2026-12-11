@@ -126,14 +126,14 @@ void TestChoices() {
     }
     CHECK(pairs.size() == std::size(fr::kChoices));
     CHECK(fr::Find("75") == nullptr && fr::Find("") == nullptr);
-    CHECK(std::string(fr::kChoices[0].label) == "30 FPS (Original, Recommended)");
-    CHECK(std::string(fr::kChoices[1].label) == "60 FPS (Enhanced)");
-    CHECK(std::string(fr::kChoices[2].label) == "90 FPS (60 FPS gameplay + repeats)");
-    CHECK(std::string(fr::kChoices[3].label) == "120 FPS (60 FPS gameplay + repeats)");
-    CHECK(std::string(fr::kChoices[7].label) == "Unlimited (60 FPS gameplay + repeats)");
-    CHECK(std::string(fr::kHelp) ==
-          "30 FPS is the original game speed and is recommended for better stability and fewer slowdowns, higher frame "
-          "rates require more performance");
+    CHECK(std::string(fr::kChoices[0].label) == "30 FPS (Original)");
+    CHECK(std::string(fr::kChoices[1].label) == "60 FPS");
+    const char* const labels[] = {"30 FPS (Original)", "60 FPS",  "90 FPS",  "120 FPS",
+                                  "144 FPS",           "165 FPS", "240 FPS", "Unlimited"};
+    for (size_t i = 0; i < std::size(labels); ++i) {
+        CHECK(std::string(fr::kChoices[i].label) == labels[i]);
+    }
+    CHECK(std::string(fr::kHelp) == "30 FPS is the original game frame rate.");
 
     CHECK(Same(fr::ConfigOf(*fr::Find("30")), {30, 60}));
     CHECK(Same(fr::ConfigOf(*fr::Find("60")), {60, 60}));
@@ -141,7 +141,8 @@ void TestChoices() {
         const fr::Choice* choice = fr::Find(std::to_string(presented));
         CHECK(choice && Same(fr::ConfigOf(*choice), {60, presented}));
         const std::string label = choice ? choice->label : "";
-        CHECK(label.find("60 FPS gameplay + repeats") != std::string::npos && label.find("Original") == std::string::npos);
+        CHECK(label.find("gameplay") == std::string::npos && label.find("repeats") == std::string::npos &&
+              label.find("Original") == std::string::npos);
     }
 
     for (const fr::Config custom : {fr::Config{30, 30}, {30, 90}, {30, 120}, {30, 0}, {60, 30}}) {

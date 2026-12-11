@@ -449,6 +449,7 @@ private:
     }
 
     void GarbageCollectImages();
+    void PublishMemorySnapshot(u64 budget_now, const GcLimits& limits);
     void GarbageCollectSamplers();
 
 private:
@@ -466,7 +467,9 @@ private:
     std::unordered_set<ImageId> download_images;
     u64 total_used_memory = 0;
     GcReport gc_report;
+    GcSessionLog gc_session;
     EvictionHistory eviction_history;
+    std::chrono::steady_clock::time_point memory_snapshot_at{};
     /// Device bytes of deleted images whose destruction is still deferred; the driver's usage
     /// figure still contains them.
     std::atomic<u64> pending_release_bytes{0};
@@ -474,7 +477,7 @@ private:
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;
-    u64 pressure_gc_ceiling = 0;
+    GcMemoryThresholds startup_gc_thresholds{};
     u64 total_used_samplers = 0;
     u64 trigger_gc_samplers = 0;
     u64 pressure_gc_samplers = 0;

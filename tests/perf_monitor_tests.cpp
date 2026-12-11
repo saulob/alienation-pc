@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "aln_draw_load.h"
+#include "aln_gpu_time.h"
 #include "aln_perf_monitor.h"
 
 namespace {
@@ -48,6 +49,7 @@ constexpr std::uint64_t Ms = 1000000;
 struct Extra {
     double readback_ms = 0, present_slot_ms = 0, acquire_ms = 0, upload_ms = 0, pipeline_ms = 0, background_ms = 0,
            file_ms = 0, save_ms = 0, idle_ms = 0, gpu_cpu_ms = 0, early_ms = 0, draw_busy_ms = 0;
+    double gpu_busy_ms = -1, tick_wait_ms = 0; // GPU timestamps: -1 when the GPU has none
     std::uint64_t evictions = 0, recreations = 0, uploads = 0, pipelines = 0, saves = 0;
 };
 
@@ -96,7 +98,11 @@ struct Sim {
         m[ReadbackWaits] += 3;
         m[Readbacks] += 3;
         m[ReadbackWaitNs] += N(0.44 + extra.readback_ms);
-        m[GpuTickWaitNs] += N(0.64 + extra.readback_ms);
+        m[GpuTickWaitNs] += N(0.64 + extra.readback_ms + extra.tick_wait_ms);
+        if (extra.gpu_busy_ms >= 0) {
+            m[GpuBusyNs] += N(extra.gpu_busy_ms);
+            m[GpuTimedSubmissions] += 3;
+        }
         m[GpuCpuUs] += std::uint64_t((9.0 + extra.upload_ms + extra.pipeline_ms + extra.gpu_cpu_ms) * 1e3);
         m[GpuCpuCycles] += std::uint64_t((9.0 + extra.upload_ms + extra.pipeline_ms + extra.gpu_cpu_ms) * 2e6);
         m[PresentWaits] += 1;
@@ -631,6 +637,143 @@ void TestTickClock() {
     CHECK(Load::TicksToNs(0) == 0);
 }
 
+// ALN-8JRN3K: submissions overlap on the queue and the counter may wrap; busy time is their union on one 64-bit line.
+void TestGpuTimeArithmetic() {
+    using namespace AlnGpuTime;
+    BusyUnion busy;
+    CHECK(busy.Add(100, 200) == 100);
+    CHECK(busy.Add(150, 260) == 60);  // starts before the previous one ended
+    CHECK(busy.Add(300, 310) == 10);  // an idle gap is not busy
+    CHECK(busy.Add(305, 309) == 0);   // inside the last one
+    CHECK(busy.Add(400, 400) == 0 && busy.Add(500, 450) == 0);
+
+    constexpr std::uint64_t mask36 = (std::uint64_t{1} << 36) - 1;
+    Extender line{mask36};
+    const std::uint64_t a = line.Extend(mask36 - 50);
+    const std::uint64_t b = line.Extend(mask36 - 10);
+    const std::uint64_t c = line.Extend(30); // wrapped
+    const std::uint64_t d = line.Extend(20); // a little earlier, not a wrap
+    CHECK(b - a == 40 && c - b == 41 && c - d == 10);
+    const Clock clock{52.08, mask36};
+    CHECK(clock.Ns(mask36 - 9, 10) == std::uint64_t(20 * 52.08));
+
+    const std::uint64_t stamps[] = {1000, 1100, 1400, 1450, 2000};
+    const Label labels[] = {{}, {Category::RenderPass}, {Category::GdsCompute, 0xabc}, {Category::Other}};
+    Counters counters;
+    ShaderTimes shaders;
+    ChargeDetailed(stamps, labels, Clock{1.0, ~std::uint64_t{0}}, counters, shaders);
+    CHECK(counters.category_ns[std::size_t(Category::Other)] == 100 + 550);
+    CHECK(counters.category_ns[std::size_t(Category::RenderPass)] == 300);
+    CHECK(counters.category_ns[std::size_t(Category::GdsCompute)] == 50);
+    const auto top = shaders.Top(4);
+    CHECK(top.size() == 1 && top[0].shader == 0xabc && top[0].gds && top[0].ns == 50 && top[0].segments == 1);
+    // A full block writes no further marks: from its last mark to the End stamp everything goes to that label.
+    const std::uint64_t full[] = {0, 10, 30};
+    const Label last[] = {{}, {Category::Compute, 7}};
+    Counters capped;
+    ChargeDetailed(full, last, Clock{1.0, ~std::uint64_t{0}}, capped, shaders);
+    CHECK(capped.category_ns[std::size_t(Category::Compute)] == 20 && capped.category_ns[0] == 10);
+}
+
+// Sampling by category only while an incident is open, one frame in eight, bounded per incident and per session.
+void TestGpuTimeDetailPolicy() {
+    using AlnGpuTime::DetailPolicy;
+    DetailPolicy policy;
+    std::uint32_t sampled = 0;
+    for (int i = 0; i < 1000; ++i) sampled += policy.NextFrame(0);
+    CHECK(sampled == 0);
+    for (int i = 0; i < 80; ++i) sampled += policy.NextFrame(1);
+    CHECK(sampled == 10 && policy.TakeNewIncident() && !policy.TakeNewIncident());
+    for (int i = 0; i < 10000; ++i) sampled += policy.NextFrame(1);
+    CHECK(sampled == DetailPolicy::FramesPerIncident);
+    for (std::uint64_t incident = 2; incident < 200; ++incident)
+        for (int i = 0; i < 1000; ++i) sampled += policy.NextFrame(incident);
+    CHECK(sampled == DetailPolicy::FramesPerSession && policy.SessionFrames() == DetailPolicy::FramesPerSession);
+
+    AlnGpuTime::ShaderTimes shaders;
+    for (std::uint64_t shader = 1; shader <= 100; ++shader) shaders.Add(shader, shader % 2 == 0, shader * 1000);
+    CHECK(shaders.Top(3).size() == 3 && shaders.Top(3)[0].ns >= shaders.Top(3)[1].ns);
+    CHECK(shaders.DroppedNs() > 0);
+    const std::string text = AlnGpuTime::TopShadersText(shaders, 10, 2);
+    CHECK(Count(text, "cs ") == 2 && Has(text, "ms a sampled frame"));
+    CHECK(AlnGpuTime::TopShadersText(shaders, 0, 2) == "none sampled");
+}
+
+// The report's P7: 24 FPS with readback and tick waits; GPU timestamps decide between a GPU busy for the whole frame
+// and waits on a GPU that is mostly idle.
+void TestGpuExecutionAttribution() {
+    const auto degrade = [](Sim& sim, double busy_ms, double readback_ms, double tick_ms) {
+        sim.extra.gpu_busy_ms = 12;
+        sim.Run(10, 60);
+        sim.extra.gpu_busy_ms = busy_ms;
+        sim.extra.readback_ms = readback_ms;
+        sim.extra.tick_wait_ms = tick_ms;
+        sim.Run(8, 24);
+        const bool open = sim.monitor.OpenIncident() == 1;
+        sim.extra = {};
+        sim.extra.gpu_busy_ms = 12;
+        sim.Run(12, 60);
+        return open;
+    };
+    {
+        Sim sim;
+        sim.monitor.SetExtras([] {
+            return std::vector<std::string>{"GPU memory at the last texture GC sample: heaps 6144 MiB",
+                                            "settings: render 3440x1440"};
+        });
+        CHECK(degrade(sim, 39, 18.5, 20.5));
+        CHECK(sim.monitor.OpenIncident() == 0);
+        const std::string block = Block(sim.Finish(), "P1");
+        CHECK(Has(block, "likely cause: GPU execution (measured by GPU timestamps: busy 39.00 ms of the"));
+        CHECK(Has(block, "P1 GPU execution: busy ") && Has(block, "no frame sampled by category"));
+        CHECK(Has(block, "P1 GPU memory at the last texture GC sample: heaps 6144 MiB") &&
+              Has(block, "P1 settings: render 3440x1440") && Has(block, "GPU busy 12.00 ms"));
+        CHECK(!Has(block, "busy only"));
+        Show("GPU-bound (timestamps)", block);
+    }
+    {
+        Sim sim;
+        CHECK(degrade(sim, 8, 30, 0));
+        const std::string block = Block(sim.Finish(), "P1");
+        CHECK(Has(block, "likely cause: GPU buffer readback waits (measured") &&
+              Has(block, "; GPU timestamps: busy only 8.00 of the"));
+        Show("serialized waits (timestamps)", block);
+    }
+    {
+        Sim sim;
+        sim.Run(10, 60);
+        sim.extra.readback_ms = 30;
+        sim.Run(8, 24);
+        sim.extra = {};
+        sim.Run(12, 60);
+        const std::string block = Block(sim.Finish(), "P1");
+        CHECK(Has(block, "likely cause: GPU buffer readback waits (measured") && !Has(block, "GPU timestamps: busy") &&
+              Has(block, "P1 GPU execution: not measured (no GPU timestamps on this GPU)"));
+    }
+    {
+        // Sampled frames: categories per sampled frame, and their busy time beside the unsampled frames'.
+        AlnPerf::Span span;
+        span.frames = 80;
+        span.start_ns = 0;
+        span.end_ns = 80 * 41 * Ms;
+        span.busy_ns = span.end_ns;
+        using namespace AlnPerf;
+        span.d[GpuTimedSubmissions] = 240;
+        span.d[GpuBusyNs] = 70 * 39 * Ms + 10 * 40 * Ms;
+        span.d[GpuDetailFrames] = 10;
+        span.d[GpuDetailBusyNs] = 10 * 40 * Ms;
+        span.d[GpuRenderPassNs] = 10 * 20 * Ms;
+        span.d[GpuComputeNs] = 10 * 3 * Ms;
+        span.d[GpuGdsComputeNs] = 10 * 9 * Ms;
+        span.d[GpuOtherNs] = 10 * 5 * Ms;
+        span.d[GpuPostProcessNs] = 10 * 3 * Ms;
+        const std::string text = GpuExecutionText(span);
+        CHECK(Has(text, "sampled 10 frames by category: 40.00 ms busy a sampled frame against 39.00 ms unsampled"));
+        CHECK(Has(text, "render passes 20.00, compute 12.00 (GDS 9.00), copies, barriers and other 5.00, "
+                        "presentation post-processing 3.00 ms"));
+    }
+}
+
 void TestSources() {
     const std::string header = ReadSource("gpu/shim/aln_perf_monitor.h");
     CHECK(!Has(header, "scheduler") && !Has(header, "fopen") && !Has(header, "vk::"));
@@ -674,6 +817,41 @@ void TestSources() {
     CHECK(Has(ReadSource("gpu/shadps4/video_core/amdgpu/liverpool.cpp"), "AlnPerfCounters::gpu_command_thread = true;"));
     CHECK(Has(ReadSource("src/runtime_file.c"), "void runtime_file_perf(") &&
           Has(ReadSource("src/runtime_savedata.c"), "count_save_op(start);"));
+
+    // ALN-8JRN3K: timestamps bracket every draw-scheduler command buffer outside render passes and are read only for
+    // ticks already complete; categories are stamped where passes and dispatches already begin and end.
+    const auto order = [](const std::string& text, const char* first, const char* second) {
+        const auto a = text.find(first);
+        return a != std::string::npos && text.find(second, a) != std::string::npos;
+    };
+    CHECK(order(scheduler, "Check<\"begin a command buffer\">(current_cmdbuf.begin(begin_info));",
+                "gpu_time->Begin(current_cmdbuf);"));
+    CHECK(order(scheduler, "ReplayEndRendering(current_cmdbuf);\n    }\n    if (gpu_time) {\n        gpu_time->End("
+                           "current_cmdbuf, signal_value);",
+                "Check<\"end a command buffer\">(current_cmdbuf.end());"));
+    CHECK(order(scheduler, "work_semaphore.Refresh();\n    if (gpu_time) {\n        gpu_time->Collect(work_semaphore);",
+                "AllocateWorkerCommandBuffers();\n    direct_mode = false;"));
+    CHECK(order(scheduler, "SyncReusedAttachments();\n    MarkGpuTime({AlnGpuTime::Category::RenderPass});",
+                "ReplayBeginRendering(current_cmdbuf, rendering_info);"));
+    CHECK(Has(scheduler, "Record([this](vk::CommandBuffer cmdbuf) { ReplayEndRendering(cmdbuf); });\n    "
+                         "MarkGpuTime({AlnGpuTime::Category::Other});"));
+    CHECK(Has(scheduler, "if (timeline == Common::GpuTrace::Timeline::Draw) {\n        gpu_time = GpuTimeQueries::Create"));
+    const std::string queries = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_gpu_time.cpp");
+    CHECK(!Has(queries, "eWait") && order(queries, "if (!semaphore.IsFree(block.tick)) {", "Read(block, index);"));
+    CHECK(Has(queries, "if (block.pending) {") && Has(queries, "counters.untimed.fetch_add(1"));
+    CHECK(Count(raster, "scheduler.MarkGpuTime({ComputeCategory(cs), cs.pgm_hash});") == 2 &&
+          Count(raster, "});\n    scheduler.MarkGpuTime({AlnGpuTime::Category::Other});\n    DebugState.IncDispatch();") == 2);
+    const std::string presenter = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp");
+    CHECK(order(presenter, "draw_scheduler.EndGpuTimeFrame(AlnPerf::monitor.OpenIncident());",
+                "draw_scheduler.Flush(info);") &&
+          Has(presenter, "draw_scheduler.MarkGpuTime({AlnGpuTime::Category::PostProcess});"));
+    CHECK(Has(driver, "m[AlnPerf::GpuBusyNs] = load(gpu_time.busy_ns);") &&
+          Has(driver, "m[AlnPerf::GpuOtherNs + c] = load(gpu_time.category_ns[c]);") &&
+          Has(driver, "AlnPerf::monitor.SetExtras(IncidentExtras);"));
+    CHECK(int(AlnPerf::GpuPostProcessNs) - int(AlnPerf::GpuOtherNs) + 1 == int(AlnGpuTime::NumCategories) &&
+          int(AlnGpuTime::Category::PostProcess) + 1 == int(AlnGpuTime::NumCategories));
+    CHECK(Has(ReadSource("gpu/shadps4/video_core/texture_cache/texture_cache.cpp"),
+              "AlnGpuTime::shared.memory = std::move(text);"));
 }
 
 } // namespace
@@ -694,6 +872,9 @@ int main() {
     TestShaderSampler();
     TestDrawLoadReporter();
     TestTickClock();
+    TestGpuTimeArithmetic();
+    TestGpuTimeDetailPolicy();
+    TestGpuExecutionAttribution();
     TestSources();
     std::printf("perf monitor tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

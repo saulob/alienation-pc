@@ -38,7 +38,7 @@ Release notes, including known issues: [docs/releases](docs/releases).
 - **Built-in Bug Report page** with a previewed, filtered log. See [Bug Report](#bug-report)
 - **4K internal render resolution** (480p to 4K), separate from the window size
 - **True Ultrawide** (experimental) with 21:9 and 32:9
-- **One Frame rate setting**: 30 FPS (Original, Recommended), 60 FPS (Enhanced), and 90 / 120 / 144 / 165 / 240 / Unlimited with repeated frames. See [Frame rate](#frame-rate)
+- **One Frame rate setting**: 30 FPS (Original), 60 FPS, and 90 / 120 / 144 / 165 / 240 / Unlimited with repeated frames. See [Frame rate](#frame-rate)
 - **Vulkan**, **SMAA**, **FSR 1** with **RCAS**, **anisotropic filtering** and **VSync**. See [Graphics and display](#graphics-and-display)
 - **Xbox prompts**, **PlayStation and Xbox controllers** and **keyboard**
 - **Skip Intro**, and **Exit Game** as the last row of the Options and Select Campaign menus, in the game's language
@@ -71,8 +71,8 @@ The **Frame rate** option (Gameplay page of the launcher and of the in-game Opti
 
 | Choice | Gameplay | Shown |
 | --- | --- | --- |
-| **30 FPS (Original, Recommended)**, the default | 30, as on the PlayStation 4 | up to 30 a second in gameplay and 60 in menus, as on the PlayStation 4 |
-| **60 FPS (Enhanced)** | 60 | up to 60 a second |
+| **30 FPS (Original)**, the default | 30, as on the PlayStation 4 | up to 30 a second in gameplay and 60 in menus, as on the PlayStation 4 |
+| **60 FPS** | 60 | up to 60 a second |
 | **90, 120, 144, 165, 240 FPS** or **Unlimited** | 60 | the chosen rate, by repeating the latest frame |
 
 30 FPS is the original game speed and is recommended for better stability and fewer slowdowns; higher frame rates require more performance. The game never catches up a frame it could not make in time, so a computer that cannot keep 60 during gameplay plays in slow motion. 30 FPS lowers that risk, but does not prevent every slowdown or crash.

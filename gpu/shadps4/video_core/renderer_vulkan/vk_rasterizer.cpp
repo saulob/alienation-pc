@@ -71,6 +71,10 @@ bool UsesGds(const Shader::Info& info) {
     });
 }
 
+AlnGpuTime::Category ComputeCategory(const Shader::Info& info) {
+    return UsesGds(info) ? AlnGpuTime::Category::GdsCompute : AlnGpuTime::Category::Compute;
+}
+
 // Stencil writes can be enabled while depth writes are off.
 bool DepthTargetWritesStencil(const AmdGpu::Regs& regs, const VideoCore::ImageViewInfo& view,
                               bool has_stencil) {
@@ -1273,6 +1277,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 
     scheduler.EndRendering();
     mark();
+    scheduler.MarkGpuTime({ComputeCategory(cs), cs.pgm_hash});
     pipeline->BindResources(set_writes, push_data);
 
     const vk::Pipeline handle = pipeline->Handle();
@@ -1298,6 +1303,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         }
         cmdbuf.dispatch(dim_x, dim_y, dim_z);
     });
+    scheduler.MarkGpuTime({AlnGpuTime::Category::Other});
     DebugState.IncDispatch();
 
     ResetBindings(true);
@@ -1353,6 +1359,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     }
 
     scheduler.EndRendering();
+    scheduler.MarkGpuTime({ComputeCategory(cs), cs.pgm_hash});
     pipeline->BindResources(set_writes, push_data);
 
     const vk::Pipeline handle = pipeline->Handle();
@@ -1369,6 +1376,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
         }
         cmdbuf.dispatchIndirect(args, args_offset);
     });
+    scheduler.MarkGpuTime({AlnGpuTime::Category::Other});
     DebugState.IncDispatch();
 
     ResetBindings(true);

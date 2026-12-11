@@ -890,7 +890,7 @@ void TestReportRetainsDiagnosticEvidence() {
     TempFolder temp;
     const std::string start = "[run] 2026-11-29T18:00:00\nLauncher: build 0.2.2\n"
                               "GPU: Vulkan device NVIDIA GeForce RTX 4070 (NVIDIA 621.1.0.0, Vulkan 1.4.357)\n"
-                              "Settings: 2560x1080, Enhanced 60 FPS\n";
+                              "Settings: 2560x1080, 60 FPS\n";
     const std::string capture = CaptureBlock("report-capture", 12);
     const std::string summary = SummaryBlock("report-session", 12);
     const std::string marker = "VISUAL DIAGNOSTICS PROBLEM MARKER S2 linked=S1 gap=1.2 s\n";

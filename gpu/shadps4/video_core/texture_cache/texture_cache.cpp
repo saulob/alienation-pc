@@ -14,6 +14,7 @@
 #include "core/emulator_settings.h"
 #include "core/memory.h"
 #include "aln_visual_diag.h"
+#include "aln_gpu_time.h"
 #include "aln_perf_counters.h"
 #include "log_line.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -88,10 +89,10 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
 
     const GcMemoryThresholds thresholds =
         ComputeGcThresholds(static_cast<s64>(instance.GetTotalMemoryBudget()));
+    startup_gc_thresholds = thresholds;
     trigger_gc_memory = thresholds.trigger;
     pressure_gc_memory = thresholds.pressure;
     critical_gc_memory = thresholds.critical;
-    pressure_gc_ceiling = thresholds.pressure_ceiling;
 }
 
 TextureCache::~TextureCache() {
@@ -1359,8 +1360,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     if (!image_id) {
         image_id = slot_images.insert(instance, runtime, slot_image_views, info);
         RegisterImage(image_id);
-        if (eviction_history.Recreated({info.guest_address, info.guest_size,
-                                        static_cast<u32>(info.pixel_format)})) {
+        const EvictedImage evicted{info.guest_address, info.guest_size,
+                                   static_cast<u32>(info.pixel_format)};
+        if (eviction_history.Recreated(evicted)) {
+            gc_session.Recreated(evicted);
             gc_report.Recreated(info.guest_size);
             AlnPerfCounters::recreations.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1885,6 +1888,17 @@ void TextureCache::GarbageCollectImages() {
             critical_gc_memory = budget_now / 100 * 95;
         }
     }
+    GcLimits limits{pressure_gc_memory, critical_gc_memory, trigger_gc_memory};
+    if (reports_usage && !instance.IsIntegrated()) {
+        const GcPassMarks marks =
+            DiscreteGcMarks(startup_gc_thresholds, budget_now, total_used_memory,
+                            device_image_bytes.load(std::memory_order_relaxed));
+        limits = marks.limits;
+        trigger_gc_memory = marks.trigger;
+        pressure_gc_memory = limits.pressure;
+        critical_gc_memory = limits.critical;
+    }
+    PublishMemorySnapshot(budget_now, limits);
     const bool recovery = memory_recovery_requested.exchange(false, std::memory_order_acq_rel);
     if (total_used_memory < trigger_gc_memory && !recovery) {
         return;
@@ -1893,15 +1907,6 @@ void TextureCache::GarbageCollectImages() {
     const u64 pending_release =
         reports_usage ? pending_release_bytes.load(std::memory_order_relaxed) : 0;
     const u64 effective_usage = GcEffectiveUsage(usage_before, pending_release);
-    GcLimits limits{pressure_gc_memory, critical_gc_memory, trigger_gc_memory};
-    if (reports_usage && !instance.IsIntegrated()) {
-        const u64 image_bytes = device_image_bytes.load(std::memory_order_relaxed);
-        const u64 fixed_usage = usage_before > image_bytes ? usage_before - image_bytes : 0;
-        limits.pressure = GcPressureWithFixedUsage(
-            {trigger_gc_memory, pressure_gc_memory, critical_gc_memory, pressure_gc_ceiling},
-            fixed_usage);
-        limits = GcLimitsWithinBudget(limits, budget_now);
-    }
     if (recovery) {
         limits = GcRecoveryLimits();
     } else {
@@ -1932,6 +1937,7 @@ void TextureCache::GarbageCollectImages() {
             reports_usage ? image.HostBytes() : Common::AlignUp(image.info.guest_size, 1024);
         const EvictedContent content = verdict(image).content;
         gc_report.Evicted(content);
+        gc_session.Evicted(content);
         if (content == EvictedContent::GpuOnlyDropped) {
             gc_report.Dropped({image.info.guest_address, image.info.size.width,
                                image.info.size.height, static_cast<u32>(image.info.pixel_format),
@@ -1973,6 +1979,39 @@ void TextureCache::GarbageCollectImages() {
         const auto format_name = [](u32 format) { return vk::to_string(vk::Format(format)); };
         aln_log_line(stdout, gc_report.Take(now, limits, cache, format_name).c_str());
     }
+}
+
+// At most every few seconds: the line a performance incident quotes. Summing the cache walks every image.
+void TextureCache::PublishMemorySnapshot(u64 budget_now, const GcLimits& limits) {
+    constexpr auto Period = std::chrono::seconds(5);
+    const auto now = std::chrono::steady_clock::now();
+    if (memory_snapshot_at.time_since_epoch().count() != 0 && now - memory_snapshot_at < Period) {
+        return;
+    }
+    memory_snapshot_at = now;
+    const BufferCache::BackingBytes backing = buffer_cache.ArenaBackingBytes();
+    GcMemorySnapshot snapshot{
+        .heap_bytes = instance.GetCountedHeapBytes(),
+        .budget_bytes = budget_now,
+        .usage_bytes = instance.CanReportMemoryUsage() ? total_used_memory : 0,
+        .device_image_bytes = device_image_bytes.load(std::memory_order_relaxed),
+        .awaiting_release_bytes = pending_release_bytes.load(std::memory_order_relaxed),
+        .backing_device_local_bytes = backing.device_local,
+        .backing_system_bytes = backing.system,
+        .marks = {limits, trigger_gc_memory},
+    };
+    std::string text;
+    {
+        std::scoped_lock lock{mutex};
+        for (const Image& image : slot_images) {
+            ++snapshot.cache_images;
+            snapshot.cache_image_bytes += image.HostBytes();
+        }
+        const auto format_name = [](u32 format) { return vk::to_string(vk::Format(format)); };
+        text = GcMemoryText(snapshot, gc_session, format_name);
+    }
+    std::scoped_lock lock{AlnGpuTime::shared.mutex};
+    AlnGpuTime::shared.memory = std::move(text);
 }
 
 void TextureCache::GarbageCollectSamplers() {

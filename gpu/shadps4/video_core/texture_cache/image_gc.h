@@ -72,6 +72,23 @@ constexpr GcLimits GcLimitsWithinBudget(GcLimits limits, u64 budget) {
     return limits;
 }
 
+struct GcPassMarks {
+    GcLimits limits;
+    u64 trigger;
+};
+
+/// The marks of a discrete GPU's pass. With a reported budget they follow it both ways: it already
+/// excludes what other processes use, so the startup budget's 1/8 system reserve (a stand-in for a
+/// missing VK_EXT_memory_budget) is not taken again, and marks computed while another process held
+/// video memory do not outlive it. Without one the startup marks stay.
+constexpr GcPassMarks DiscreteGcMarks(const GcMemoryThresholds& startup, u64 budget_now, u64 usage,
+                                      u64 device_image_bytes) {
+    const GcMemoryThresholds t = budget_now != 0 ? ComputeGcThresholds(s64(budget_now)) : startup;
+    const u64 fixed_usage = usage > device_image_bytes ? usage - device_image_bytes : 0;
+    const GcLimits limits{GcPressureWithFixedUsage(t, fixed_usage), t.critical, t.trigger};
+    return {GcLimitsWithinBudget(limits, budget_now), t.trigger};
+}
+
 /// A collection right after an allocation found device memory full: every unpinned image old
 /// enough for a critical pass is a candidate.
 constexpr GcLimits GcRecoveryLimits() {
@@ -163,6 +180,90 @@ private:
     size_t next = 0;
     size_t count = 0;
 };
+
+/// The session's evictions by content and the last images created again after an eviction.
+class GcSessionLog {
+public:
+    static constexpr size_t RecentRecreated = 4;
+
+    void Evicted(EvictedContent content) {
+        ++evicted[static_cast<size_t>(content)];
+    }
+
+    void Recreated(const EvictedImage& image) {
+        ++recreated;
+        recent[next] = image;
+        next = (next + 1) % RecentRecreated;
+        count = std::min(count + 1, RecentRecreated);
+    }
+
+    std::array<u64, NumEvictedContents> evicted{};
+    u64 recreated = 0;
+    std::array<EvictedImage, RecentRecreated> recent{};
+    size_t next = 0, count = 0;
+};
+
+struct GcMemorySnapshot {
+    u64 heap_bytes = 0;   ///< physical size of the heaps the usage counts
+    u64 budget_bytes = 0; ///< 0: the driver reports none
+    u64 usage_bytes = 0;
+    u64 device_image_bytes = 0;
+    u64 cache_images = 0, cache_image_bytes = 0;
+    u64 awaiting_release_bytes = 0;
+    u64 backing_device_local_bytes = 0, backing_system_bytes = 0;
+    GcPassMarks marks{};
+};
+
+/// One line for a performance incident: driver figures, then this process's own allocations, then the
+/// cache policy. "by difference" values are estimates; everything else is measured.
+template <typename FormatName>
+std::string GcMemoryText(const GcMemorySnapshot& s, const GcSessionLog& log, FormatName&& format_name) {
+    const auto mib = [](u64 bytes) { return static_cast<unsigned long long>(bytes >> 20); };
+    const auto n = [](u64 value) { return static_cast<unsigned long long>(value); };
+    const u64 other_images =
+        s.device_image_bytes > s.cache_image_bytes ? s.device_image_bytes - s.cache_image_bytes : 0;
+    const u64 not_images = s.usage_bytes > s.device_image_bytes ? s.usage_bytes - s.device_image_bytes : 0;
+    const GcLimits& l = s.marks.limits;
+    const char* state = s.budget_bytes == 0          ? "usage unknown"
+                        : s.usage_bytes >= l.critical ? "over the critical mark"
+                        : s.usage_bytes >= l.pressure ? "pressured"
+                                                      : "below pressure";
+    char text[720];
+    std::string line;
+    if (s.budget_bytes != 0) {
+        std::snprintf(text, sizeof(text), "heaps %llu MiB; driver budget %llu MiB, usage %llu MiB; ", mib(s.heap_bytes),
+                      mib(s.budget_bytes), mib(s.usage_bytes));
+    } else {
+        std::snprintf(text, sizeof(text), "heaps %llu MiB; driver budget and usage not reported; ", mib(s.heap_bytes));
+    }
+    line = text;
+    std::snprintf(text, sizeof(text),
+                  "device images %llu MiB (texture cache %llu images %llu MiB, other images %llu MiB by difference); "
+                  "buffers and other driver memory %llu MiB by difference (sparse backing %llu MiB device-local, %llu "
+                  "MiB system memory); awaiting release %llu MiB; texture GC marks trigger %llu, pressure %llu, "
+                  "critical %llu MiB, %s; session: evicted guest %llu, GPU buffers %llu, CPU overwritten %llu, GPU-only "
+                  "dropped %llu, written back %llu; %llu re-created",
+                  mib(s.device_image_bytes), n(s.cache_images), mib(s.cache_image_bytes),
+                  mib(other_images), mib(not_images), mib(s.backing_device_local_bytes), mib(s.backing_system_bytes),
+                  mib(s.awaiting_release_bytes), mib(s.marks.trigger), mib(l.pressure), mib(l.critical), state,
+                  n(log.evicted[size_t(EvictedContent::GuestMemory)]), n(log.evicted[size_t(EvictedContent::GpuBuffers)]),
+                  n(log.evicted[size_t(EvictedContent::CpuOverwritten)]),
+                  n(log.evicted[size_t(EvictedContent::GpuOnlyDropped)]),
+                  n(log.evicted[size_t(EvictedContent::WrittenBack)]), n(log.recreated));
+    line += text;
+    for (size_t i = 0; i < log.count; ++i) {
+        const EvictedImage& image =
+            log.recent[(log.next + GcSessionLog::RecentRecreated - 1 - i) % GcSessionLog::RecentRecreated];
+        const std::string format = format_name(image.format);
+        std::snprintf(text, sizeof(text), "%s%#llx %llu KiB %s", i == 0 ? " (last: " : ", ", n(image.address),
+                      n(image.size >> 10), format.c_str());
+        line += text;
+    }
+    if (log.count != 0) {
+        line += ")";
+    }
+    return line;
+}
 
 struct GcDroppedImage {
     u64 address;

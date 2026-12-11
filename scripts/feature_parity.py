@@ -234,7 +234,7 @@ PLATFORMS = (WINDOWS, LINUX, DECK)
 EQUIVALENT = 'EQUIVALENT'
 ALL_BUILDS = 'all'
 _S, _E, _U = SUPPORTED, EQUIVALENT, UNAVAILABLE
-_REPEATS = 'one setting: 30 Original, 60 Enhanced; above 60 the game makes 60 and the latest frame is shown again'
+_REPEATS = 'one setting: 30 FPS (Original), 60 FPS; above 60 the game makes 60 and the latest frame is shown again'
 _GAMESCOPE = 'Gamescope paces presentation itself: rates above the display\'s refresh may not show'
 
 # feature: (Windows, Linux, Steam Deck, builds, note). builds is ALL_BUILDS or the build feature whose SUPPORTED

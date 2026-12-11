@@ -45,6 +45,9 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording,
 #if TRACY_GPU_ENABLED
     profiler_scope = reinterpret_cast<tracy::VkCtxScope*>(std::malloc(sizeof(tracy::VkCtxScope)));
 #endif
+    if (timeline == Common::GpuTrace::Timeline::Draw) {
+        gpu_time = GpuTimeQueries::Create(instance);
+    }
     AllocateWorkerCommandBuffers();
     priority_pending_ops_thread =
         std::jthread([this](std::stop_token stop) { PriorityPendingOpsThread(stop); });
@@ -70,6 +73,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     is_rendering = true;
     render_state = new_state;
     SyncReusedAttachments();
+    MarkGpuTime({AlnGpuTime::Category::RenderPass});
 
     std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
     for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
@@ -220,6 +224,7 @@ void Scheduler::EndRendering() {
     }
     is_rendering = false;
     Record([this](vk::CommandBuffer cmdbuf) { ReplayEndRendering(cmdbuf); });
+    MarkGpuTime({AlnGpuTime::Category::Other});
 }
 
 void Scheduler::TraceDirectRecording(void* caller) {
@@ -495,6 +500,9 @@ void Scheduler::AllocateWorkerCommandBuffers() {
     current_cmdbuf = command_pool.Commit();
     replay_rendering.Reset();
     Check<"begin a command buffer">(current_cmdbuf.begin(begin_info));
+    if (gpu_time) {
+        gpu_time->Begin(current_cmdbuf);
+    }
 
     // Invalidate dynamic and bound state so they are applied to the new command buffer.
     dynamic_state.Invalidate();
@@ -555,6 +563,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         ReportRenderingMismatch(RenderingMismatch::OpenAtSubmit);
         ReplayEndRendering(current_cmdbuf);
     }
+    if (gpu_time) {
+        gpu_time->End(current_cmdbuf, signal_value);
+    }
     Check<"end a command buffer">(current_cmdbuf.end());
 
     const vk::Semaphore timeline = work_semaphore.Handle();
@@ -601,6 +612,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     (void)first_submission;
 
     work_semaphore.Refresh();
+    if (gpu_time) {
+        gpu_time->Collect(work_semaphore);
+    }
     AllocateWorkerCommandBuffers();
     direct_mode = false;
 
