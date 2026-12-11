@@ -11,6 +11,7 @@
 #include <functional>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -1221,6 +1222,111 @@ void TestRealWave64Ballots() {
     }
 }
 
+// ALN-Q57YTZ: the reported spawners stay bounded and the warned shaders' production subgroup-32 translation matches the
+// native 64-lane run.
+void TestReportedShaders() {
+    using namespace RealShader;
+    const std::filesystem::path prepared = std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared";
+    constexpr u64 Spawners[] = {0xb662691bULL, 0x31f41dfeULL, 0xcb3a572eULL, 0x1016fb25ULL, 0x7bdef89eULL};
+    constexpr u64 Wave64[] = {0xb662691bULL, 0x1016fb25ULL, 0x7d39f28aULL, 0x8c0c9537ULL};
+    const auto count = [](const IR::Program& program, IR::Opcode opcode) {
+        size_t n = 0;
+        for (const IR::Block* block : program.blocks) {
+            for (const IR::Inst& inst : *block) {
+                n += inst.GetOpcode() == opcode;
+            }
+        }
+        return n;
+    };
+    const auto subgroup_masks = [](const IR::Program& program) {
+        size_t n = 0;
+        for (const IR::Block* block : program.blocks) {
+            for (const IR::Inst& inst : *block) {
+                n += inst.GetOpcode() == IR::Opcode::GetAttributeU32 &&
+                     inst.Arg(0).Attribute() == IR::Attribute::SubgroupLtMask;
+            }
+        }
+        return n;
+    };
+    const auto same_stores = [](const RealSpawner::RunResult& a, const RealSpawner::RunResult& b) {
+        if (a.counter != b.counter || a.stores.size() != b.stores.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < a.stores.size(); ++i) {
+            const auto& x = a.stores[i];
+            const auto& y = b.stores[i];
+            if (x.lane != y.lane || x.index != y.index || x.offset != y.offset || x.data != y.data) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto no_errors = [](const RealSpawner::RunResult& result) {
+        return std::ranges::all_of(result.lanes, [](const auto& lane) { return lane.error.empty(); });
+    };
+    const auto run_model = [](const IR::Program& program, u32 subgroup, u64 seed, u32 image) {
+        RealSpawner::RunConfig config;
+        config.emitter = [seed](u32 index, u32 offset) { return RealWave64::FieldValue(seed, index, offset); };
+        config.lanes = 64;
+        config.iteration_cap = 2000;
+        config.subgroup_size = subgroup;
+        config.image_sample = {image, image, image, 0};
+        const RealSpawner::RunResult probe = RealSpawner::Interpreter{program, config}.Run();
+        config.ballot_predicates = &probe.ballots;
+        return RealSpawner::Interpreter{program, config}.Run();
+    };
+    bool any = false;
+    for (const char* build : {"CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"}) {
+        const auto stream = prepared / build / "stream.dat";
+        if (!std::filesystem::exists(stream)) {
+            std::printf("  SKIPPED %s: no prepared stream.dat\n", build);
+            continue;
+        }
+        for (const u64 hash : Spawners) {
+            const auto code = FindComputeShader(stream, hash);
+            if (!code) {
+                continue;
+            }
+            any = true;
+            const auto original = Translate(*code, hash, false, false);
+            const auto bounded = Translate(*code, hash, true, false);
+            CHECK(Optimization::SpawnLoopBoundRevision(original->info) != 0);
+            CHECK(bounded->loops_bounded > 0);
+            std::printf("  %s: cs %#llx spawn loop bounded (%u loop(s))\n", build,
+                        static_cast<unsigned long long>(hash), bounded->loops_bounded);
+        }
+        for (const u64 hash : Wave64) {
+            const auto code = FindComputeShader(stream, hash);
+            if (!code) {
+                continue;
+            }
+            any = true;
+            const auto native = Translate(*code, hash, false, false, 64, 1024);
+            const auto lowered = Translate(*code, hash, false, false, 32, 1024);
+            CHECK(subgroup_masks(*lowered->program) == 0);
+            CHECK(lowered->info.wave64_masked_bit_count || lowered->info.wave64_subgroup_lt_mask);
+            CHECK(lowered->info.wave64_fallback_ballot);
+            CHECK(Optimization::Wave64BinaryRevision(lowered->info) != 0);
+            CHECK(count(*lowered->program, IR::Opcode::Ballot) == 1); // still a subgroup-local fallback
+            bool match = true;
+            for (const u64 seed : {1ULL, 7ULL, 17ULL, 23ULL, 31ULL}) {
+                for (const u32 image : {0u, 0x3f000000u, 0x3f800000u}) {
+                    const auto a = run_model(*native->program, 64, seed, image);
+                    const auto b = run_model(*lowered->program, 32, seed, image);
+                    CHECK(no_errors(a) && no_errors(b));
+                    match &= same_stores(a, b);
+                }
+            }
+            CHECK(match);
+            std::printf("  %s: cs %#llx subgroup32 production %s the native 64-lane run\n", build,
+                        static_cast<unsigned long long>(hash), match ? "matches" : "differs from");
+        }
+    }
+    if (!any) {
+        std::printf("  SKIPPED: no prepared build carries the report's shaders\n");
+    }
+}
+
 void TestRealSpawner() {
     const std::filesystem::path prepared = std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared";
     bool any = false;
@@ -1274,7 +1380,7 @@ void TestStaleCacheBypassed() {
     CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r3");
     CHECK(ShaderBinaryName(Spawner106, 0, gds + 100) ==
           "0x00000000e114750a_0_r103");
-    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r107");
+    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r108");
     CHECK(ShaderBinaryName(0x03813bb4ULL, 2, Optimization::SpawnLoopBoundRevision(ComputeInfo(false))) ==
           "0x0000000003813bb4_2");
 
@@ -1338,6 +1444,7 @@ int main() {
     TestTwoAppendsToOneCounter();
     TestRealSpawner();
     TestRealWave64Ballots();
+    TestReportedShaders();
     TestPathologicalBounded();
     TestWorkgroupBounded();
     TestStaleCacheBypassed();

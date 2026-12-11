@@ -11,7 +11,7 @@ struct Info;
 
 namespace Shader::Optimization {
 
-inline constexpr u32 Wave64LoweringRevision = 104;
+inline constexpr u32 Wave64LoweringRevision = 105;
 
 u32 Wave64BinaryRevision(const Info& info);
 bool LegacyWave64SpirvNeedsRecompile(std::span<const u32> spirv);

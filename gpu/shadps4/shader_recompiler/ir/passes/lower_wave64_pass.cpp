@@ -24,8 +24,11 @@ u32 Wave64BinaryRevision(const Info& info) {
     if (info.hw_stage != HwStage::Compute) {
         return 0;
     }
-    return info.shared_memory_scratch_size || info.wave64_masked_bit_count ? Wave64LoweringRevision
-                                                                         : 0;
+    if (info.shared_memory_scratch_size || info.wave64_masked_bit_count ||
+        info.wave64_subgroup_lt_mask || info.wave64_fallback_ballot) {
+        return Wave64LoweringRevision;
+    }
+    return 0;
 }
 
 bool LegacyWave64SpirvNeedsRecompile(std::span<const u32> spirv) {
@@ -83,6 +86,7 @@ static bool VariesInWorkgroup(const IR::Inst& inst, const Info& info) {
     case IR::Opcode::LoadSharedU16:
     case IR::Opcode::LoadSharedU32:
     case IR::Opcode::LoadSharedU64:
+    case IR::Opcode::MaskedBitCount32:
         return true;
     case IR::Opcode::GetAttributeU32: {
         const IR::Attribute attribute = inst.Arg(0).Attribute();
@@ -418,6 +422,60 @@ static void LowerMaskedBitCounts(IR::Program& program) {
     program.info.wave64_masked_bit_count = !worklist.empty();
 }
 
+// The host builtin covers only its 32-lane subgroup; a GCN SubgroupLtMask covers the whole 64-lane wave.
+static void LowerSubgroupLtMasks(IR::Program& program) {
+    bool lowered = false;
+    for (IR::Block* block : program.blocks) {
+        for (auto it = block->begin(); it != block->end();) {
+            IR::Inst& inst = *it++;
+            if (inst.GetOpcode() != IR::Opcode::GetAttributeU32 ||
+                inst.Arg(0).Attribute() != IR::Attribute::SubgroupLtMask) {
+                continue;
+            }
+            IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
+            const IR::U32 index = ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
+            const IR::U32 lane = ir.BitwiseAnd(index, ir.Imm32(63u));
+            const IR::U32 bit =
+                ir.ShiftLeftLogical(ir.Imm32(1u), ir.BitwiseAnd(lane, ir.Imm32(31u)));
+            const IR::U32 below = ir.ISub(bit, ir.Imm32(1u));
+            const IR::U1 upper = ir.IGreaterThanEqual(lane, ir.Imm32(32u), false);
+            const u32 component = inst.Arg(1).U32();
+            if (component > 1) {
+                inst.ReplaceUsesWithAndRemove(IR::Value{ir.Imm32(0u)});
+                lowered = true;
+                continue;
+            }
+            const IR::Value value =
+                component == 0 ? ir.Select(upper, ir.Imm32(~0u), below)
+                               : ir.Select(upper, below, ir.Imm32(0u));
+            inst.ReplaceUsesWithAndRemove(value);
+            lowered = true;
+        }
+    }
+    program.info.wave64_subgroup_lt_mask |= lowered;
+}
+
+// A host ballot carries the guest half's bits in its low word: move them to that half of the guest wave.
+static void PlaceFallbackBallots(IR::Program& program) {
+    for (IR::Block* block : program.blocks) {
+        for (auto it = block->begin(); it != block->end();) {
+            IR::Inst& inst = *it++;
+            if (inst.GetOpcode() != IR::Opcode::Ballot) {
+                continue;
+            }
+            IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
+            const IR::U64 host_mask = ir.Ballot(IR::U1{inst.Arg(0)});
+            const IR::U32 index = ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
+            const IR::U1 upper =
+                ir.INotEqual(ir.BitwiseAnd(index, ir.Imm32(32u)), ir.Imm32(0u));
+            const IR::U64 placed = IR::U64{ir.Select(
+                upper, ir.ShiftLeftLogical(host_mask, ir.Imm32(32u)), host_mask)};
+            inst.ReplaceUsesWithAndRemove(placed);
+            program.info.wave64_fallback_ballot = true;
+        }
+    }
+}
+
 void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info,
                            const Profile& profile) {
     if (program.info.hw_stage != HwStage::Compute) {
@@ -449,7 +507,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
     if (num_threads <= 32) {
         return;
     }
-    LowerMaskedBitCounts(program);
+    LowerSubgroupLtMasks(program);
 
     std::vector<IR::Inst*> worklist;
     const auto uniform_blocks = FindUniformBlocks(program);
@@ -512,6 +570,8 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
         }
     }
     if (worklist.empty()) {
+        PlaceFallbackBallots(program);
+        LowerMaskedBitCounts(program);
         return;
     }
 
@@ -537,6 +597,8 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 ir, IR::U32{inst->Arg(0)}, inst->Arg(1).U32(), scratch_base, num_threads));
         }
     }
+    PlaceFallbackBallots(program);
+    LowerMaskedBitCounts(program);
 }
 
 } // namespace Shader::Optimization

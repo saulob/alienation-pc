@@ -166,7 +166,8 @@ struct Translated {
 
 // TranslateProgram without resource discovery and patching: those read the live guest's user data. The GDS
 // appends take the form ResourcePatchingPass gives them.
-inline std::unique_ptr<Translated> Translate(const std::vector<u32>& code, u64 hash, bool bound, bool flatten = true) {
+inline std::unique_ptr<Translated> Translate(const std::vector<u32>& code, u64 hash, bool bound, bool flatten = true,
+                                               u32 subgroup_size = 64, u32 workgroup_size = 1024) {
     auto out = std::make_unique<Translated>();
     Info& info = out->info;
     info.pgm_hash = hash;
@@ -174,9 +175,10 @@ inline std::unique_ptr<Translated> Translate(const std::vector<u32>& code, u64 h
     info.sw_stage = SwStage::Compute;
     RuntimeInfo runtime_info{};
     runtime_info.Initialize(HwStage::Compute, SwStage::Compute);
-    runtime_info.hw.cs.workgroup_size = {1024, 1, 1};
+    runtime_info.hw.cs.workgroup_size = {workgroup_size, 1, 1};
     Profile profile{};
-    profile.subgroup_size = 64;
+    profile.subgroup_size = subgroup_size;
+    profile.max_shared_memory_size = 64u * 1024u;
     profile.support_int8 = profile.support_int16 = profile.support_int64 = true;
 
     out->program = std::make_unique<IR::Program>(info);
@@ -277,6 +279,7 @@ struct RunConfig {
     // where it cannot rendezvous). `ballot_predicates` holds, per ballot, the predicate of every lane from a first run.
     u32 subgroup_size{64};
     const std::map<const IR::Inst*, std::vector<u8>>* ballot_predicates{};
+    std::array<u32, 4> image_sample{};
     u64 iteration_cap{1u << 20};
 };
 
@@ -407,6 +410,10 @@ private:
                 break;
             case IR::Type::F32:
                 out.a[0] = U(v.F32());
+                break;
+            case IR::Type::U64:
+                out.a[0] = u32(v.U64());
+                out.a[1] = u32(v.U64() >> 32);
                 break;
             default:
                 break;
@@ -752,6 +759,23 @@ private:
         case IR::Opcode::SelectU32:
             r = x(0) ? x(1) : x(2);
             break;
+        case IR::Opcode::SelectU64:
+            out = x(0) ? a(1) : a(2);
+            break;
+        case IR::Opcode::ShiftLeftLogical64: {
+            const u64 value = u64(x(0)) | (u64(a(0).a[1]) << 32);
+            const u64 shifted = value << (x(1) & 63);
+            out.a[0] = u32(shifted);
+            out.a[1] = u32(shifted >> 32);
+            break;
+        }
+        case IR::Opcode::ShiftRightLogical64: {
+            const u64 value = u64(x(0)) | (u64(a(0).a[1]) << 32);
+            const u64 shifted = value >> (x(1) & 63);
+            out.a[0] = u32(shifted);
+            out.a[1] = u32(shifted >> 32);
+            break;
+        }
         case IR::Opcode::ConvertF32S32:
             r = U(float(s32(x(0))));
             break;
@@ -764,6 +788,28 @@ private:
         case IR::Opcode::ISub32:
             r = x(0) - x(1);
             break;
+        case IR::Opcode::IAdd64:
+        case IR::Opcode::ISub64:
+        case IR::Opcode::IMul64:
+        case IR::Opcode::BitwiseAnd64:
+        case IR::Opcode::BitwiseOr64:
+        case IR::Opcode::BitwiseXor64: {
+            const u64 lhs = u64(a(0).a[0]) | (u64(a(0).a[1]) << 32);
+            const u64 rhs = u64(a(1).a[0]) | (u64(a(1).a[1]) << 32);
+            u64 result{};
+            switch (inst.GetOpcode()) {
+            case IR::Opcode::IAdd64: result = lhs + rhs; break;
+            case IR::Opcode::ISub64: result = lhs - rhs; break;
+            case IR::Opcode::IMul64: result = lhs * rhs; break;
+            case IR::Opcode::BitwiseAnd64: result = lhs & rhs; break;
+            case IR::Opcode::BitwiseOr64: result = lhs | rhs; break;
+            case IR::Opcode::BitwiseXor64: result = lhs ^ rhs; break;
+            default: break;
+            }
+            out.a[0] = u32(result);
+            out.a[1] = u32(result >> 32);
+            break;
+        }
         case IR::Opcode::IMul32:
             r = x(0) * x(1);
             break;
@@ -810,10 +856,25 @@ private:
                 out.a[i] = x(i);
             }
             break;
+        case IR::Opcode::CompositeConstructF32x2:
+        case IR::Opcode::CompositeConstructF32x3:
+        case IR::Opcode::CompositeConstructF32x4:
+            for (size_t i = 0; i < inst.NumArgs(); ++i) {
+                out.a[i] = x(i);
+            }
+            break;
         case IR::Opcode::CompositeExtractU32x2:
         case IR::Opcode::CompositeExtractU32x3:
         case IR::Opcode::CompositeExtractU32x4:
+        case IR::Opcode::CompositeExtractF32x2:
+        case IR::Opcode::CompositeExtractF32x3:
+        case IR::Opcode::CompositeExtractF32x4:
             r = a(0).a[inst.Arg(1).U32()];
+            break;
+        case IR::Opcode::ImageHandle:
+            break;
+        case IR::Opcode::ImageSampleRaw:
+            out = Vec{config_.image_sample};
             break;
         case IR::Opcode::LoadBufferU32:
         case IR::Opcode::LoadBufferU32x2:
