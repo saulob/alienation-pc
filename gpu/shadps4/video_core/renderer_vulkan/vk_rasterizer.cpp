@@ -2242,6 +2242,52 @@ void Rasterizer::ResetBindings(bool is_compute) {
     if (AlnVisualDiag::SessionActive()) {
         NoteImageUses();
     }
+    {
+        std::array<Common::GpuTrace::ResourceUse, Common::GpuTrace::MaxTickResources> resources{};
+        u32 count = 0;
+        for (const auto image_id : bound_images) {
+            const auto& image = texture_cache.GetImage(image_id);
+            if (count >= resources.size()) {
+                ++count;
+                continue;
+            }
+            auto& use = resources[count++];
+            use.kind = u64(Common::GpuTrace::ResourceKind::Image);
+            use.id = image.image_uid;
+            use.guest = image.info.guest_address;
+            use.offset = 0;
+            use.range = image.info.resources.layers;
+            use.extent = Common::GpuTrace::PackResourceExtent(
+                image.info.size.width, image.info.size.height, image.info.size.depth);
+            const u32 flags = (image.binding.is_target || image.usage.storage ? 1u : 0u) |
+                              (image.usage.storage ? 2u : 0u) |
+                              (image.binding.is_target ? 4u : 0u) |
+                              (image.binding.is_bound ? 8u : 0u);
+            use.info = Common::GpuTrace::PackResourceInfo(
+                u32(image.info.pixel_format), u32(image.info.type), image.info.resources.levels,
+                image.info.resources.layers, flags);
+        }
+        for (const auto& bound : bound_buffers) {
+            if (count >= resources.size()) {
+                ++count;
+                continue;
+            }
+            auto& use = resources[count++];
+            use.kind = u64(Common::GpuTrace::ResourceKind::Buffer);
+            use.id = u64(static_cast<VkBuffer>(bound.buffer->Handle()));
+            use.guest = bound.buffer->CpuAddr() ? u64(bound.buffer->CpuAddr()) + bound.offset : 0;
+            use.address = u64(bound.buffer->buffer.bda_addr);
+            use.allocation = bound.buffer->SizeBytes();
+            use.offset = bound.offset;
+            use.range = bound.size;
+            use.info = Common::GpuTrace::PackResourceInfo(
+                0, 0, 0, 0,
+                (bound.src_access & vk::AccessFlagBits2::eShaderWrite) ? 1u : 0u);
+        }
+        Common::GpuTrace::NoteResources(is_compute ? Common::GpuTrace::PipelineKind::Compute
+                                                   : Common::GpuTrace::PipelineKind::Graphics,
+                                        resources.data(), count, needs_barrier, bind_generation);
+    }
     for (auto& image_id : bound_images) {
         texture_cache.GetImage(image_id).binding = {};
     }

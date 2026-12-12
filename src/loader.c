@@ -34,6 +34,7 @@
 #include "ultrawide_layout.h"
 #include "ultrawide_screen.h"
 #include "runtime_log.h"
+#include "gpu_fault_artifact.h"
 #include "aln_image_format.h"
 #include "isa_emulate.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
@@ -545,6 +546,10 @@ static const char *command_line(int argc, char **argv) {
     return line;
 #endif
 }
+static int save_gpu_vendor_fault(const void *data, size_t size, char *path, size_t path_size) {
+    return aln_gpu_fault_artifact_write(runtime_log_session_path(), data, size, path, path_size, NULL);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     /* The current directory leaves the DLL search path: every DLL the game ships lies beside it. */
@@ -652,6 +657,7 @@ int main(int argc, char **argv) {
     aln_fault_install(fault);
 #endif
     alngpu_set_fatal_stop(runtime_log_fatal);
+    alngpu_set_vendor_fault_saver(save_gpu_vendor_fault);
     if (game_child) {
         puts("Startup: game-only child process");
 #ifdef _WIN32

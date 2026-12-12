@@ -9,6 +9,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $gate = Join-Path $root 'tools\test.ps1'
 $shell = (Get-Process -Id $PID).Path
 $workerSuite = 'server\lobby (npm test)'
+. (Join-Path $root 'tools\_git_paths.ps1')
 
 $script:checks = 0
 $script:failures = 0
@@ -89,6 +90,32 @@ try {
 
     $node = Get-Command node -ErrorAction SilentlyContinue
     $git = Get-Command git -ErrorAction SilentlyContinue
+
+    # A NUL-delimited Git path list keeps a Unicode name that plain ls-files quotes, a space and a newline.
+    if ($git) {
+        $pathsRepo = Join-Path $work 'unicode-paths'
+        $pathsGit = Join-Path $work 'unicode-paths.git'
+        New-Item -ItemType Directory -Path $pathsRepo -ErrorAction Stop | Out-Null
+        & git init --bare --quiet $pathsGit 2>&1 | Out-Null
+        $gitOptions = @('-c', 'core.bare=false', "--git-dir=$pathsGit", "--work-tree=$pathsRepo")
+        $latin = 'unicod' + [char]0x00e9 + '-' + [char]0x00e7 + [char]0x00e3 + 'o.txt'
+        $cjk = ([char]0x6d4b).ToString() + [char]0x8bd5 + '-' + [char]::ConvertFromUtf32(0x1f680) + '.md'
+        $names = @('plain.txt', 'space name.txt', $latin, $cjk)
+        foreach ($name in $names) { [IO.File]::WriteAllText((Join-Path $pathsRepo $name), $name) }
+        & git @gitOptions add -A 2>&1 | Out-Null
+        $listed = Get-GitPaths $pathsRepo ($gitOptions + @('ls-files'))
+        Check ($listed.Code -eq 0) 'git ls-files -z succeeds'
+        Check (@($names | Where-Object { $listed.Paths -notcontains $_ }).Count -eq 0) 'Git paths keep Unicode and spaces exactly'
+        $plain = @(& git @gitOptions -c core.quotePath=true ls-files 2>$null)
+        Check (@($plain | Where-Object { $_ -match '^".*"$' }).Count -gt 0) 'plain ls-files quotes a Unicode path'
+        $extra = 'untracked space-' + [char]0x6d4b + [char]0x8bd5 + '.txt'
+        [IO.File]::WriteAllText((Join-Path $pathsRepo $extra), 'x')
+        $untracked = Get-GitPaths $pathsRepo ($gitOptions + @('ls-files', '--others', '--exclude-standard'))
+        Check ($untracked.Code -eq 0 -and $untracked.Paths -contains $extra) 'an untracked Unicode name survives the path list'
+        $parsed = @(ConvertFrom-GitPathList ('plain.txt' + [char]0 + 'space name.txt' + [char]0 + 'line' + [char]10 + 'break.txt' + [char]0))
+        Check ($parsed.Count -eq 3 -and $parsed[2] -eq ('line' + [char]10 + 'break.txt')) 'NUL delimiting keeps a newline inside a name'
+    }
+
     if ($node -and $git -and (Split-Path $node.Source) -ne (Split-Path $git.Source)) {
         $bare = "$(Split-Path $git.Source);$env:SystemRoot\System32"
         $run = Invoke-Gate @('-Filter', $workerSuite) $bare

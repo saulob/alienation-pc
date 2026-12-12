@@ -1,5 +1,6 @@
 // GPU crash trace and geometry output tests: the OutputVertices bound of a translated geometry shader, and the
 // bounded GPU operation trace printed on device loss. No Vulkan device, window or game files.
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -1033,14 +1034,84 @@ void ReportShapeIsTimedAndBounded(const char* self, const std::string& path) {
     CHECK(text.size() < 9 * 1024);
 }
 
+bool Has(const std::string& text, const std::string& needle) {
+    return text.find(needle) != std::string::npos;
+}
+
+// ALN-P4LV6G: 80 draw submissions are outstanding and the first one is the one that stopped the
+// GPU. Four shader sets used to overwrite it long before the trace; the earliest kept set now carries
+// its shaders, its first and last bound resources and its submission wait.
+int EarliestSubmissionChild(const std::string& path) {
+    using namespace Common::GpuTrace;
+    if (!std::freopen(path.c_str(), "w", stderr)) {
+        return 2;
+    }
+    SetDeviceIdentity("Test GPU (driver 1.0, Vulkan 1.3)");
+    SetSubgroups(32, 32, 32, false);
+    for (u64 tick = 100000; tick <= 100079; ++tick) {
+        NoteShaders(PipelineKind::Compute, 0xA0000000ull + tick);
+        if (tick == 100000) {
+            for (u32 i = 0; i < 20; ++i) {
+                NoteShaders(PipelineKind::Graphics, 0xB0000000ull + i, 0, 0xC0000000ull + i);
+            }
+            std::array<ResourceUse, 2> uses{};
+            uses[0].kind = u64(ResourceKind::Buffer);
+            uses[0].id = 0x1111;
+            uses[0].guest = 0x200000000;
+            uses[0].address = 0x7f000000;
+            uses[0].allocation = 0x200000;
+            uses[0].offset = 0x100;
+            uses[0].range = 0x1000;
+            uses[0].info = PackResourceInfo(0, 0, 0, 0, 1);
+            uses[1].kind = u64(ResourceKind::Image);
+            uses[1].id = 0x2222;
+            uses[1].guest = 0x300000000;
+            uses[1].extent = PackResourceExtent(1920, 1080, 1);
+            uses[1].info = PackResourceInfo(44, 2, 1, 1, 2);
+            NoteResources(PipelineKind::Compute, uses.data(), u32(uses.size()), true, 7);
+            NoteSubmission(4321, 2, 99999, 0);
+        }
+        SetSubmittedTick(Timeline::Draw, tick);
+    }
+    SetCompletedTick(Timeline::Draw, 99999);
+    VulkanFailure("semwait", -4, 100079);
+    std::fflush(stderr);
+    return 0;
+}
+
+// The old ring kept four sets: a tick older than the newest four was gone whatever the GPU had done.
+bool LegacyRingKeeps(u64 tick, u64 completed, u64 submitted) {
+    constexpr u64 LegacyKeptSets = 4;
+    const u64 first = submitted >= LegacyKeptSets ? submitted - LegacyKeptSets + 1 : 1;
+    return tick >= first && tick > completed && tick <= submitted;
+}
+
+void EarliestUnfinishedSubmissionIsPreserved(const char* self, const std::string& path) {
+    CHECK(!LegacyRingKeeps(100000, 99999, 100079));
+    const int status = RunTestChild(self, "--earliest-submission-child", path);
+    CHECK(status == 0);
+    const std::string text = ReadFile(path.c_str());
+    CHECK(Count(text, "GPU trace: Vulkan device lost") == 1);
+    CHECK(Has(text, "GPU trace: 80 draw tick(s) beyond the last observed completion 99999, 33 kept; "
+                    "the earliest is kept in full"));
+    CHECK(Has(text, "GPU trace: tick 100000 was not completed; it recorded 21 pipelines (1 compute, 20 "
+                    "graphics), 0 dispatches"));
+    CHECK(Has(text, "GPU trace:   cs 0xa00186a0"));
+    CHECK(Has(text, "and 4 more graphics pipelines"));
+    CHECK(Has(text, "vs 0xb0000010/0xc0000010"));
+    CHECK(Has(text, "tick first: 2 resource(s), barrier 1, arena generation 7"));
+    CHECK(Has(text, "buf vk 0x1111 bda 0x7f000000 alloc 0x200000 guest 0x200000000 range "
+                    "0x100+0x1000 write"));
+    CHECK(Has(text, "img 0x2222 guest 0x300000000 1920x1080x1 fmt 44 type 2 levels 1 layers 1 storage"));
+    CHECK(Has(text, "submitted by thread 4321 with 2 waits (first 99999), result 0"));
+    CHECK(Has(text, "GPU trace: tick 100079 was not completed"));
+    CHECK(text.size() < 12 * 1024);
+}
+
 std::string Where(u64 address, u64 precision = 0x1000) {
     char text[400];
     Common::GpuAddressMap::Describe(address, precision, text, sizeof(text));
     return text;
-}
-
-bool Has(const std::string& text, const std::string& needle) {
-    return text.find(needle) != std::string::npos;
 }
 
 // ALN-JBAVZY: the AMD driver reported an invalid read at 0x100003000 (precision 0x1000). The buffers' device
@@ -1154,12 +1225,26 @@ void InstrumentationCost() {
         (void)Where(0x100003000);
     }
     const double describe = ns(Clock::now() - start, 1000);
+    std::array<ResourceUse, MaxTickResources> resources{};
+    for (u32 i = 0; i < resources.size(); ++i) {
+        resources[i].kind = u64(ResourceKind::Image);
+        resources[i].id = 0x1000 + i;
+        resources[i].guest = 0x200000000 + u64(i) * 0x10000;
+        resources[i].extent = PackResourceExtent(1920, 1080, 1);
+        resources[i].info = PackResourceInfo(44, 2, 1, 1, 2);
+    }
+    start = Clock::now();
+    for (int i = 0; i < 20000; ++i) {
+        NoteResources(PipelineKind::Graphics, resources.data(), u32(resources.size()), false, u64(i));
+    }
+    const double resource_note = ns(Clock::now() - start, 20000);
     SetSubmittedTick(Timeline::Draw, 700);
     std::printf("cost: pipeline note %.1f ns, with a DMA note %.1f ns; buffer create+destroy record %.0f ns; "
-                "fault placement %.0f ns\n",
-                note, note_dma, lifetime, describe);
+                "fault placement %.0f ns; 16-resource note %.0f ns\n",
+                note, note_dma, lifetime, describe, resource_note);
     CHECK(lifetime < 100000.0);
     CHECK(describe < 5000000.0);
+    CHECK(resource_note < 5000.0);
 }
 
 void SubgroupSummaries() {
@@ -1339,6 +1424,7 @@ int main(int argc, char** argv) {
         if (mode == "--timeline-child") return TimelineChild(path);
         if (mode == "--lines-child") return LinesChild(path);
         if (mode == "--report-shape-child") return ReportShapeChild(path);
+        if (mode == "--earliest-submission-child") return EarliestSubmissionChild(path);
         if (mode == "--report-transition-child") return ReportTransitionChild(path);
         if (mode == "--copy-event-child") return CopyEventChild(path);
         return 2;
@@ -1373,6 +1459,7 @@ int main(int argc, char** argv) {
     TimelinesStaySeparate(argv[0], output("timeline.txt"));
     TraceLinesStayWhole(argv[0], output("lines.txt"));
     ReportShapeIsTimedAndBounded(argv[0], output("report_shape.txt"));
+    EarliestUnfinishedSubmissionIsPreserved(argv[0], output("earliest.txt"));
     SubgroupSummaries();
     LogLineFormatting(output("format.txt"));
     LayersFromTheEnvironment();

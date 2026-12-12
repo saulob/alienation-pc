@@ -57,13 +57,15 @@ void StopWithCrashReport(const char* summary, int status) {
     StopProcess(summary, status);
 }
 
-constinit Monitor global_monitor{Hooks{
+Monitor global_monitor{Hooks{
     .print = PrintToStderr,
     .capture = CaptureGpuTrace,
     .query_fault = nullptr,
     .shutdown = StopWithCrashReport,
     .park = nullptr,
 }};
+
+std::atomic<VendorFaultSaver> vendor_fault_saver{};
 
 constexpr const char* SimulationNames[] = {"submit", "sparse",  "semwait", "semread",
                                            "fence",  "acquire", "present", "idle",
@@ -118,9 +120,41 @@ void CopyDriverText(char* out, size_t size, const char* text, size_t text_size) 
     out[used] = '\0';
 }
 
+void SaveVendorFault(FaultInfo& fault) noexcept {
+    fault.vendor_binary_path[0] = '\0';
+    fault.vendor_binary_saved = 0;
+    if (fault.status != FaultStatus::Captured || fault.vendor_binary.empty()) {
+        return;
+    }
+    const auto saver = vendor_fault_saver.load(std::memory_order_acquire);
+    if (!saver) {
+        return;
+    }
+    char path[1024]{};
+    if (saver(fault.vendor_binary.data(), fault.vendor_binary.size(), path, sizeof(path)) == 0) {
+        return;
+    }
+    std::strncpy(fault.vendor_binary_path, path, sizeof(fault.vendor_binary_path) - 1);
+    fault.vendor_binary_path[sizeof(fault.vendor_binary_path) - 1] = '\0';
+    fault.vendor_binary_saved = fault.vendor_binary.size();
+}
+
 Monitor& Global() noexcept {
     return global_monitor;
 }
+
+void SetVendorFaultSaver(VendorFaultSaver saver) noexcept {
+    vendor_fault_saver.store(saver, std::memory_order_release);
+}
+
+} // namespace Common::DeviceLost
+
+extern "C" void alngpu_set_vendor_fault_saver(
+    int (*saver)(const void*, size_t, char*, size_t)) {
+    Common::DeviceLost::SetVendorFaultSaver(saver);
+}
+
+namespace Common::DeviceLost {
 
 void Monitor::AdvanceTo(Phase next) noexcept {
     Phase current = phase.load(std::memory_order_acquire);
@@ -194,8 +228,23 @@ void Monitor::PrintFault() {
                       (unsigned long long)vendor.code, (unsigned long long)vendor.data, vendor.description);
         Print(line);
     }
-    if (fault.vendor_binary_size) {
-        std::snprintf(line, sizeof(line), "Device fault: vendor binary of %llu bytes (not kept)",
+    if (fault.vendor_binary_saved) {
+        const char* name = fault.vendor_binary_path;
+        if (const char* slash = std::strrchr(name, '\\')) {
+            name = slash + 1;
+        }
+        if (const char* slash = std::strrchr(name, '/')) {
+            name = slash + 1;
+        }
+        std::snprintf(line, sizeof(line),
+                      "Device fault: vendor binary saved as %s (%llu bytes, local only, not uploaded)%s",
+                      name, (unsigned long long)fault.vendor_binary_saved,
+                      fault.vendor_binary_truncated ? ", truncated to the size limit" : "");
+        Print(line);
+    } else if (fault.vendor_binary_size) {
+        std::snprintf(line, sizeof(line),
+                      "Device fault: vendor binary of %llu bytes (not saved: no local writer or the file "
+                      "could not be written)",
                       (unsigned long long)fault.vendor_binary_size);
         Print(line);
     }
@@ -233,6 +282,7 @@ void Monitor::QueryFaultOnce() {
     } else if (query) {
         query(fault);
     }
+    SaveVendorFault(fault);
     PrintFault();
     fault_ready.store(true, std::memory_order_release);
 }
@@ -268,6 +318,17 @@ void Monitor::BuildSummary() {
         if (fault.vendor_count) {
             text.Add(", %u vendor faults, first %#llx", fault.vendor_count,
                      (unsigned long long)fault.vendors[0].code);
+        }
+        if (fault.vendor_binary_saved) {
+            const char* name = fault.vendor_binary_path;
+            if (const char* slash = std::strrchr(name, '\\')) {
+                name = slash + 1;
+            }
+            if (const char* slash = std::strrchr(name, '/')) {
+                name = slash + 1;
+            }
+            text.Add(", vendor binary %s (%llu bytes, local only)", name,
+                     (unsigned long long)fault.vendor_binary_saved);
         }
         break;
     }

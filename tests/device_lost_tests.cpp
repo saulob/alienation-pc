@@ -66,6 +66,17 @@ struct Recorder {
     std::atomic<bool> capturing{};
 } rec;
 
+std::vector<u8> vendor_seen;
+int vendor_saves = 0;
+bool vendor_save_fails = false;
+
+int TestVendorSaver(const void* data, size_t size, char* path, size_t path_size) {
+    ++vendor_saves;
+    vendor_seen.assign(static_cast<const u8*>(data), static_cast<const u8*>(data) + size);
+    std::snprintf(path, path_size, "%s", "artifact.gpufault.bin");
+    return vendor_save_fails ? 0 : 1;
+}
+
 void ResetRecorder() {
     rec.output.clear();
     rec.captures = rec.fault_queries = rec.shutdowns = rec.parks = 0;
@@ -74,6 +85,9 @@ void ResetRecorder() {
     rec.fault = FaultInfo{};
     rec.hold_capture = false;
     rec.capturing = false;
+    vendor_seen.clear();
+    vendor_saves = 0;
+    vendor_save_fails = false;
 }
 
 std::mutex output_mutex;
@@ -456,6 +470,44 @@ void FaultQueryFailureIsReported() {
     CHECK(Has(rec.summary, "device fault not queried"));
 }
 
+// ALN-P4LV6G: the driver's vendor fault binary is handed to the local artifact writer once; a write
+// failure is reported without changing the shutdown, and no data means no file.
+void VendorFaultArtifactIsSaved() {
+    SetVendorFaultSaver(TestVendorSaver);
+    ResetRecorder();
+    rec.fault.status = FaultStatus::Captured;
+    rec.fault.vendor_binary_size = 4;
+    rec.fault.vendor_binary = {1, 2, 3, 4};
+    Monitor saved{TestHooks};
+    LoseDevice(saved);
+    CHECK(vendor_saves == 1);
+    CHECK((vendor_seen == std::vector<u8>{1, 2, 3, 4}));
+    CHECK(Has(rec.output, "vendor binary saved as artifact.gpufault.bin (4 bytes, local only, not uploaded)"));
+    CHECK(Has(rec.summary, "vendor binary artifact.gpufault.bin (4 bytes, local only)"));
+    CHECK(rec.shutdowns == 1);
+
+    ResetRecorder();
+    vendor_save_fails = true;
+    rec.fault.status = FaultStatus::Captured;
+    rec.fault.vendor_binary_size = 4;
+    rec.fault.vendor_binary = {1, 2, 3, 4};
+    Monitor failed{TestHooks};
+    LoseDevice(failed);
+    CHECK(vendor_saves == 1);
+    CHECK(Has(rec.output, "vendor binary of 4 bytes (not saved:"));
+    CHECK(!Has(rec.summary, "vendor binary artifact"));
+    CHECK(rec.shutdowns == 1);
+
+    ResetRecorder();
+    rec.fault.status = FaultStatus::Captured;
+    Monitor absent{TestHooks};
+    LoseDevice(absent);
+    CHECK(vendor_saves == 0);
+    CHECK(!Has(rec.output, "vendor binary"));
+    CHECK(rec.shutdowns == 1);
+    SetVendorFaultSaver(nullptr);
+}
+
 // ALN-JBAVZY (RX 5700 XT): the loss was first met by vkQueueSubmit of draw tick 17072, with an invalid read at
 // 0x100003000 (precision 0x1000) and draw ticks 17070 to 17072 unfinished. The data address is placed among the
 // recorded buffer ranges once, an instruction pointer is not, and the raw device-address readers of the unfinished
@@ -556,7 +608,8 @@ void SemwaitLossWithInstructionPointerFirst() {
     CHECK(Has(rec.output, "; nearest below Sparse #"));
     CHECK(Count(rec.output, "as a buffer device address") == 1);
     CHECK(Has(rec.output, "no shader of the unfinished ticks reads through raw device addresses\n"));
-    CHECK(Has(rec.output, "Device fault: vendor binary of 268032 bytes (not kept)"));
+    CHECK(Has(rec.output, "Device fault: vendor binary of 268032 bytes (not saved: no local writer or the "
+                          "file could not be written)"));
     CHECK(Has(rec.summary, "2 addresses, first instruction pointer fault at 0x2000509e0"));
     CHECK(rec.captures == 1 && rec.shutdowns == 1 && rec.fault_queries == 1);
     CHECK(CallSite(monitor, Operation::QueueSubmit, DeviceLostResult) == Outcome::Parked);
@@ -1091,6 +1144,7 @@ int main(int argc, char** argv) {
     SimulationUsesTheProductionHandler();
     FaultQueriedOnce();
     FaultQueryFailureIsReported();
+    VendorFaultArtifactIsSaved();
     CrashReportCarriesTheRootCause();
     SubmitLossPlacesTheFaultAddress();
     SemwaitLossWithInstructionPointerFirst();

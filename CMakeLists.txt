@@ -97,6 +97,7 @@ set(ALN_RUNTIME_SOURCES
     src/boot_diagnostic.c
     src/exit_game.c
     src/guest_hook.c
+    src/gpu_fault_artifact.c
     src/runtime.c
     src/runtime_ajm.c
     src/runtime_json.cpp
@@ -533,6 +534,15 @@ target_include_directories(aln-gpu-crash-trace-tests PRIVATE gpu/shim gpu/shadps
     gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
 target_compile_definitions(aln-gpu-crash-trace-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(aln-gpu-crash-trace-tests PRIVATE alngpu)
+
+# Focused tests of the local VK_EXT_device_fault vendor binary artifact (tools/test.ps1); no Vulkan device.
+add_executable(aln-gpu-fault-artifact-tests EXCLUDE_FROM_ALL tests/gpu_fault_artifact_tests.cpp
+    src/gpu_fault_artifact.c)
+set_target_properties(aln-gpu-fault-artifact-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF)
+target_include_directories(aln-gpu-fault-artifact-tests PRIVATE tests src)
+target_compile_definitions(aln-gpu-fault-artifact-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_options(aln-gpu-fault-artifact-tests PRIVATE -Wall -Wextra -Werror)
 
 # Focused tests of the graceful device-lost path: first-fault ownership, stopped submissions and waits, the crash report
 # reason (tools/test.ps1); no Vulkan device. Not part of the default build.

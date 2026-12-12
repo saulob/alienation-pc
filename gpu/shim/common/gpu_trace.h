@@ -49,6 +49,47 @@ void NoteDmaShader(u64 hash) noexcept;
 // Distinct raw-address readers of the draw ticks not completed and of the submission being built.
 u32 UnfinishedDmaShaders(u64* out, u32 capacity) noexcept;
 
+constexpr u64 Clip(u64 value, u32 bits) noexcept {
+    const u64 max = (1ull << bits) - 1;
+    return value < max ? value : max;
+}
+
+// Bounded resources of one draw or dispatch, noted after its bindings are known. The first and the
+// last command of each submission keep their own snapshot: the earliest unfinished submission is
+// usually the one that stopped the GPU, not the last one that was recorded.
+inline constexpr u32 MaxTickResources = 16;
+
+enum class ResourceKind : u64 { Buffer = 1, Image = 2 };
+
+struct ResourceUse {
+    u64 kind{};      // ResourceKind
+    u64 id{};        // VkBuffer handle, or the image uid
+    u64 guest{};     // guest address of the first byte, 0 when unknown
+    u64 address{};   // buffer device address, 0 for images and non-BDA buffers
+    u64 allocation{};// buffer allocation size in bytes, 0 when unknown
+    u64 offset{};    // descriptor offset, or the image view base layer
+    u64 range{};     // descriptor range in bytes, or the image view layer count
+    u64 extent{};    // PackResourceExtent for images
+    u64 info{};      // PackResourceInfo for images
+};
+
+constexpr u64 PackResourceExtent(u32 width, u32 height, u32 depth) noexcept {
+    return Clip(width, 21) | Clip(height, 21) << 21 | Clip(depth, 21) << 42;
+}
+
+// `format` and `type` are the guest/Vulkan enumerants; a nonzero `flags` bit 0 means written,
+// bit 1 storage, bit 2 attachment, bit 3 sampled.
+constexpr u64 PackResourceInfo(u32 format, u32 type, u32 levels, u32 layers, u32 flags) noexcept {
+    return Clip(format, 16) | Clip(type, 8) << 16 | Clip(levels, 8) << 24 | Clip(layers, 16) << 32 |
+           Clip(flags, 8) << 48;
+}
+
+void NoteResources(PipelineKind kind, const ResourceUse* uses, u32 count, bool barrier,
+                   u64 bind_generation) noexcept;
+// Metadata of the draw submission being built: who submitted it, what it waited for, and the
+// result of its queue submission. Written before SetSubmittedTick.
+void NoteSubmission(u32 thread, u32 wait_count, u64 first_wait_tick, s32 result) noexcept;
+
 // Shader store state for the trace: whether it was reused, and the session's translations and
 // restores from disk.
 void SetCacheState(const char* state) noexcept;
@@ -109,11 +150,6 @@ constexpr u64 IndirectGroups = 1ull << 63;
 // the copy kind and copied layers in a[0]'s high bits and the destination's prior layout in a[1]'s;
 // a[2] and a[3] are PackCopyExtent of the source and destination.
 enum class CopyKind : u64 { Image, Mip, Resolve };
-
-constexpr u64 Clip(u64 value, u32 bits) noexcept {
-    const u64 max = (1ull << bits) - 1;
-    return value < max ? value : max;
-}
 
 constexpr u64 PackCopySide(u32 layers, u32 base, u32 levels, u32 vk_type, bool depth) noexcept {
     return Clip(layers, 16) | Clip(base, 16) << 16 | Clip(levels, 8) << 32 | Clip(vk_type, 4) << 40 |

@@ -523,6 +523,11 @@ void Scheduler::TraceSubmission(u64 signal_value, const SubmitInfo& info, vk::Re
     Common::GpuTrace::Record(Common::GpuTrace::Event::Submit, signal_value, info.num_wait_semas,
                              info.num_wait_semas ? info.wait_ticks[0] : 0,
                              u32(result) | u64(trace_timeline) << 32);
+    if (trace_timeline == Common::GpuTrace::Timeline::Draw) {
+        Common::GpuTrace::NoteSubmission(
+            Common::GpuTrace::CurrentThreadId(), info.num_wait_semas,
+            info.num_wait_semas ? info.wait_ticks[0] : 0, s32(result));
+    }
     Common::GpuTrace::SetSubmittedTick(trace_timeline, signal_value);
     if (trace_timeline == Common::GpuTrace::Timeline::Draw) {
         Common::GpuTrace::SetPendingWork(num_pending_ops.load(std::memory_order_relaxed),

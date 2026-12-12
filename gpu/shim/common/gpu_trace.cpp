@@ -81,8 +81,9 @@ constexpr u32 GraphicsPerSet = 64;
 constexpr u32 GraphicsPrinted = 16;
 constexpr u32 DispatchesPerSet = 32;
 constexpr u32 DmaPerSet = 16;
-constexpr u32 KeptSets = 4;
+constexpr u32 KeptSets = 32;
 constexpr u32 TrackedHeaps = 16;
+constexpr u32 UnfinishedPrinted = 4;
 
 struct GraphicsUse {
     std::atomic<u64> vs{}, gs{}, ps{};
@@ -90,6 +91,20 @@ struct GraphicsUse {
 
 struct DispatchUse {
     std::atomic<u64> cs{}, groups{};
+};
+
+struct AtomicResourceUse {
+    std::atomic<u64> kind{}, id{}, guest{}, address{}, allocation{}, offset{}, range{}, extent{},
+        info{};
+};
+
+// Up to MaxTickResources descriptors of one command, copied once for the first and once for the
+// last command of a submission. Only these two commands are kept, so a busy frame costs two
+// bounded copies instead of one per draw.
+struct ResourceSnapshot {
+    std::atomic<u32> count{};
+    std::atomic<u64> flags{}; ///< bit 0 barrier, bits 1.. arena generation
+    std::array<AtomicResourceUse, MaxTickResources> uses{};
 };
 
 // Every distinct compute shader of a submission is kept: a hung dispatch is usually one of them.
@@ -103,6 +118,13 @@ struct ShaderSet {
     std::array<DispatchUse, DispatchesPerSet> dispatches{};
     std::atomic<u32> dma_count{};
     std::array<std::atomic<u64>, DmaPerSet> dma{};
+    ResourceSnapshot first_resources{};
+    ResourceSnapshot last_resources{};
+    std::atomic<u64> commands{};
+    std::atomic<u32> submit_thread{};
+    std::atomic<u32> submit_waits{};
+    std::atomic<u64> submit_first_wait{};
+    std::atomic<s32> submit_result{};
 };
 
 ShaderSet recording_set;
@@ -110,6 +132,11 @@ char cache_state[96];
 char cache_summary[256];
 std::atomic<u64> shaders_translated{}, shaders_restored{};
 std::array<ShaderSet, KeptSets> submitted_sets;
+// The earliest unfinished set is copied here before its ring slot is reused, so a long stall that
+// records more than KeptSets submissions still names the submission that stopped the GPU.
+ShaderSet preserved_set;
+std::atomic<u64> preserved_tick{};
+std::atomic<u32> preserved_version{};
 std::atomic<u64> shader_generation{1};
 std::array<std::atomic<bool>, TrackedHeaps> heap_over{};
 std::array<std::atomic<bool>, TrackedHeaps> heap_reported{};
@@ -119,8 +146,125 @@ void CopyRelaxed(std::atomic<T>& to, const std::atomic<T>& from) noexcept {
     to.store(from.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 
+void CopyResourceUse(AtomicResourceUse& to, const ResourceUse& from) noexcept {
+    to.kind.store(from.kind, std::memory_order_relaxed);
+    to.id.store(from.id, std::memory_order_relaxed);
+    to.guest.store(from.guest, std::memory_order_relaxed);
+    to.address.store(from.address, std::memory_order_relaxed);
+    to.allocation.store(from.allocation, std::memory_order_relaxed);
+    to.offset.store(from.offset, std::memory_order_relaxed);
+    to.range.store(from.range, std::memory_order_relaxed);
+    to.extent.store(from.extent, std::memory_order_relaxed);
+    to.info.store(from.info, std::memory_order_relaxed);
+}
+
+ResourceUse ReadResourceUse(const AtomicResourceUse& use) noexcept {
+    ResourceUse out;
+    out.kind = use.kind.load(std::memory_order_relaxed);
+    out.id = use.id.load(std::memory_order_relaxed);
+    out.guest = use.guest.load(std::memory_order_relaxed);
+    out.address = use.address.load(std::memory_order_relaxed);
+    out.allocation = use.allocation.load(std::memory_order_relaxed);
+    out.offset = use.offset.load(std::memory_order_relaxed);
+    out.range = use.range.load(std::memory_order_relaxed);
+    out.extent = use.extent.load(std::memory_order_relaxed);
+    out.info = use.info.load(std::memory_order_relaxed);
+    return out;
+}
+
+void FillResourceSnapshot(ResourceSnapshot& snapshot, const ResourceUse* uses, u32 count,
+                          bool barrier, u64 bind_generation) noexcept {
+    const u32 kept = std::min(count, MaxTickResources);
+    for (u32 i = 0; i < kept; ++i) {
+        CopyResourceUse(snapshot.uses[i], uses[i]);
+    }
+    snapshot.flags.store((barrier ? 1u : 0u) | (bind_generation << 1), std::memory_order_relaxed);
+    snapshot.count.store(count, std::memory_order_release);
+}
+
+void CopyResourceSnapshot(ResourceSnapshot& to, const ResourceSnapshot& from) noexcept {
+    const u32 count = from.count.load(std::memory_order_acquire);
+    const u32 kept = std::min(count, MaxTickResources);
+    for (u32 i = 0; i < kept; ++i) {
+        const ResourceUse use = ReadResourceUse(from.uses[i]);
+        CopyResourceUse(to.uses[i], use);
+    }
+    to.flags.store(from.flags.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    to.count.store(count, std::memory_order_release);
+}
+
+void ClearResourceSnapshot(ResourceSnapshot& snapshot) noexcept {
+    snapshot.count.store(0, std::memory_order_release);
+    snapshot.flags.store(0, std::memory_order_relaxed);
+}
+
+void CopyShaderSet(ShaderSet& to, const ShaderSet& from) noexcept {
+    const u32 compute = from.compute_count.load(std::memory_order_relaxed);
+    for (u32 i = 0; i < std::min(compute, ComputePerSet); ++i) {
+        CopyRelaxed(to.compute[i], from.compute[i]);
+    }
+    const u32 graphics = from.graphics_count.load(std::memory_order_relaxed);
+    for (u32 i = 0; i < std::min(graphics, GraphicsPerSet); ++i) {
+        CopyRelaxed(to.graphics[i].vs, from.graphics[i].vs);
+        CopyRelaxed(to.graphics[i].gs, from.graphics[i].gs);
+        CopyRelaxed(to.graphics[i].ps, from.graphics[i].ps);
+    }
+    for (u32 i = 0; i < DispatchesPerSet; ++i) {
+        CopyRelaxed(to.dispatches[i].cs, from.dispatches[i].cs);
+        CopyRelaxed(to.dispatches[i].groups, from.dispatches[i].groups);
+    }
+    const u32 dma = from.dma_count.load(std::memory_order_relaxed);
+    for (u32 i = 0; i < std::min(dma, DmaPerSet); ++i) {
+        CopyRelaxed(to.dma[i], from.dma[i]);
+    }
+    to.compute_count.store(compute, std::memory_order_relaxed);
+    to.graphics_count.store(graphics, std::memory_order_relaxed);
+    to.dma_count.store(dma, std::memory_order_relaxed);
+    CopyRelaxed(to.dispatch_count, from.dispatch_count);
+    CopyResourceSnapshot(to.first_resources, from.first_resources);
+    CopyResourceSnapshot(to.last_resources, from.last_resources);
+    CopyRelaxed(to.commands, from.commands);
+    CopyRelaxed(to.submit_thread, from.submit_thread);
+    CopyRelaxed(to.submit_waits, from.submit_waits);
+    CopyRelaxed(to.submit_first_wait, from.submit_first_wait);
+    CopyRelaxed(to.submit_result, from.submit_result);
+    to.tick.store(from.tick.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
+void PreserveEarliest(const ShaderSet& set) noexcept {
+    const u32 version = preserved_version.load(std::memory_order_relaxed);
+    preserved_version.store(version + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    CopyShaderSet(preserved_set, set);
+    preserved_tick.store(set.tick.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    preserved_version.store(version + 2, std::memory_order_release);
+}
+
+bool ReadPreserved(u64& tick) noexcept {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const u32 before = preserved_version.load(std::memory_order_acquire);
+        if (before & 1) {
+            continue;
+        }
+        tick = preserved_tick.load(std::memory_order_relaxed);
+        const u32 after = preserved_version.load(std::memory_order_acquire);
+        if (before == after) {
+            return tick != 0;
+        }
+    }
+    return false;
+}
+
 void KeepRecordedShaders(u64 tick) noexcept {
     ShaderSet& set = submitted_sets[tick % KeptSets];
+    const u64 old_tick = set.tick.load(std::memory_order_acquire);
+    const u64 completed = completed_ticks[u32(Timeline::Draw)].load(std::memory_order_relaxed);
+    u64 kept_tick = 0;
+    const bool has_kept = ReadPreserved(kept_tick);
+    if (old_tick != 0 && old_tick > completed &&
+        (!has_kept || kept_tick <= completed || old_tick < kept_tick)) {
+        PreserveEarliest(set);
+    }
     set.tick.store(0, std::memory_order_relaxed);
     const u32 compute = recording_set.compute_count.load(std::memory_order_relaxed);
     for (u32 i = 0; i < std::min(compute, ComputePerSet); ++i) {
@@ -144,11 +288,25 @@ void KeepRecordedShaders(u64 tick) noexcept {
     set.graphics_count.store(graphics, std::memory_order_relaxed);
     set.dma_count.store(dma, std::memory_order_relaxed);
     CopyRelaxed(set.dispatch_count, recording_set.dispatch_count);
+    CopyResourceSnapshot(set.first_resources, recording_set.first_resources);
+    CopyResourceSnapshot(set.last_resources, recording_set.last_resources);
+    CopyRelaxed(set.commands, recording_set.commands);
+    CopyRelaxed(set.submit_thread, recording_set.submit_thread);
+    CopyRelaxed(set.submit_waits, recording_set.submit_waits);
+    CopyRelaxed(set.submit_first_wait, recording_set.submit_first_wait);
+    CopyRelaxed(set.submit_result, recording_set.submit_result);
     set.tick.store(tick, std::memory_order_release);
     recording_set.compute_count.store(0, std::memory_order_relaxed);
     recording_set.graphics_count.store(0, std::memory_order_relaxed);
     recording_set.dispatch_count.store(0, std::memory_order_relaxed);
     recording_set.dma_count.store(0, std::memory_order_relaxed);
+    ClearResourceSnapshot(recording_set.first_resources);
+    ClearResourceSnapshot(recording_set.last_resources);
+    recording_set.commands.store(0, std::memory_order_relaxed);
+    recording_set.submit_thread.store(0, std::memory_order_relaxed);
+    recording_set.submit_waits.store(0, std::memory_order_relaxed);
+    recording_set.submit_first_wait.store(0, std::memory_order_relaxed);
+    recording_set.submit_result.store(0, std::memory_order_relaxed);
     shader_generation.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -229,30 +387,149 @@ u32 PipelineCount(const ShaderSet& set) noexcept {
            set.graphics_count.load(std::memory_order_relaxed);
 }
 
+const char* AccessName(u64 flags) noexcept {
+    if (flags & 1) {
+        return "write";
+    }
+    return (flags & 2) ? "storage" : "read";
+}
+
+// The earliest unfinished submission keeps every stored graphics hash, not only the first sixteen
+// full pipeline rows: the shader that faulted can be one of the hidden ones.
+void PrintRemainingGraphics(const ShaderSet& set, u32 first) noexcept {
+    const u32 graphics = std::min(set.graphics_count.load(std::memory_order_relaxed), GraphicsPerSet);
+    for (u32 i = first; i < graphics; i += 4) {
+        char line[256];
+        int used = std::snprintf(line, sizeof(line), "GPU trace:   vs");
+        for (u32 j = i; j < std::min(i + 4, graphics); ++j) {
+            used += std::snprintf(line + used, sizeof(line) - size_t(used), " %#010llx/%#010llx",
+                                  (unsigned long long)set.graphics[j].vs.load(std::memory_order_relaxed),
+                                  (unsigned long long)set.graphics[j].ps.load(std::memory_order_relaxed));
+        }
+        aln_log_line(stderr, line);
+    }
+}
+
+void PrintResources(const ShaderSet& set, const char* which) noexcept {
+    const ResourceSnapshot* snapshots[] = {&set.first_resources, &set.last_resources};
+    const char* labels[] = {"first", "last"};
+    for (u32 s = 0; s < 2; ++s) {
+        const ResourceSnapshot& snapshot = *snapshots[s];
+        const u32 count = snapshot.count.load(std::memory_order_acquire);
+        if (count == 0) {
+            continue;
+        }
+        const u64 flags = snapshot.flags.load(std::memory_order_relaxed);
+        aln_log_linef(stderr,
+                      "GPU trace:   %s %s: %u resource(s), barrier %u, arena generation %llu",
+                      which, labels[s], count, unsigned(flags & 1),
+                      (unsigned long long)(flags >> 1));
+        const u32 kept = std::min(count, MaxTickResources);
+        for (u32 i = 0; i < kept; ++i) {
+            const ResourceUse use = ReadResourceUse(snapshot.uses[i]);
+            const u32 access = u32(use.info >> 48) & 0xFF;
+            if (ResourceKind(use.kind) == ResourceKind::Buffer) {
+                aln_log_linef(stderr,
+                              "GPU trace:     buf vk %#llx bda %#llx alloc %#llx guest %#llx "
+                              "range %#llx+%#llx %s",
+                              (unsigned long long)use.id, (unsigned long long)use.address,
+                              (unsigned long long)use.allocation, (unsigned long long)use.guest,
+                              (unsigned long long)use.offset, (unsigned long long)use.range,
+                              AccessName(access));
+            } else {
+                aln_log_linef(stderr,
+                              "GPU trace:     img %#llx guest %#llx %ux%ux%u fmt %u type %u levels "
+                              "%u layers %u %s",
+                              (unsigned long long)use.id, (unsigned long long)use.guest,
+                              unsigned(use.extent & 0x1FFFFF), unsigned((use.extent >> 21) & 0x1FFFFF),
+                              unsigned((use.extent >> 42) & 0x1FFFFF), unsigned(use.info & 0xFFFF),
+                              unsigned((use.info >> 16) & 0xFF), unsigned((use.info >> 24) & 0xFF),
+                              unsigned((use.info >> 32) & 0xFFFF), AccessName(access));
+            }
+        }
+        if (count > kept) {
+            aln_log_linef(stderr, "GPU trace:     and %u more resources", count - kept);
+        }
+    }
+}
+
 void PrintUnfinishedShaders(u64 submitted, u64 completed) noexcept {
-    std::array<u64, KeptSets> ticks{};
+    std::array<u64, KeptSets + 1> ticks{};
+    std::array<const ShaderSet*, KeptSets + 1> sets{};
     u32 found = 0;
     for (const ShaderSet& set : submitted_sets) {
         const u64 tick = set.tick.load(std::memory_order_acquire);
         if (tick > completed && tick <= submitted) {
-            ticks[found++] = tick;
+            ticks[found] = tick;
+            sets[found] = &set;
+            ++found;
         }
     }
-    std::sort(ticks.begin(), ticks.begin() + found);
+    u64 preserved = 0;
+    if (ReadPreserved(preserved) && preserved > completed && preserved <= submitted) {
+        bool known = false;
+        for (u32 i = 0; i < found && !known; ++i) {
+            known = ticks[i] == preserved;
+        }
+        if (!known && found < ticks.size()) {
+            ticks[found] = preserved;
+            sets[found] = &preserved_set;
+            ++found;
+        }
+    }
+    for (u32 i = 1; i < found; ++i) {
+        const u64 tick = ticks[i];
+        const ShaderSet* set = sets[i];
+        u32 j = i;
+        while (j > 0 && ticks[j - 1] > tick) {
+            ticks[j] = ticks[j - 1];
+            sets[j] = sets[j - 1];
+            --j;
+        }
+        ticks[j] = tick;
+        sets[j] = set;
+    }
+    if (found != 0) {
+        const u64 outstanding = submitted > completed ? submitted - completed : 0;
+        aln_log_linef(stderr,
+                      "GPU trace: %llu draw tick(s) beyond the last observed completion %llu, %u kept; "
+                      "the earliest is kept in full",
+                      (unsigned long long)outstanding, (unsigned long long)completed, found);
+    }
     for (u32 i = 0; i < found; ++i) {
-        const ShaderSet& set = submitted_sets[ticks[i] % KeptSets];
+        const ShaderSet& set = *sets[i];
+        const u64 tick = ticks[i];
         aln_log_linef(stderr,
                       "GPU trace: tick %llu was not completed; it recorded %u pipelines (%u compute, %u "
                       "graphics), %llu dispatches",
-                      (unsigned long long)ticks[i], PipelineCount(set),
+                      (unsigned long long)tick, PipelineCount(set),
                       set.compute_count.load(std::memory_order_relaxed),
                       set.graphics_count.load(std::memory_order_relaxed),
                       (unsigned long long)set.dispatch_count.load(std::memory_order_relaxed));
-        PrintShaderSet(set);
+        const bool detailed = found <= UnfinishedPrinted || i == 0 || i + 1 == found;
+        if (detailed) {
+            PrintShaderSet(set);
+            if (i == 0 && found > 1) {
+                PrintRemainingGraphics(set, GraphicsPrinted);
+            }
+            PrintResources(set, "tick");
+            aln_log_linef(stderr,
+                          "GPU trace:   submitted by thread %u with %u waits (first %llu), result %d, "
+                          "%llu command(s)",
+                          set.submit_thread.load(std::memory_order_relaxed),
+                          set.submit_waits.load(std::memory_order_relaxed),
+                          (unsigned long long)set.submit_first_wait.load(std::memory_order_relaxed),
+                          int(set.submit_result.load(std::memory_order_relaxed)),
+                          (unsigned long long)set.commands.load(std::memory_order_relaxed));
+        }
+    }
+    if (found > UnfinishedPrinted) {
+        aln_log_linef(stderr, "GPU trace: %u unfinished draw ticks in total", found);
     }
     aln_log_linef(stderr, "GPU trace: %u pipelines recorded since the last submission",
                   PipelineCount(recording_set));
     PrintShaderSet(recording_set);
+    PrintResources(recording_set, "recording");
 }
 
 u32 ThreadId() noexcept {
@@ -645,6 +922,23 @@ void NoteDmaShader(u64 hash) noexcept {
     }
 }
 
+void NoteResources(PipelineKind kind, const ResourceUse* uses, u32 count, bool barrier,
+                   u64 bind_generation) noexcept {
+    (void)kind;
+    recording_set.commands.fetch_add(1, std::memory_order_relaxed);
+    FillResourceSnapshot(recording_set.last_resources, uses, count, barrier, bind_generation);
+    if (recording_set.first_resources.count.load(std::memory_order_relaxed) == 0 && count != 0) {
+        FillResourceSnapshot(recording_set.first_resources, uses, count, barrier, bind_generation);
+    }
+}
+
+void NoteSubmission(u32 thread, u32 wait_count, u64 first_wait_tick, s32 result) noexcept {
+    recording_set.submit_thread.store(thread, std::memory_order_relaxed);
+    recording_set.submit_waits.store(wait_count, std::memory_order_relaxed);
+    recording_set.submit_first_wait.store(first_wait_tick, std::memory_order_relaxed);
+    recording_set.submit_result.store(result, std::memory_order_relaxed);
+}
+
 u32 UnfinishedDmaShaders(u64* out, u32 capacity) noexcept {
     const u64 submitted = submitted_ticks[u32(Timeline::Draw)].load(std::memory_order_relaxed);
     const u64 completed = completed_ticks[u32(Timeline::Draw)].load(std::memory_order_relaxed);
@@ -663,6 +957,10 @@ u32 UnfinishedDmaShaders(u64* out, u32 capacity) noexcept {
         if (tick > completed && tick <= submitted) {
             add(set);
         }
+    }
+    u64 preserved = 0;
+    if (ReadPreserved(preserved) && preserved > completed && preserved <= submitted) {
+        add(preserved_set);
     }
     add(recording_set);
     return found;

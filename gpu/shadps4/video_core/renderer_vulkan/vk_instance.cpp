@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -345,12 +346,25 @@ void Instance::QueryDeviceFault(Common::DeviceLost::FaultInfo& info) const {
     info.vendor_binary_size = counts.vendorBinarySize;
     std::array<vk::DeviceFaultAddressInfoEXT, MaxFaultAddresses> addresses{};
     std::array<vk::DeviceFaultVendorInfoEXT, MaxVendorFaults> vendor_infos{};
+    std::vector<u8> vendor_binary;
+    const u64 reported_binary = counts.vendorBinarySize;
+    if (reported_binary != 0) {
+        const size_t kept = static_cast<size_t>(
+            std::min<u64>(reported_binary, MaxVendorBinaryBytes));
+        try {
+            vendor_binary.resize(kept);
+            counts.vendorBinarySize = static_cast<u32>(kept);
+        } catch (const std::bad_alloc&) {
+            vendor_binary.clear();
+            counts.vendorBinarySize = 0;
+        }
+    }
     counts.addressInfoCount = std::min<u32>(counts.addressInfoCount, MaxFaultAddresses);
     counts.vendorInfoCount = std::min<u32>(counts.vendorInfoCount, MaxVendorFaults);
-    counts.vendorBinarySize = 0;
     vk::DeviceFaultInfoEXT fault{
         .pAddressInfos = addresses.data(),
         .pVendorInfos = vendor_infos.data(),
+        .pVendorBinaryData = vendor_binary.empty() ? nullptr : vendor_binary.data(),
     };
     const vk::Result result = device->getFaultInfoEXT(&counts, &fault);
     if (result != vk::Result::eSuccess && result != vk::Result::eIncomplete) {
@@ -360,6 +374,8 @@ void Instance::QueryDeviceFault(Common::DeviceLost::FaultInfo& info) const {
     }
     info.status = FaultStatus::Captured;
     info.result = s32(result);
+    info.vendor_binary = std::move(vendor_binary);
+    info.vendor_binary_truncated = reported_binary > info.vendor_binary.size();
     CopyDriverText(info.description, sizeof(info.description), fault.description.data(),
                    fault.description.size());
     for (u32 i = 0; i < std::min<u32>(counts.addressInfoCount, MaxFaultAddresses); ++i) {

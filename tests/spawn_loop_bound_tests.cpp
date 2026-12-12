@@ -1417,6 +1417,100 @@ void TestStaleCacheBypassed() {
     CHECK(cache.find("RegisterShaderBinary(std::move(spv), info, perm_idx);") != std::string::npos);
 }
 
+// ALN-P4LV6G: the five compute shaders recorded in the unfinished Ark Ship ticks are post-process
+// passes, not GDS spawners: their guest binaries carry storage-image writes, read-only buffers and no
+// GDS append, subgroup ballot or loop the spawn bound may rewrite. The reported dispatch sizes are
+// therefore not evidence that the r3 cache invalidation missed them; their cache names stay unversioned.
+void TestReportedArkShipShaders() {
+    using namespace RealShader;
+    const std::filesystem::path stream =
+        std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared" / "CUSA00062-1.06" / "stream.dat";
+    if (!std::filesystem::exists(stream)) {
+        std::printf("  SKIPPED ALN-P4LV6G: no prepared CUSA00062-1.06 stream.dat\n");
+        return;
+    }
+    constexpr u64 Shaders[] = {0xe89ed7bbULL, 0x1f90b7c4ULL, 0x7900c557ULL, 0x3f995ebbULL, 0x8b26ff05ULL};
+    for (const u64 hash : Shaders) {
+        const auto code = FindComputeShader(stream, hash);
+        if (!code) {
+            std::printf("  ALN-P4LV6G: cs %#llx is not in this build\n", static_cast<unsigned long long>(hash));
+            continue;
+        }
+        const auto translated = Translate(*code, hash, false, false);
+        u32 image_stores = 0, image_loads = 0, buffer_stores = 0, buffer_loads = 0, barriers = 0, shared = 0;
+        u32 gds_appends = 0, gds_shared = 0;
+        for (const Gcn::GcnInst& inst : translated->program->ins_list) {
+            switch (inst.opcode) {
+            case Gcn::Opcode::DS_APPEND:
+            case Gcn::Opcode::DS_CONSUME:
+                ++gds_appends;
+                break;
+            case Gcn::Opcode::IMAGE_STORE:
+            case Gcn::Opcode::IMAGE_STORE_MIP:
+            case Gcn::Opcode::IMAGE_STORE_PCK:
+            case Gcn::Opcode::IMAGE_STORE_MIP_PCK:
+                ++image_stores;
+                break;
+            case Gcn::Opcode::IMAGE_LOAD:
+            case Gcn::Opcode::IMAGE_LOAD_MIP:
+            case Gcn::Opcode::IMAGE_LOAD_PCK:
+            case Gcn::Opcode::IMAGE_LOAD_MIP_PCK:
+            case Gcn::Opcode::IMAGE_LOAD_PCK_SGN:
+            case Gcn::Opcode::IMAGE_LOAD_MIP_PCK_SGN:
+                ++image_loads;
+                break;
+            case Gcn::Opcode::BUFFER_STORE_BYTE:
+            case Gcn::Opcode::BUFFER_STORE_SHORT:
+            case Gcn::Opcode::BUFFER_STORE_DWORD:
+            case Gcn::Opcode::BUFFER_STORE_DWORDX2:
+            case Gcn::Opcode::BUFFER_STORE_DWORDX3:
+            case Gcn::Opcode::BUFFER_STORE_DWORDX4:
+            case Gcn::Opcode::BUFFER_STORE_FORMAT_X:
+            case Gcn::Opcode::BUFFER_STORE_FORMAT_XY:
+            case Gcn::Opcode::BUFFER_STORE_FORMAT_XYZ:
+            case Gcn::Opcode::BUFFER_STORE_FORMAT_XYZW:
+                ++buffer_stores;
+                break;
+            case Gcn::Opcode::BUFFER_LOAD_UBYTE:
+            case Gcn::Opcode::BUFFER_LOAD_SBYTE:
+            case Gcn::Opcode::BUFFER_LOAD_USHORT:
+            case Gcn::Opcode::BUFFER_LOAD_SSHORT:
+            case Gcn::Opcode::BUFFER_LOAD_DWORD:
+            case Gcn::Opcode::BUFFER_LOAD_DWORDX2:
+            case Gcn::Opcode::BUFFER_LOAD_DWORDX3:
+            case Gcn::Opcode::BUFFER_LOAD_DWORDX4:
+            case Gcn::Opcode::BUFFER_LOAD_FORMAT_X:
+            case Gcn::Opcode::BUFFER_LOAD_FORMAT_XY:
+            case Gcn::Opcode::BUFFER_LOAD_FORMAT_XYZ:
+            case Gcn::Opcode::BUFFER_LOAD_FORMAT_XYZW:
+                ++buffer_loads;
+                break;
+            case Gcn::Opcode::S_BARRIER:
+                ++barriers;
+                break;
+            default:
+                if (inst.category == Gcn::InstCategory::DataShare) {
+                    if (inst.control.ds.gds) {
+                        ++gds_shared;
+                    } else {
+                        ++shared;
+                    }
+                }
+                break;
+            }
+        }
+        CHECK(gds_appends == 0);
+        CHECK(gds_shared == 0);
+        CHECK(buffer_stores == 0);
+        CHECK(image_loads != 0);
+        CHECK(image_stores == ((hash == 0xe89ed7bbULL || hash == 0x7900c557ULL) ? 2u : 1u));
+        std::printf("  ALN-P4LV6G: cs %#llx %zu instructions, %u image loads, %u image stores, "
+                    "%u buffer loads, %u buffer stores, %u barriers\n",
+                    static_cast<unsigned long long>(hash), translated->program->ins_list.size(), image_loads,
+                    image_stores, buffer_loads, buffer_stores, barriers);
+    }
+}
+
 // Every translation runs the pass and a bounded loop is printed to the normal log, not a hidden log level.
 void TestRecompilerContract() {
     const std::string recompiler = ReadSource("gpu/shadps4/shader_recompiler/recompiler.cpp");
@@ -1445,6 +1539,7 @@ int main() {
     TestRealSpawner();
     TestRealWave64Ballots();
     TestReportedShaders();
+    TestReportedArkShipShaders();
     TestPathologicalBounded();
     TestWorkgroupBounded();
     TestStaleCacheBypassed();
