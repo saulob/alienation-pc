@@ -176,6 +176,55 @@ def check_bounties_updated_event(build, block, table):
     check(code.count(read_event) == 1, f'{build}: nothing else reads the event name')
 
 
+def script_field_hashes(block):
+    """name -> hash of a script field: the hash stored beside a string is that string's field hash."""
+    base = struct.unpack_from('<I', block, 0x20)[0]
+    count = struct.unpack_from('<I', block, 0x24)[0]
+    strings, hashes = [], []
+    for i in range(count):
+        off = struct.unpack_from('<I', block, base + 8 * i + 4)[0]
+        strings.append(block[off:block.index(b'\0', off)])
+        hashes.append(struct.unpack_from('<I', block, base + 8 * i)[0])
+    return {s: h for s, h in zip(strings, hashes)}
+
+
+def check_world_level_rejection(build, block):
+    """ALN-8SBSF3: the original Join_Invite refusal. The localized key and its text are prepared with the
+    WRONG_WORLD_LEVEL field, and Menu_Join_Invite builds the table the screen reads (its printed reason and enum)."""
+    key = string_index(block, b'menu__network__invite_wrong_world_level')
+    text = string_index(block, b'GAME JOIN FAILED: WORLD LEVEL %d GAME REQUIRED.')
+    wrong = string_index(block, b'WRONG_WORLD_LEVEL')
+    reason = string_index(block, b'invitation from wrong world level')
+    menu = string_index(block, b'Menu_Join_Invite')
+    check(len(key) == len(text) == len(wrong) == len(reason) == len(menu) == 1,
+          f'{build}: the World Level rejection strings occur once')
+    if not all((key, text, wrong, reason, menu)):
+        return
+    code_base, code_size = struct.unpack_from('<II', block, 0x14)
+    code = block[code_base:code_base + code_size]
+    pushes = [i for i in range(len(code) - 5) if code[i] == 0x08 and struct.unpack_from('<H', code, i + 1)[0] == key[0]]
+    check(len(pushes) == 1, f'{build}: one place prepares the World Level rejection text ({len(pushes)})')
+    if not pushes:
+        return
+    at = pushes[0]
+    check(code[at + 3] == 0x08 and struct.unpack_from('<H', code, at + 4)[0] == text[0],
+          f'{build}: the refusal key is followed by its GAME JOIN FAILED text')
+    field = script_field_hashes(block).get(b'WRONG_WORLD_LEVEL')
+    check(field is not None, f'{build}: WRONG_WORLD_LEVEL is a script field')
+    if field is not None:
+        prepare = b'\x14' + struct.pack('<I', field)
+        check(prepare in code[at:at + 80], f'{build}: the refusal text is stored as WRONG_WORLD_LEVEL')
+
+    menus = [i for i in range(len(code) - 3) if code[i] == 0x08 and struct.unpack_from('<H', code, i + 1)[0] == menu[0]]
+    check(len(menus) >= 1, f'{build}: Menu_Join_Invite is named')
+    found = False
+    for at in menus:
+        window = code[max(0, at - 40):at + 96]
+        if b'\x08' + struct.pack('<H', reason[0]) in window and b'\x08' + struct.pack('<H', wrong[0]) in window:
+            found = True
+    check(found, f'{build}: Menu_Join_Invite carries the wrong-level reason and its WRONG_WORLD_LEVEL entry')
+
+
 def check_event_user_read(build, block, eboot):
     """UNX-D9F682: past its world level check, the 1.06 bountiesUpdated handler reads `var .user` (then `.idx`) for the
     new_bounties message. No script sets or tests a `user` variable and the executable holds no such name hash, so the read fails
@@ -352,6 +401,7 @@ def main():
             block = zlib.decompress(f.read(zsize))
         check(struct.unpack_from('<I', block, 0)[0] == 0x214e0403, f'{build}: the Stated block is where the table says')
         check_assignment_gates(build, block)
+        check_world_level_rejection(build, block)
         table = string_table(block)
         check_viewing_requests(build, block, table)
         check_bounties_updated_event(build, block, table)

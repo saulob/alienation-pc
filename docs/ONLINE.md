@@ -292,6 +292,11 @@ among the members with `sceNpCmpOnlineId`.
    for the 0x70-byte room description (attr 0x55), `SearchRoom` with the game's flag filter and int filters on attrs
    0x4d..0x53, `JoinRoom` checking the compatibility byte (internal attr 0x57), `LeaveRoom`,
    `GetRoomDataExternalList`, `GetRoomMemberDataExternalList`, `SignalingGetPingInfo`.
+   The room's `world` field is the character's **World Level**, not a fixed matching world: 0 is World Level 1 and 1 is
+   World Level 2. Searchable attribute 0x4f carries the same value, and the lobby stores it as the room world even when
+   a launcher before 0.3.0 sent 1 while carrying 0x4f 0. `SetRoomDataExternal` updates the room world with the attribute;
+   leaving and creating a new room publishes the current level from its first answer. `Join_Invite` still refuses a
+   room of another World Level with the game's own `GAME JOIN FAILED: WORLD LEVEL %d GAME REQUIRED.`
 4. **Peers**: the game polls `SignalingGetConnectionStatus` for each member until it is active, then sends to the address
    and port it got; it attributes every received datagram by an exact match of that address and port.
 
@@ -314,7 +319,7 @@ read there while no pump runs; game callbacks still run only from `sceNpCheckCal
 |---|---|---|
 | `POST /v1/sessions` (sessionInvitation), multipart: JSON request, image, 16 bytes of session data | `session.create` {private, max, data} | 200 `{"sessionId"}` (36 characters) |
 | `POST /v1/sessions/{id}/members` | `session.join` | 204, or 403 / 404 (other build, full, private and not invited or a friend, gone) |
-| `GET /v1/sessions/{id}/sessionData` | `session.data` | 200, the 16 bytes: room id u64, world u32, server u16, seats u8, one byte |
+| `GET /v1/sessions/{id}/sessionData` | `session.data` | 200, the 16 bytes: room id u64, world level u32, server u16, seats u8, one byte |
 | `PUT /v1/sessions/{id}` `{"sessionPrivacy"}` | `session.update` | 204 (a name or status update: 204, kept locally) |
 | `DELETE /v1/sessions/{id}`, `.../members/{onlineId}` | `session.leave` | 204 (the owner's ends the session) |
 | `PUT /v1/users/{id}/invitations/{id}` `{"usedFlag":true}` | `invite.used` | 204 |
@@ -353,7 +358,7 @@ Offsets in bytes, EU addresses of the guest code that writes or reads them.
 | ContextStart (0x2dff3a) | (ctx, timeout) | context callback 0x6f02 / 0x6f01 / 0x6f03 |
 | GetServerId (0x1510684) | (ctx, u16*) synchronous | server 1 |
 | GetWorldInfoList (0x1510a1b, 0x0002) | {server u16} | {World* @0, u64 count @8}; World 0x28: id @8, rooms @0x18, members @0x1c |
-| CreateJoinRoom (0x150b34b, 0x0101) | max slots u16 @0, flags @8, world @0xc, internal bin attrs @0x60/@0x68, searchable ints @0x70/@0x78, external bin attrs @0x90/@0x98, member bin attrs @0xa0/@0xa8 | {RoomDataInternal* @0, members @8, count @0x10, me @0x18, owner @0x20} |
+| CreateJoinRoom (0x150b34b, 0x0101) | max slots u16 @0, flags @8, world level @0xc, internal bin attrs @0x60/@0x68, searchable ints @0x70/@0x78, external bin attrs @0x90/@0x98, member bin attrs @0xa0/@0xa8 | {RoomDataInternal* @0, members @8, count @0x10, me @0x18, owner @0x20} |
 | JoinRoom (0x150da16, 0x0102) | room @0, member bin attrs @0x18/@0x20 | as CreateJoinRoom |
 | LeaveRoom (0x150e26b, 0x0103) | room @0 | {room @0} |
 | SearchRoom (0x150f334, 0x0106) | option u8 @0 (0x10 random, 0x08 NAT filter), world @4, start @0x10, max @0x14, flag filter @0x18, flag attr @0x1c, int filters @0x20/@0x28 (op u8 @0, attr u16 @8, value u32 @0xc) | {start @0, total @4, count @8, RoomDataExternal* @0x10} |
@@ -361,14 +366,14 @@ Offsets in bytes, EU addresses of the guest code that writes or reads them.
 | SetRoomDataExternal (0x150c295, 0x0004) | room @0, ints @8/@0x10, bin attrs @0x28/@0x30 | - (unchanged repeats answered locally) |
 | GetRoomDataExternalList (0x150c614, 0x0005) | room ids @0/@8 | {RoomDataExternal* @0, count @8} |
 | GetRoomMemberDataExternalList (0x150cae6, 0x0003) | room @0 | {list @0, count @8}; entry: next @0, SceNpId @0x10, role u8 @0x34 (2 owner) |
-| SignalingGetPingInfo (0x150c9c3, 0x0e01) | room @0 | {server @0, world @4, room @8, rtt us @0x10} (worst peer link) |
+| SignalingGetPingInfo (0x150c9c3, 0x0e01) | room @0 | {server @0, world level @4, room @8, rtt us @0x10} (worst peer link) |
 | SignalingGetConnectionStatus (0x1501b62) | (ctx, room, member, status*, addr*, port*) | status 1 pending / 2 active; address and port in network order |
 
-- RoomDataInternal (0x80): max slots u16 @8, server u16 @0xa, world @0xc, room @0x18, flags @0x40, bin attrs @0x48/@0x50
+- RoomDataInternal (0x80): max slots u16 @8, server u16 @0xa, world level @0xc, room @0x18, flags @0x40, bin attrs @0x48/@0x50
   (element 0x28: update date @0, member @8, id @0x10, data @0x18, size @0x20).
 - RoomMemberDataInternal (0x58): next @0, join date @8, SceNpId @0x10, member id u16 @0x38, bin attrs @0x48/@0x50 (element
   0x20: update date @0, id @8, data @0x10, size @0x18).
-- RoomDataExternal (0xa0): next @0, max slots @8, members u16 @0xa, server @0x10, world @0x14, room @0x20, owner SceNpId*
+- RoomDataExternal (0xa0): next @0, max slots @8, members u16 @0xa, server @0x10, world level @0x14, room @0x20, owner SceNpId*
   @0x40, ints @0x58/@0x60 (attrs 0x4d..0x53 in order), bin attrs @0x78/@0x80.
 - Room events: 0x1101 member joined and 0x1102 member left {RoomMemberDataInternal* @0}; 0x1103 kicked and 0x1104
   destroyed {cause u8 @0}. Signaling: 0x5102 established when the member's P2P link connects, 0x5101 dead when it leaves.
@@ -734,6 +739,7 @@ Headless (no game, no window):
 ```
 cd server\lobby; node --test "test/*.test.js"     # protocol, builds, rooms, friends, relay, limits, dashboard
 tools\test.ps1                                     # everything headless, with a loopback lobby for aln-online-hle-tests
+tools\test.ps1 -Filter ALN-8SBSF3                  # the World Level rejection, room metadata and Worker regressions
 ```
 
 `aln-online-hle-tests` calls the classic Matching2, NpWebApi, Invitation dialog and libSceNet entry points as the game
@@ -792,7 +798,8 @@ tab, enter the other instance's friend code, Send request, and Accept on the oth
 
 What to look for in each instance's log: `Online: on as ...`, `Matching2: signed in to the lobby`, `Online status:
 connected`, `Friend: Bravo is now your friend`, `Friend: Invite dialog: ...`, `Matching2: created
-room N` / `joined room N`, `Session: created ...` (host) or `Session: joining ...` and `Session: ... leads to room N`
+room N` / `joined room N` with the room's world and the game's World Level, `Session: created ...` (host) or
+`Session: joining ...` and `Session: ... leads to room N`
 (joiner), `Net: P2P socket ... bound`, `Matching2: endpoint reported`, `Matching2: member 0x20 linking`, `P2P: link N ...
 connected via LAN / public / the relay`, `Matching2: member 0x20 established`, `Friend: invite sent to ...`, `Friend: ...
 invited you`, `Friend: invite accepted`, `Runtime: system event 0x10000002 delivered`, and at the end the `P2P: member
@@ -806,6 +813,8 @@ connections (see the manual A/B test in the delivery notes).
 See [server/lobby/README.md](../server/lobby/README.md): `wrangler secret put ALN_DASHBOARD_TOKEN`, then
 `.\tools\worker.ps1 -DryRun` and `.\tools\worker.ps1` from the repository root. Deploy the Worker before releasing a
 launcher that relies on a Worker change; Lote 11 needs no order (an older launcher keeps working with the new Worker).
+ALN-8SBSF3 needs the 0.3.0 Worker first: it accepts room world 0 and corrects rooms created by 0.2.2 launchers from
+attribute 0x4f, so their World Level 1 squads stop requiring World Level 2.
 
 ## Known limits
 

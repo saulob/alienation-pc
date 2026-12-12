@@ -280,6 +280,8 @@ if ((test)); then
             for t in "${lobby_tests[@]}"; do
                 suite "$t" in_test_directory env ALN_TEST_LOBBY="ws://127.0.0.1:$port/" ALN_TEST_ADMIN_TOKEN="$admin_token" "$build_dir/bin/$t"
             done
+            suite 'aln-online-hle-tests (--world-level)' in_test_directory env ALN_TEST_LOBBY="ws://127.0.0.1:$port/" \
+                ALN_TEST_ADMIN_TOKEN="$admin_token" "$build_dir/bin/aln-online-hle-tests" --world-level
         else
             for t in "${lobby_tests[@]}"; do missing "$t" 'the development lobby did not start'; done
         fi

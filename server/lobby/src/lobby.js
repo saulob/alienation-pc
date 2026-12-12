@@ -207,6 +207,17 @@ function intAttrs(v) {
   });
 }
 
+// The character's World Level, the game's searchable room attribute 0x4f (0 is World Level 1). A launcher before
+// 0.3.0 published room world 1 for a World Level 1 host and still carried the level here; only that clamp is corrected.
+const WORLD_LEVEL_ATTR = 0x4f;
+function worldOf(ints, fallback) {
+  const found = ints.find((e) => e[0] === WORLD_LEVEL_ATTR);
+  return found && isInt(found[1], 0, 0xffff) ? found[1] : fallback;
+}
+function correctedWorld(ints, world) {
+  return world === 1 && worldOf(ints, world) === 0 ? 0 : world;
+}
+
 function merge(old, changes, cap) {
   const byId = new Map(old);
   for (const [id, value] of changes) byId.set(id, value);
@@ -1504,9 +1515,10 @@ const HANDLERS = {
   'room.create'(att, msg) {
     if (att.room) fail('in_room');
     requireBuild(att);
-    if (!isInt(msg.world, 1, 0xffff) || !isInt(msg.slots, 1, MEMBER_IDS.length)) fail('bad_request', 'room');
+    if (!isInt(msg.world, 0, 0xffff) || !isInt(msg.slots, 1, MEMBER_IDS.length)) fail('bad_request', 'room');
     const flags = uint32(msg.flags ?? 0);
     const ints = merge([], intAttrs(msg.ints), LIMITS.intAttrsPerRoom);
+    const world = correctedWorld(ints, msg.world);
     const binInt = merge([], binAttrs(msg.bin_int), LIMITS.binAttrsPerArray);
     const binExt = merge([], binAttrs(msg.bin_ext), LIMITS.binAttrsPerArray);
     const memberBin = binAttrs(msg.member_bin);
@@ -1519,7 +1531,7 @@ const HANDLERS = {
     while (this.host.sql.get('SELECT 1 AS x FROM rooms WHERE code = ?', code));
     this.host.sql.run(`INSERT INTO rooms (id, game, world, slots, flags, owner, code, key, ints, bin_int, bin_ext, created,
       online_protocol, peak_members, platforms, build) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`, id, att.game,
-    msg.world, msg.slots, (flags & ~FLAG_FULL) >>> 0, MEMBER_IDS[0], code, this.randomHex(16), JSON.stringify(ints),
+    world, msg.slots, (flags & ~FLAG_FULL) >>> 0, MEMBER_IDS[0], code, this.randomHex(16), JSON.stringify(ints),
     JSON.stringify(binInt), JSON.stringify(binExt), this.host.now(), att.online_protocol ?? 0, platformBit(att.platform), att.build);
     this.insertMember(att, id, MEMBER_IDS[0], memberBin);
     att.room = id;
@@ -1720,15 +1732,16 @@ const HANDLERS = {
     const room = this.requireRoom(att, msg.room);
     this.requireOwner(att, room);
     const ints = merge(JSON.parse(room.ints), intAttrs(msg.ints), LIMITS.intAttrsPerRoom);
+    const world = worldOf(ints, room.world);
     const sent = binAttrs(msg.bin_ext);
     const binExt = merge(JSON.parse(room.bin_ext), sent, LIMITS.binAttrsPerArray);
     // Counted before the write budget, which must not lose it, and never from the invader should it own the room.
     if (readDescription(sent)?.invaders && this.memberRow(room.id, att.member).role !== INVADER) this.establishInvasion(room.id);
     const intsText = JSON.stringify(ints);
     const binExtText = JSON.stringify(binExt);
-    if (intsText === room.ints && binExtText === room.bin_ext) return {};
+    if (world === room.world && intsText === room.ints && binExtText === room.bin_ext) return {};
     this.limitWrite(att, 'state');
-    this.host.sql.run('UPDATE rooms SET ints = ?, bin_ext = ? WHERE id = ?', intsText, binExtText, room.id);
+    this.host.sql.run('UPDATE rooms SET world = ?, ints = ?, bin_ext = ? WHERE id = ?', world, intsText, binExtText, room.id);
     this.missions.changed();
     return {};
   },

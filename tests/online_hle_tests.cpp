@@ -73,6 +73,7 @@ template <class F> F Fn(const char* name) {
 }
 
 constexpr char kEu[] = "CUSA00062-1.00";
+constexpr char kEu106[] = "CUSA00062-1.06";
 constexpr char kKr[] = "CUSA04430-1.00";
 constexpr uint32_t kPublic = 0x04000000, kHidden = 0x14000000;
 constexpr int32_t kEAgain = int32_t(0x80410123);
@@ -175,7 +176,16 @@ SYSV void OnRequest(uint16_t ctx, uint32_t id, uint16_t event, int32_t error, co
     if (data && !error && event == 0x0003)
         for (const uint8_t* m = Rd<const uint8_t*>(data, 0); m; m = Rd<const uint8_t*>(m, 0))
             r.names.push_back(NpName(m + 0x10) + (m[0x34] == 2 ? "*" : ""));
-    if (data && !error && event == 0x0005) r.count = uint32_t(Rd<uint64_t>(data, 8));
+    if (data && !error && event == 0x0005) {
+        r.count = uint32_t(Rd<uint64_t>(data, 8));
+        const uint8_t* room = Rd<const uint8_t*>(data, 0);
+        if (room) {
+            r.room = Rd<uint64_t>(room, 0x20);
+            r.world = Rd<uint32_t>(room, 0x14);
+            const uint8_t* ints = Rd<const uint8_t*>(room, 0x58);
+            if (ints) r.copy.assign(ints, ints + 8 * Rd<uint64_t>(room, 0x60));
+        }
+    }
     if (data && !error && event == 0x0103) r.room = Rd<uint64_t>(data, 0);
     g_seen.requests.push_back(std::move(r));
 }
@@ -594,10 +604,9 @@ WebReply Web(int32_t user_ctx, const char* group, const char* path, int method, 
     return reply;
 }
 
-std::string SessionDataBytes(uint64_t room, uint8_t seats) {
+std::string SessionDataBytes(uint64_t room, uint8_t seats, uint32_t world = 1) {
     std::string data(16, '\x5a');
     std::memcpy(data.data(), &room, 8);
-    const uint32_t world = 1;
     const uint16_t server = 1;
     std::memcpy(data.data() + 8, &world, 4);
     std::memcpy(data.data() + 12, &server, 2);
@@ -633,6 +642,93 @@ const Seen::Request* CreateAsGame(uint16_t ctx, void* const* opt, uint16_t slots
     Wr<uint32_t>(create, 0xc, 1);
     uint32_t id = 0;
     CHECK(Fn<Request>("sceNpMatching2CreateJoinRoom")(ctx, create, opt, &id) == 0);
+    CHECK(PumpUntil([&] { return RequestById(id); }));
+    return RequestById(id);
+}
+
+// CreateJoinRoom as the game builds it: the room world is the character's World Level (0 is World Level 1), and the
+// same value is searchable in attribute 0x4f.
+const Seen::Request* CreateAsGameWorld(uint16_t ctx, void* const* opt, uint16_t slots, uint32_t world, uint32_t level) {
+    const uint8_t compat = 1;
+    uint8_t internal[0x18] = {}, external[0x18] = {}, member[0x18] = {}, ints[4 * 8] = {};
+    Wr<uint16_t>(internal, 0, 0x57);
+    Wr<const uint8_t*>(internal, 8, &compat);
+    Wr<uint64_t>(internal, 0x10, 1);
+    std::vector<uint8_t> info(0x70, 0x11);
+    Wr<uint16_t>(external, 0, 0x55);
+    Wr<const uint8_t*>(external, 8, info.data());
+    Wr<uint64_t>(external, 0x10, info.size());
+    uint8_t member_level[4] = {};
+    Wr<uint32_t>(member_level, 0, level);
+    Wr<uint16_t>(member, 0, 0x59);
+    Wr<const uint8_t*>(member, 8, member_level);
+    Wr<uint64_t>(member, 0x10, 4);
+    for (int i = 0; i < 4; ++i) {
+        Wr<uint16_t>(ints, size_t(i * 8), uint16_t(i == 1 ? 0x4f : i == 2 ? 0x4e : i == 3 ? 0x4d : 0x4c));
+        Wr<uint32_t>(ints, size_t(i * 8 + 4), i == 0 ? 10u : i == 1 ? level : i == 2 ? 5u : 0u);
+    }
+    uint8_t create[0xd0] = {};
+    Wr<uint16_t>(create, 0, slots);
+    Wr<uint32_t>(create, 8, kHidden);
+    Wr<uint32_t>(create, 0xc, world);
+    Wr<uint8_t*>(create, 0x60, internal);
+    Wr<uint64_t>(create, 0x68, 1);
+    Wr<uint8_t*>(create, 0x70, ints);
+    Wr<uint64_t>(create, 0x78, 4);
+    Wr<uint8_t*>(create, 0x90, external);
+    Wr<uint64_t>(create, 0x98, 1);
+    Wr<uint8_t*>(create, 0xa0, member);
+    Wr<uint64_t>(create, 0xa8, 1);
+    uint32_t id = 0;
+    CHECK(Fn<Request>("sceNpMatching2CreateJoinRoom")(ctx, create, opt, &id) == 0);
+    CHECK(PumpUntil([&] { return RequestById(id); }));
+    const Seen::Request* made = RequestById(id);
+    if (!made || made->error) return made;
+    uint8_t publish[0x20] = {};
+    Wr<uint64_t>(publish, 0, made->room);
+    Wr<uint32_t>(publish, 8, kHidden);
+    Wr<uint32_t>(publish, 0xc, kPublic);
+    uint32_t published = 0;
+    CHECK(Fn<Request>("sceNpMatching2SetRoomDataInternal")(ctx, publish, opt, &published) == 0);
+    CHECK(PumpUntil([&] { return RequestById(published); }));
+    CHECK(RequestById(published) && RequestById(published)->error == 0);
+    return RequestById(id);
+}
+
+bool SetWorldLevelAsGame(uint16_t ctx, void* const* opt, uint64_t room, uint32_t level) {
+    uint8_t ints[8] = {};
+    Wr<uint16_t>(ints, 0, 0x4f);
+    Wr<uint32_t>(ints, 4, level);
+    uint8_t request[0x40] = {};
+    Wr<uint64_t>(request, 0, room);
+    Wr<uint8_t*>(request, 8, ints);
+    Wr<uint64_t>(request, 0x10, 1);
+    uint32_t id = 0;
+    if (Fn<Request>("sceNpMatching2SetRoomDataExternal")(ctx, request, opt, &id) != 0) return false;
+    if (!PumpUntil([&] { return RequestById(id); })) return false;
+    const Seen::Request* answer = RequestById(id);
+    return answer && answer->error == 0;
+}
+
+uint32_t IntAttr(const std::vector<uint8_t>& bytes, uint16_t id) {
+    for (size_t at = 0; at + 8 <= bytes.size(); at += 8)
+        if (Rd<uint16_t>(bytes.data(), at) == id) return Rd<uint32_t>(bytes.data(), at + 4);
+    return 0xffffffffu;
+}
+
+uint32_t JsonIntAttr(const net::Json& ints, int64_t id) {
+    for (const net::Json& pair : ints.items())
+        if (pair.items().size() == 2 && pair.items()[0].as_int() == id) return uint32_t(pair.items()[1].as_int());
+    return 0xffffffffu;
+}
+
+const Seen::Request* ExternalAsGame(uint16_t ctx, void* const* opt, uint64_t room) {
+    const uint64_t ids[1] = {room};
+    uint8_t request[0x10] = {};
+    Wr<const uint64_t*>(request, 0, ids);
+    Wr<uint64_t>(request, 8, 1);
+    uint32_t id = 0;
+    CHECK(Fn<Request>("sceNpMatching2GetRoomDataExternalList")(ctx, request, opt, &id) == 0);
     CHECK(PumpUntil([&] { return RequestById(id); }));
     return RequestById(id);
 }
@@ -2291,8 +2387,127 @@ int LifecycleMain() {
     return g_failures ? 1 : 0;
 }
 
+// ALN-8SBSF3: the game creates its room with the character's World Level in the Matching2 world field (World Level 1 is
+// 0), and Join_Invite compares the room's World Level with the joining character's. The focused scenario proves the
+// production serialization keeps 0 end to end and follows a level change, while a World Level 2 room stays separate.
+int WorldLevelMain() {
+    Identities();
+    const char* url = std::getenv("ALN_TEST_LOBBY");
+    if (!url || !*url) {
+        std::printf("online-hle world level: set ALN_TEST_LOBBY to a running development lobby\n");
+        return 1;
+    }
+    const TestTempDir fixture("aln-world-level");
+    const auto& base = fixture.path;
+    g_settings.enabled = true;
+    g_settings.config.lobby = url;
+    g_settings.config.upnp = false;
+    g_settings.config.stun = "off";
+    g_settings.config.bind_ip = kLoopback;
+    g_settings.identity = net::load_identity(base / "host");
+    g_settings.online_id = "Alpha";
+    g_settings.game = net::kOnlineGame;
+    g_settings.build = kEu106;
+
+    CHECK(Fn<Init>("sceNpMatching2Initialize")(nullptr) == 0);
+    uint16_t ctx = 0;
+    CHECK(Fn<CreateContext>("sceNpMatching2CreateContext")(nullptr, &ctx) == 0 && ctx != 0);
+    Fn<RegisterCtx>("sceNpMatching2RegisterContextCallback")(reinterpret_cast<void*>(&OnContext), nullptr);
+    CHECK(Fn<Start>("sceNpMatching2ContextStart")(ctx, 10000000) == 0);
+    CHECK(PumpUntil([] { return !g_seen.context.empty(); }));
+    CHECK(!g_seen.context.empty() && g_seen.context[0] == std::make_pair(uint16_t(0x6f02), int32_t(0)));
+    g_np_signed_in = 1;
+    Fn<Register>("sceNpMatching2RegisterRoomEventCallback")(ctx, reinterpret_cast<void*>(&OnRoom), nullptr);
+    void* opt[4] = {reinterpret_cast<void*>(&OnRequest), nullptr, nullptr, nullptr};
+
+    // World Level 1: the fresh character's room world 0 survives the response and the external room list.
+    const Seen::Request* created = CreateAsGameWorld(ctx, opt, 4, 0, 0);
+    const Seen::Request one = created ? *created : Seen::Request{};
+    CHECK(created && one.error == 0 && one.slots == 4 && one.world == 0);
+    if (!created || one.error) {
+        std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "OK", g_failures);
+        return g_failures ? 1 : 0;
+    }
+    const uint64_t room_one = one.room;
+    const Seen::Request* external = ExternalAsGame(ctx, opt, room_one);
+    CHECK(external && external->error == 0 && external->count == 1 && external->world == 0);
+    CHECK(external && IntAttr(external->copy, 0x4f) == 0);
+
+    Player guest(url, base / "guest", "Bravo", kEu106);
+    auto search = [&](uint32_t level) {
+        net::Json body = net::Json::Object();
+        body.set("world", int64_t(0));
+        net::Json filters = net::Json::Array();
+        net::Json filter = net::Json::Array();
+        filter.push(int64_t(0x4f));
+        filter.push(int64_t(1));
+        filter.push(int64_t(level));
+        filters.push(std::move(filter));
+        body.set("filters", std::move(filters));
+        std::string code;
+        return guest.Call("room.search", std::move(body), &code);
+    };
+    net::Json at_one = search(0);
+    CHECK(at_one["rooms"].items().size() == 1 && at_one["rooms"].items()[0]["id"].as_u64() == room_one &&
+          JsonIntAttr(at_one["rooms"].items()[0]["ints"], 0x4f) == 0);
+    net::Json at_two = search(1);
+    CHECK(at_two["rooms"].items().empty());
+
+    // The 16-byte session data names the room and its World Level; the production WebApi path keeps both.
+    const int32_t web = Fn<WebContext>("sceNpWebApiCreateContext")(Fn<WebInit>("sceNpWebApiInitialize")(1, 0x20000),
+                                                                   g_settings.online_id.c_str());
+    CHECK(web > 0);
+    const WebReply made = Web(web, "sessionInvitation", "/v1/sessions", 1, SessionPost("public", 4, SessionDataBytes(room_one, 4, 0)),
+                              "multipart/mixed; boundary=xyz123xyz123xyz123");
+    const std::string session = Field(made.body, "sessionId");
+    CHECK(made.ret == 0 && made.status == 200 && session.size() == 36);
+    net::Json ask = net::Json::Object();
+    ask.set("session", session);
+    std::string code;
+    guest.Call("session.join", ask, &code);
+    CHECK(code == "ok");
+    const net::Json data = guest.Call("session.data", ask, &code);
+    std::vector<uint8_t> bytes;
+    net::hex_decode(data["data"].as_string(), bytes);
+    CHECK(code == "ok" && bytes.size() == 16 && Rd<uint32_t>(bytes.data(), 8) == 0);
+
+    Player joiner(url, base / "joiner", "Charlie", kEu106);
+    net::Json join = net::Json::Object();
+    join.set("room", net::u64_text(room_one));
+    const net::Json joined = joiner.Call("room.join", join, &code);
+    CHECK(code == "ok" && joined["room"]["world"].as_int() == 0);
+    joiner.Call("room.leave", join, &code);
+    CHECK(code == "ok");
+
+    // A host that advances to World Level 2 updates the room and the external list; the old level no longer matches.
+    CHECK(SetWorldLevelAsGame(ctx, opt, room_one, 1));
+    const Seen::Request* advanced = ExternalAsGame(ctx, opt, room_one);
+    CHECK(advanced && advanced->world == 1 && IntAttr(advanced->copy, 0x4f) == 1);
+    net::Json old_level = search(0);
+    net::Json new_level = search(1);
+    CHECK(old_level["rooms"].items().empty());
+    CHECK(new_level["rooms"].items().size() == 1 && new_level["rooms"].items()[0]["id"].as_u64() == room_one);
+
+    // Leaving and creating again publishes the new level from the first answer.
+    LeaveAsGame(ctx, opt, room_one);
+    const Seen::Request* two = CreateAsGameWorld(ctx, opt, 4, 1, 1);
+    CHECK(two && two->error == 0 && two->world == 1);
+    if (two && !two->error) {
+        const Seen::Request* second = ExternalAsGame(ctx, opt, two->room);
+        CHECK(second && second->world == 1 && IntAttr(second->copy, 0x4f) == 1);
+        LeaveAsGame(ctx, opt, two->room);
+    }
+    const Seen::Request* back = CreateAsGameWorld(ctx, opt, 4, 0, 0);
+    CHECK(back && back->error == 0 && back->world == 0);
+    if (back && !back->error) LeaveAsGame(ctx, opt, back->room);
+
+    std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "OK", g_failures);
+    return g_failures ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && !std::strcmp(argv[1], "--lifecycle")) return LifecycleMain();
+    if (argc > 1 && !std::strcmp(argv[1], "--world-level")) return WorldLevelMain();
     CHECK(std::system(("\"" + std::string(argv[0]) + "\" --lifecycle").c_str()) == 0);
     const bool exit_pending = argc > 1 && std::strcmp(argv[1], "--exit-pending") == 0;
     Identities();

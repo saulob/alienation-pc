@@ -186,6 +186,7 @@ struct State {
     std::string search_logged; // the last room search and answer the log named: the map repeats them
     std::string found_logged;
     std::string join_code; // ALN_JOIN_CODE: the game's room search finds only this room
+    int64_t world_level = -1; // the game's own World Level, from the room attributes it sent or asked for
 };
 
 std::mutex g_mutex;
@@ -259,6 +260,18 @@ std::string DescriptionNote(const Json& bin_ext) {
     }
     return std::string();
 }
+
+// The character's World Level, searchable room attribute 0x4f (0 is World Level 1). -1 when the game did not send it.
+int64_t WorldLevel(const Json& ints) {
+    if (!ints.is_array()) return -1;
+    for (const Json& pair : ints.items()) {
+        if (pair.items().size() == 2 && pair.items()[0].as_int() == aln::net::kWorldLevelAttr)
+            return pair.items()[1].as_int();
+    }
+    return -1;
+}
+
+std::string WorldLevelText(int64_t level) { return level < 0 ? std::string("unknown") : std::to_string(level); }
 
 // ---- response structs for the game ----
 // RoomMemberDataInternal (0x58): next @0, join date @8, SceNpId @0x10, member id u16 @0x38, member bin attrs @0x48 with
@@ -853,13 +866,16 @@ void OnResponse(const net::LobbyMessage& m) {
         }
         if (p.kind == Kind::kCreateJoin) {
             data = JoinResponse(*block, m.body);
+            g.world_level = WorldLevel(m.body["room"]["ints"]);
             if (p.event == kEvJoin && p.room) runtime_invasion_room_result(p.room, 1, nullptr);
-            std::printf("Matching2: %s room %llu as member 0x%x (owner 0x%x, %zu member(s), %u slots)\n",
+            std::printf("Matching2: %s room %llu as member 0x%x (owner 0x%x, %zu member(s), %u slots, world %u, "
+                        "world level %s)\n",
                         p.event == kEvJoin ? "joined" : "created", (unsigned long long)g.room, g.me, g.owner, g.members.size(),
-                        g.slots);
+                        g.slots, g.world, WorldLevelText(g.world_level).c_str());
         }
     } else {
-        std::printf("Matching2: request 0x%04x failed: %s\n", p.event, m.code.c_str());
+        std::printf("Matching2: request 0x%04x failed: %s (this PC's world level %s)\n", p.event, m.code.c_str(),
+                    WorldLevelText(g.world_level).c_str());
         if (p.event == kEvJoin && p.room) runtime_invasion_room_result(p.room, 0, m.code.c_str());
         if (p.event == kEvSetExternal) g.last_external.clear();
         if (m.code == "incompatible")
@@ -1329,16 +1345,20 @@ ALN_SYSV int32_t m2_create_join_room(uint16_t context, const uint8_t* request, c
     if (invalid) return invalid;
     const uint16_t wanted = Rd<uint16_t>(request, 0);
     if (!wanted) return kErrInvalid;
+    // The game puts the character's World Level here (0 is World Level 1); clamping it changes the level guests need.
+    const uint32_t world = Rd<uint32_t>(request, 0xc);
     Json body = Json::Object();
-    body.set("world", int64_t(std::max<uint32_t>(1, Rd<uint32_t>(request, 0xc))));
+    body.set("world", int64_t(world));
     body.set("slots", int64_t(std::clamp<uint16_t>(wanted, 1, 4)));
     body.set("flags", int64_t(Rd<uint32_t>(request, 8)));
     body.set("ints", IntAttrs(Rd<const uint8_t*>(request, 0x70), Rd<uint64_t>(request, 0x78)));
     body.set("bin_int", BinAttrs(Rd<const uint8_t*>(request, 0x60), Rd<uint64_t>(request, 0x68)));
     body.set("bin_ext", BinAttrs(Rd<const uint8_t*>(request, 0x90), Rd<uint64_t>(request, 0x98)));
     body.set("member_bin", BinAttrs(Rd<const uint8_t*>(request, 0xa0), Rd<uint64_t>(request, 0xa8)));
-    std::printf("Matching2: create room (slots %u%s, flags 0x%08llx, search attributes %s%s)\n", wanted,
-                wanted > 4 ? ", the lobby gives 4" : "", (unsigned long long)body["flags"].as_int(), body["ints"].dump().c_str(),
+    g.world_level = WorldLevel(body["ints"]);
+    std::printf("Matching2: create room (slots %u%s, flags 0x%08llx, world %u, world level %s, search attributes %s%s)\n",
+                wanted, wanted > 4 ? ", the lobby gives 4" : "", (unsigned long long)body["flags"].as_int(), world,
+                WorldLevelText(g.world_level).c_str(), body["ints"].dump().c_str(),
                 DescriptionNote(body["bin_ext"]).c_str());
     CancelInvaderJoins("the game creates a room");
     runtime_invasion_join_abandoned(0);
@@ -1369,7 +1389,8 @@ ALN_SYSV int32_t m2_join_room(uint16_t context, const uint8_t* request, const vo
     body.set("member_bin", BinAttrs(Rd<const uint8_t*>(request, 0x18), Rd<uint64_t>(request, 0x20)));
     const bool invader = role == INVASION_ROLE_INVADER;
     if (invader) body.set("role", "invader");
-    std::printf("Matching2: join room %llu%s\n", (unsigned long long)room, invader ? " as the invader" : "");
+    std::printf("Matching2: join room %llu%s (this PC's world level %s)\n", (unsigned long long)room,
+                invader ? " as the invader" : "", WorldLevelText(g.world_level).c_str());
     CancelInvaderJoins("the game sends another room join");
     Pending pending = GamePending(Kind::kCreateJoin, opt, kEvJoin);
     pending.room = invader ? room : 0;
@@ -1418,7 +1439,8 @@ ALN_SYSV int32_t m2_search_room(uint16_t context, const uint8_t* request, const 
         std::printf("Matching2: search for the room with code %s\n", g.join_code.c_str());
     } else {
         runtime_invasion_map_searched();
-        body.set("world", int64_t(Rd<uint32_t>(request, 4)));
+        const uint32_t world = Rd<uint32_t>(request, 4);
+        body.set("world", int64_t(world));
         body.set("flag_mask", int64_t(Rd<uint32_t>(request, 0x18)));
         body.set("flag_value", int64_t(Rd<uint32_t>(request, 0x1c)));
         Json filters = Json::Array();
@@ -1432,11 +1454,14 @@ ALN_SYSV int32_t m2_search_room(uint16_t context, const uint8_t* request, const 
             f.push(int64_t(op));
             f.push(int64_t(Rd<uint32_t>(list, size_t(i * 16 + 0xc))));
             filters.push(std::move(f));
-            if (op == 1 && Rd<uint16_t>(list, size_t(i * 16 + 8)) == aln::net::kWorldLevelAttr)
-                runtime_invasion_map_world(Rd<uint32_t>(list, size_t(i * 16 + 0xc)));
+            if (op == 1 && Rd<uint16_t>(list, size_t(i * 16 + 8)) == aln::net::kWorldLevelAttr) {
+                g.world_level = Rd<uint32_t>(list, size_t(i * 16 + 0xc));
+                runtime_invasion_map_world(g.world_level);
+            }
         }
-        char flags[64];
-        std::snprintf(flags, sizeof(flags), " (flags 0x%08llx under 0x%08llx)", (unsigned long long)body["flag_value"].as_int(),
+        char flags[96];
+        std::snprintf(flags, sizeof(flags), " (world %u, world level %s, flags 0x%08llx under 0x%08llx)", world,
+                      WorldLevelText(g.world_level).c_str(), (unsigned long long)body["flag_value"].as_int(),
                       (unsigned long long)body["flag_mask"].as_int());
         const std::string search = filters.dump() + flags;
         if (g.search_logged != search) {
@@ -1490,6 +1515,11 @@ ALN_SYSV int32_t m2_set_room_external(uint16_t context, const uint8_t* request, 
         r = p.request;
     } else {
         g.last_external = text;
+        const int64_t level = WorldLevel(body["ints"]);
+        if (level >= 0 && level != g.world_level) {
+            g.world_level = level;
+            std::printf("Matching2: this PC's world level is now %lld\n", (long long)level);
+        }
         const std::string note = DescriptionNote(body["bin_ext"]);
         if (!note.empty()) std::printf("Matching2: room data changed%s\n", note.c_str());
         r = Issue(Kind::kGame, "room.set_external", std::move(body), opt, kEvSetExternal);
@@ -1724,6 +1754,11 @@ void lobby_send(const std::string& op, Json body) {
 }
 
 std::string own_build() { return settings().build; }
+
+int64_t matching2_world_level() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g.world_level;
+}
 
 bool unx_service_ready() {
     return settings().enabled && settings().config.unx && g_unx_offered.load() && g_service.load() == ONLINE_SERVICE_READY;

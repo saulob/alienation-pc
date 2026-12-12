@@ -138,9 +138,11 @@ Reply CreateSession(const std::string& body, const std::string& content_type) {
         return {HttpStatus(code), ""};
     }
     uint64_t room = 0;
+    uint32_t world = 0;
     std::memcpy(&room, request.data.data(), sizeof(room));
-    std::printf("Session: created %s for room %llu (%s, %lld seats)\n", reply["session"].as_string().c_str(),
-                (unsigned long long)room, is_private ? "private" : "public", (long long)max);
+    std::memcpy(&world, request.data.data() + 8, sizeof(world));
+    std::printf("Session: created %s for room %llu (world level %u, %s, %lld seats)\n", reply["session"].as_string().c_str(),
+                (unsigned long long)room, world, is_private ? "private" : "public", (long long)max);
     Json answer = Json::Object();
     answer.set("sessionId", reply["session"].as_string());
     return {200, answer.dump()};
@@ -158,8 +160,14 @@ Reply SessionCall(const char* op, const std::string& session, Json body = Json::
     std::vector<uint8_t> data;
     net::hex_decode(reply["data"].as_string(), data);
     uint64_t room = 0;
+    uint32_t world = 0;
     if (data.size() >= 8) std::memcpy(&room, data.data(), sizeof(room));
-    std::printf("Session: %s leads to room %llu\n", session.c_str(), (unsigned long long)room);
+    if (data.size() >= 12) std::memcpy(&world, data.data() + 8, sizeof(world));
+    std::printf("Session: %s leads to room %llu (world level %u)\n", session.c_str(), (unsigned long long)room, world);
+    const int64_t local = matching2_world_level();
+    if (data.size() >= 12 && local >= 0 && int64_t(world) != local)
+        std::printf("Session: room %llu requires world level %u; this PC's character is world level %lld (Join_Invite refuses it)\n",
+                    (unsigned long long)room, world, (long long)local);
     runtime_invasion_session_room(session.c_str(), room);
     return {200, std::string(data.begin(), data.end())};
 }
