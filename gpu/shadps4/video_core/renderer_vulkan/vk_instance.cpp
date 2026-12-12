@@ -14,6 +14,7 @@
 #include "common/assert.h"
 #include "common/debug.h"
 #include "aln_abi_probe.h"
+#include "aln_driver_version.h"
 #include "aln_vk_layers.h"
 #include "common/device_lost.h"
 #include "common/gpu_trace.h"
@@ -25,6 +26,7 @@
 #include "video_core/buffer_cache/arena_layout.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_pipeline_binary_policy.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 #include <vk_mem_alloc.h>
@@ -283,10 +285,11 @@ void Instance::LogDispatchModules() const {
         return AlnVkLayers::ModuleOf(reinterpret_cast<const void*>(function));
     };
     const std::string dispatch =
-        fmt::format("vkQueueSubmit {}, vkQueuePresentKHR {}, vkCmdDraw {}, vkCmdBeginRendering {}, "
-                    "vkCmdPushDescriptorSetKHR {}",
-                    module(d.vkQueueSubmit), module(d.vkQueuePresentKHR), module(d.vkCmdDraw),
-                    module(d.vkCmdBeginRendering), module(d.vkCmdPushDescriptorSetKHR));
+        fmt::format("vkGetPipelineKeyKHR {}, vkQueueSubmit {}, vkQueuePresentKHR {}, vkCmdDraw {}, "
+                    "vkCmdBeginRendering {}, vkCmdPushDescriptorSetKHR {}",
+                    module(d.vkGetPipelineKeyKHR), module(d.vkQueueSubmit),
+                    module(d.vkQueuePresentKHR), module(d.vkCmdDraw), module(d.vkCmdBeginRendering),
+                    module(d.vkCmdPushDescriptorSetKHR));
     fmt::print("GPU: Vulkan dispatch: {}\n", dispatch);
     Common::GpuTrace::SetDispatchSummary(dispatch.c_str());
 }
@@ -396,11 +399,7 @@ std::string Instance::GetDriverVersionName() {
     // https://github.com/SaschaWillems/vulkan.gpuinfo.org/blob/5dddea46ea1120b0df14eef8f15ff8e318e35462/functions.php#L308-L314
     const u32 version = properties.driverVersion;
     if (driver_id == vk::DriverId::eNvidiaProprietary) {
-        const u32 major = (version >> 22) & 0x3ff;
-        const u32 minor = (version >> 14) & 0x0ff;
-        const u32 secondary = (version >> 6) & 0x0ff;
-        const u32 tertiary = version & 0x003f;
-        return fmt::format("{}.{}.{}.{}", major, minor, secondary, tertiary);
+        return aln::FormatNvidiaDriverVersion(version);
     }
     if (driver_id == vk::DriverId::eIntelProprietaryWindows) {
         const u32 major = version >> 14;
@@ -524,10 +523,15 @@ bool Instance::CreateDevice() {
 
     // Optional
     maintenance_5 = add_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
-    pipeline_binaries = maintenance_5 &&
-        feature_chain.get<vk::PhysicalDeviceMaintenance5FeaturesKHR>().maintenance5 &&
-        feature_chain.get<vk::PhysicalDevicePipelineBinaryFeaturesKHR>().pipelineBinaries &&
+    const bool maintenance5_feature =
+        feature_chain.get<vk::PhysicalDeviceMaintenance5FeaturesKHR>().maintenance5;
+    const bool pipeline_binaries_feature =
+        feature_chain.get<vk::PhysicalDevicePipelineBinaryFeaturesKHR>().pipelineBinaries;
+    const bool pipeline_binary_extension =
+        maintenance_5 && maintenance5_feature && pipeline_binaries_feature &&
         add_extension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+    pipeline_binaries = PipelineBinaryPolicy::Usable(
+        maintenance_5, maintenance5_feature, pipeline_binaries_feature, pipeline_binary_extension);
     maintenance_8 = add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
     attachment_feedback_loop = add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
     if (attachment_feedback_loop) {

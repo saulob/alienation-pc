@@ -744,9 +744,10 @@ target_include_directories(aln-online-hle-tests PRIVATE src launcher)
 set_target_properties(aln-online-hle-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-online-hle-tests PRIVATE -Wall -Wextra)
 target_link_libraries(aln-online-hle-tests PRIVATE aln_unx aln_net aln_startup_phase)
-# The foreign-call register probe (UNX-C4B892); no game, no window.
+# The foreign-call register probe and the pipeline binary guard (ALN-VLP793, ALN-ZLYNBF); no game, no window.
 add_executable(aln-abi-probe-tests EXCLUDE_FROM_ALL tests/abi_probe_tests.cpp gpu/shim/aln_abi_probe.cpp)
-target_include_directories(aln-abi-probe-tests PRIVATE gpu/shim)
+target_include_directories(aln-abi-probe-tests PRIVATE gpu/shim gpu/shadps4)
+target_compile_definitions(aln-abi-probe-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 set_target_properties(aln-abi-probe-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-abi-probe-tests PRIVATE -Wall -Wextra)
 # The NpScore library on a fake Worker: entry layouts, the request lifecycle and the results the game takes specially.
