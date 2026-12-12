@@ -61,7 +61,9 @@ under SteamOS; it has not been tested on Steam Deck hardware.
 
 Two things are missing on Linux, for want of a Windows API: Allow overlay programs (Linux overlays are Vulkan layers
 or `LD_PRELOAD` libraries that attach to the game process as it is) and the crash dump (`.dmp`) that the Windows build
-writes and Bug Report can attach; on Linux a crash is recorded in the session log only. When the Vulkan driver supplies
+writes and Bug Report can attach; on Linux a crash is recorded in the session log only. The log line carries the signal,
+its code and fault address, the general-purpose registers, the first stack words and the frame-pointer chain, with
+addresses inside the game image shown as guest offsets. When the Vulkan driver supplies
 a vendor fault binary (`VK_EXT_device_fault`), it is saved beside the log as `<session>.gpufault.bin` on both platforms;
 the file is local only and is never uploaded. Alienation PC requires Vulkan on Linux and
 the Steam Deck: there is no renderer setting and no fallback renderer. Online play uses the same lobby protocol, online

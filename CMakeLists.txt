@@ -136,6 +136,7 @@ set(ALN_RUNTIME_SOURCES
     src/runtime_webapi.cpp
     src/script_hook.cpp
     src/online_status.c
+    src/custom_value_guard.c
     src/skip_intro.c
     src/ultrawide_camera.c
     src/stepper_diag.c
@@ -789,6 +790,12 @@ foreach(target IN ITEMS aln-paths-tests aln-online-hle-tests aln-trophy-tests
         target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
     endif()
 endforeach()
+
+# ALN-C94WCH: the Stated custom-value destroy guard's decision and stub size.
+add_executable(aln-custom-value-guard-tests EXCLUDE_FROM_ALL tests/custom_value_guard_tests.cpp src/custom_value_guard.c
+    src/guest_hook.c)
+target_include_directories(aln-custom-value-guard-tests PRIVATE src)
+target_compile_options(aln-custom-value-guard-tests PRIVATE -Wall -Wextra -Werror)
 
 if (NOT WIN32)
     # Focused tests of the memory and fiber layers (tools/build.sh --test); not part of the default build.

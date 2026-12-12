@@ -27,6 +27,7 @@
 #include "script_hook.h"
 #include "exit_game.h"
 #include "online_status.h"
+#include "custom_value_guard.h"
 #include "exit_game_stream.h"
 #include "text_fix.h"
 #include "controller_prompts.h"
@@ -337,14 +338,24 @@ static void fault(int sig, siginfo_t *info, void *context) {
             return;
         }
     }
-    if (!aln_fault_begin()) aln_fault_end(sig);
+    if (!aln_fault_begin()) {
+        /* A fault inside the report: the lines already written still reach the session log before the original signal. */
+        runtime_log_drain();
+        aln_fault_end(sig);
+    }
     runtime_log_mark_crash();
-    /* The process is terminating: dladdr/snprintf are acceptable here. */
+    /* The process is terminating: dladdr/snprintf are acceptable here, but a lock held by another thread (the loader's
+     * or a dlopen's) must not turn the report into a hang: the original signal ends it within 5 s. */
+    aln_fault_arm_deadline(sig, 5);
     ucontext_t *uc = context;
-    uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    const uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
     char line[512];
     Dl_info where;
+    aln_fault_write_header(2, sig, info);
     aln_fault_write_context(2);
+    aln_fault_write_thread(2);
+    aln_fault_write_registers(2, uc);
+    aln_fault_write_stack(2, uc);
     if (image && rip - (uintptr_t)image < 0x10000000)
         snprintf(line, sizeof(line), "Guest fault (signal %d) at guest offset 0x%lx, address %p\n",
                  sig, (unsigned long)(rip - (uintptr_t)image), info->si_addr);
@@ -880,8 +891,9 @@ int main(int argc, char **argv) {
     const int ultrawide_menu_fov = known_build && (!strcmp(aspect_ratio->key, "21:9") || !strcmp(aspect_ratio->key, "32:9")) &&
                                    aln_ultrawide_active(render_target.width, render_target.height);
     const size_t ultrawide_camera_bytes = ultrawide_menu_fov ? ultrawide_camera_stub_bytes() : 0;
+    const size_t custom_value_bytes = known_build ? aln_custom_value_guard_stub_bytes() : 0;
     const size_t all_hook_bytes = skip_intro_bytes + exit_game_bytes + status_bytes + stepper_bytes + cheat_bytes +
-        ultrawide_camera_bytes;
+        ultrawide_camera_bytes + custom_value_bytes;
     const size_t hook_bytes = all_hook_bytes ? round_page(all_hook_bytes) : 0;
     /* The hook stubs follow the image, within a jump of it. */
     image = allocate(round_page(size) + hook_bytes);
@@ -1045,6 +1057,10 @@ int main(int argc, char **argv) {
         ultrawide_camera_install(image,size,build_key,aln_ultrawide_fov_multiplier(render_target.width,render_target.height),
                                  image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes,
                                  ultrawide_camera_bytes);
+    if (custom_value_bytes)
+        aln_custom_value_guard_install(image,size,build_key,
+            image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes+ultrawide_camera_bytes,
+            custom_value_bytes);
     runtime_cheats_log_state();
     if (known_build)
         stepper_diag_install(image,size,build_key,game_build.label,
@@ -1074,6 +1090,8 @@ int main(int argc, char **argv) {
     aln_startup_phase("guest image mapped");
 #ifdef _WIN32
     aln_crash_guard_set_guest((uintptr_t)image,size);
+#else
+    aln_fault_set_guest(image,size);
 #endif
     if (native_libc) {
         for (uint64_t m=0;m<module_count;++m) {

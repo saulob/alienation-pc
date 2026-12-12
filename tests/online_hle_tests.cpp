@@ -5,6 +5,7 @@
 // ALN_TEST_LOBBY=ws://127.0.0.1:<port>/ pointing at a running development lobby (server/lobby/local/server.js); every
 // socket is bound to loopback.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -78,8 +79,10 @@ constexpr int32_t kEAgain = int32_t(0x80410123);
 
 struct Seen {
     std::vector<std::pair<uint16_t, int32_t>> context;
+    std::vector<uint16_t> context_ids;
     struct Request {
         uint32_t id;
+        uint16_t ctx = 0;
         uint16_t event;
         int32_t error;
         std::vector<uint8_t> copy;
@@ -114,13 +117,15 @@ std::string CrashContext() {
 std::string NpName(const uint8_t* np_id) { return std::string(reinterpret_cast<const char*>(np_id), strnlen(reinterpret_cast<const char*>(np_id), 16)); }
 
 SYSV void OnContext(uint16_t ctx, uint16_t event, uint8_t cause, int32_t error, void* arg) {
-    (void)ctx, (void)cause, (void)arg;
+    (void)cause, (void)arg;
     g_seen.context.push_back({event, error});
+    g_seen.context_ids.push_back(ctx);
 }
 
 SYSV void OnRequest(uint16_t ctx, uint32_t id, uint16_t event, int32_t error, const void* data, void* arg) {
-    (void)ctx, (void)arg;
+    (void)arg;
     Seen::Request r{};
+    r.ctx = ctx;
     r.id = id;
     r.event = event;
     r.error = error;
@@ -290,6 +295,7 @@ using RegisterCtx = int32_t SYSV (*)(void*, void*);
 using Register = int32_t SYSV (*)(uint16_t, void*, void*);
 using Start = int32_t SYSV (*)(uint16_t, uint64_t);
 using Stop = int32_t SYSV (*)(uint16_t);
+using Destroy = int32_t SYSV (*)(uint16_t);
 using ServerId = int32_t SYSV (*)(uint16_t, uint16_t*);
 using Request = int32_t SYSV (*)(uint16_t, const void*, const void*, uint32_t*);
 using Status = int32_t SYSV (*)(uint16_t, uint64_t, uint16_t, int32_t*, uint32_t*, uint16_t*);
@@ -2149,7 +2155,145 @@ void UnxConnection() {
                 (long long)player);
 }
 
+// A fresh process without a reachable lobby: the report's network unavailable from startup, repeated failed starts, a
+// request and a context event still queued when the game destroys its context, and the next context starting clean.
+int LifecycleMain() {
+    const TestTempDir fixture("aln-online-lifecycle");
+    g_settings = online::Settings{};
+    g_settings.enabled = true;
+    g_settings.config.lobby = "ws://127.0.0.1:1/";
+    g_settings.config.upnp = false;
+    g_settings.config.stun = "off";
+    g_settings.config.bind_ip = kLoopback;
+    g_settings.identity = net::load_identity(fixture.path / "lifecycle");
+    g_settings.online_id = "Lifecycle";
+    g_settings.game = net::kOnlineGame;
+    g_settings.build = kEu;
+    CHECK(Fn<Init>("sceNpMatching2Initialize")(nullptr) == 0);
+
+    uint16_t ctx = 0;
+    CHECK(Fn<CreateContext>("sceNpMatching2CreateContext")(nullptr, &ctx) == 0 && ctx != 0);
+    Fn<RegisterCtx>("sceNpMatching2RegisterContextCallback")(reinterpret_cast<void*>(&OnContext), nullptr);
+    CHECK(Fn<Start>("sceNpMatching2ContextStart")(ctx, 10000000) == 0);
+    CHECK(PumpUntil([] { return !g_seen.context.empty(); }));
+    CHECK(!g_seen.context.empty() && g_seen.context.back().first == 0x6f01 &&
+          g_seen.context.back().second == int32_t(0x80550d02));
+    CHECK(!g_seen.context_ids.empty() && g_seen.context_ids.back() == ctx);
+
+    // The game retries a context that starts over: each attempt gets its own event, still with this context id.
+    const size_t retried = g_seen.context.size();
+    CHECK(Fn<Start>("sceNpMatching2ContextStart")(ctx, 10000000) == 0);
+    CHECK(PumpUntil([&] { return g_seen.context.size() > retried; }));
+    CHECK(g_seen.context.size() == retried + 1 && g_seen.context.back().first == 0x6f01 &&
+          g_seen.context.back().second == int32_t(0x80550d02) && g_seen.context_ids.back() == ctx);
+
+    void* opt[4] = {reinterpret_cast<void*>(&OnRequest), nullptr, nullptr, nullptr};
+    uint8_t request[16] = {};
+    uint32_t worlds = 0;
+    CHECK(Fn<Request>("sceNpMatching2GetWorldInfoList")(ctx, request, opt, &worlds) == 0);
+    CHECK(PumpUntil([&] { return RequestById(worlds); }));
+    CHECK(RequestById(worlds) && RequestById(worlds)->error == int32_t(0x80550d02) &&
+          RequestById(worlds)->ctx == ctx);
+
+    // A request and a destroy in flight when the game destroys the context: neither callback may run afterwards.
+    const size_t requests = g_seen.requests.size();
+    CHECK(Fn<Request>("sceNpMatching2GetWorldInfoList")(ctx, request, opt, &worlds) == 0);
+    CHECK(Fn<Destroy>("sceNpMatching2DestroyContext")(ctx) == 0);
+    for (int i = 0; i < 20; ++i) online::pump();
+    CHECK(g_seen.requests.size() == requests);
+    CHECK(Fn<Request>("sceNpMatching2GetWorldInfoList")(ctx, request, opt, &worlds) == int32_t(0x80550c0b));
+
+    // A context event queued by ContextStart, then Destroy before the pump: it belongs to the destroyed context.
+    uint16_t next = 0;
+    CHECK(Fn<CreateContext>("sceNpMatching2CreateContext")(nullptr, &next) == 0 && next != ctx);
+    Fn<RegisterCtx>("sceNpMatching2RegisterContextCallback")(reinterpret_cast<void*>(&OnContext), nullptr);
+    CHECK(Fn<Start>("sceNpMatching2ContextStart")(next, 10000000) == 0);
+    CHECK(Fn<Destroy>("sceNpMatching2DestroyContext")(next) == 0);
+    const size_t events = g_seen.context.size();
+    for (int i = 0; i < 20; ++i) online::pump();
+    CHECK(g_seen.context.size() == events);
+
+    // The game's shutdown order, Stop then Destroy: the STOPPED event is cancelled with the context.
+    uint16_t third = 0;
+    CHECK(Fn<CreateContext>("sceNpMatching2CreateContext")(nullptr, &third) == 0 && third != next);
+    Fn<RegisterCtx>("sceNpMatching2RegisterContextCallback")(reinterpret_cast<void*>(&OnContext), nullptr);
+    CHECK(Fn<Start>("sceNpMatching2ContextStart")(third, 10000000) == 0);
+    CHECK(PumpUntil([] { return !g_seen.context.empty(); }));
+    const size_t stopped = g_seen.context.size();
+    CHECK(Fn<Stop>("sceNpMatching2ContextStop")(third) == 0);
+    CHECK(Fn<Destroy>("sceNpMatching2DestroyContext")(third) == 0);
+    for (int i = 0; i < 20; ++i) online::pump();
+    CHECK(g_seen.context.size() == stopped);
+
+    // A stop of a live context still delivers STOPPED, then the next start is a new generation.
+    uint16_t fourth = 0;
+    CHECK(Fn<CreateContext>("sceNpMatching2CreateContext")(nullptr, &fourth) == 0 && fourth != third);
+    Fn<RegisterCtx>("sceNpMatching2RegisterContextCallback")(reinterpret_cast<void*>(&OnContext), nullptr);
+    CHECK(Fn<Start>("sceNpMatching2ContextStart")(fourth, 10000000) == 0);
+    CHECK(PumpUntil([] { return !g_seen.context.empty(); }));
+    CHECK(Fn<Stop>("sceNpMatching2ContextStop")(fourth) == 0);
+    CHECK(PumpUntil([] { return !g_seen.context.empty() && g_seen.context.back().first == 0x6f03; }));
+    CHECK(g_seen.context_ids.back() == fourth);
+    CHECK(Fn<Destroy>("sceNpMatching2DestroyContext")(fourth) == 0);
+
+    // A STOPPED event queued by Stop, then a new context before the pump: it must not reach the new context.
+    uint16_t stale = 0;
+    CHECK(Fn<CreateContext>("sceNpMatching2CreateContext")(nullptr, &stale) == 0 && stale != fourth);
+    Fn<RegisterCtx>("sceNpMatching2RegisterContextCallback")(reinterpret_cast<void*>(&OnContext), nullptr);
+    CHECK(Fn<Start>("sceNpMatching2ContextStart")(stale, 10000000) == 0);
+    CHECK(PumpUntil([] { return !g_seen.context.empty(); }));
+    const size_t before_stale = g_seen.context.size();
+    CHECK(Fn<Stop>("sceNpMatching2ContextStop")(stale) == 0);
+    uint16_t fresh = 0;
+    CHECK(Fn<CreateContext>("sceNpMatching2CreateContext")(nullptr, &fresh) == 0 && fresh != stale);
+    Fn<RegisterCtx>("sceNpMatching2RegisterContextCallback")(reinterpret_cast<void*>(&OnContext), nullptr);
+    for (int i = 0; i < 20; ++i) online::pump();
+    CHECK(g_seen.context.size() == before_stale);
+    CHECK(Fn<Start>("sceNpMatching2ContextStart")(fresh, 10000000) == 0);
+    CHECK(PumpUntil([&] { return g_seen.context.size() > before_stale; }));
+    CHECK(g_seen.context_ids.back() == fresh && g_seen.context.back().first == 0x6f01);
+
+    // Destroy while the pump runs: no request callback and no context event reaches the game afterwards.
+    std::atomic<int32_t> destroyed{-1};
+    CHECK(Fn<Request>("sceNpMatching2GetWorldInfoList")(fresh, request, opt, &worlds) == 0);
+    std::thread destroyer([&] { destroyed.store(Fn<Destroy>("sceNpMatching2DestroyContext")(fresh)); });
+    for (int i = 0; i < 50; ++i) online::pump();
+    destroyer.join();
+    CHECK(destroyed.load() == 0);
+    const size_t settled = g_seen.requests.size(), settled_events = g_seen.context.size();
+    for (int i = 0; i < 20; ++i) online::pump();
+    CHECK(g_seen.requests.size() == settled && g_seen.context.size() == settled_events);
+    size_t completions = 0;
+    for (const auto& r : g_seen.requests) completions += r.id == worlds;
+    CHECK(completions <= 1);
+
+    // Stop and Destroy from another thread while the pump runs: no callback after the destroy is done.
+    uint16_t racing = 0;
+    CHECK(Fn<CreateContext>("sceNpMatching2CreateContext")(nullptr, &racing) == 0 && racing != fresh);
+    Fn<RegisterCtx>("sceNpMatching2RegisterContextCallback")(reinterpret_cast<void*>(&OnContext), nullptr);
+    CHECK(Fn<Start>("sceNpMatching2ContextStart")(racing, 10000000) == 0);
+    CHECK(PumpUntil([] { return !g_seen.context.empty(); }));
+    CHECK(Fn<Request>("sceNpMatching2GetWorldInfoList")(racing, request, opt, &worlds) == 0);
+    std::atomic<int32_t> stop_result{-1}, destroy_result{-1};
+    std::thread shutdown([&] {
+        stop_result.store(Fn<Stop>("sceNpMatching2ContextStop")(racing));
+        destroy_result.store(Fn<Destroy>("sceNpMatching2DestroyContext")(racing));
+    });
+    for (int i = 0; i < 50; ++i) online::pump();
+    shutdown.join();
+    CHECK(stop_result.load() == 0 && destroy_result.load() == 0);
+    const size_t after_stop = g_seen.requests.size(), after_stop_events = g_seen.context.size();
+    for (int i = 0; i < 20; ++i) online::pump();
+    CHECK(g_seen.requests.size() == after_stop && g_seen.context.size() == after_stop_events);
+
+    online::leave_for_exit();
+    std::printf("lifecycle (%d failures)\n", g_failures);
+    return g_failures ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && !std::strcmp(argv[1], "--lifecycle")) return LifecycleMain();
+    CHECK(std::system(("\"" + std::string(argv[0]) + "\" --lifecycle").c_str()) == 0);
     const bool exit_pending = argc > 1 && std::strcmp(argv[1], "--exit-pending") == 0;
     Identities();
     const char* url = std::getenv("ALN_TEST_LOBBY");
@@ -2180,7 +2324,7 @@ int main(int argc, char** argv) {
     // pretends to be online.
     CHECK(Fn<Init>("sceNpMatching2Initialize")(nullptr) == 0);
     uint16_t ctx = 0;
-    CHECK(Fn<CreateContext>("sceNpMatching2CreateContext")(nullptr, &ctx) == 0 && ctx == 1);
+    CHECK(Fn<CreateContext>("sceNpMatching2CreateContext")(nullptr, &ctx) == 0 && ctx != 0);
     Fn<RegisterCtx>("sceNpMatching2RegisterContextCallback")(reinterpret_cast<void*>(&OnContext), nullptr);
     CHECK(Fn<Start>("sceNpMatching2ContextStart")(ctx, 10000000) == 0);
     CHECK(PumpUntil([] { return !g_seen.context.empty(); }));

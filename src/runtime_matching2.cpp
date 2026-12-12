@@ -46,7 +46,7 @@ using ContextCallback = void(ALN_SYSV*)(uint16_t, uint16_t, uint8_t, int32_t, vo
 using RoomCallback = void(ALN_SYSV*)(uint16_t, uint64_t, uint16_t, const void*, void*);
 using SignalingCallback = void(ALN_SYSV*)(uint16_t, uint64_t, uint16_t, uint16_t, int32_t, void*);
 
-constexpr uint16_t kContextId = 1, kServerId = 1;
+constexpr uint16_t kServerId = 1;
 enum : uint16_t {
     kEvWorlds = 0x0002, kEvMembersExternal = 0x0003, kEvSetExternal = 0x0004, kEvRoomsExternal = 0x0005,
     kEvCreateJoin = 0x0101, kEvJoin = 0x0102, kEvLeave = 0x0103, kEvSearch = 0x0106, kEvSetInternal = 0x0109,
@@ -61,8 +61,8 @@ enum : uint8_t { kCauseKicked = 2, kCauseServer = 4, kCauseConnection = 7 };
 // Server errors the game tells apart (its reasons: room gone, full, service unavailable, busy); the rest are ours.
 constexpr int32_t kErrServiceDown = int32_t(0x80550d02), kErrBusy = int32_t(0x80550d03);
 constexpr int32_t kErrNoRoom = int32_t(0x80550d13), kErrRoomGone = int32_t(0x80550d15), kErrFull = int32_t(0x80550d19);
-constexpr int32_t kErrRefused = int32_t(0x80550ca2), kErrInvalid = int32_t(0x80550cb1), kErrNotStarted = int32_t(0x80550cb2);
-constexpr int32_t kErrNoMember = int32_t(0x80550cb4);
+constexpr int32_t kErrRefused = int32_t(0x80550ca2), kErrInvalid = int32_t(0x80550cb1);
+constexpr int32_t kErrNoMember = int32_t(0x80550cb4), kErrInvalidContext = int32_t(0x80550c0b);
 constexpr size_t kLoggedRoomIds = 8;
 
 constexpr uint64_t kEndpointWaitMs = 5000;  // STUN and UPnP get this long after the bind before we report anyway
@@ -130,6 +130,8 @@ struct Pending {
     bool random = false;
     bool cancelled = false;
     uint32_t join = 0; // the invader join an internal room.leave releases
+    uint16_t context = 0;
+    uint64_t generation = 0; // the context lifetime the request belongs to
 };
 
 // A WebApi request waiting for the lobby's answer on its own thread.
@@ -143,6 +145,8 @@ struct Waiter {
 
 struct State {
     bool initialized = false, context = false, start_wanted = false;
+    uint16_t context_id = 0, next_context = 1;
+    uint64_t context_generation = 0; // every start, stop, destroy and new context invalidates callbacks of the previous one
     bool presence = false; // the link stays up for friends and invitations, not only while the context runs
     uint64_t retry_ms = 0;
     std::map<uint32_t, std::shared_ptr<Waiter>> waiters;
@@ -602,16 +606,45 @@ uint8_t* WorldsResponse(Block& b, const Json& body) {
 // ---- requests ----
 bool LinkUsable() { return g.link && !g.down; }
 
+/* A callback queued for a context lifetime that has ended must never reach the game: its argument object may already
+ * be a different context or freed. */
+bool ContextCurrent(uint16_t context) { return g.context && context == g.context_id; }
+
+void AdvanceContext() {
+    ++g.context_generation;
+    if (!g.context_generation) ++g.context_generation;
+}
+
+int32_t ContextError(uint16_t context) { return ContextCurrent(context) ? 0 : kErrInvalidContext; }
+
 void Complete(const Pending& p, int32_t error, std::shared_ptr<Block> block = nullptr, const void* data = nullptr) {
     if (!p.callback) return;
     const RequestCallback cb = p.callback;
     void* arg = p.arg;
     const uint32_t request = p.request;
     const uint16_t event = p.event;
+    const uint16_t context = p.context;
+    const uint64_t generation = p.generation;
     g.calls.emplace_back(Label("request", event), [=] {
-        cb(kContextId, request, event, error, data, arg);
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (!g.context || context != g.context_id || generation != g.context_generation) return;
+        }
+        cb(context, request, event, error, data, arg);
         (void)block;
     });
+}
+
+/* A stopped context answers every request it still holds with an error: the game must not wait for an answer that a
+ * new context lifetime will never deliver. A cancelled invader join keeps its own refusal code. */
+void DropPending(int32_t error) {
+    for (auto& [seq, pending] : g.pending) {
+        Pending answer = pending;
+        answer.context = g.context_id;
+        answer.generation = g.context_generation;
+        Complete(answer, pending.cancelled ? kErrRefused : error);
+    }
+    g.pending.clear();
 }
 
 Pending GamePending(Kind kind, const void* opt, uint16_t event) {
@@ -621,6 +654,8 @@ Pending GamePending(Kind kind, const void* opt, uint16_t event) {
     p.callback = opt ? Rd<RequestCallback>(opt, 0) : g.default_cb;
     p.arg = opt ? Rd<void*>(opt, 8) : g.default_arg;
     p.request = g.next_request++;
+    p.context = g.context_id;
+    p.generation = g.context_generation;
     return p;
 }
 
@@ -674,9 +709,17 @@ void PushRoomEvent(uint16_t event, std::shared_ptr<Block> block, const uint8_t* 
     const RoomCallback cb = g.room_cb;
     void* arg = g.room_arg;
     const uint64_t room = g.room;
+    const uint16_t context = g.context_id;
+    const uint64_t generation = g.context_generation;
     const bool member_event = data && (event == kRoomMemberJoined || event == kRoomMemberLeft);
     g.calls.emplace_back(Label("room event", event, member_event ? Rd<uint16_t>(Rd<const uint8_t*>(data, 0), 0x38) : -1), [=] {
-        cb(kContextId, room, event, data, arg);
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (!g.context || context != g.context_id || generation != g.context_generation || cb != g.room_cb ||
+                arg != g.room_arg)
+                return;
+        }
+        cb(context, room, event, data, arg);
         (void)block;
     });
 }
@@ -685,7 +728,17 @@ void PushContextEvent(uint16_t event, int32_t error) {
     if (!g.context_cb) return;
     const ContextCallback cb = g.context_cb;
     void* arg = g.context_arg;
-    g.calls.emplace_back(Label("context event", event), [=] { cb(kContextId, event, 0, error, arg); });
+    const uint16_t context = g.context_id;
+    const uint64_t generation = g.context_generation;
+    g.calls.emplace_back(Label("context event", event), [=] {
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (!g.context || context != g.context_id || generation != g.context_generation || cb != g.context_cb ||
+                arg != g.context_arg)
+                return;
+        }
+        cb(context, event, 0, error, arg);
+    });
 }
 
 void PushSignal(uint16_t member, uint16_t event) {
@@ -693,7 +746,17 @@ void PushSignal(uint16_t member, uint16_t event) {
     const SignalingCallback cb = g.signal_cb;
     void* arg = g.signal_arg;
     const uint64_t room = g.room;
-    g.calls.emplace_back(Label("signaling", event, member), [=] { cb(kContextId, room, member, event, 0, arg); });
+    const uint16_t context = g.context_id;
+    const uint64_t generation = g.context_generation;
+    g.calls.emplace_back(Label("signaling", event, member), [=] {
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (!g.context || context != g.context_id || generation != g.context_generation || cb != g.signal_cb ||
+                arg != g.signal_arg)
+                return;
+        }
+        cb(context, room, member, event, 0, arg);
+    });
 }
 
 // Kicked or destroyed: {event cause u8 @0}.
@@ -1112,6 +1175,19 @@ ALN_SYSV int32_t m2_initialize(const void* param) {
 ALN_SYSV int32_t m2_terminate() {
     std::lock_guard<std::mutex> lock(g_mutex);
     g.initialized = false;
+    g.context = false;
+    g.context_id = 0;
+    AdvanceContext();
+    g.pending.clear();
+    g.calls.clear();
+    g.context_cb = nullptr;
+    g.context_arg = nullptr;
+    g.room_cb = nullptr;
+    g.room_arg = nullptr;
+    g.signal_cb = nullptr;
+    g.signal_arg = nullptr;
+    g.default_cb = nullptr;
+    g.default_arg = nullptr;
     return 0;
 }
 
@@ -1120,8 +1196,23 @@ ALN_SYSV int32_t m2_create_context(const void* param, uint16_t* context) {
     (void)param;
     if (!context) return kErrInvalid;
     std::lock_guard<std::mutex> lock(g_mutex);
-    *context = kContextId;
+    const uint16_t id = g.next_context++;
+    if (!g.next_context) g.next_context = 1;
     g.context = true;
+    g.context_id = id;
+    g.start_wanted = false;
+    g_context_started = false;
+    g.pending.clear();
+    g.context_cb = nullptr;
+    g.context_arg = nullptr;
+    g.room_cb = nullptr;
+    g.room_arg = nullptr;
+    g.signal_cb = nullptr;
+    g.signal_arg = nullptr;
+    g.default_cb = nullptr;
+    g.default_arg = nullptr;
+    AdvanceContext();
+    *context = id;
     return 0;
 }
 
@@ -1133,10 +1224,11 @@ ALN_SYSV int32_t m2_register_context_callback(void* callback, void* arg) {
 }
 
 ALN_SYSV int32_t m2_context_start(uint16_t context, uint64_t timeout) {
-    (void)context, (void)timeout;
+    (void)timeout;
     runtime_invasion_after_failure("the game starts its Matching2 context");
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g.context) return kErrNotStarted;
+    if (!ContextCurrent(context)) return kErrInvalidContext;
+    AdvanceContext();
     g.start_wanted = true;
     g_context_started = true;
     if (g.link && !g.down) {
@@ -1153,9 +1245,12 @@ ALN_SYSV int32_t m2_context_start(uint16_t context, uint64_t timeout) {
 }
 
 ALN_SYSV int32_t m2_context_stop(uint16_t context) {
-    (void)context;
     runtime_invasion_after_failure("the game stops its Matching2 context");
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (!ContextCurrent(context)) return kErrInvalidContext;
+    /* From here on only the STOPPED event of this stop belongs to the context; every callback queued before it is
+     * stale. The game calls DestroyContext right after this, which drops it too. */
+    AdvanceContext();
     CancelInvaderJoins("the game stops its Matching2 context");
     runtime_invasion_join_abandoned(0);
     if (g.room && LinkUsable()) {
@@ -1164,6 +1259,7 @@ ALN_SYSV int32_t m2_context_stop(uint16_t context) {
         Issue(Pending{Kind::kInternal}, "room.leave", std::move(body));
     }
     ClearRoom();
+    DropPending(kErrServiceDown);
     g.start_wanted = false;
     g_context_started = false;
     g.reported_port = 0;
@@ -1174,22 +1270,40 @@ ALN_SYSV int32_t m2_context_stop(uint16_t context) {
 }
 
 ALN_SYSV int32_t m2_destroy_context(uint16_t context) {
-    (void)context;
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (!ContextCurrent(context)) return kErrInvalidContext;
     g.context = false;
+    g.context_id = 0;
+    AdvanceContext();
+    DropPending(kErrServiceDown);
+    g.calls.clear();
+    g.context_cb = nullptr;
+    g.context_arg = nullptr;
+    g.room_cb = nullptr;
+    g.room_arg = nullptr;
+    g.signal_cb = nullptr;
+    g.signal_arg = nullptr;
+    g.default_cb = nullptr;
+    g.default_arg = nullptr;
+    g.start_wanted = false;
+    g_context_started = false;
+    ClearRoom();
     return 0;
 }
 
 ALN_SYSV int32_t m2_get_server_id(uint16_t context, uint16_t* server) {
-    (void)context;
     if (!server) return kErrInvalid;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     *server = kServerId;
     return 0;
 }
 
 ALN_SYSV int32_t m2_set_default_request_opt(uint16_t context, const void* opt) {
-    (void)context;
     std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     g.default_cb = opt ? Rd<RequestCallback>(opt, 0) : nullptr;
     g.default_arg = opt ? Rd<void*>(opt, 8) : nullptr;
     return 0;
@@ -1197,8 +1311,10 @@ ALN_SYSV int32_t m2_set_default_request_opt(uint16_t context, const void* opt) {
 
 // GetWorldInfoList {server id u16 @0}: the lobby answers, so a world list proves the service is there.
 ALN_SYSV int32_t m2_get_world_info_list(uint16_t context, const void* request, const void* opt, uint32_t* id) {
-    (void)context, (void)request;
+    (void)request;
     std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     const uint32_t r = Issue(Kind::kWorlds, "worlds", Json::Object(), opt, kEvWorlds);
     if (id) *id = r;
     return 0;
@@ -1207,9 +1323,10 @@ ALN_SYSV int32_t m2_get_world_info_list(uint16_t context, const void* request, c
 // CreateJoinRoom: max slots u16 @0, flags @8, world @0xc, internal attrs @0x60/@0x68, searchable int attrs @0x70/@0x78,
 // external attrs @0x90/@0x98, member attrs @0xa0/@0xa8.
 ALN_SYSV int32_t m2_create_join_room(uint16_t context, const uint8_t* request, const void* opt, uint32_t* id) {
-    (void)context;
     if (!request) return kErrInvalid;
     std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     const uint16_t wanted = Rd<uint16_t>(request, 0);
     if (!wanted) return kErrInvalid;
     Json body = Json::Object();
@@ -1232,10 +1349,11 @@ ALN_SYSV int32_t m2_create_join_room(uint16_t context, const uint8_t* request, c
 
 // JoinRoom: room id u64 @0, member attrs @0x18/@0x20.
 ALN_SYSV int32_t m2_join_room(uint16_t context, const uint8_t* request, const void* opt, uint32_t* id) {
-    (void)context;
     if (!request) return kErrInvalid;
     runtime_invasion_after_failure("the game joins a room");
     std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     const uint64_t room = Rd<uint64_t>(request, 0);
     const int role = runtime_invasion_take_role(room);
     if (role == INVASION_ROLE_REFUSED) {
@@ -1261,9 +1379,10 @@ ALN_SYSV int32_t m2_join_room(uint16_t context, const uint8_t* request, const vo
 }
 
 ALN_SYSV int32_t m2_leave_room(uint16_t context, const uint8_t* request, const void* opt, uint32_t* id) {
-    (void)context;
     if (!request) return kErrInvalid;
     std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     const uint64_t room = Rd<uint64_t>(request, 0);
     Json body = Json::Object();
     body.set("room", net::u64_text(room));
@@ -1281,13 +1400,14 @@ ALN_SYSV int32_t m2_leave_room(uint16_t context, const uint8_t* request, const v
 // SearchRoom: option u8 @0 (0x10 random order), world @4, start @0x10, max @0x14, flag filter @0x18, flag attr @0x1c,
 // int filters @0x20/@0x28 (16 bytes: operator u8 @0, attr u16 @8, value u32 @0xc).
 ALN_SYSV int32_t m2_search_room(uint16_t context, const uint8_t* request, const void* opt, uint32_t* id) {
-    (void)context;
     if (!request) {
         static std::atomic_flag said = ATOMIC_FLAG_INIT;
         if (!said.test_and_set()) std::printf("Matching2: a room search without a request is refused\n");
         return kErrInvalid;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     const uint32_t start = std::max<uint32_t>(1, Rd<uint32_t>(request, 0x10));
     Json body = Json::Object();
     body.set("from", int64_t(start));
@@ -1336,9 +1456,10 @@ ALN_SYSV int32_t m2_search_room(uint16_t context, const uint8_t* request, const 
 // SetRoomDataInternal: room u64 @0, flag filter @8, flag attr @0xc, attrs @0x10/@0x18. The game makes a new room public
 // here (or keeps it hidden for invitations).
 ALN_SYSV int32_t m2_set_room_internal(uint16_t context, const uint8_t* request, const void* opt, uint32_t* id) {
-    (void)context;
     if (!request) return kErrInvalid;
     std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     Json body = Json::Object();
     body.set("room", net::u64_text(Rd<uint64_t>(request, 0)));
     body.set("flag_mask", int64_t(Rd<uint32_t>(request, 8)));
@@ -1353,9 +1474,10 @@ ALN_SYSV int32_t m2_set_room_internal(uint16_t context, const uint8_t* request, 
 
 // SetRoomDataExternal: room u64 @0, int attrs @8/@0x10, external attrs @0x28/@0x30. Unchanged repeats are answered here.
 ALN_SYSV int32_t m2_set_room_external(uint16_t context, const uint8_t* request, const void* opt, uint32_t* id) {
-    (void)context;
     if (!request) return kErrInvalid;
     std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     Json body = Json::Object();
     body.set("room", net::u64_text(Rd<uint64_t>(request, 0)));
     body.set("ints", IntAttrs(Rd<const uint8_t*>(request, 8), Rd<uint64_t>(request, 0x10)));
@@ -1378,12 +1500,13 @@ ALN_SYSV int32_t m2_set_room_external(uint16_t context, const uint8_t* request, 
 
 // GetRoomDataExternalList: room ids @0 with their count @8.
 ALN_SYSV int32_t m2_get_rooms_external(uint16_t context, const uint8_t* request, const void* opt, uint32_t* id) {
-    (void)context;
     if (!request) return kErrInvalid;
     const uint64_t* ids = Rd<const uint64_t*>(request, 0);
     const uint64_t n = Rd<uint64_t>(request, 8);
     if (!ids || !n || n > 20) return kErrInvalid;
     std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     Json rooms = Json::Array();
     for (uint64_t i = 0; i < n; ++i) rooms.push(net::u64_text(ids[i]));
     Json body = Json::Object();
@@ -1395,9 +1518,10 @@ ALN_SYSV int32_t m2_get_rooms_external(uint16_t context, const uint8_t* request,
 
 // GetRoomMemberDataExternalList: room id @0.
 ALN_SYSV int32_t m2_get_members_external(uint16_t context, const uint8_t* request, const void* opt, uint32_t* id) {
-    (void)context;
     if (!request) return kErrInvalid;
     std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     Json body = Json::Object();
     body.set("room", net::u64_text(Rd<uint64_t>(request, 0)));
     const uint32_t r = Issue(Kind::kMembersExternal, "room.members", std::move(body), opt, kEvMembersExternal);
@@ -1408,9 +1532,10 @@ ALN_SYSV int32_t m2_get_members_external(uint16_t context, const uint8_t* reques
 // SignalingGetPingInfo {room @0}: {server u16 @0, world @4, room @8, rtt u32 @0x10 (microseconds)}, from the links of
 // the room's members: the worst measured round trip.
 ALN_SYSV int32_t m2_ping_info(uint16_t context, const uint8_t* request, const void* opt, uint32_t* id) {
-    (void)context;
     if (!request) return kErrInvalid;
     std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     auto block = std::make_shared<Block>();
     uint8_t* data = block->alloc(0x20);
     int worst = -1;
@@ -1427,16 +1552,18 @@ ALN_SYSV int32_t m2_ping_info(uint16_t context, const uint8_t* request, const vo
 }
 
 ALN_SYSV int32_t m2_register_room_callback(uint16_t context, void* callback, void* arg) {
-    (void)context;
     std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     g.room_cb = reinterpret_cast<RoomCallback>(callback);
     g.room_arg = arg;
     return 0;
 }
 
 ALN_SYSV int32_t m2_register_signaling_callback(uint16_t context, void* callback, void* arg) {
-    (void)context;
     std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     g.signal_cb = reinterpret_cast<SignalingCallback>(callback);
     g.signal_arg = arg;
     return 0;
@@ -1444,16 +1571,18 @@ ALN_SYSV int32_t m2_register_signaling_callback(uint16_t context, void* callback
 
 // Room messages are never sent: the game imports no SendRoomMessage.
 ALN_SYSV int32_t m2_register_message_callback(uint16_t context, void* callback, void* arg) {
-    (void)context, (void)callback, (void)arg;
-    return 0;
+    (void)callback, (void)arg;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return ContextError(context);
 }
 
 // (ctx, room, member, status*, address* and port* in network order). A member of the room is pending until its link is
 // connected, then active at its room-wide virtual endpoint, which is what the P2P socket reports as its datagrams' source.
 ALN_SYSV int32_t m2_connection_status(uint16_t context, uint64_t room, uint16_t member, int32_t* status, uint32_t* address,
                                       uint16_t* port) {
-    (void)context;
     std::lock_guard<std::mutex> lock(g_mutex);
+    const int32_t invalid = ContextError(context);
+    if (invalid) return invalid;
     if (!g.room || room != g.room || member == g.me || !g.members.count(member)) return kErrNoMember;
     auto it = g.signals.find(member);
     const bool active = it != g.signals.end() && it->second.established;

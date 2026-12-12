@@ -359,7 +359,8 @@ public:
             [this] {
                 const auto online = std::find(std::begin(kPageOrder), std::end(kPageOrder), PageId::kOnline);
                 if (launcher_) launcher_->GoToPage(static_cast<int>(online - std::begin(kPageOrder)));
-            }});
+            },
+            {}});
         incident_page_ = std::make_unique<IncidentPage>(IncidentPlaces());
         {
             net::OnlineConfig online = ReadOnlineConfig(settings_.file());
