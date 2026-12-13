@@ -21,6 +21,7 @@
 #include "runtime_unx.h"
 #include "unx/aes256.h"
 #include "unx/bounty_refresh.h"
+#include "unx/log_budget.h"
 #include "unx/save_preview.h"
 #include "unx/unx_integrity.h"
 #include "unx/unx_router.h"
@@ -802,6 +803,22 @@ std::string BountyAnswer(const char* prefix, const char* expires, int64_t now) {
 
 constexpr int64_t kDay3 = 1796256000000; // 2026-12-03T00:00:00Z
 
+void TestLineBudget() {
+    LineBudget budget(3, 1000);
+    unsigned skipped = 99;
+    CHECK(budget.Allow(10, &skipped) && skipped == 0);
+    CHECK(budget.Allow(20, &skipped) && budget.Allow(30, &skipped));
+    CHECK(!budget.Allow(40, &skipped) && !budget.Allow(900, &skipped));
+    CHECK(!budget.Allow(1009, &skipped));
+    CHECK(budget.Allow(1010, &skipped) && skipped == 3);
+    CHECK(budget.Allow(1011, &skipped) && skipped == 0);
+    CHECK(budget.Allow(5000, &skipped) && skipped == 0);
+    unsigned written = 0;
+    LineBudget busy(60, 60000);
+    for (int i = 0; i < 100000; ++i) written += busy.Allow(i, &skipped) ? 1u : 0u;
+    CHECK(written == 60 * 2);
+}
+
 void TestBountyClockAndSchedule() {
     CHECK(parse_utc_ms("1970-01-01T00:00:00.000Z") == 0);
     CHECK(parse_utc_ms("2026-12-03T00:00:00.000Z") == kDay3);
@@ -1199,6 +1216,21 @@ void TestIntegrityLifecycle(const fs::path& scratch) {
     }
     lines.clear();
     {
+        // a cheating session's commit swapped in only by the next mount (the folder was in use): that mount marks it
+        IntegrityStore store(scratch / "life_f.json");
+        SessionTracker tracker(store, [&](const std::string& l) { lines.push_back(l); });
+        tracker.mounted("s", std::vector<SaveCharacter>{});
+        tracker.saved("s", std::vector<SaveCharacter>{{"hero", "h1"}});
+        CHECK(store.flags("hero") == kIntegrityClean);
+        tracker.cheat_used();
+        tracker.mounted("s", std::vector<SaveCharacter>{{"hero", "h2"}});
+        CHECK((store.flags("hero") & kIntegrityCheat) && said("marked modified"));
+        const size_t before = lines.size();
+        tracker.mounted("s", std::vector<SaveCharacter>{{"hero", "h2"}});
+        CHECK(lines.size() == before);
+    }
+    lines.clear();
+    {
         // without any baseline nothing is verified, and the line says why
         IntegrityStore store(scratch / "life_e.json");
         SessionTracker tracker(store, [&](const std::string& l) { lines.push_back(l); });
@@ -1345,6 +1377,7 @@ int main() {
     TestRankingRequests();
     TestEndpoint();
     TestMissionEventEndpoint();
+    TestLineBudget();
     TestBountyClockAndSchedule();
     TestBountyRouter();
     TestBountyEndpoint();

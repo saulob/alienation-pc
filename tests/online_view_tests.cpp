@@ -169,16 +169,21 @@ void FriendsAndJoin() {
         {"host":"Alpha","players":2,"slots":4,"joinable":true,"minutes":3,"session":"s-1"},
         {"host":"Full","players":4,"slots":4,"joinable":false,"minutes":0},
         {"host":"Squad","players":1,"slots":4,"joinable":true,"minutes":12,"session":"s-2","version":"0.2.0",
-         "ints":[[76,10],[77,1],[78,40],[79,3]]},
+         "ints":[[76,10],[77,1],[78,40],[79,1]]},
         {"host":"Easy","players":1,"slots":4,"joinable":true,"ints":[[77,0],[79,0]]},
         {"host":"","players":1,"slots":4}])"));
     CHECK(rooms.size() == 4 && rooms[0].session == "s-1" && rooms[1].session.empty());
     CHECK(PublicRoomStatus(rooms[0]) == "2/4 players \xC2\xB7 Joinable \xC2\xB7 3 min");
     CHECK(PublicRoomStatus(rooms[1]) == "4/4 players \xC2\xB7 Full \xC2\xB7 just opened");
-    CHECK(rooms[2].game_mode == 1 && rooms[2].world_level == 3);
+    // Attribute 0x4f is the game's world index: 1 is World Level 2, 0 is World Level 1.
+    CHECK(rooms[2].game_mode == 1 && rooms[2].world_level == 1);
     CHECK(PublicRoomStatus(rooms[2]) ==
-          "1/4 players \xC2\xB7 Joinable \xC2\xB7 Hardcore \xC2\xB7 World level 3 \xC2\xB7 v0.2.0 \xC2\xB7 12 min");
-    CHECK(PublicRoomStatus(rooms[3]) == "1/4 players \xC2\xB7 Joinable \xC2\xB7 Normal \xC2\xB7 just opened");
+          "1/4 players \xC2\xB7 Joinable \xC2\xB7 Hardcore \xC2\xB7 World level 2 \xC2\xB7 v0.2.0 \xC2\xB7 12 min");
+    CHECK(PublicRoomStatus(rooms[3]) ==
+          "1/4 players \xC2\xB7 Joinable \xC2\xB7 Normal \xC2\xB7 World level 1 \xC2\xB7 just opened");
+    auto unknown = rooms[3];
+    unknown.world_level = 3;
+    CHECK(PublicRoomStatus(unknown) == "1/4 players \xC2\xB7 Joinable \xC2\xB7 Normal \xC2\xB7 just opened");
 }
 
 void Invitations() {
@@ -390,9 +395,9 @@ void LobbyStatusLines() {
 
     entry.room.invasion = "allowed";
     entry.room.game_mode = 1;
-    entry.room.world_level = 3;
+    entry.room.world_level = 1;
     lines = LobbyEntryLinesOf(entry);
-    CHECK(lines.primary == "In a squad \xC2\xB7 1/4 players \xC2\xB7 Hardcore \xC2\xB7 World level 3 \xC2\xB7 v0.2.2");
+    CHECK(lines.primary == "In a squad \xC2\xB7 1/4 players \xC2\xB7 Hardcore \xC2\xB7 World level 2 \xC2\xB7 v0.2.2");
     CHECK(lines.indicators[1].text == "Invasion Allowed" && lines.indicators[1].tone == LobbyTone::kGood &&
           lines.indicators[1].mark == LobbyMark::kSwords);
 

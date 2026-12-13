@@ -221,11 +221,16 @@ std::vector<PublicRoom> ReadPublicRooms(const net::Json& rows) {
     return rooms;
 }
 
+namespace {
+// Attribute 0x4f carries the game's world index: 0 is World Level 1, 1 is World Level 2.
+const char* WorldLevelLabel(int world) { return world == 0 ? "World level 1" : world == 1 ? "World level 2" : nullptr; }
+} // namespace
+
 std::string PublicRoomStatus(const PublicRoom& room) {
     std::string text = std::to_string(room.players) + "/" + std::to_string(room.slots) + " players \xC2\xB7 ";
     text += room.joinable ? "Joinable" : "Full";
     if (room.game_mode >= 0) text += room.game_mode & 1 ? " \xC2\xB7 Hardcore" : " \xC2\xB7 Normal";
-    if (room.world_level > 0) text += " \xC2\xB7 World level " + std::to_string(room.world_level);
+    if (const char* level = WorldLevelLabel(room.world_level)) text += std::string(" \xC2\xB7 ") + level;
     if (room.invasion == "allowed") text += " \xC2\xB7 Invasion Allowed";
     if (room.invasion == "disabled") text += " \xC2\xB7 Invasion Disabled";
     if (room.invasion == "active") text += " \xC2\xB7 Invasion In Progress";
@@ -423,7 +428,7 @@ LobbyEntryLines LobbyEntryLinesOf(const LobbyEntry& entry) {
     const PublicRoom& room = entry.room;
     lines.primary = std::string("In a squad") + dot + std::to_string(room.players) + "/" + std::to_string(room.slots) + " players";
     if (room.game_mode >= 0) lines.primary += dot + std::string(room.game_mode & 1 ? "Hardcore" : "Normal");
-    if (room.world_level > 0) lines.primary += dot + std::string("World level ") + std::to_string(room.world_level);
+    if (const char* level = WorldLevelLabel(room.world_level)) lines.primary += dot + std::string(level);
     if (!room.version.empty()) lines.primary += dot + std::string("v") + room.version;
     lines.indicators.push_back(room.joinable ? LobbyIndicator{"Joinable", LobbyTone::kGood, LobbyMark::kNone}
                                              : LobbyIndicator{"Full", LobbyTone::kWarn, LobbyMark::kNone});

@@ -314,7 +314,8 @@ SOFTWARE.
 Country flags (launcher Rankings page)
 ========================================================================
 
-assets/launcher/flags/*.svg: flag-icons (https://github.com/lipis/flag-icons, 4x3 set), MIT License. Files unchanged.
+assets/launcher/flags/*.svg: flag-icons (https://github.com/lipis/flag-icons, 4x3 set), MIT License. Artwork unchanged; <use>
+references expanded into plain shapes for the launcher's SVG rasterizer.
 
 The MIT License (MIT)
 

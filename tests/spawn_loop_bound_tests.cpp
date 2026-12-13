@@ -1380,7 +1380,7 @@ void TestStaleCacheBypassed() {
     CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r3");
     CHECK(ShaderBinaryName(Spawner106, 0, gds + 100) ==
           "0x00000000e114750a_0_r103");
-    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r108");
+    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r109");
     CHECK(ShaderBinaryName(0x03813bb4ULL, 2, Optimization::SpawnLoopBoundRevision(ComputeInfo(false))) ==
           "0x0000000003813bb4_2");
 

@@ -581,7 +581,7 @@ export const ADMIN_JS = String.raw`(function () {
     online_protocol: 'Room join refused: different online protocol', build: 'Room join refused: different game build' };
   var JOIN_FAILED = { not_found: 'Room not found', full: 'Room full', closed: 'Room closed', incompatible: 'Incompatible room',
     invasion_unknown: 'Invasion: room not described', invasion_disabled: 'Invasion: disabled by host',
-    invader_present: 'Invasion: invader present', hardcore: 'Invasion: Hardcore room', not_public: 'Invasion: private room',
+    invader_present: 'Invasion: invader present', mode_mismatch: 'Invasion: Hardcore room', not_public: 'Invasion: private room',
     not_eligible: 'Invasion: character not verified', not_normal: 'Invasion: character not Normal',
     squad_size: 'Invasion: squad of three or more', host_unknown: 'Invasion: host level unknown',
     level_gap: 'Invasion: invader level above host + 1' };

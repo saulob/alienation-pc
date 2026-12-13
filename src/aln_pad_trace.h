@@ -8,6 +8,8 @@
 #define ALN_PAD_TRACE_ENTRIES 24
 #define ALN_PAD_TRACE_HOLD_MS 5000
 #define ALN_PAD_TRACE_GAP_MS 1000
+#define ALN_PAD_TRACE_LINES_PER_WINDOW 6
+#define ALN_PAD_TRACE_WINDOW_MS 60000
 #define ALN_PAD_TRACE_LINE 1536
 
 typedef struct {
@@ -16,12 +18,17 @@ typedef struct {
     unsigned dropped;
     bool unfocused;
     uint64_t written_ms;
+    uint64_t window_ms;
+    unsigned recent;
     char device[48];
     struct { uint64_t ms; uint32_t before, after, keys; } entry[ALN_PAD_TRACE_ENTRIES];
 } AlnPadTrace;
 
 static inline bool aln_pad_trace_due(const AlnPadTrace *t, uint64_t now_ms, bool unfocused) {
     if (!t->count) return false;
+    /* A window allows a few lines: a controller that keeps changing cannot fill the log or the tail of a crash report.
+     * Its later changes wait in the batch, which counts what it cannot hold. */
+    if (t->recent>=ALN_PAD_TRACE_LINES_PER_WINDOW && now_ms-t->window_ms<ALN_PAD_TRACE_WINDOW_MS) return false;
     if (unfocused!=t->unfocused || now_ms-t->entry[0].ms>=ALN_PAD_TRACE_HOLD_MS) return true;
     return t->count==ALN_PAD_TRACE_ENTRIES && now_ms-t->written_ms>=ALN_PAD_TRACE_GAP_MS;
 }
@@ -80,6 +87,8 @@ static inline void aln_pad_trace_line(AlnPadTrace *t, uint64_t now_ms, long proc
         snprintf(part,sizeof(part),"; %u changes not written",t->dropped);
         aln_pad_trace_append(line,size,&used,part);
     }
+    if (now_ms-t->window_ms>=ALN_PAD_TRACE_WINDOW_MS) { t->window_ms=now_ms; t->recent=0; }
+    ++t->recent;
     t->count=0;
     t->dropped=0;
     t->written_ms=now_ms;

@@ -258,6 +258,43 @@ void FallbackBallotKeepsItsGuestHalf() {
     CHECK(Optimization::Wave64BinaryRevision(shader.info) == Optimization::Wave64LoweringRevision);
 }
 
+// InverseBallot and BallotFindLsb read a mask by subgroup-local lane: a placed mask would hide the upper half's
+// own bits from them, so only the integer user sees the placed ballot.
+void FallbackBallotKeepsSubgroupReadersOnTheHostMask() {
+    ComputeShader shader;
+    IR::Block* loop_body = shader.Loop([](IR::Block* body) {
+        IR::IREmitter ir{*body};
+        const IR::U1 lane0 =
+            ir.IEqual(ir.GetAttributeU32(IR::Attribute::LocalInvocationId), ir.Imm32(0u));
+        const IR::U64 mask = ir.Ballot(lane0);
+        ir.WriteShared(32, ir.CompositeExtract(ir.UnpackUint2x32(mask), 0), ir.Imm32(0u));
+        ir.WriteShared(32, ir.Select(ir.InverseBallot(mask), ir.Imm32(1u), ir.Imm32(0u)), ir.Imm32(4u));
+        ir.WriteShared(32, ir.BallotFindLsb(mask), ir.Imm32(8u));
+    });
+    shader.Lower();
+    size_t host_readers = 0, placed_readers = 0;
+    for (const IR::Inst& inst : *loop_body) {
+        const IR::Opcode op = inst.GetOpcode();
+        if (op != IR::Opcode::InverseBallot && op != IR::Opcode::BallotFindLsb &&
+            op != IR::Opcode::UnpackUint2x32) {
+            continue;
+        }
+        CHECK(!inst.Arg(0).IsImmediate());
+        if (inst.Arg(0).IsImmediate()) {
+            continue;
+        }
+        const IR::Opcode source = inst.Arg(0).Inst()->GetOpcode();
+        if (op == IR::Opcode::UnpackUint2x32) {
+            placed_readers += source == IR::Opcode::SelectU64;
+        } else {
+            host_readers += source == IR::Opcode::Ballot;
+        }
+    }
+    CHECK(host_readers == 2 && placed_readers == 1);
+    CHECK(Ballots(loop_body) == 1);
+    CHECK(shader.info.wave64_fallback_ballot);
+}
+
 void MaskedBitCountSeesThePlacedBallot() {
     ComputeShader shader;
     IR::Block* loop_body = shader.Loop([](IR::Block* body) {
@@ -1056,6 +1093,7 @@ int main(int argc, char** argv) {
     UniformBallotIsLowered();
     SubgroupLtMaskIsLowered();
     FallbackBallotKeepsItsGuestHalf();
+    FallbackBallotKeepsSubgroupReadersOnTheHostMask();
     MaskedBitCountSeesThePlacedBallot();
     LoweredShadersGetANewBinaryRevision();
     MultipleWavePairsAndPartialWorkgroups();

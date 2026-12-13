@@ -291,15 +291,19 @@ void aln_fault_write_context(int fd) {
 }
 
 static volatile sig_atomic_t deadline_signal;
+static void (*volatile deadline_drain)(void);
 
 static void deadline(int unused) {
     (void)unused;
     write_string(2, "Crash: the rest of the report timed out; ending by the original signal\n");
+    void (*drain)(void) = deadline_drain;
+    if (drain) drain();
     aln_fault_end(deadline_signal ? deadline_signal : SIGABRT);
 }
 
-void aln_fault_arm_deadline(int sig, unsigned seconds) {
+void aln_fault_arm_deadline(int sig, unsigned seconds, void (*drain)(void)) {
     deadline_signal = sig;
+    deadline_drain = drain;
     struct sigaction action;
     memset(&action, 0, sizeof(action));
     action.sa_handler = deadline;

@@ -153,7 +153,7 @@ struct PublicRoom {
     std::string host_player = {}; // the host's lobby listing handle, only when the host and the reader are both listed
 };
 std::vector<PublicRoom> ReadPublicRooms(const net::Json& rows);
-// "2/4 players · Joinable · Hardcore · World level 3 · Invasion Allowed · v0.1.0 · 5 min"
+// "2/4 players · Joinable · Hardcore · World level 2 · Invasion Allowed · v0.1.0 · 5 min"
 std::string PublicRoomStatus(const PublicRoom& room);
 // The room as net::invasion_blocker judges it: one judgement for Invade and Find Invasion.
 net::InvasionRoom InvasionRoomOf(const PublicRoom& room);

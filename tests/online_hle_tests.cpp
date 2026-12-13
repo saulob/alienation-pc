@@ -1704,10 +1704,10 @@ net::Json Score(int board) {
 
 // FIX-H8C392: the lobby seats the invader before the game hears of it, and the player or the game moves on meanwhile.
 // The game's online loop does not run until the host has seen the member, so the order of events is fixed.
-void AdmissionRace(const char* url, const fs::path& base, uint16_t ctx, void* const* opt) {
+uint16_t AdmissionRace(const char* url, const fs::path& base, uint16_t ctx, void* const* opt) {
     MeshNode host(url, base / "race-host", "RaceHost"), other(url, base / "race-other", "RaceOther");
     CHECK(host.ok() && other.ok());
-    if (!host.ok() || !other.ok()) return;
+    if (!host.ok() || !other.ok()) return ctx;
     std::string code;
     host.player.Call("unx.request", VerifiedLogin("racehost"), &code);
     CHECK(code == "ok");
@@ -1723,12 +1723,12 @@ void AdmissionRace(const char* url, const fs::path& base, uint16_t ctx, void* co
     create.set("bin_ext", Attrs(0x55, description));
     const net::Json made = host.player.Call("room.create", create, &code);
     CHECK(code == "ok");
-    if (code != "ok") return;
+    if (code != "ok") return ctx;
     host.Seat(made);
     const uint64_t room = made["room"]["id"].as_u64();
     const net::Json elsewhere = other.player.Call("room.create", create, &code);
     CHECK(code == "ok");
-    if (code != "ok") return;
+    if (code != "ok") return ctx;
     other.Seat(elsewhere);
     const uint64_t second_room = elsewhere["room"]["id"].as_u64();
 
@@ -1891,11 +1891,82 @@ void AdmissionRace(const char* url, const fs::path& base, uint16_t ctx, void* co
     answered_seated(invader);
     CHECK(members(host, room) == 2);
     LeaveAsGame(ctx, opt, room);
+    CHECK(host.player.Event("room.member_left") != std::nullopt);
+
+    // A cooperative join its stopped context dropped: the seat the lobby gave it is left when the answer arrives, so
+    // the socket that stays up for presence can create or join again.
+    runtime_invasion_reset();
+    host.player.game_runs = false;
+    const uint32_t dropped = send_join(room);
+    CHECK(joined_role().empty());
+    CHECK(members(host, room) == 2);
+    CHECK(RequestById(dropped) == nullptr);
+    const size_t before_stop = g_seen.context.size();
+    CHECK(Fn<Stop>("sceNpMatching2ContextStop")(ctx) == 0);
+    host.player.game_runs = true;
+    const auto orphan_left = host.player.Event("room.member_left");
+    CHECK(orphan_left && orphan_left->body["why"].as_string() == "leave");
+    CHECK(members(host, room) == 1);
+    CHECK(RequestById(dropped) && RequestById(dropped)->error != 0);
+    CHECK(Fn<Start>("sceNpMatching2ContextStart")(ctx, 10000000) == 0);
+    CHECK(PumpUntil([&] { return g_seen.context.size() >= before_stop + 2; }));
+    g_seen.context.resize(before_stop);
+
+    // A new context over a live one while a join and its repeat are unanswered: the new context never hears the old
+    // requests, the dropped seat is left, and a join of the same room or of a newer one is seated and kept.
+    runtime_invasion_reset();
+    host.player.game_runs = false;
+    const uint32_t first = send_join(room);
+    const uint32_t repeated = send_join(room);
+    CHECK(joined_role().empty());
+    CHECK(members(host, room) == 2);
+    const size_t requests_before = g_seen.requests.size(), events_before = g_seen.context.size();
+    const auto renew = [&] {
+        uint16_t renewed = 0;
+        CHECK(Fn<CreateContext>("sceNpMatching2CreateContext")(nullptr, &renewed) == 0 && renewed != ctx);
+        Fn<RegisterCtx>("sceNpMatching2RegisterContextCallback")(reinterpret_cast<void*>(&OnContext), nullptr);
+        ctx = renewed;
+        CHECK(Fn<Start>("sceNpMatching2ContextStart")(ctx, 10000000) == 0);
+        CHECK(PumpUntil([&] { return g_seen.context.size() > events_before; }));
+        g_seen.context.resize(events_before);
+    };
+    renew();
+    host.player.game_runs = true;
+    CHECK(host.player.Event("room.member_left") != std::nullopt);
+    CHECK(PumpUntil([&] { return members(host, room) == 1; }));
+    for (int i = 0; i < 20; ++i) online::pump();
+    CHECK(g_seen.requests.size() == requests_before);
+    CHECK(RequestById(first) == nullptr && RequestById(repeated) == nullptr);
+    const uint32_t entered = send_join(room);
+    CHECK(PumpUntil([&] { return RequestById(entered); }));
+    CHECK(RequestById(entered) && RequestById(entered)->error == 0);
+    for (int i = 0; i < 20; ++i) online::pump();
+    CHECK(members(host, room) == 2);
+    CHECK(joined_role().empty());
+    LeaveAsGame(ctx, opt, room);
+    CHECK(host.player.Event("room.member_left") != std::nullopt);
+    const uint32_t newer = send_join(second_room);
+    CHECK(PumpUntil([&] { return RequestById(newer); }));
+    CHECK(RequestById(newer) && RequestById(newer)->error == 0);
+    for (int i = 0; i < 20; ++i) online::pump();
+    CHECK(members(other, second_room) == 2);
+    LeaveAsGame(ctx, opt, second_room);
+
+    // The game destroys the context while an invader join is unanswered: the seat goes with it and the invasion stays given up.
+    invader = admitted_unheard();
+    CHECK(Fn<Destroy>("sceNpMatching2DestroyContext")(ctx) == 0);
+    CHECK(PumpUntil([&] { return members(host, room) == 1; }));
+    host.player.game_runs = true;
+    CHECK(host.player.Event("room.member_left") != std::nullopt);
+    CHECK(RequestById(invader) == nullptr);
+    CHECK(runtime_invasion_request(0) == 0);
+    renew();
 
     host.Leave(room);
     other.Leave(second_room);
     runtime_invasion_reset();
-    std::printf("online-hle: FIX-K6D831 an unanswered invader join is cancelled or released with its seat and eligibility; an announced or wanted one is kept\n");
+    std::printf("online-hle: FIX-K6D831 an unanswered invader join is cancelled or released with its seat and eligibility; an announced or wanted one is kept; a join dropped with its context leaves its seat; a context created or destroyed over unanswered joins keeps no stale seat\n");
+    return ctx;
 }
 
 // The game exits while its invader join is unanswered. Its own process: the exit closes the lobby link for good.
@@ -2845,7 +2916,7 @@ int main(int argc, char** argv) {
     LateJoin(url, base, ctx, opt, sock);
     InvaderRole(url, base, ctx, opt);
     InvadeStaysFailed(url, base, ctx, opt);
-    AdmissionRace(url, base, ctx, opt);
+    ctx = AdmissionRace(url, base, ctx, opt);
 
     // Shutdown in the game's order: abort, shutdown, close; then the context stops.
     CHECK(Fn<Abort>("sceNetSocketAbort")(sock, 0) == 0);

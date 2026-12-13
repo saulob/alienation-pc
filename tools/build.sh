@@ -6,6 +6,7 @@
 #   tools/build.sh --config Release   build build/cmake/linux-release/bin/alienation
 #   tools/build.sh --clean    delete the selected build directory first
 #   tools/build.sh --test     also build and run the portable focused tests (the Linux counterpart of tools/test.ps1)
+#   tools/build.sh --jobs N   at most N build workers (ninja -j N); default: ninja's own choice
 #   tools/build.sh --run [args...]   start the loader that was just built (arguments after --run go to it)
 #
 # Missing tools or libraries are listed; packaging/linux/ci-deps.sh installs them on Ubuntu 20.04 (the release baseline).
@@ -14,15 +15,16 @@
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 config=RelWithDebInfo
-clean=0 test=0 run=0
+clean=0 test=0 run=0 jobs=()
 loader_args=()
 while (($#)); do
     case $1 in
         --config) config=${2:?--config needs RelWithDebInfo or Release}; shift ;;
         --clean) clean=1 ;;
         --test) test=1 ;;
+        --jobs) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || { echo '--jobs needs a positive number' >&2; exit 2; }; jobs=(-j "$2"); shift ;;
         --run) run=1; shift; loader_args=("$@"); break ;;
-        -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -170,7 +172,7 @@ tests=(aln-image-format-tests aln-custom-value-guard-tests aln-resolution-patch-
 # not defined here; tests/feature_parity_tests.py names their Linux counterparts.
 lobby_tests=(aln-online-hle-tests aln-incident-upload-tests)
 ((test)) && targets+=("${tests[@]}" "${lobby_tests[@]}")
-ninja -C "$build_dir" "${targets[@]}"
+ninja -C "$build_dir" "${jobs[@]}" "${targets[@]}"
 loader=$build_dir/bin/alienation
 [[ -x $loader ]] || die "Missing $loader"
 

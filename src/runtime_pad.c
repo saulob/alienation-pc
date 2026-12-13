@@ -84,7 +84,11 @@ typedef struct {
 static PadSlot slots[MAX_PADS]; /* slots[N-1]: player N, pad handle N */
 
 static void (*diag_sink)(const char *line);
-void runtime_pad_set_diag_sink(void (*sink)(const char *line)) { diag_sink=sink; }
+/* A new sink starts a new log: its PadTrace line budget starts over. */
+void runtime_pad_set_diag_sink(void (*sink)(const char *line)) {
+    diag_sink=sink;
+    for (int i=0;i<MAX_PADS;++i) { slots[i].trace.recent=0; slots[i].trace.window_ms=0; }
+}
 static void diag_log(const char *line) {
     if (diag_sink) diag_sink(line);
     puts(line);

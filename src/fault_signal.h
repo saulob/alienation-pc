@@ -42,8 +42,8 @@ void aln_fault_write_registers(int fd, const ucontext_t *context);
 void aln_fault_write_stack(int fd, const ucontext_t *context);
 
 /* Ends the report by the original signal when it cannot finish (a dladdr or unwinder lock): the core dump is never
- * traded for a hang. Async-signal-safe. */
-void aln_fault_arm_deadline(int sig, unsigned seconds);
+ * traded for a hang. `drain` (may be NULL) runs first so the lines already written reach the log. Async-signal-safe. */
+void aln_fault_arm_deadline(int sig, unsigned seconds, void (*drain)(void));
 #endif
 
 /* Restores the default action of `sig` and delivers it again; never returns. Async-signal-safe. */

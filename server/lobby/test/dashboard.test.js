@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { ADMIN_HTML, ADMIN_JS } from '../src/admin_page.js';
+import { INVASION_REFUSALS } from '../src/invasion.js';
 import { metricsDay } from '../src/metrics.js';
 import { makeLobby } from './harness.js';
 
@@ -331,15 +332,17 @@ test('relay bytes are shown human-readable and a missing relay shows zero', asyn
 
 test('failed joins list every reason, in order, with counts and shares', async () => {
   const env = makeLobby();
-  putDimensions(env, 0, 'join_failed', { full: 3, not_found: 1 });
+  putDimensions(env, 0, 'join_failed', { full: 2, not_found: 1, mode_mismatch: 1 });
   const page = await dashboard(env, 30);
-  assert.deepEqual(rowsOf(page, 'd-join-failed').map((r) => [r.name, r.count]), [['Room not found', '1 · 25%'], ['Room full', '3 · 75%'],
+  assert.deepEqual(rowsOf(page, 'd-join-failed').map((r) => [r.name, r.count]), [['Room not found', '1 · 25%'], ['Room full', '2 · 50%'],
     ['Room closed', '0 · 0%'], ['Incompatible room', '0 · 0%'], ['Invasion: room not described', '0 · 0%'],
-    ['Invasion: disabled by host', '0 · 0%'], ['Invasion: invader present', '0 · 0%'], ['Invasion: Hardcore room', '0 · 0%'],
+    ['Invasion: disabled by host', '0 · 0%'], ['Invasion: invader present', '0 · 0%'], ['Invasion: Hardcore room', '1 · 25%'],
     ['Invasion: private room', '0 · 0%'], ['Invasion: character not verified', '0 · 0%'],
     ['Invasion: character not Normal', '0 · 0%'], ['Invasion: squad of three or more', '0 · 0%'],
     ['Invasion: host level unknown', '0 · 0%'], ['Invasion: invader level above host + 1', '0 · 0%']]);
   assert.deepEqual(cardsIn(page, 'activity')['Failed joins'], ['4']);
+  const labels = ADMIN_JS.slice(ADMIN_JS.indexOf('var JOIN_FAILED'), ADMIN_JS.indexOf('function readStored'));
+  for (const code of INVASION_REFUSALS) assert.ok(labels.includes(`${code}: '`), `no dashboard row for ${code}`);
   assert.ok((await dashboard(makeLobby(), 30)).get('d-join-failed').textContent.includes('No data yet'));
 });
 

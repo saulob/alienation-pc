@@ -252,6 +252,28 @@ test('only the host updates, with the level fields alone, and duplicates send no
   assert.deepEqual(missionEvents(v), []);
 });
 
+test('a room change that leaves a view unchanged writes nothing for that viewer', () => {
+  const env = makeLobby({ log: () => {} });
+  host(env);
+  const v = player(env, 'Viewer');
+  view(v);
+  missionEvents(v);
+  const sql = env.lobby.missions.sql;
+  let writes = 0;
+  env.lobby.missions.sql = new Proxy(sql, {
+    get: (target, key) => key !== 'run' ? Reflect.get(target, key) : (query, ...args) => {
+      if (query.startsWith('UPDATE online_mission_viewers')) ++writes;
+      return target.run(query, ...args);
+    },
+  });
+  const quiet = player(env, 'Quiet');
+  const hidden = quiet.call('room.create', { ...roomOf(), flags: HIDDEN });
+  assert.equal(player(env, 'Guest').call('room.join', { room: hidden.room.id }).code, 'ok');
+  assert.deepEqual([missionEvents(v), writes], [[], 0]);
+  host(env, { name: 'Second' });
+  assert.deepEqual([kinds(v).length, writes], [1, 1]);
+});
+
 test('a host creating again replaces its mission; leaving the mission ends it', () => {
   const env = makeLobby({ log: () => {} });
   const { h, reply } = host(env);

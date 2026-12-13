@@ -54,7 +54,7 @@ static void handler(int sig, siginfo_t *info, void *context) {
     aln_fault_write_stack(2, context);
     if (!strcmp(mode, "deadline")) {
         /* The rest of a report that cannot finish ends by the original signal, not by a hang. */
-        aln_fault_arm_deadline(sig, 1);
+        aln_fault_arm_deadline(sig, 1, runtime_log_drain_brief);
         for (;;) pause();
     }
     if (!strcmp(mode, "nested")) {
@@ -275,7 +275,7 @@ static void source_contract(void) {
     CHECK(strstr(body, "aln_fault_write_header(2, sig, info);") != NULL);
     CHECK(strstr(body, "aln_fault_write_registers(2, uc);") != NULL);
     CHECK(strstr(body, "aln_fault_write_stack(2, uc);") != NULL);
-    CHECK(strstr(body, "aln_fault_arm_deadline(sig, 5);") != NULL);
+    CHECK(strstr(body, "aln_fault_arm_deadline(sig, 5, runtime_log_drain_brief);") != NULL);
     CHECK(strstr(body, "runtime_log_drain();\n    aln_fault_end(sig);") != NULL);
     CHECK(!strstr(body, "_exit(") && !strstr(body, "runtime_log_flush()"));
     CHECK(count_of(text, "aln_fault_install(fault);") == 2 && !strstr(text, "sigaction(SIGSEGV"));
@@ -286,6 +286,7 @@ int main(int argc, char **argv) {
     source_contract();
 
     static const char *const nested_text[] = {"Test: fault inside the report\n", NULL};
+    static const char *const deadline_text[] = {"Crash: the rest of the report timed out; ending by the original signal\n", NULL};
     static const char *const recover_text[] = {"Test: recovered\n", "Test: continued after the recovered fault\n", NULL};
     static const Case cases[] = {
         {"segv", SIGSEGV, 1, NULL},
@@ -297,7 +298,7 @@ int main(int argc, char **argv) {
         {"nested_same", SIGSEGV, 1, NULL},
         {"recover", SIGSEGV, 1, recover_text},
         {"concurrent", SIGSEGV, 1, NULL},
-        {"deadline", SIGSEGV, 1, NULL},
+        {"deadline", SIGSEGV, 1, deadline_text},
     };
     /* RLIMIT_CORE 1 writes no core anywhere: a core_pattern pipe ignores 0, not 1. */
     const long no_core = 1, small_core = 64L * 1024 * 1024;

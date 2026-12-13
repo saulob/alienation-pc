@@ -1,11 +1,12 @@
 """The release contract, without building or network: one version source, the updater's release address and asset
 names against the packaging scripts, the desktop entry and AppStream metadata, the forbidden-file and licence lists of
-both packagers, the FFmpeg pin and the release notes.
+both packagers, the FFmpeg pin, the release notes and the names of the tracked files.
 
 Usage: python tests/release_contract_tests.py
 """
 from pathlib import Path
 import re
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
@@ -361,8 +362,35 @@ def check_release_programs():
           'docs/RELEASE_SECURITY.md does not rule out packing and obfuscation')
 
 
+def check_tracked_names():
+    """Every tracked path is printable ASCII a Windows checkout can hold, and no archive or local AI agent instruction
+    file is tracked: a mistyped shell command once committed its output under a file named after the commit message, and
+    a ZIP of agent instructions was committed beside the sources."""
+    try:
+        listed = subprocess.run(['git', 'ls-files', '-z'], cwd=ROOT, capture_output=True, check=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        print('skipped: tracked file names (no git checkout)')
+        return
+    forbidden = set('"<>|:*?\\')
+    archive = re.compile(r'(?i)\.(zip|7z|rar|tar|gz|tgz|xz|bz2|zst)$')
+    agent = re.compile(r'(?i)^(AGENTS(\.override)?\.md|CLAUDE(\.local)?\.md|GEMINI\.md|\.claude/|\.agents/|\.ai-instructions/'
+                       r'|\.github/copilot-instructions\.md)')
+    problems = []
+    for path in filter(None, listed.stdout.decode('utf-8', errors='replace').split('\0')):
+        if not (ROOT / path).exists():
+            continue
+        if not all(0x20 <= ord(c) < 0x7f and c not in forbidden for c in path):
+            problems.append(f'tracked file name {path!a}')
+        elif archive.search(path):
+            problems.append(f'{path} is an archive in the repository')
+        elif agent.match(path):
+            problems.append(f'{path} is a local AI agent instruction file')
+    check(not problems, '; '.join(problems))
+
+
 def main():
     current = version()
+    check_tracked_names()
     check_version_source(current)
     check_updater(current)
     check_desktop_and_metainfo(current)

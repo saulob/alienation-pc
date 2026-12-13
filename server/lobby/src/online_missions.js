@@ -202,7 +202,10 @@ export class OnlineMissions {
     for (const id of Object.keys(seen)) {
       if (!(id in now)) events.push({ ev: 'unx.event', event: 'onlineMissionDeleted', data: { id: Number(id) } });
     }
-    this.sql.run('UPDATE online_mission_viewers SET fresh = 0, seen = ? WHERE cid = ?', JSON.stringify(now), viewer.cid);
+    // An unchanged view costs no storage write: every room change refreshes every viewer.
+    if (first || events.length) {
+      this.sql.run('UPDATE online_mission_viewers SET fresh = 0, seen = ? WHERE cid = ?', JSON.stringify(now), viewer.cid);
+    }
     return events;
   }
 

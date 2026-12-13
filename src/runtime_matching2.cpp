@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -165,6 +166,7 @@ struct State {
     uint32_t next_request = 1;
     std::map<uint32_t, Pending> pending;
     std::map<uint32_t, uint64_t> abandoned; // invader joins lost with the connection: request number to room
+    std::set<uint32_t> orphaned;            // creates and joins dropped with their context, still unanswered
     std::vector<std::pair<std::string, std::function<void()>>> calls; // crash report label, game callback
     // the room we are in
     uint64_t room = 0;
@@ -648,6 +650,13 @@ void Complete(const Pending& p, int32_t error, std::shared_ptr<Block> block = nu
     });
 }
 
+/* The lobby may still seat a dropped create or join: OnResponse leaves that room when its answer arrives. */
+void ForgetPending() {
+    for (const auto& [seq, pending] : g.pending)
+        if (pending.kind == Kind::kCreateJoin && !pending.cancelled) g.orphaned.insert(seq);
+    g.pending.clear();
+}
+
 /* A stopped context answers every request it still holds with an error: the game must not wait for an answer that a
  * new context lifetime will never deliver. A cancelled invader join keeps its own refusal code. */
 void DropPending(int32_t error) {
@@ -657,7 +666,7 @@ void DropPending(int32_t error) {
         answer.generation = g.context_generation;
         Complete(answer, pending.cancelled ? kErrRefused : error);
     }
-    g.pending.clear();
+    ForgetPending();
 }
 
 Pending GamePending(Kind kind, const void* opt, uint16_t event) {
@@ -805,6 +814,15 @@ void OnResponse(const net::LobbyMessage& m) {
     if (auto w = g.waiters.find(m.seq); w != g.waiters.end()) {
         Finish(*w->second, m.code, m.body);
         g.waiters.erase(w);
+        return;
+    }
+    if (g.orphaned.erase(m.seq)) {
+        const uint64_t room = m.body["room"]["id"].as_u64();
+        if (ErrorOf(m.code) || !room || !LinkUsable() || room == g.room) return;
+        Json body = Json::Object();
+        body.set("room", net::u64_text(room));
+        Issue(Pending{Kind::kInternal}, "room.leave", std::move(body));
+        std::printf("Matching2: left room %llu, seated for a request its stopped context dropped\n", (unsigned long long)room);
         return;
     }
     auto it = g.pending.find(m.seq);
@@ -1143,6 +1161,7 @@ bool StartLink() {
     SetRelayEnds(nullptr, g.socket.lock());
     g.link.reset();
     g.abandoned.clear(); // Request numbers start over with the new link.
+    g.orphaned.clear();
     g.down = g.up = g.lost = false;
     g.udp_inflight = g.udp_acked = false;
     g.reported_port = 0;
@@ -1218,7 +1237,9 @@ ALN_SYSV int32_t m2_create_context(const void* param, uint16_t* context) {
     g.context_id = id;
     g.start_wanted = false;
     g_context_started = false;
-    g.pending.clear();
+    CancelInvaderJoins("a new context replaces it");
+    runtime_invasion_join_abandoned(0);
+    ForgetPending();
     g.context_cb = nullptr;
     g.context_arg = nullptr;
     g.room_cb = nullptr;
@@ -1291,6 +1312,8 @@ ALN_SYSV int32_t m2_destroy_context(uint16_t context) {
     g.context = false;
     g.context_id = 0;
     AdvanceContext();
+    CancelInvaderJoins("the game destroys its Matching2 context");
+    runtime_invasion_join_abandoned(0);
     DropPending(kErrServiceDown);
     g.calls.clear();
     g.context_cb = nullptr;

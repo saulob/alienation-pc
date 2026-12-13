@@ -19,6 +19,7 @@
 #include "runtime_invasion.h"
 #include "runtime_online.h"
 #include "runtime_unx.h"
+#include "unx/log_budget.h"
 #include "unx/unx_router.h"
 #include "unx/unx_session.h"
 
@@ -96,6 +97,16 @@ void NoteMission(const std::string& level, const std::string& base_id) {
     g_mission = level.empty() ? std::string() : level + (base_id.empty() ? "" : " (" + base_id + ")");
 }
 
+// Game requests, Worker events and connections each get a bounded number of lines per minute.
+bool LineAllowed(unx::LineBudget& budget) {
+    unsigned skipped = 0;
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (!budget.Allow(now, &skipped)) return false;
+    if (skipped) std::printf("UNX: %u lines of this kind were not written\n", skipped);
+    return true;
+}
+unx::LineBudget g_request_lines(60, 60000), g_event_lines(60, 60000), g_connection_lines(30, 60000);
+
 // One Worker call for the router. A transport failure (no answer, the link lost) makes the connection end, so the game's
 // own login retry starts over; an answer from the Worker, even a refusal, is the Worker's.
 unx::BackendReply AskWorker(const net::Json& request) {
@@ -107,9 +118,11 @@ unx::BackendReply AskWorker(const net::Json& request) {
     const std::string req = request["req"].as_string();
     if (req == "createOnlineMission") {
         NoteMission(request["data"]["current_level"].as_string(), request["data"]["base_id"].as_string());
-        std::string shape;
-        DescribeShape(request["data"], shape, 0);
-        std::printf("UNX: createOnlineMission data from the game: %s\n", shape.substr(0, 900).c_str());
+        if (LineAllowed(g_request_lines)) {
+            std::string shape;
+            DescribeShape(request["data"], shape, 0);
+            std::printf("UNX: createOnlineMission data from the game: %s\n", shape.substr(0, 900).c_str());
+        }
     }
     const auto began = std::chrono::steady_clock::now();
     const bool ok = lobby_call("unx.request", std::move(body), &answer, &code, kBackendTimeoutMs);
@@ -119,15 +132,17 @@ unx::BackendReply AskWorker(const net::Json& request) {
         reply.reachable = true;
         reply.body = std::move(answer);
         const std::string& note = reply.body["note"].as_string();
-        std::printf("UNX: %s -> %s (%ld ms)%s%s\n", req.c_str(), reply.body["status"].as_string().c_str(), ms,
-                    note.empty() ? "" : "; ", note.c_str());
+        if (LineAllowed(g_request_lines))
+            std::printf("UNX: %s -> %s (%ld ms)%s%.200s\n", req.c_str(), reply.body["status"].as_string().c_str(), ms,
+                        note.empty() ? "" : "; ", note.c_str());
         return reply;
     }
     if (code == "timeout" || code == net::kUnreachable || code == net::kLinkLost || code.empty()) {
-        std::printf("UNX: %s failed, the lobby did not answer (%s, %ld ms)\n", req.c_str(), code.empty() ? "no code" : code.c_str(), ms);
+        if (LineAllowed(g_request_lines))
+            std::printf("UNX: %s failed, the lobby did not answer (%s, %ld ms)\n", req.c_str(), code.empty() ? "no code" : code.c_str(), ms);
         return reply;
     }
-    std::printf("UNX: %s refused by the lobby (%s, %ld ms)\n", req.c_str(), code.c_str(), ms);
+    if (LineAllowed(g_request_lines)) std::printf("UNX: %s refused by the lobby (%s, %ld ms)\n", req.c_str(), code.c_str(), ms);
     reply.reachable = true;
     reply.body = net::Json::Object();
     reply.body.set("status", "bad_req");
@@ -268,19 +283,22 @@ void DeliverMissionEvents(const std::shared_ptr<Conn>& c, std::unique_lock<std::
         const net::Json& data = item.data;
         const auto event = c->router->mission_event(name, data);
         if (!event) {
-            std::printf("UNX: %s %s dropped (connection %llu %s)\n", name.c_str(), DescribeMission(data).c_str(),
-                        (unsigned long long)c->number, c->router->viewing() ? "could not convert it" : "stopped viewing");
+            if (LineAllowed(g_event_lines))
+                std::printf("UNX: %s %s dropped (connection %llu %s)\n", name.c_str(), DescribeMission(data).c_str(),
+                            (unsigned long long)c->number, c->router->viewing() ? "could not convert it" : "stopped viewing");
             continue;
         }
         lock.unlock();
         std::vector<uint8_t> out = c->session->push(*event);
         lock.lock();
         if (c->closed) return;
-        std::string shape;
-        if (const unx::Value* sent = event->find(*unx::name_hash("data"))) DescribeShape(*sent, shape, 0);
-        std::printf("UNX: %s %s sent over connection %llu (%zu bytes, %ld ms after the Worker's event): %s\n", name.c_str(),
-                    DescribeMission(data).c_str(), (unsigned long long)c->number, out.size(), MsSince(item.queued),
-                    shape.substr(0, 900).c_str());
+        if (LineAllowed(g_event_lines)) {
+            std::string shape;
+            if (const unx::Value* sent = event->find(*unx::name_hash("data"))) DescribeShape(*sent, shape, 0);
+            std::printf("UNX: %s %s sent over connection %llu (%zu bytes, %ld ms after the Worker's event): %s\n", name.c_str(),
+                        DescribeMission(data).c_str(), (unsigned long long)c->number, out.size(), MsSince(item.queued),
+                        shape.substr(0, 900).c_str());
+        }
         Finish(c, out);
         c->sent_events.push_back({c->produced, name + " " + DescribeMission(data), Clock::now()});
     }
@@ -294,6 +312,7 @@ void LogGameEnd(const Conn& c, const char* how) {
     const auto ms = [&](std::chrono::steady_clock::time_point at) {
         return at.time_since_epoch().count() ? long(std::chrono::duration_cast<std::chrono::milliseconds>(now - at).count()) : -1L;
     };
+    if (!LineAllowed(g_connection_lines)) return;
     std::printf("UNX: the game %s connection %llu after %ld ms: %ld ms since it last wrote, %ld ms since the port last wrote, %d requests, %d pings\n",
                 how, (unsigned long long)c.number, ms(c.opened), ms(c.last_in), ms(c.last_out), c.router ? c.router->requests() : 0,
                 c.router ? c.router->pings() : 0);
@@ -391,8 +410,8 @@ void unx_mission_event(const std::string& event, const net::Json& data) {
         c->cv.notify_all();
         queued = true;
     }
-    if (!queued) std::printf("UNX: %s %s not delivered, no connection is viewing online missions\n", event.c_str(),
-                             DescribeMission(data).c_str());
+    if (!queued && LineAllowed(g_event_lines))
+        std::printf("UNX: %s %s not delivered, no connection is viewing online missions\n", event.c_str(), DescribeMission(data).c_str());
 }
 
 bool unx_owns(int32_t fd) { return fd >= kFirstFd && Find(fd) != nullptr; }
@@ -437,7 +456,7 @@ int32_t unx_connect(int32_t fd, const uint8_t* address, uint32_t size) {
     c->worker = std::thread(Work, c);
     const uint64_t n = ++g_connections;
     c->number = n;
-    std::printf("UNX: connection %llu to the virtual endpoint\n", (unsigned long long)n);
+    if (LineAllowed(g_connection_lines)) std::printf("UNX: connection %llu to the virtual endpoint\n", (unsigned long long)n);
     return 0;
 }
 
@@ -476,8 +495,9 @@ int64_t unx_recv(int32_t fd, void* buffer, uint64_t size) {
             }
             c->sent += n;
             while (!c->sent_events.empty() && c->sent_events.front().end <= c->sent) {
-                std::printf("UNX: %s read by the game's recv on connection %llu, %ld ms after it was written\n",
-                            c->sent_events.front().label.c_str(), (unsigned long long)c->number, MsSince(c->sent_events.front().pushed));
+                if (LineAllowed(g_event_lines))
+                    std::printf("UNX: %s read by the game's recv on connection %llu, %ld ms after it was written\n",
+                                c->sent_events.front().label.c_str(), (unsigned long long)c->number, MsSince(c->sent_events.front().pushed));
                 c->sent_events.pop_front();
             }
             return int64_t(n);
@@ -544,12 +564,14 @@ int32_t unx_close(int32_t fd) {
     {
         std::lock_guard<std::mutex> lock(c->m);
         for (const SentEvent& unread : c->sent_events)
-            std::printf("UNX: %s was never read by the game before connection %llu closed\n", unread.label.c_str(),
-                        (unsigned long long)c->number);
+            if (LineAllowed(g_event_lines))
+                std::printf("UNX: %s was never read by the game before connection %llu closed\n", unread.label.c_str(),
+                            (unsigned long long)c->number);
         if (c->connected) {
             const long ms = long(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - c->opened).count());
-            std::printf("UNX: connection %llu closed by the game after %ld ms (%llu bytes in, %llu out%s)\n", (unsigned long long)c->number, ms,
-                        (unsigned long long)c->received, (unsigned long long)c->sent, c->ended ? ", the server side had ended it" : "");
+            if (LineAllowed(g_connection_lines))
+                std::printf("UNX: connection %llu closed by the game after %ld ms (%llu bytes in, %llu out%s)\n", (unsigned long long)c->number, ms,
+                            (unsigned long long)c->received, (unsigned long long)c->sent, c->ended ? ", the server side had ended it" : "");
         }
     }
     Shutdown(c);

@@ -346,7 +346,7 @@ static void fault(int sig, siginfo_t *info, void *context) {
     runtime_log_mark_crash();
     /* The process is terminating: dladdr/snprintf are acceptable here, but a lock held by another thread (the loader's
      * or a dlopen's) must not turn the report into a hang: the original signal ends it within 5 s. */
-    aln_fault_arm_deadline(sig, 5);
+    aln_fault_arm_deadline(sig, 5, runtime_log_drain_brief);
     ucontext_t *uc = context;
     const uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
     char line[512];

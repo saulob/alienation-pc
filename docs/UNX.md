@@ -625,8 +625,8 @@ a character's integrity; `score.record`, `submitMissionEndStats`, `login` and `j
 
 ## Deploying
 
-The schema migrations run by themselves on the first request after a deploy (`meta.schema` 6 to 9: new tables only, nothing
-altered). `ALN_RANKING_POLICY` (optional) overrides the league and ranking rules. Deploy the Worker before releasing a client that offers the service; an old Worker simply does not offer it.
+The schema migrations run by themselves on the first request after a deploy (`meta.schema` 6 to 19: new tables, added columns with
+defaults, and the invasion encounter table rebuilt in place by steps 16 and 17; existing rows are kept). `ALN_RANKING_POLICY` (optional) overrides the league and ranking rules. Deploy the Worker before releasing a client that offers the service; an old Worker simply does not offer it.
 
 ```
 cd server\lobby; node --test "test/*.test.js"

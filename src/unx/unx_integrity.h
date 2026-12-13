@@ -74,6 +74,7 @@ public:
 private:
     void say(const std::string& line);
     void unreadable(const std::string& save, const std::string& problem);
+    void mark_cheated(const std::vector<SaveCharacter>* before, const std::vector<SaveCharacter>& now);
 
     IntegrityStore& store_;
     std::function<void(const std::string&)> reporter_;

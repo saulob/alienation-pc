@@ -2,6 +2,7 @@
 
 #include <zlib.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -265,7 +266,10 @@ void SessionTracker::mounted(const std::string& save, std::optional<std::vector<
         unreadable(save, problem); // the last baseline stays: a read that fails must not forget what was watched
         return;
     }
-    const bool first = !before_.count(save);
+    const auto previous = before_.find(save);
+    const bool first = previous == before_.end();
+    // A save swapped in only now (its commit was deferred) is the first view of what the cheating session wrote.
+    if (!first && cheated_) mark_cheated(&previous->second, *characters);
     if (first) {
         size_t clean = 0, unknown = 0, modified = 0;
         for (const SaveCharacter& c : *characters) {
@@ -298,25 +302,39 @@ void SessionTracker::saved(const std::string& save, std::optional<std::vector<Sa
     }
     unreadable_.erase(save);
     const auto previous = before_.find(save);
-    for (const SaveCharacter& now : *characters) {
-        const SaveCharacter* was = nullptr;
-        if (previous != before_.end())
-            for (const SaveCharacter& c : previous->second)
-                if (c.id == now.id) was = &c;
-        const std::string tag = "Integrity: character " + short_id(now.id);
-        if (was) {
-            if (cheated_ && was->fingerprint != now.fingerprint && store_.mark_cheat(now.id))
-                say(tag + " marked modified: a cheat took effect while this session changed it");
-        } else if (cheated_) {
-            if (store_.mark_cheat(now.id)) say(tag + " is new but not verified: it was created in a session where a cheat took effect");
-        } else if (previous != before_.end()) {
-            if (store_.observe_new(now.id)) say(tag + " verified: created while this PC watched the save, no cheat ran");
-            else if (!store_.writable()) say(tag + " stays unknown: the integrity record cannot be written");
-        } else {
-            say(tag + " stays unknown: this PC had no baseline of the save before it was written");
+    const std::vector<SaveCharacter>* before = previous != before_.end() ? &previous->second : nullptr;
+    if (cheated_) {
+        mark_cheated(before, *characters);
+    } else {
+        for (const SaveCharacter& now : *characters) {
+            const bool known = before && std::any_of(before->begin(), before->end(),
+                                                     [&](const SaveCharacter& c) { return c.id == now.id; });
+            if (known) continue;
+            const std::string tag = "Integrity: character " + short_id(now.id);
+            if (!before) {
+                say(tag + " stays unknown: this PC had no baseline of the save before it was written");
+            } else if (store_.observe_new(now.id)) {
+                say(tag + " verified: created while this PC watched the save, no cheat ran");
+            } else if (!store_.writable()) {
+                say(tag + " stays unknown: the integrity record cannot be written");
+            }
         }
     }
     before_[save] = std::move(*characters);
+}
+
+void SessionTracker::mark_cheated(const std::vector<SaveCharacter>* before, const std::vector<SaveCharacter>& now) {
+    for (const SaveCharacter& character : now) {
+        const SaveCharacter* was = nullptr;
+        if (before)
+            for (const SaveCharacter& c : *before)
+                if (c.id == character.id) was = &c;
+        if (was && was->fingerprint == character.fingerprint) continue;
+        if (!store_.mark_cheat(character.id)) continue;
+        const std::string tag = "Integrity: character " + short_id(character.id);
+        say(tag + (was ? " marked modified: a cheat took effect while this session changed it"
+                       : " is new but not verified: it was created in a session where a cheat took effect"));
+    }
 }
 
 } // namespace aln::unx

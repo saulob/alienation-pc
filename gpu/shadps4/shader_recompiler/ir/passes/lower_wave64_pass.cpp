@@ -455,22 +455,39 @@ static void LowerSubgroupLtMasks(IR::Program& program) {
     program.info.wave64_subgroup_lt_mask |= lowered;
 }
 
-// A host ballot carries the guest half's bits in its low word: move them to that half of the guest wave.
+// A host ballot carries the guest half's bits in its low word: move them to that half of the guest wave for
+// the mask's integer users. InverseBallot and BallotFindLsb read the mask by subgroup-local lane, so they keep
+// the host ballot.
 static void PlaceFallbackBallots(IR::Program& program) {
+    const auto subgroup_relative = [](const IR::Inst* user) {
+        return user->GetOpcode() == IR::Opcode::InverseBallot ||
+               user->GetOpcode() == IR::Opcode::BallotFindLsb;
+    };
     for (IR::Block* block : program.blocks) {
         for (auto it = block->begin(); it != block->end();) {
             IR::Inst& inst = *it++;
             if (inst.GetOpcode() != IR::Opcode::Ballot) {
                 continue;
             }
-            IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
-            const IR::U64 host_mask = ir.Ballot(IR::U1{inst.Arg(0)});
+            std::vector<IR::Use> integer_uses;
+            for (const IR::Use& use : inst.Uses()) {
+                if (!subgroup_relative(use.user)) {
+                    integer_uses.push_back(use);
+                }
+            }
+            if (integer_uses.empty()) {
+                continue;
+            }
+            IR::IREmitter ir{*block, it};
+            const IR::U64 host_mask{&inst};
             const IR::U32 index = ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
             const IR::U1 upper =
                 ir.INotEqual(ir.BitwiseAnd(index, ir.Imm32(32u)), ir.Imm32(0u));
             const IR::U64 placed = IR::U64{ir.Select(
                 upper, ir.ShiftLeftLogical(host_mask, ir.Imm32(32u)), host_mask)};
-            inst.ReplaceUsesWithAndRemove(placed);
+            for (const IR::Use& use : integer_uses) {
+                use.user->SetArg(use.operand, placed);
+            }
             program.info.wave64_fallback_ballot = true;
         }
     }

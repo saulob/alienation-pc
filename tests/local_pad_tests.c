@@ -330,8 +330,35 @@ static void pad_trace_batch_tests(void) {
     CHECK(strstr(line,"window unfocused:") && strstr(line," changes not written") && strlen(line)+1<sizeof(line));
 }
 
+/* A controller that never settles writes a few lines per window; the rest of its changes are counted, not written. */
+static void pad_trace_throttle_tests(void) {
+    static AlnPadTrace trace;
+    char line[ALN_PAD_TRACE_LINE];
+    uint64_t now=100000;
+    int lines=0;
+    for (int step=0;step<400;++step) {
+        aln_pad_trace_add(&trace,now,step&1 ? 0u : 0x800u,0,false,"device #7 index 0");
+        if (aln_pad_trace_due(&trace,now,false)) {
+            aln_pad_trace_line(&trace,now,42,1,line,sizeof(line));
+            ++lines;
+        }
+        now+=600;
+    }
+    /* 240 s of changes every 0.6 s: at most the window's lines in each of the 4 to 5 windows it touches. */
+    CHECK(lines>=ALN_PAD_TRACE_LINES_PER_WINDOW && lines<=5*ALN_PAD_TRACE_LINES_PER_WINDOW);
+    CHECK(trace.recent<=ALN_PAD_TRACE_LINES_PER_WINDOW && trace.count<=ALN_PAD_TRACE_ENTRIES);
+    CHECK(!aln_pad_trace_due(&trace,trace.window_ms+ALN_PAD_TRACE_WINDOW_MS-1,false) || trace.recent<ALN_PAD_TRACE_LINES_PER_WINDOW);
+    /* A quiet minute restores the window: the next change is written as soon as the batch is due. */
+    now+=ALN_PAD_TRACE_WINDOW_MS+ALN_PAD_TRACE_HOLD_MS;
+    aln_pad_trace_add(&trace,now,0x8000u,0,true,"device #7 index 0");
+    CHECK(aln_pad_trace_due(&trace,now,true));
+    aln_pad_trace_line(&trace,now,42,1,line,sizeof(line));
+    CHECK(trace.recent==1);
+}
+
 /* The runtime traces without any setting: one line per batch, nothing while the buttons stay the same. */
 static void pad_trace_tests(Virtual v, int32_t handle) {
+    runtime_pad_set_diag_sink(diag_sink);
     buttons(handle,NULL);
     window_unfocused=1; buttons(handle,NULL);
     window_unfocused=0; buttons(handle,NULL);
@@ -1143,6 +1170,7 @@ int main(int argc, char **argv) {
     key_stick_tests();
     diag_tests();
     pad_trace_batch_tests();
+    pad_trace_throttle_tests();
     pad_trace_tests(a,p1);
 
     /* The runtime's own lines: a 10,000-read diagonal logs one capture per pad, and the pads stay apart. */
