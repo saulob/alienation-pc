@@ -24,7 +24,9 @@ VirusTotal report shows that same SHA-256.
 - `alienation.exe` is linked with ThinLTO (`-flto=thin`, the LTO backend at `--lto-O2`, the same level as the compile) across the program
   and the project libraries it links, in the Windows Release configuration only. The development build and every
   test binary stay non-LTO. This is the layout change that took the 0.2.2 program past VirusTotal's Trapmine ML
-  verdict (see the Odin Sphere port, which did the same). `trg-updater.exe` is not LTO.
+  verdict (see the Odin Sphere port, which did the same). The first 0.3.0 candidate left the new UNX library and the
+  small project libraries out and was flagged again; the release contract now requires every project library linked
+  into the program in the LTO list. `trg-updater.exe` is not LTO.
 - Linked with `--no-insert-timestamp`: the PE header carries no link time, so the same inputs link to the same bytes.
 - Staged with `llvm-objcopy --strip-all`: no debug information and no COFF symbol table in the released programs.
   The debug information (DWARF and symbols) stays in `dist\AlienationPC-v<version>-windows-x64-symbols\`, outside the
