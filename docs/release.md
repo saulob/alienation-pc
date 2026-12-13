@@ -84,10 +84,10 @@ nothing changes.
 
 Updating from older releases:
 
-| Installed | Built-in updater with the v0.2.2 ZIP |
+| Installed | Built-in updater with the v0.3.0 ZIP |
 | --- | --- |
 | v0.2.0 | installs it; `recomplauncher.json` is the one JSON file it accepts, at the release root |
-| v0.1.0, v0.1.1 | refuses it with "The update archive contains a protected path: AlienationPC-v0.2.2-windows-x64/recomplauncher.json." The refusal happens while unpacking into its staging folder, so the installed game, settings and saves are untouched. These players download the ZIP once by hand and extract it over their folder (the release notes must say so); the updater they get then accepts later releases. |
+| v0.1.0, v0.1.1 | refuses it with "The update archive contains a protected path: AlienationPC-v0.3.0-windows-x64/recomplauncher.json." The refusal happens while unpacking into its staging folder, so the installed game, settings and saves are untouched. These players download the ZIP once by hand and extract it over their folder (the release notes must say so); the updater they get then accepts later releases. |
 | AppImage, any version | installs it; the AppImage is replaced as one file |
 
 There is no safer layout. Those updaters refuse every `.json` file (`kProtectedExtensions`) and download only the exact
