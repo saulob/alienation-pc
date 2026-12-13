@@ -341,6 +341,10 @@ def check_release_programs():
     check(windows is not None and '-flto=thin' in windows.group(1) and '--lto-O2' in windows.group(1) and
           '-Wl,--lto-O3' not in windows.group(1) and 'trg-updater' not in windows.group(1).split('foreach(lto_target')[-1].split(')')[0],
           'alienation.exe Release is not linked with ThinLTO at -O2, or the update helper is in the LTO target list')
+    lto_targets = set(windows.group(1).split('foreach(lto_target')[-1].split(')')[0].split()) if windows else set()
+    missing = {'alienation', 'alngpu', 'aln_launcher', 'aln_launcher_core', 'trg_core', 'trg_launcher', 'aln_imgui_sdl',
+               'aln_unx', 'aln_net', 'aln_keys', 'aln_startup_phase', 'aln_ui_text', 'aln_site_checks'} - lto_targets
+    check(not missing, f'project libraries linked into alienation.exe are left out of ThinLTO: {sorted(missing)}')
     package = read('tools/package.ps1')
     check("& $objcopy --strip-all $loader (Join-Path $stage 'alienation.exe')" in package and
           package.count('& $objcopy --strip-all "--add-gnu-debuglink=') == 1 and '--strip-debug' not in package,

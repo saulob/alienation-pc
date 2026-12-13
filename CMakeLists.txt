@@ -193,11 +193,13 @@ if (WIN32)
     target_link_libraries(alienation PRIVATE aln_launcher alngpu SDL3::SDL3 Freetype::Freetype ZLIB::ZLIB onecore bcrypt ws2_32 -pthread)
     # Windows Release: ThinLTO across the program and the project libraries it links, the LTO backend at the same -O2
     # as the compile (the level the tests run). The Release program is a different layout from the development
-    # build's; VirusTotal's ML engine flagged the non-LTO layout of 0.2.2. trg-updater has its own sources, no LTO.
-    foreach(lto_target alienation alngpu aln_launcher aln_launcher_core trg_core trg_launcher aln_imgui_sdl)
+    # build's; VirusTotal's ML engine flagged the non-LTO layout of 0.2.2 and of 0.3.0 with aln_unx left out.
+    # trg-updater has its own sources, no LTO.
+    foreach(lto_target alienation alngpu aln_launcher aln_launcher_core trg_core trg_launcher aln_imgui_sdl aln_unx aln_net
+            aln_keys aln_startup_phase aln_ui_text aln_site_checks)
         target_compile_options(${lto_target} PRIVATE "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:-flto=thin>")
     endforeach()
-    target_link_options(alienation PRIVATE "$<$<CONFIG:Release>:-flto=thin;-Wl,--lto-O2;-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto-cache>")
+    target_link_options(alienation PRIVATE "$<$<CONFIG:Release>:-flto=thin;-Wl,--lto-O2;-Wl,--thinlto-jobs=4;-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto-cache>")
 else()
     # -rdynamic: fault reports name host symbols (dladdr).
     target_link_options(alienation PRIVATE -rdynamic)
