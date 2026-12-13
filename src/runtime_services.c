@@ -191,6 +191,58 @@ static ABI int32_t np_state(int32_t user,int32_t *state) {
     return 0;
 }
 static ABI int32_t np_signed_out(void) { return NP_SIGNED_OUT; }
+/* The NpScore calls the game makes for its Ark Ship and Invasion boards (docs/UNX.md): not served, so each is logged once. */
+#define NP_SCORE_UNSERVED(NAME) \
+    static ABI int32_t np_score_##NAME(void) { \
+        static int seen; \
+        if (!seen) { \
+            seen = 1; \
+            printf("NpScore: sceNpScore" #NAME " is not served, answered as signed out\n"); \
+        } \
+        return NP_SIGNED_OUT; \
+    }
+static const NpScoreHooks *score_hooks;
+void runtime_services_set_score_hooks(const NpScoreHooks *hooks) { score_hooks=hooks; }
+static ABI int32_t np_score_create_request(int32_t context) { (void)context; return score_hooks ? score_hooks->create_request() : new_id(); }
+static ABI int32_t np_score_delete_request(int32_t request) { return score_hooks ? score_hooks->delete_request(request) : 0; }
+static ABI int32_t np_score_abort_request(int32_t request) { return score_hooks ? score_hooks->abort_request(request) : 0; }
+static ABI int32_t np_score_poll(int32_t request,int32_t *result) {
+    if (score_hooks) return score_hooks->poll(request,result);
+    if (result) *result=NP_SIGNED_OUT;
+    return 0;
+}
+static ABI int32_t np_score_RecordScoreAsync(int32_t request,int32_t board,int64_t score,const void *comment,const void *game_info,
+                                             uint32_t *tmp_rank,const void *compare_date,void *option) {
+    (void)comment; (void)compare_date; (void)option;
+    return score_hooks ? score_hooks->record_score(request,board,score,game_info,tmp_rank) : NP_SIGNED_OUT;
+}
+static ABI int32_t np_score_GetRankingByRangeAsync(int32_t request,int32_t board,int32_t start,void *ranks,uint64_t ranks_size,
+                                                   void *comments,uint64_t comments_size,void *infos,uint64_t infos_size,
+                                                   uint64_t count,uint64_t *last_sort,uint32_t *total,void *option) {
+    (void)comments_size; (void)option;
+    if (!score_hooks || comments) return NP_SIGNED_OUT;
+    return score_hooks->get_range(request,board,start,ranks,ranks_size,infos,infos_size,count,last_sort,total);
+}
+static ABI int32_t np_score_GetFriendsRankingAsync(int32_t request,int32_t board,int32_t include_self,void *ranks,uint64_t ranks_size,
+                                                   void *comments,uint64_t comments_size,void *infos,uint64_t infos_size,
+                                                   uint64_t count,uint64_t *last_sort,uint32_t *total,const void *option) {
+    (void)comments_size; (void)include_self;
+    if (!score_hooks || comments) return NP_SIGNED_OUT;
+    return score_hooks->get_friends(request,board,ranks,ranks_size,infos,infos_size,count,last_sort,total,option);
+}
+static ABI int32_t np_score_GetRankingByNpIdAsync(int32_t request,int32_t board,const void *np_ids,uint64_t np_ids_size,void *ranks,
+                                                  uint64_t ranks_size,void *comments,uint64_t comments_size,void *infos,
+                                                  uint64_t infos_size,uint64_t count,uint64_t *last_sort,uint32_t *total,void *option) {
+    (void)comments_size; (void)option;
+    if (!score_hooks || comments) return NP_SIGNED_OUT;
+    return score_hooks->get_by_np_id(request,board,np_ids,np_ids_size,ranks,ranks_size,infos,infos_size,count,last_sort,total);
+}
+static ABI int32_t np_score_GetBoardInfoAsync(int32_t request,int32_t board,void *info,void *option) {
+    (void)option;
+    return score_hooks ? score_hooks->get_board_info(request,board,info) : NP_SIGNED_OUT;
+}
+NP_SCORE_UNSERVED(RecordGameDataAsync)
+NP_SCORE_UNSERVED(GetGameDataAsync)
 static ABI int32_t np_register(void *cb,void *arg) { (void)cb; (void)arg; return new_id(); }
 static ABI void np_register_void(void *cb,void *arg) { (void)cb; (void)arg; }
 static ABI int32_t np_request(const void *param) { (void)param; return new_id(); }
@@ -739,7 +791,7 @@ static const RuntimeExport exports[]={
     {"sceNpLookupCreateAsyncRequest",np_request_ctx}, {"sceNpLookupDeleteRequest",ok_void},
     {"sceNpLookupAbortRequest",ok_void}, {"sceNpLookupPollAsync",np_poll}, {"sceNpLookupNpId",np_signed_out},
     {"sceNpScoreCreateNpTitleCtx",np_request_ctx}, {"sceNpScoreDeleteNpTitleCtx",ok_void},
-    {"sceNpScoreCreateRequest",np_request}, {"sceNpScoreDeleteRequest",ok_void}, {"sceNpScoreAbortRequest",ok_void},
+    {"sceNpScoreCreateRequest",np_score_create_request}, {"sceNpScoreDeleteRequest",np_score_delete_request}, {"sceNpScoreAbortRequest",np_score_abort_request},
     /* NpToolkit2 (linked from the game's sce_module) and the A/AccountId variants: signed out. */
     {"sceNetCtlRegisterCallbackForNpToolkit",netctl_register}, {"sceNetCtlCheckCallbackForNpToolkit",netctl_check},
     {"sceNetCtlUnregisterCallbackForNpToolkit",netctl_unregister},
@@ -761,11 +813,11 @@ static const RuntimeExport exports[]={
     {"sceNpTusSetDataA",np_signed_out}, {"sceNpTusGetDataForCrossSave",np_signed_out},
     {"sceNpTusGetMultiSlotDataStatusAAsync",np_signed_out}, {"sceNpTusDeleteMultiSlotDataAAsync",np_signed_out},
     {"sceNpTssGetDataAsync",np_signed_out}, {"sceNpTssGetData",np_signed_out},
-    {"sceNpScoreCreateNpTitleCtxA",np_request_ctx}, {"sceNpScorePollAsync",np_poll},
-    {"sceNpScoreGetRankingByNpIdAsync",np_signed_out}, {"sceNpScoreGetRankingByRangeAsync",np_signed_out},
-    {"sceNpScoreGetFriendsRankingAsync",np_signed_out}, {"sceNpScoreRecordGameDataAsync",np_signed_out},
-    {"sceNpScoreGetGameDataAsync",np_signed_out}, {"sceNpScoreGetBoardInfoAsync",np_signed_out},
-    {"sceNpScoreRecordScoreAsync",np_signed_out}, {"sceNpScoreGetRankingByAccountIdAsync",np_signed_out},
+    {"sceNpScoreCreateNpTitleCtxA",np_request_ctx}, {"sceNpScorePollAsync",np_score_poll},
+    {"sceNpScoreGetRankingByNpIdAsync",np_score_GetRankingByNpIdAsync}, {"sceNpScoreGetRankingByRangeAsync",np_score_GetRankingByRangeAsync},
+    {"sceNpScoreGetFriendsRankingAsync",np_score_GetFriendsRankingAsync}, {"sceNpScoreRecordGameDataAsync",np_score_RecordGameDataAsync},
+    {"sceNpScoreGetGameDataAsync",np_score_GetGameDataAsync}, {"sceNpScoreGetBoardInfoAsync",np_score_GetBoardInfoAsync},
+    {"sceNpScoreRecordScoreAsync",np_score_RecordScoreAsync}, {"sceNpScoreGetRankingByAccountIdAsync",np_signed_out},
     {"sceNpScoreGetRankingByAccountId",np_signed_out}, {"sceNpScoreGetFriendsRankingA",np_signed_out},
     {"sceNpWordFilterCreateTitleCtxA",np_request_ctx}, {"sceNpWordFilterDeleteTitleCtx",ok_void},
     {"sceNpWordFilterCreateRequest",np_request}, {"sceNpWordFilterDeleteRequest",ok_void},

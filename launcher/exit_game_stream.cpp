@@ -12,10 +12,12 @@
 
 #include "exit_game_script.h"
 #include "online_status_script.h"
+#include "room_leave_script.h"
 #include "runtime.h"
 #include "script_hook.h"
 #include "store_shortcut_script.h"
 #include "ultrawide_script.h"
+#include "unx_assignments_script.h"
 #include "utf8.h"
 
 namespace {
@@ -68,6 +70,12 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         if (wanted & ALN_SCRIPT_CHEATS) SetDetail(out->cheats, sizeof(out->cheats), why);
         if (wanted & ALN_SCRIPT_ULTRAWIDE) SetDetail(out->ultrawide, sizeof(out->ultrawide), why);
         if (wanted & ALN_SCRIPT_STORE_SHORTCUT) SetDetail(out->store_shortcut, sizeof(out->store_shortcut), "kept: " + why);
+        if (wanted & ALN_SCRIPT_UNX_ASSIGNMENTS) SetDetail(out->unx_assignments, sizeof(out->unx_assignments), why);
+        if (wanted & ALN_SCRIPT_UNX_EVENT) SetDetail(out->unx_event, sizeof(out->unx_event), why);
+        if (wanted & ALN_SCRIPT_ROOM_LEAVE) SetDetail(out->room_leave, sizeof(out->room_leave), why);
+        if (wanted & ALN_SCRIPT_STALE_MISSIONS) SetDetail(out->stale_missions, sizeof(out->stale_missions), why);
+        if (wanted & ALN_SCRIPT_INVASION) SetDetail(out->invasion, sizeof(out->invasion), why);
+        if (wanted & ALN_SCRIPT_HOSTING) SetDetail(out->hosting, sizeof(out->hosting), why);
         script_traps_reset();
         out->cheat_mask = 0;
     };
@@ -95,7 +103,8 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
     if (crc32(0L, compressed.data(), static_cast<uInt>(compressed.size())) != site->crc)
         return fail("bytecode identity mismatch");
 
-    std::vector<unsigned char> bytecode(site->dsize + exit_game_script_extra(site) + online_status_script_extra());
+    std::vector<unsigned char> bytecode(site->dsize + exit_game_script_extra(site) + online_status_script_extra() +
+                                        room_leave_script_extra() + stale_missions_script_extra());
     uLongf inflated = site->dsize;
     if (uncompress(bytecode.data(), &inflated, compressed.data(), static_cast<uLong>(compressed.size())) != Z_OK ||
         inflated != site->dsize)
@@ -109,6 +118,23 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         cheat_sites = script_sites_verify(bytecode.data(), site->dsize, script_build, script_build_cheats(script_build), &why);
         if (!cheat_sites) SetDetail(out->cheats, sizeof(out->cheats), why);
     }
+    std::string unx_diag;
+    if (wanted & ALN_SCRIPT_INVASION) {
+        const unsigned invasion = script_build_invasion(script_build);
+        const unsigned verified = invasion ? script_sites_verify(bytecode.data(), site->dsize, script_build, invasion, &why) : 0u;
+        if (verified) cheat_sites |= verified;
+        else SetDetail(out->invasion, sizeof(out->invasion), invasion ? why : "no invader join site in this build");
+        const unsigned diag = script_build_unx_diag(script_build);
+        const unsigned observed = diag ? script_sites_verify(bytecode.data(), site->dsize, script_build, diag, &why) : 0u;
+        if (observed) cheat_sites |= observed;
+        else if (diag) unx_diag = std::string("; UNX mission observers off: ") + why;
+    }
+    if (wanted & ALN_SCRIPT_HOSTING) {
+        const unsigned hosting = script_build_hosting(script_build);
+        const unsigned verified = hosting ? script_sites_verify(bytecode.data(), site->dsize, script_build, hosting, &why) : 0u;
+        if (verified) cheat_sites |= verified;
+        else SetDetail(out->hosting, sizeof(out->hosting), hosting ? why : "no hosting site in this build");
+    }
     if (wanted & ALN_SCRIPT_ULTRAWIDE) {
         if (ultrawide_script_patch(bytecode.data(), site->dsize, build_key, &why)) applied |= ALN_SCRIPT_ULTRAWIDE;
         else SetDetail(out->ultrawide, sizeof(out->ultrawide), why);
@@ -118,6 +144,10 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         if (removed == STORE_SHORTCUT_REMOVED) applied |= ALN_SCRIPT_STORE_SHORTCUT;
         if (removed == STORE_SHORTCUT_ABSENT) SetDetail(out->store_shortcut, sizeof(out->store_shortcut), "none in this build");
         if (removed == STORE_SHORTCUT_FAILED) SetDetail(out->store_shortcut, sizeof(out->store_shortcut), std::string("kept: ") + why);
+    }
+    if (wanted & ALN_SCRIPT_UNX_ASSIGNMENTS) {
+        if (unx_assignments_script_patch(bytecode.data(), site->dsize, build_key, &why)) applied |= ALN_SCRIPT_UNX_ASSIGNMENTS;
+        else SetDetail(out->unx_assignments, sizeof(out->unx_assignments), why);
     }
     if (wanted & ALN_SCRIPT_EXIT_GAME) {
         const size_t patched = exit_game_script_patch(bytecode.data(), bytecode.size(), site, &why);
@@ -129,10 +159,43 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         if (patched) size = patched, applied |= ALN_SCRIPT_ONLINE_STATUS;
         else SetDetail(out->online_status, sizeof(out->online_status), why);
     }
+    if (wanted & ALN_SCRIPT_ROOM_LEAVE) {
+        const size_t patched = room_leave_script_patch(bytecode.data(), size, bytecode.size(), &why);
+        if (patched) size = patched, applied |= ALN_SCRIPT_ROOM_LEAVE;
+        else SetDetail(out->room_leave, sizeof(out->room_leave), why);
+    }
+    if (wanted & ALN_SCRIPT_STALE_MISSIONS) {
+        const size_t patched = stale_missions_script_patch(bytecode.data(), size, bytecode.size(), &why);
+        if (patched) size = patched, applied |= ALN_SCRIPT_STALE_MISSIONS;
+        else SetDetail(out->stale_missions, sizeof(out->stale_missions), why);
+    }
+    if (wanted & ALN_SCRIPT_UNX_EVENT) {
+        if (unx_assignments_event_patch(bytecode.data(), site->dsize, build_key, &why)) applied |= ALN_SCRIPT_UNX_EVENT;
+        else SetDetail(out->unx_event, sizeof(out->unx_event), why);
+    }
     if (cheat_sites) {
-        out->cheat_mask = script_sites_apply(bytecode.data(), size, script_build, cheat_sites);
+        const unsigned trapped = script_sites_apply(bytecode.data(), size, script_build, cheat_sites);
+        out->cheat_mask = trapped & ~(SCRIPT_INVASION_BIT | SCRIPT_HOSTING_BIT | SCRIPT_UNX_DIAG_BIT);
         if (out->cheat_mask) applied |= ALN_SCRIPT_CHEATS;
-        else SetDetail(out->cheats, sizeof(out->cheats), "a site changed after the other script patches");
+        else if (wanted & ALN_SCRIPT_CHEATS) SetDetail(out->cheats, sizeof(out->cheats), "a site changed after the other script patches");
+        if (trapped & SCRIPT_INVASION_BIT) {
+            applied |= ALN_SCRIPT_INVASION;
+            unsigned late = 0;
+            const unsigned sites = script_traps_of(SCRIPT_INVASION_BIT, &late);
+            if ((cheat_sites & SCRIPT_UNX_DIAG_BIT) && !(trapped & SCRIPT_UNX_DIAG_BIT))
+                unx_diag = "; UNX mission observers off: a site changed after the other script patches";
+            SetDetail(out->invasion, sizeof(out->invasion),
+                      "the game's invader join is trapped (" + std::to_string(sites) + " verified sites, " +
+                          std::to_string(late) + " written after the loader)" + unx_diag);
+        } else if (cheat_sites & SCRIPT_INVASION_BIT) {
+            SetDetail(out->invasion, sizeof(out->invasion), "the site changed after the other script patches");
+        }
+        if (trapped & SCRIPT_HOSTING_BIT) {
+            applied |= ALN_SCRIPT_HOSTING;
+            SetDetail(out->hosting, sizeof(out->hosting), "the mission screen's saved options are trapped");
+        } else if (cheat_sites & SCRIPT_HOSTING_BIT) {
+            SetDetail(out->hosting, sizeof(out->hosting), "the site changed after the other script patches");
+        }
     }
     if (!applied) return;
     bytecode.resize(size);
@@ -165,5 +228,13 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         SetDetail(out->cheats, sizeof(out->cheats), "player script sites verified and trapped");
     if (applied & ALN_SCRIPT_STORE_SHORTCUT)
         SetDetail(out->store_shortcut, sizeof(out->store_shortcut), "removed");
+    if (applied & ALN_SCRIPT_UNX_ASSIGNMENTS)
+        SetDetail(out->unx_assignments, sizeof(out->unx_assignments), "the world level checks of the Assignments tab, its request, its entry and the bountiesUpdated event are lowered");
+    if (applied & ALN_SCRIPT_UNX_EVENT)
+        SetDetail(out->unx_event, sizeof(out->unx_event), "the bountiesUpdated event reaches the Data machine");
+    if (applied & ALN_SCRIPT_ROOM_LEAVE)
+        SetDetail(out->room_leave, sizeof(out->room_leave), "a squad host republishes its squad's description when a member leaves");
+    if (applied & ALN_SCRIPT_STALE_MISSIONS)
+        SetDetail(out->stale_missions, sizeof(out->stale_missions), "a lost server connection takes its listed missions with it");
     if (applied & ALN_SCRIPT_ULTRAWIDE) SetDetail(out->ultrawide, sizeof(out->ultrawide), "videos and world maps keep the retail Background box; pause covers span the frame");
 }

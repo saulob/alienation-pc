@@ -334,7 +334,7 @@ def check_frame_rate(setting):
     choices = setting['choices']
     check([(c['set'], c['label']) for c in choices] == expected,
           'Frame rate: the launcher labels, order and both keys of each choice')
-    check(expected[0] == ({'gameplay_frame_rate': '30', 'frame_rate': '60'}, '30 FPS (Original, Recommended)'),
+    check(expected[0] == ({'gameplay_frame_rate': '30', 'frame_rate': '60'}, '30 FPS (Original)'),
           'Frame rate: 30 Original shows menus at 60')
     for choice in choices:
         check(all(k in INI_VALUES and v in INI_VALUES[k] for k, v in choice['set'].items()),

@@ -795,6 +795,16 @@ bool ValidUtf8(std::string_view text) {
     return true;
 }
 
+void TestPadTraceBoundedInReport() {
+    std::string log = "Error: before the traces\n";
+    for (int i = 0; i < 2000; ++i) log += "PadTrace: t=" + std::to_string(100000 + i) + " ms, pid 1, player 1, window focused: +0 down r1\n";
+    log += "Error: after the traces\n";
+    const std::string_view no_blocks[] = {std::string_view(), std::string_view()};
+    const std::string text = ComposeReportLog(log, "", "", "", no_blocks, kMostLogBytes);
+    CHECK(Has(text, "Error: before the traces") && text.ends_with("Error: after the traces\n"));
+    CHECK(Has(text, "t=101999 ms") && !Has(text, "t=100000 ms") && text.size() < 9 * 1024);
+}
+
 // Exactly below, at and above both report sizes. The production builder and its 64 KiB fallback
 // must keep whole lines and valid UTF-8, never more than their limits.
 void TestReportExactByteBoundaries() {
@@ -880,7 +890,7 @@ void TestReportRetainsDiagnosticEvidence() {
     TempFolder temp;
     const std::string start = "[run] 2026-11-29T18:00:00\nLauncher: build 0.2.2\n"
                               "GPU: Vulkan device NVIDIA GeForce RTX 4070 (NVIDIA 621.1.0.0, Vulkan 1.4.357)\n"
-                              "Settings: 2560x1080, Enhanced 60 FPS\n";
+                              "Settings: 2560x1080, 60 FPS\n";
     const std::string capture = CaptureBlock("report-capture", 12);
     const std::string summary = SummaryBlock("report-session", 12);
     const std::string marker = "VISUAL DIAGNOSTICS PROBLEM MARKER S2 linked=S1 gap=1.2 s\n";
@@ -2636,6 +2646,7 @@ int main() {
     TestTimelineInReport();
     TestTimelineMissingAndAbsent();
     TestComposeOrderAndBudget();
+    TestPadTraceBoundedInReport();
     TestReportNamesTheSessionBuild();
     TestNewestFiveFirst();
     TestBuildSectionBeforeTheSession();

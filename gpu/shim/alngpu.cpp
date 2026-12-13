@@ -18,6 +18,7 @@
 #include "common/polyfill_thread.h"
 #include "aln_copy_pool.h"
 #include "aln_frame_report.h"
+#include "aln_present.h"
 #include "aln_latency_trace.h"
 #include "aln_overlay.h"
 #include "aln_renderer.h"
@@ -358,6 +359,14 @@ extern "C" int alngpu_overlay_captures_input(void) {
     return AlnOverlay::CapturesInput() ? 1 : 0;
 }
 
+extern "C" int alngpu_window_unfocused(void) {
+    return AlnOverlay::WindowUnfocused() ? 1 : 0;
+}
+
+extern "C" int alngpu_session_always_focused(void) {
+    return AlnPresent::SessionAlwaysFocused() ? 1 : 0;
+}
+
 extern "C" uint32_t alngpu_options_shortcut_buttons(void) {
     return aln_options_shortcut(AlnSettings::Get().options_shortcut)->buttons;
 }
@@ -398,6 +407,12 @@ extern "C" int alngpu_choice_begin(const char* title, const char* const* items, 
     }
     AlnOverlay::BeginChoice(title ? title : "", std::vector<std::string>(items, items + count),
                              std::move(pictures), focus);
+    return 1;
+}
+
+extern "C" int alngpu_notice_begin(const char* message) {
+    if (!g_window) return 0;
+    AlnOverlay::BeginChoice(message ? message : "", {"OK"}, {}, 0, true);
     return 1;
 }
 

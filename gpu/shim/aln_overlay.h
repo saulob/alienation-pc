@@ -55,6 +55,9 @@ void RenderOpenGL(u32 width, u32 height);
 /// The window's display content scale (DPI): the menus grow with it.
 void SetDisplayScale(float scale);
 
+/// The game window does not have the keyboard focus (any thread).
+bool WindowUnfocused();
+
 /// The Options menu or a game dialog is shown: the game's input is held neutral.
 bool CapturesInput();
 
@@ -69,9 +72,10 @@ void SetTextEntry(bool active, const std::string& prompt, const std::string& tex
 
 /// The game's save list: shown until the player chooses (arrows/D-pad, Enter/Cross) or
 /// cancels (Esc/Circle). `pictures`: one per item (empty = none), drawn beside its text.
-/// PollChoice: -1 while open, -2 cancelled, else the chosen index.
+/// PollChoice: -1 while open, -2 cancelled, else the chosen index. `compact`: a notice (the title is the message, one OK)
+/// drawn small, sized to its text.
 void BeginChoice(const std::string& title, const std::vector<std::string>& items,
-                 std::vector<AlnPng::Image> pictures, int focus);
+                 std::vector<AlnPng::Image> pictures, int focus, bool compact = false);
 int PollChoice();
 
 } // namespace AlnOverlay

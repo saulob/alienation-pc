@@ -48,6 +48,8 @@ void lobby_send(const std::string& op, net::Json body);
 // lobby's answer for at most a second.
 void leave_for_exit();
 std::string own_build();
+// The character's World Level the game last sent or asked for, -1 while unknown.
+int64_t matching2_world_level();
 
 // NP sessions, invitations and the Invitation dialog (runtime_webapi.cpp).
 uintptr_t webapi_export(const std::string& symbol);

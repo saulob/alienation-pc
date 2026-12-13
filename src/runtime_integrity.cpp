@@ -1,0 +1,150 @@
+// Per-character integrity bookkeeping of the running game (docs/UNX.md): a cheat that took effect marks the characters the
+// next commit of a save changed, and the UNX login reports what this PC knows of the character it logs in with.
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <sstream>
+
+#include "runtime.h"
+#include "runtime_invasion.h"
+#include "runtime_unx.h"
+#include "unx/cheat_listener.h"
+#include "unx/save_preview.h"
+#include "unx/unx_integrity.h"
+
+namespace {
+
+std::unique_ptr<aln::unx::IntegrityStore> g_store;
+std::unique_ptr<aln::unx::SessionTracker> g_tracker;
+std::mutex g_mutex;
+
+constexpr size_t kMaxSave = 2u << 20;
+
+// A save that does not exist yet is an empty list: the characters made in it later are new. One that exists but cannot be
+// understood is nullopt with the reason.
+std::optional<std::vector<aln::unx::SaveCharacter>> ReadCharacters(const char* host, std::string& problem) {
+    if (!host) return std::nullopt;
+    const std::filesystem::path file = std::filesystem::path(host) / "savedata.dat";
+    std::error_code ec;
+    if (!std::filesystem::exists(file, ec)) return std::vector<aln::unx::SaveCharacter>{};
+    std::ifstream in(file, std::ios::binary);
+    if (!in) {
+        problem = "the file cannot be opened";
+        return std::nullopt;
+    }
+    std::ostringstream text;
+    text << in.rdbuf();
+    const std::string bytes = text.str();
+    if (bytes.empty() || bytes.size() > kMaxSave) {
+        problem = bytes.empty() ? "the file is empty" : "the file is too large";
+        return std::nullopt;
+    }
+    return aln::unx::parse_save(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &problem);
+}
+
+aln::unx::SessionTracker* Tracker() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_tracker.get();
+}
+
+void CheatApplied() {
+    if (aln::unx::SessionTracker* tracker = Tracker()) {
+        const bool first = !tracker->cheated();
+        tracker->cheat_used();
+        if (first) std::printf("Integrity: a cheat took effect; the characters this session changes are marked\n");
+    }
+}
+
+int SessionCheated() {
+    aln::unx::SessionTracker* tracker = Tracker();
+    return tracker && tracker->cheated() ? 1 : 0;
+}
+
+// Saves written while the retired assignment preview existed may hold its entries (unx/save_preview.h); they are removed when the
+// folder is mounted, once, with a copy of the original beside it.
+int NormalizeSave(const char* dir) {
+    if (!dir) return 0;
+    const std::filesystem::path file = std::filesystem::path(dir) / "savedata.dat";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec) || std::filesystem::file_size(file, ec) > kMaxSave) return 0;
+    std::ifstream in(file, std::ios::binary);
+    std::ostringstream text;
+    text << in.rdbuf();
+    const std::string bytes = text.str();
+    const auto stripped = aln::unx::strip_preview_assignments(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+    if (!stripped || stripped->removed == 0) return 0;
+    const std::filesystem::path temp = file.string() + ".aln-tmp", backup = file.string() + ".aln-preview-backup";
+    if (!std::filesystem::exists(backup, ec)) std::filesystem::copy_file(file, backup, ec);
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(stripped->bytes.data()), std::streamsize(stripped->bytes.size()));
+        if (!out) {
+            out.close();
+            std::filesystem::remove(temp, ec);
+            return 0;
+        }
+    }
+    std::filesystem::rename(temp, file, ec);
+    if (ec) {
+        std::filesystem::remove(temp, ec);
+        return 0;
+    }
+    std::printf("Save: %d preview assignment entries removed from %s\n", stripped->removed, file.string().c_str());
+    return 1;
+}
+
+void SaveMounted(const char* host) {
+    if (aln::unx::SessionTracker* tracker = Tracker()) {
+        std::string problem;
+        auto characters = ReadCharacters(host, problem);
+        tracker->mounted(host, std::move(characters), problem);
+    }
+}
+
+void SaveCommitted(const char* host) {
+    if (aln::unx::SessionTracker* tracker = Tracker()) {
+        std::string problem;
+        auto characters = ReadCharacters(host, problem);
+        tracker->saved(host, std::move(characters), problem);
+    }
+}
+
+constexpr int kNoLogin = -2;
+int g_login_flags = kNoLogin;
+
+// The character of the last UNX login is the one the game plays; an invasion needs it verified (docs/ONLINE.md, Invasion).
+const char* InvasionBlocker() {
+    if (SessionCheated()) return "a cheat took effect in this session";
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_login_flags == -1) return "the selected character is not verified (this PC did not see it created)";
+    if (g_login_flags > 0) return "the selected character was marked as modified by a cheat";
+    return nullptr;
+}
+
+int FlagsOf(const std::string& character) {
+    int flags;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        flags = g_store ? g_store->flags(character) : -1;
+        g_login_flags = flags;
+    }
+    const char* state = flags < 0 ? "unknown (this PC did not see it created)" : flags == 0 ? "verified" : "modified";
+    std::printf("Integrity: character %s is sent to the Worker as %s\n", aln::unx::short_id(character).c_str(), state);
+    return flags;
+}
+
+} // namespace
+
+extern "C" void runtime_integrity_configure(const char* user_dir) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_store = std::make_unique<aln::unx::IntegrityStore>(std::filesystem::path(user_dir ? user_dir : "user") / "unx_integrity.json");
+    g_tracker = std::make_unique<aln::unx::SessionTracker>(*g_store, [](const std::string& line) { std::printf("%s\n", line.c_str()); });
+    aln::unx::set_cheat_listener(CheatApplied);
+    runtime_invasion_set_blocker(InvasionBlocker);
+    runtime_savedata_set_listener(SaveMounted, SaveCommitted);
+    runtime_savedata_set_normalizer(NormalizeSave);
+    aln::online::unx_set_integrity_source(FlagsOf);
+    if (!g_store->writable()) std::printf("Integrity: unx_integrity.json cannot be read by this version; it is left alone\n");
+}

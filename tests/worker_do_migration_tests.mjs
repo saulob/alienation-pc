@@ -159,6 +159,38 @@ async function admin(worker, method, route, body) {
 
 const claims = (reports) => ({ reports: reports.map(({ ticket, receipt }) => ({ ticket, receipt })) });
 
+const PUBLIC = 0x04000000;
+const BUILD = 'CUSA00062-1.06';
+
+// A signed-in socket with a verified Normal character.
+async function player(worker, who) {
+  const socket = await lobbySocket(worker.ws);
+  assert.equal((await socket.call('hello', { proto: 1, game: 'Alienation', build: BUILD, ...who })).code, 'ok');
+  const login = await socket.call('unx.request', { req: 'login', build: BUILD,
+    data: { character: { id: `113216523-2026-12-04T10:00:00.00Z-Player-${who.name}`, armor: 'x', level: 10, game_mode: 'normal' } },
+    client: { country: 'br', statistics: true, integrity: 0 } });
+  assert.equal(login.code, 'ok', JSON.stringify(login));
+  return socket;
+}
+
+const identity = (account, name) => ({ account, name, secret: randomBytes(32).toString('hex') });
+const score = async (socket, board) => (await socket.call('unx.request', { req: 'score.record', board, score: 5, info: '' })).result;
+const description = (flags) => [[0x55, `02${flags}${'00'.repeat(0x6e)}`]];
+
+async function invasion(worker, hostWho, guestWho) {
+  const host = await player(worker, hostWho);
+  const guest = await player(worker, guestWho);
+  const made = await host.call('room.create', { world: 1, slots: 4, flags: PUBLIC, ints: [[0x4c, 10], [0x4f, 0]],
+    bin_ext: description('02') });
+  assert.equal(made.code, 'ok', JSON.stringify(made));
+  const joined = await guest.call('room.join', { room: made.room.id, role: 'invader' });
+  assert.equal(joined.code, 'ok', JSON.stringify(joined));
+  // The request number of that join: hello and the login used the two before it.
+  return { host, guest, room: made.room.id, seq: 3 };
+}
+
+const seated = async (socket, room) => (await socket.call('room.members', { room })).members.length;
+
 // The real Wrangler configuration folder must look the same afterwards.
 function snapshot(dir) {
   if (!fs.existsSync(dir)) return [];
@@ -176,6 +208,9 @@ async function main() {
   const oldDir = workerCopy('old-worker', OLD_WORKER);
   const newDir = workerCopy('new-worker', null);
   check(!fs.readFileSync(path.join(oldDir, 'src/incidents.js'), 'utf8').includes('awaiting_player_test'), 'the old copy is the Worker before Lote 11');
+
+  const players = { host: identity('7100001', 'RankHost'), guest: identity('7100002', 'RankGuest'),
+    other: identity('7100003', 'RankOther'), leaver: identity('7100004', 'RankLeaver') };
 
   // Reports filed, answered by the developer and looked up on the Worker from before Lote 11.
   let worker = await startWorker(oldDir);
@@ -220,6 +255,23 @@ async function main() {
     check((await call(worker, 'incident.feedback', { ...answer, receipt: 'f'.repeat(64), result: 'fixed' })).code === 'not_found',
       'a wrong receipt opens nothing');
     reports.push(...await fileReports(worker, '7000003', ['Fourth, after the update']));
+
+    // An announced invasion keeps its eligibility through a cancel; a join given up before that leaves nothing.
+    const played = await invasion(worker, players.host, players.guest);
+    check((await played.host.call('room.set_external', { room: played.room, bin_ext: description('06') })).code === 'ok',
+      'the host announces its invader');
+    check((await score(played.host, 13)).recorded === true, 'the Defense score is recorded');
+    await played.guest.call('room.leave', { room: played.room, cancel: played.seq });
+    check(await seated(played.host, played.room) === 1, 'the cancelled invader left the announced squad');
+    check((await score(played.guest, 12)).recorded === true, 'the invader keeps its eligibility');
+    const lost = await invasion(worker, players.other, players.leaver);
+    lost.guest.close();
+    const back = await player(worker, players.leaver);
+    check((await back.call('room.leave', { room: lost.room, abandoned: lost.seq })).code === 'ok', 'the abandoned join is released');
+    check(await seated(lost.host, lost.room) === 1, 'the abandoned invader holds no seat');
+    check((await score(back, 12)).encounter === false && (await score(lost.host, 13)).encounter === false,
+      'the abandoned join leaves no eligibility');
+    for (const socket of [played.host, played.guest, lost.host, back]) socket.close();
   } finally {
     await stopWorker(worker);
   }
@@ -239,6 +291,16 @@ async function main() {
     check((await admin(worker, 'DELETE', `/${reports[0].ticket}`)).status === 200, 'an answered report is deleted');
     check((await call(worker, 'incident.status', claims(reports))).reports.length === 3, 'a deleted report is gone with its answer');
     check((await fetch(`${worker.base}/admin/api/incidents`)).status === 401, 'the admin API wants the token');
+    for (const [who, board] of [[players.host, 13], [players.guest, 12]]) {
+      const socket = await player(worker, who);
+      check((await score(socket, board)).encounter !== false, `board ${board} eligibility is kept across restarts`);
+      socket.close();
+    }
+    for (const [who, board] of [[players.other, 13], [players.leaver, 12]]) {
+      const socket = await player(worker, who);
+      check((await score(socket, board)).encounter === false, `board ${board} of the abandoned join stays closed`);
+      socket.close();
+    }
   } finally {
     await stopWorker(worker);
   }

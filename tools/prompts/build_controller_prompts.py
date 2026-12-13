@@ -12,13 +12,15 @@ import argparse
 import mmap
 import re
 import struct
+import sys
 import zlib
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
-import bc7
+sys.dont_write_bytecode = True
+import bc7  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 FONT = ROOT / "gpu" / "third_party" / "fonts" / "DejaVuSans.ttf"

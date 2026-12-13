@@ -6,6 +6,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/texture_cache/image.h"
+#include "video_core/texture_cache/image_reuse.h"
 #include "video_core/texture_cache/image_view.h"
 
 #include <magic_enum/magic_enum.hpp>
@@ -25,23 +26,6 @@ vk::ImageViewType ConvertImageViewType(AmdGpu::ImageType type) {
         return vk::ImageViewType::e2DArray;
     case AmdGpu::ImageType::Color3D:
         return vk::ImageViewType::e3D;
-    default:
-        UNREACHABLE();
-    }
-}
-
-bool IsViewTypeCompatible(AmdGpu::ImageType view_type, AmdGpu::ImageType image_type) {
-    switch (view_type) {
-    case AmdGpu::ImageType::Color1D:
-    case AmdGpu::ImageType::Color1DArray:
-        return image_type == AmdGpu::ImageType::Color1D;
-    case AmdGpu::ImageType::Color2D:
-    case AmdGpu::ImageType::Color2DArray:
-    case AmdGpu::ImageType::Color2DMsaa:
-    case AmdGpu::ImageType::Color2DMsaaArray:
-        return image_type == AmdGpu::ImageType::Color2D || image_type == AmdGpu::ImageType::Color3D;
-    case AmdGpu::ImageType::Color3D:
-        return image_type == AmdGpu::ImageType::Color3D;
     default:
         UNREACHABLE();
     }
@@ -87,6 +71,29 @@ ImageViewInfo::ImageViewInfo(const AmdGpu::DepthBuffer& depth_buffer, AmdGpu::De
     range.base.layer = view.slice_start;
     range.extent.layers = view.NumSlices() - range.base.layer;
     type = range.extent.layers > 1 ? AmdGpu::ImageType::Color2DArray : AmdGpu::ImageType::Color2D;
+}
+
+ViewVerdict ValidateImageView(const Vulkan::Instance& instance, const ImageViewInfo& info,
+                              const Image& image, ViewUse use) {
+    const vk::ImageCreateInfo& ci = image.backing->image.image_ci;
+    const ViewTarget target{
+        .dimension = ci.imageType == vk::ImageType::e3D   ? AmdGpu::ImageType::Color3D
+                     : ci.imageType == vk::ImageType::e1D ? AmdGpu::ImageType::Color1D
+                                                         : AmdGpu::ImageType::Color2D,
+        .levels = ci.mipLevels,
+        .layers = ci.arrayLayers,
+        .depth = ci.extent.depth,
+        .create_2d_array_compatible = bool(ci.flags & vk::ImageCreateFlagBits::e2DArrayCompatible),
+        .create_2d_view_compatible = bool(ci.flags & vk::ImageCreateFlagBits::e2DViewCompatibleEXT),
+    };
+    const ViewRequest request{
+        .type = info.type,
+        .base_level = info.range.base.level,
+        .levels = info.range.extent.levels,
+        .base_layer = info.range.base.layer,
+        .layers = info.range.extent.layers,
+    };
+    return ValidateView(request, target, instance.Is2dViewOf3dSupported(), use);
 }
 
 ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info_,
@@ -156,10 +163,16 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
             .layerCount = info.range.extent.layers,
         },
     };
-    if (!IsViewTypeCompatible(info.type, image.info.type)) {
-        LOG_ERROR(Render_Vulkan, "image view type {} is incompatible with image type {}",
-                  magic_enum::enum_name(info.type), magic_enum::enum_name(image.info.type));
-    }
+    // A shader binding is vetted where its image is found; here only what no view of any use can be.
+    const ViewVerdict verdict = ValidateImageView(instance, info, image, ViewUse::Attachment);
+    ASSERT_MSG(verdict == ViewVerdict::Valid,
+               "Invalid image view of {:#x}: {}; view {} levels {}+{} layers {}+{}, image {} {}x{}x{} "
+               "levels {} layers {}",
+               image.info.guest_address, ViewVerdictName(verdict), magic_enum::enum_name(info.type),
+               info.range.base.level, info.range.extent.levels, info.range.base.layer,
+               info.range.extent.layers, magic_enum::enum_name(image.info.type),
+               image.info.size.width, image.info.size.height, image.info.size.depth,
+               image.info.resources.levels, image.info.resources.layers);
 
     auto [view_result, view] = instance.GetDevice().createImageViewUnique(image_view_ci);
     ASSERT_MSG(view_result == vk::Result::eSuccess, "Failed to create image view: {}",

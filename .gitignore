@@ -51,3 +51,13 @@ eboot.bin
 # Lobby Worker: Wrangler cache and Node packages (nothing is installed by the repository)
 /server/lobby/.wrangler/
 /server/lobby/node_modules/
+
+# Local AI agent instructions
+/AGENTS.md
+/AGENTS.override.md
+/CLAUDE.md
+/CLAUDE.local.md
+/GEMINI.md
+/.github/copilot-instructions.md
+/.agents/rules/general.md
+/.ai-instructions/

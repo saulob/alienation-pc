@@ -470,6 +470,103 @@ void TestEarlySubmitClockOverheadInHeavyScenes() {
     }
 }
 
+struct FrameModel {
+    u32 draws;
+    u64 draw_ns, wait_ns_per_frame, flush_ns;
+    bool report_cost; // false: the policy never learns what a flush cost (no budget, as before ALN-XALW6H)
+};
+
+struct ModelResult {
+    double flushes_per_frame = 0, flush_ms_per_frame = 0;
+    u32 max_flushes = 0;
+};
+
+// Guest frames as the rasterizer drives the policy: a readback wait of the frame's size, one command after another,
+// every flush costing flush_ns. The first 50 frames settle the estimate; the next 150 are measured.
+ModelResult RunFrames(const FrameModel& model) {
+    Early::Policy policy;
+    FakeClock clock;
+    u64 tick = 1, waits = 0, flushes = 0;
+    ModelResult result;
+    for (u32 frame = 0; frame < 200; ++frame) {
+        waits += model.wait_ns_per_frame;
+        u32 frame_flushes = 0;
+        for (u32 d = 0; d < model.draws; ++d) {
+            clock.now += std::chrono::nanoseconds(model.draw_ns);
+            if (policy.OnCommand(tick, waits, clock)) {
+                ++tick;
+                ++frame_flushes;
+                clock.now += std::chrono::nanoseconds(model.flush_ns);
+                if (model.report_cost) {
+                    policy.OnFlushed(model.flush_ns);
+                }
+            }
+        }
+        policy.EndGuestSubmission(waits);
+        ++tick;
+        if (frame >= 50) {
+            flushes += frame_flushes;
+            result.max_flushes = std::max(result.max_flushes, frame_flushes);
+        }
+    }
+    result.flushes_per_frame = double(flushes) / 150.0;
+    result.flush_ms_per_frame = result.flushes_per_frame * double(model.flush_ns) / 1e6;
+    return result;
+}
+
+// ALN-XALW6H, modeled (no GPU, no game): the reported scene of ~4275 draws a frame at ~4 us each with about one
+// 0.94 ms readback wait a frame and the 42 us a flush measured in a local session. Before the budget every frame hit the
+// cap of 32 flushes; with it the flushes stay within a quarter of the wait they could shorten.
+void TestEarlySubmitBudgetInCpuBoundScene() {
+    const FrameModel legacy{4275, 4'000, 940'000, 42'000, false};
+    const FrameModel budgeted{4275, 4'000, 940'000, 42'000, true};
+    const ModelResult before = RunFrames(legacy);
+    const ModelResult after = RunFrames(budgeted);
+    std::printf("  ALN-XALW6H modeled 4275 draws, 0.94 ms waits: %.1f flushes (%.2f ms) a frame before, %.1f (%.2f ms) "
+                "with the budget\n",
+                before.flushes_per_frame, before.flush_ms_per_frame, after.flushes_per_frame, after.flush_ms_per_frame);
+    CHECK(before.flushes_per_frame >= 28.0 && before.max_flushes == Early::MaxFlushesPerSubmission);
+    CHECK(after.flushes_per_frame >= 1.0 && after.flushes_per_frame <= 6.5);
+    CHECK(after.flush_ms_per_frame <= 0.94 / Early::BudgetDivisor + 0.042 + 1e-9);
+    CHECK(after.flush_ms_per_frame < before.flush_ms_per_frame / 4.0);
+}
+
+// Waits the GPU makes long keep the flushing early submission was made for, up to the cap.
+void TestEarlySubmitBudgetKeepsLongWaits() {
+    const ModelResult deck = RunFrames({1500, 8'000, 8'000'000, 100'000, true});
+    CHECK(deck.flushes_per_frame >= 15.0 && deck.max_flushes <= Early::MaxFlushesPerSubmission);
+    const ModelResult long_wait = RunFrames({4275, 4'000, 60'000'000, 100'000, true});
+    CHECK(long_wait.max_flushes == Early::MaxFlushesPerSubmission && long_wait.flushes_per_frame >= 30.0);
+    std::printf("  ALN-XALW6H modeled Deck: %.1f flushes a frame at 8 ms waits, %.1f at 60 ms\n", deck.flushes_per_frame,
+                long_wait.flushes_per_frame);
+}
+
+// The first flush of an armed guest submission is never refused, however expensive; the budget starts over with the
+// next guest submission, and a submission held at the budget is counted once.
+void TestEarlySubmitBudgetPerGuestSubmission() {
+    Early::Policy policy;
+    FakeClock clock;
+    u64 tick = 1, waits = Wait;
+    u32 flushes = 0;
+    for (u32 submission = 0; submission < 3; ++submission) {
+        flushes = 0;
+        for (u32 i = 0; i < 400; ++i) {
+            clock.now += std::chrono::milliseconds(1);
+            if (policy.OnCommand(tick, waits, clock)) {
+                ++tick;
+                ++flushes;
+                policy.OnFlushed(50'000'000);
+            }
+        }
+        CHECK(flushes == 1);
+        policy.EndGuestSubmission(waits);
+        ++tick;
+        waits += Wait;
+    }
+    const auto stats = policy.GetStats();
+    CHECK(stats.flushes == 3 && stats.flush_ns == 150'000'000 && stats.budget_limited == 3);
+}
+
 void Add(std::atomic<u64>& counter, u64 value) {
     counter.fetch_add(value, std::memory_order_relaxed);
 }
@@ -496,6 +593,8 @@ void TestReadbackLine() {
     Add(counters.full_overwrites, 2);
     Add(counters.full_overwrite_bytes, 8192);
     Add(counters.early_submits, 900);
+    Add(counters.early_submit_ns, 37'800'000);
+    Add(counters.early_submit_limited, 12);
     const auto lines = reporter.Poll(start + std::chrono::seconds(60), false, counters);
     CHECK(lines.size() == 2);
     if (lines.size() == 2) {
@@ -503,8 +602,9 @@ void TestReadbackLine() {
         CHECK(lines[1] ==
               "GPU buffer readbacks, last 60 s: 33650 requests (33600 write faults, 30 reads, 20 invalidations), "
               "33601 GPU waits (33500 blocked, 21760.0 ms, max 21747.50 ms, avg 0.65 ms), 2150464.0 KiB, 49 without "
-              "GPU data, 3 batched, 2 full overwrites (8.0 KiB), 900 early submissions; session: 33650 requests, 33601 "
-              "GPU waits (21760.0 ms, max 21747.50 ms), 2 full overwrites, 900 early submissions");
+              "GPU data, 3 batched, 2 full overwrites (8.0 KiB), 900 early submissions (37.8 ms submitting, 12 guest "
+              "submissions at the time budget); session: 33650 requests, 33601 GPU waits (21760.0 ms, max 21747.50 "
+              "ms), 2 full overwrites, 900 early submissions (37.8 ms submitting)");
     }
     // The next window has its own maximum; the session keeps the largest.
     Add(counters.downloads, 1);
@@ -609,12 +709,17 @@ void TestSources() {
     CHECK(end.find("early_submit.OnCommand(scheduler.CurrentTick(), readback_wait_ns") < end.find("scheduler.Flush();"));
     CHECK(Has(end, "counters.early_submits.fetch_add(1"));
     CHECK(!Has(end, "Finish(") && !Has(end, "Wait("));
+    // ALN-XALW6H: the flush is timed and its cost reaches the policy and the readbacks line.
+    CHECK(end.find("scheduler.Flush();") < end.find("early_submit.OnFlushed(spent);") &&
+          Has(end, "counters.early_submit_ns.fetch_add(spent"));
+    CHECK(Has(Function(raster, "void Rasterizer::OnSubmit("),
+              "counters.early_submit_limited.store(early_submit.GetStats().budget_limited"));
     const std::string submit = Function(raster, "void Rasterizer::OnSubmit(");
     CHECK(submit.find("DrainDrawPipe();") < submit.find("early_submit.EndGuestSubmission("));
     CHECK(Has(toggles, "EarlySubmit = 1ull << 53"));
     const std::string early = ReadSource("gpu/shim/aln_early_submit.h");
     CHECK(Has(early, "MaxFlushesPerSubmission") && Has(early, "flushes_this_submission_") &&
-          Has(early, "flushed_since_end_"));
+          Has(early, "flushed_since_end_") && Has(early, "BudgetDivisor"));
 
     // The CLANG64 include-order correction stays.
     CHECK(Has(cmake, "cmake_path(NORMAL_PATH dir OUTPUT_VARIABLE norm_dir)"));
@@ -639,6 +744,9 @@ int main() {
     TestEarlySubmitNeverEmpty();
     TestEarlySubmitLimit();
     TestEarlySubmitClockOverheadInHeavyScenes();
+    TestEarlySubmitBudgetInCpuBoundScene();
+    TestEarlySubmitBudgetKeepsLongWaits();
+    TestEarlySubmitBudgetPerGuestSubmission();
     TestReadbackLine();
     TestWaitMaximumIsExact();
     TestSources();

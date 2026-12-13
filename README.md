@@ -38,10 +38,12 @@ Release notes, including known issues: [docs/releases](docs/releases).
 - **Built-in Bug Report page** with a previewed, filtered log. See [Bug Report](#bug-report)
 - **4K internal render resolution** (480p to 4K), separate from the window size
 - **True Ultrawide** (experimental) with 21:9 and 32:9
-- **One Frame rate setting**: 30 FPS (Original, Recommended), 60 FPS (Enhanced), and 90 / 120 / 144 / 165 / 240 / Unlimited with repeated frames. See [Frame rate](#frame-rate)
+- **One Frame rate setting**: 30 FPS (Original), 60 FPS, and 90 / 120 / 144 / 165 / 240 / Unlimited with repeated frames. See [Frame rate](#frame-rate)
 - **Vulkan**, **SMAA**, **FSR 1** with **RCAS**, **anisotropic filtering** and **VSync**. See [Graphics and display](#graphics-and-display)
 - **Xbox prompts**, **PlayStation and Xbox controllers** and **keyboard**
 - **Skip Intro**, and **Exit Game** as the last row of the Options and Select Campaign menus, in the game's language
+- **Unlock UNX Assignments Early**: an optional Gameplay setting, off by default, that shows BATTLES > UNX ASSIGNMENTS before World Level 2. It is not a cheat: it only lowers the game's own world level checks for that screen, never changes a save and never marks a character as modified. The assignments themselves need **Online play** On. See [UNX Global Matrix](docs/UNX.md#unlock-unx-assignments-early)
+- **Rankings**, on the launcher's Rankings page: the Country, Ark Ship, Invasion and League rankings of the original game, read from the same online service the game uses (see [Rankings](#rankings))
 - **Trophies**, local and offline on this PC, on the launcher's Trophies page
 - **Portable saves**: the game, saves, settings and logs stay beside the program
 - **Built-in updater** that offers new releases from this repository and never touches the game, saves or settings
@@ -69,8 +71,8 @@ The **Frame rate** option (Gameplay page of the launcher and of the in-game Opti
 
 | Choice | Gameplay | Shown |
 | --- | --- | --- |
-| **30 FPS (Original, Recommended)**, the default | 30, as on the PlayStation 4 | up to 30 a second in gameplay and 60 in menus, as on the PlayStation 4 |
-| **60 FPS (Enhanced)** | 60 | up to 60 a second |
+| **30 FPS (Original)**, the default | 30, as on the PlayStation 4 | up to 30 a second in gameplay and 60 in menus, as on the PlayStation 4 |
+| **60 FPS** | 60 | up to 60 a second |
 | **90, 120, 144, 165, 240 FPS** or **Unlimited** | 60 | the chosen rate, by repeating the latest frame |
 
 30 FPS is the original game speed and is recommended for better stability and fewer slowdowns; higher frame rates require more performance. The game never catches up a frame it could not make in time, so a computer that cannot keep 60 during gameplay plays in slow motion. 30 FPS lowers that risk, but does not prevent every slowdown or crash.
@@ -166,7 +168,8 @@ The launcher's **Online** page provides:
 
 - an **Online play** switch (with it Off the game runs fully offline) and your **Online name**
 - your **Friend Code**, **Friends** and **friend requests**
-- the public **Lobby** and public rooms, with **Join**
+- **Hosting Preferences** (Online > Settings): **Default Visibility** and **Allow Invasion**, saved with Use Game Setting as the default. They are the starting choice of the mission screen and of the squad it creates, applied when the game starts with Online play on (the saved game options are not changed); the options in the game stay changeable and keep your change until you restart the game. Hardcore invasion cannot be turned off, and Invite Only missions never allow it. Not yet verified in a running game
+- the **Lobby**, one list of players and the public squads they host, with **Join**, each squad's invasion state (Invasion Allowed, Disabled or In Progress), **Invade** (see below) and **Add Friend**
 - **Connection status** and a **Connection test**
 - **invitations**, with **Accept and play**
 
@@ -187,13 +190,38 @@ How it works:
 
 In game, the squad menus offer Create Squad, Join Squad, Friends only, Invite only and Invite friends.
 
-**Testing notes:** online 2-player games have been played by hand. Squads of 3 and 4 players are verified headlessly (protocol, rooms, invitations, relay) and have had less manual gameplay testing. Leaderboards, weekly missions, leagues and the UNX Global Matrix features are unavailable. Technical details and known limits: [docs/ONLINE.md](docs/ONLINE.md).
+**Invasion (player versus player):** the game's own invasion, served by the port's online service. Only the host's game decides whether its squad can be invaded: its in-game invasion option, which starts from the launcher's Hosting Preferences and then follows any change made in the game. Only a Normal mode character invades, Hardcore, Friends Only and Invite Only squads are never invaded, a squad has at most one invader, and only a verified character without cheats may invade. A cooperative Join never depends on the invasion setting.
+
+- **In the launcher:** the Lobby's **Join** and **Invade** on a public squad start the game and enter it, cooperatively or as its invader. **Find Invasion** beside Refresh lobby lists only the squads you can invade (in 1.00 and the KR build only squads of one or two players; in 1.06 the host's level must be known and yours at most one above it); you choose one with its **Invade**, nothing starts by itself. Hover a disabled Invade to see why.
+- **In the game:** on the Battles world map and the regional map, other players' public squads appear on their mission's **JOIN OR START A NEW MISSION** screen. Cross (A with Xbox button prompts) joins a squad, Square (X) invades it with Invade Mission; the game applies its own conditions (world level, members, and in 1.06 the host's level). As in the original game there is no global search of its own in the game.
+- **Gameplay:** the invasion match is the game's own PvP. When the invader leaves, the squad's seat is released and it can be invaded again. The game submits its own Invasion and Defense scores; the online service stores one only for a player it admitted on that side of an invasion. An Invade is never turned into a cooperative Join. If an Invade is refused, you can still join that squad yourself right away: accept an invitation to it in the game, or close the game and use **Join** in the launcher. If you accept an invitation while an Invade is still joining, that Invade is cancelled, opens neither Invasion board and you join the squad as a member. An Invade that loses its connection before the host lets you in opens neither board either.
+- **Tested:** played by hand on Windows with CUSA00062 1.06, two independent game instances on one PC: squad discovery on the maps, Invade, the online service's admission of the invader, a direct P2P connection, the PvP match, the stored Invasion and Defense scores, the seat release, the online services reconnecting, each controller driving only its own instance, and cooperative Join. Not yet played: two PCs over the Internet, CUSA00062 1.00 and CUSA04430 1.00 (covered by automated tests only), Linux and DLC content.
+
+**Testing notes:** online 2-player games have been played by hand. Squads of 3 and 4 players are verified headlessly (protocol, rooms, invitations, relay) and have had less manual gameplay testing. Weekly missions (TSS) and the UNX global missions are unavailable; the UNX online missions (the squads the Battles map lists while UNX is online) are served by the port's online service and were seen live in the CUSA00062 1.06 invasion test. Technical details and known limits: [docs/ONLINE.md](docs/ONLINE.md).
 
 <img width="1344" height="795" alt="2026-11-13_18-06" src="https://github.com/user-attachments/assets/d945d243-91bb-44ab-b114-f2f52b2ac0e3" />
+
+## Rankings
+
+The launcher's **Rankings** page (below **Online**) shows the original game's rankings. It reads the same online service and the same data as the in-game RANKINGS screens, so equal filters give equal results in both. It needs **Online play** On: with it Off, nothing is sent and no account is registered.
+
+Above the tabs, summary cards show **Ranked Countries**, your **Country Rank**, your **Current League** and your **League Rank**; a card the service has not answered is left out, never shown as zero. The tabs, the time of the last update and **Refresh** share one row. Ranking tables mark places 1 to 3 with gold, silver and bronze medals, your own row with a star, and use **Show Me** to jump to your entry. Every ranking lists only verified characters (**Clean Play Only**).
+
+- **Country**: a **Your Country / Region** card, then Rank, flag, country or region name and Average XP. Your country is the one saved on the Online page; it is never guessed. The average is per ranked player over all counted missions; no weekly period applies.
+- **Ark Ship**: a compact filter row (**Squad Type**: 1 Bio-specialist, 1 Tank, 1 Saboteur, 2, 3 and 4 Players; **Normal** or **Hardcore**; **Global** or **Friends Only**), cards for your rank, score, date and the number of ranked players on that board, then Rank, Player, Score and Date. The original board title is "Mothership rounds cleared"; the column is Score.
+- **Invasion**: the same layout for the two Invasion boards (**Invasion** and **Defense**) with **Global** or **Friends Only**. Both boards have stored a score in a manual test (see Invasion above for what was tested); a submission the service answers is not always a stored score.
+- **Leagues**: cards for your current league, your rank, the round countdown and your zone, the group's table with its Promotion, Staying and Relegation zones, and a compact league ladder beside it (a row above it when the page is narrow) with yours highlighted, higher leagues first. The nine tiers carry the game's own names for the game version the launcher is set to: Bronze, Silver, Gold, Platinum, Diamond, Warrior, Expert, Master and Elite for 1.06, and Recruit, Trainee, Grunt, Fighter, Soldier, Warrior, Expert, Master and Elite for the Asian build; a version without leagues shows Tier 0 to Tier 8. Names are the English ones. Promotion rewards are applied by the game itself, and league emblems are game artwork that is not shipped or shown.
+- **My Records**: your online name, country and character status (verified, not verified or modified), cards for your country ranking, current league, league position and score, the Ark Ship and Invasion boards you are ranked on, ranking eligibility and Share statistics, and the Ark Ship and Invasion results the service holds for you. Alienation keeps no separate local ranking records.
+
+Refresh: the page reads the service when it opens and when a filter changes, and the **Refresh** button reads it again; there is no background polling. Pages show 20 entries. An empty board shows an empty state; a board is valid when nobody has ranked on it yet. The league countdown uses the service's clock and runs locally; the league is read again when its round ends.
+
+Who is ranked: only a character the game saw being created (verified) while **Share statistics** (Online page) is On. Older saves, characters touched by a cheat or an editor, and players who keep statistics private are saved but never ranked. Turning **Share statistics** off hides your entries from everyone's boards without deleting anything; turning it on again shows them again. While the launcher is online, a change is sent to the service at once; otherwise it reaches it when the game next signs in. The page only reads: it can never submit a score or change eligibility. Other players see your online name, country, rank and score, never your friend code, account token or saves. Details: [docs/UNX.md](docs/UNX.md#rankings-page).
 
 ## Controllers
 
 Xbox, PlayStation and other controllers that SDL3 knows work without setup, and so does the keyboard. If a controller does nothing, look in the log for `joystick without a gamepad mapping`: SDL sees the device but has no mapping for it, and the line gives its name, GUID and VID:PID. Add a standard [SDL GameControllerDB](https://github.com/mdqinc/SDL_GameControllerDB) line for that GUID, ending in `platform:Windows,` or `platform:Linux,`, to `user/gamecontrollerdb.txt` (beside `alienation.ini`) and restart the game. The file is optional, and a mapping set in `SDL_GAMECONTROLLERCONFIG` takes priority over it. The game never guesses a mapping.
+
+Controllers and the keyboard act only in the game window that has the focus. In an unfocused window held buttons, sticks and triggers read as released, and online play keeps running; after returning, release a button before it counts again. This does not apply under Gamescope (Steam Deck Game Mode), or when `SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1` is set. The game log records button changes automatically (`PadTrace` lines: time, process, controller, window focus), a few changes per line; a Bug Report keeps only the most recent ones.
 
 **F1** opens and closes the port's Options menu in game, and so does a controller shortcut, **L3 + R3** by default. To stop opening it by accident in combat, pick another one in the launcher's **Controls** page, **Controller shortcuts**, **Options Menu Shortcut**: **L3 + R3 (Original)**, **View / Back + D-pad Up**, **L1 + D-pad Up**, **R1 + D-pad Up** or **Off**. With any choice other than L3 + R3, L3 and R3 pressed together are normal game input again; with **Off** no controller combination opens the menu and F1 still does. Each button alone always reaches the game; once the whole combination is held, the game does not see those buttons until each one is released. It is saved as `controller_options_menu` in `alienation.ini` (`l3+r3`, `back+dpad_up`, `l1+dpad_up`, `r1+dpad_up` or `off`; a missing or unknown value means `l3+r3`) and applies at the next game start. The Options menu's Controls page shows the shortcut in use.
 
@@ -239,6 +267,7 @@ The launcher has a built-in **Bug Report** page.
 - **My reports** shows the status of the reports you sent from this PC; that list exists only on this PC. A message from the developer is marked **New reply** until you open that report.
 - When a possible fix is ready, the report shows **Awaiting player test** and asks **Did this fix the issue?** Answer **Yes, fixed** or **No, still happening**; only your answer is sent, with the launcher version and game build. If it still happens, **Send a new report** takes you back to the form so you can choose a current log.
 - A crash dump goes only with the log of its own session, when you leave **Attach crash report** checked; if its upload fails, **Retry crash report upload** sends it to the same report.
+- When the graphics driver supplies a fault binary for a GPU crash, the game saves it beside the session log as `<session>.gpufault.bin`, numbered when that name is taken. It stays on your computer and is never uploaded.
 
 How reports work and what they contain: [docs/ONLINE.md](docs/ONLINE.md#bug-reports).
 

@@ -10,6 +10,7 @@ import struct
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / 'scripts'))
 import prepare_image  # noqa: E402
 from ps4_module import read_module  # noqa: E402

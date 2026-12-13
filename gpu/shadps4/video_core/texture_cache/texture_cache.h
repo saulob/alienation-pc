@@ -30,6 +30,7 @@
 #include "video_core/multi_level_page_table.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
+#include "video_core/texture_cache/image_reuse.h"
 #include "video_core/texture_cache/image_gc.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/sampler.h"
@@ -120,6 +121,13 @@ public:
     /// Marks an image as dirty if it exists at the provided address.
     void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
 
+    /// aln: a buffer write that leaves overlapping images as they are (ReadTargetTexel ordering).
+    void NoteBufferWrite(VAddr address, size_t size);
+
+    /// aln: serves a texel read of a render target (texel_readback.h): `dst` receives the 4 bytes once
+    /// the GPU completes. False when `src` is not such a texel. Only from the GPU command thread.
+    bool ReadTargetTexel(VAddr dst, VAddr src);
+
     /// Evicts any images that overlap the unmapped range.
     void UnmapMemory(VAddr cpu_addr, size_t size);
 
@@ -170,17 +178,12 @@ public:
     /// Retrieves the depth target with specified properties
     [[nodiscard]] ImageView& FindDepthTarget(ImageId image_id, const ImageDesc& desc);
 
+    /// Links the stencil plane of a depth surface to its depth image.
+    void AssociateStencil(ImageId depth_id, const ImageInfo& depth_info);
+
     /// aln: whether UpdateImage has nothing to do for this image (its fast path).
     [[nodiscard]] bool IsUpToDate(ImageId image_id) const {
-        const Image& image = slot_images[image_id];
-        const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
-                              .load(std::memory_order_acquire);
-        constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
-        constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
-        constexpr u32 Aliased = static_cast<u32>(ImageFlagBits::Aliased);
-        return (flags & (Dirty | Registered | Aliased)) == Registered &&
-               image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
-               image.lru_touched_tick == gc_tick;
+        return IsImageCurrent(slot_images[image_id], gc_tick);
     }
 
     /// Updates image contents if it was modified by CPU.
@@ -189,20 +192,9 @@ public:
         // Every texture binding comes here; the mutex (shared with the fault handlers of the
         // guest threads) was ~3% of the GPU thread. Flags are read atomically: an invalidation
         // racing with this check races the same way with the locked path.
-        if (!AlnToggle::Disabled(AlnToggle::UpdateImageFastPath)) {
-            const Image& image = slot_images[image_id];
-            const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
-                                  .load(std::memory_order_acquire);
-            constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
-            constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
-            // Images sharing memory with another take the locked path: SynchronizeAlias.
-            constexpr u32 Aliased = static_cast<u32>(ImageFlagBits::Aliased);
-            if ((flags & (Dirty | Registered | Aliased)) == Registered &&
-                image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
-                image.lru_touched_tick == gc_tick &&
-                (!image.cpu_rewritten || image.rewrite_tick == gc_tick)) {
-                return;
-            }
+        if (!AlnToggle::Disabled(AlnToggle::UpdateImageFastPath) &&
+            IsImageCurrent(slot_images[image_id], gc_tick)) {
+            return;
         }
         std::scoped_lock lock{mutex};
         Image& image = slot_images[image_id];
@@ -218,6 +210,7 @@ public:
     /// aln: a GPU write to the image (render target, storage): images sharing its memory
     /// copy from it before their next read (from cuesta4/shadPS4, eltutz).
     void PublishAliasWrite(ImageId image_id);
+    void StampBufferWrite(Image& image, VAddr address, size_t size);
 
     /// Resolves overlap between existing cache image and pending merged image
     [[nodiscard]] std::tuple<ImageId, int, int> ResolveOverlap(const ImageInfo& info,
@@ -259,11 +252,12 @@ public:
     }
 
     /// Get the associated depth stencil image if it is still valid and holds `view_range`.
-    ImageId GetAssociatedDepth(Image& image, const SubresourceRange& view_range) {
+    ImageId GetAssociatedDepth(Image& image, const SubresourceRange& view_range,
+                               AmdGpu::ImageType view_type) {
         const Image* depth = image.depth_id && slot_images.is_allocated(image.depth_id)
                                  ? &slot_images[image.depth_id]
                                  : nullptr;
-        switch (ResolveDepthLink(image, depth, view_range)) {
+        switch (ResolveDepthLink(image, depth, view_range, view_type)) {
         case DepthLink::Redirect:
             return image.depth_id;
         case DepthLink::Stale:
@@ -455,6 +449,7 @@ private:
     }
 
     void GarbageCollectImages();
+    void PublishMemorySnapshot(u64 budget_now, const GcLimits& limits);
     void GarbageCollectSamplers();
 
 private:
@@ -472,7 +467,9 @@ private:
     std::unordered_set<ImageId> download_images;
     u64 total_used_memory = 0;
     GcReport gc_report;
+    GcSessionLog gc_session;
     EvictionHistory eviction_history;
+    std::chrono::steady_clock::time_point memory_snapshot_at{};
     /// Device bytes of deleted images whose destruction is still deferred; the driver's usage
     /// figure still contains them.
     std::atomic<u64> pending_release_bytes{0};
@@ -480,7 +477,7 @@ private:
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;
-    u64 pressure_gc_ceiling = 0;
+    GcMemoryThresholds startup_gc_thresholds{};
     u64 total_used_samplers = 0;
     u64 trigger_gc_samplers = 0;
     u64 pressure_gc_samplers = 0;
@@ -529,8 +526,7 @@ private:
     tsl::robin_map<VAddr, AliasState> alias_states;
     std::atomic<u64> alias_generation{};
     [[nodiscard]] bool IsLiveImage(ImageId image_id, u64 image_uid) const {
-        return image_id && slot_images.is_allocated(image_id) &&
-               slot_images[image_id].image_uid == image_uid;
+        return VideoCore::IsLiveImage(slot_images, image_id, image_uid);
     }
     template <typename Func>
     void ForEachAlias(const Image& image, Func&& func);
@@ -551,6 +547,7 @@ private:
         u32 layers = 0;
         u64 generation = ~0ULL;
         ImageId image_id{};
+        u64 image_uid = 0;
         int view_mip = -1;
         int view_slice = -1;
     };

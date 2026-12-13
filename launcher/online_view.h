@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "net/connection_test.h"
+#include "net/invasion_find.h"
 #include "net/json.h"
 
 namespace aln {
@@ -21,12 +22,14 @@ enum class OnlineSection {
     kFriendRequests,
     kInvitations,
     kOnlineName,
+    kUnxCountry,
+    kUnxStatistics,
+    kHostingPreferences,
     kFriendCode,
     kConnectionTest,
     kFriends,
-    kPublicRooms,
     kLobbyVisibility,
-    kLobbyPlayers
+    kLobbyList
 };
 
 enum class OnlineTab { kSettings, kFriends, kLobby };
@@ -34,8 +37,7 @@ inline constexpr OnlineTab kOnlineTabs[] = {OnlineTab::kSettings, OnlineTab::kFr
 const char* OnlineTabLabel(OnlineTab tab);
 
 // With online play off only its switch is shown; on, the tabs and the sections of the selected one follow it.
-std::vector<OnlineSection> OnlinePageSections(bool on, OnlineTab tab, size_t friend_requests, bool lobby_visible,
-                                              size_t invitations = 0);
+std::vector<OnlineSection> OnlinePageSections(bool on, OnlineTab tab, size_t friend_requests, size_t invitations = 0);
 
 // `on` is the effective state: ALN_ONLINE, when set, wins over the saved switch and locks it.
 struct OnlinePlaySwitch {
@@ -145,10 +147,21 @@ struct PublicRoom {
     std::string session; // its NP session, for Join; empty when it cannot be joined
     // The game's searchable room attributes: 0x4d game_mode (bit 0 hardcore), 0x4f world_level; -1 when not set.
     int game_mode = -1, world_level = -1;
+    // From the host's room description (lobby invasion.js): "allowed", "disabled", "active", or empty when unknown.
+    std::string invasion = {};
+    bool invadable = false;
+    std::string host_player = {}; // the host's lobby listing handle, only when the host and the reader are both listed
 };
 std::vector<PublicRoom> ReadPublicRooms(const net::Json& rows);
-// "2/4 players · Joinable · Hardcore · World level 3 · v0.1.0 · 5 min"
+// "2/4 players · Joinable · Hardcore · World level 2 · Invasion Allowed · v0.1.0 · 5 min"
 std::string PublicRoomStatus(const PublicRoom& room);
+// The room as net::invasion_blocker judges it: one judgement for Invade and Find Invasion.
+net::InvasionRoom InvasionRoomOf(const PublicRoom& room);
+// Why Invade cannot be chosen for this room, or empty when it can; `invasion_version` is the lobby's (0: none), `build`
+// this PC's game build. The character is not known here: the lobby and the game judge it when the invader joins.
+std::string InvadeBlocker(const PublicRoom& room, int invasion_version, const std::string& build);
+// Find Invasion: the rooms whose Invade can be chosen (InvadeBlocker empty), in list order; none without Invasion.
+std::vector<PublicRoom> InvadableRooms(const std::vector<PublicRoom>& rooms, int invasion_version, const std::string& build);
 std::string FriendRequestText(const OnlinePlayer& sender);
 
 // A squad invitation from a friend, as invite.list and the invite.received event give it.
@@ -165,8 +178,9 @@ std::vector<SquadInvitation> ReadSquadInvitations(const net::Json& rows);
 std::string SquadInvitationText(const SquadInvitation& invitation, const std::string& local_build);
 bool CanAcceptInvitation(const SquadInvitation& invitation, const std::string& local_build);
 
-// The online_join.ini text the game reads at start.
-std::string PendingJoinText(const std::string& session, const std::string& invitation, int64_t unix_seconds);
+// The online_join.ini text the game reads at start; `invade` asks the game to join as the invader.
+std::string PendingJoinText(const std::string& session, const std::string& invitation, int64_t unix_seconds,
+                            bool invade = false);
 
 // What the lobby says this player is to the one reading the list.
 enum class LobbyRelation { kNone, kPending, kFriend, kIncoming };
@@ -176,6 +190,7 @@ struct LobbyPlayer {
     std::string name;
     std::string version; // empty from a client that did not say
     LobbyRelation relation = LobbyRelation::kNone;
+    std::string country = {}; // lowercase ISO 3166 alpha-2; empty unless the player shares statistics
 };
 
 // Requests to answer first, then pending, friends and everyone else, by name within each.
@@ -183,6 +198,7 @@ void SortLobbyPlayers(std::vector<LobbyPlayer>& players);
 // The rows of lobby.list "players", sorted.
 std::vector<LobbyPlayer> ReadLobbyPlayers(const net::Json& rows);
 std::string LobbyVersionLabel(const LobbyPlayer& player);
+
 std::string LobbyUpdatedText(int minutes);
 
 struct LobbyAction {
@@ -193,6 +209,54 @@ struct LobbyAction {
 };
 LobbyAction LobbyActionOf(LobbyRelation relation);
 
+// One row of the unified Lobby: a listed player, the public room somebody hosts, or both. A room joins the player who
+// hosts it through the host's listing handle, never through the displayed name; a room whose host is not listed (or that
+// the reader cannot match) stays an entry of its own, and so does every further room of one host.
+struct LobbyEntry {
+    std::string name;
+    std::string player; // the listing handle; empty for a host known only through the room
+    std::string country;
+    std::string version;
+    LobbyRelation relation = LobbyRelation::kNone;
+    bool listed = false;
+    bool hosting = false;
+    PublicRoom room = {};
+};
+std::vector<LobbyEntry> MergeLobby(const std::vector<LobbyPlayer>& players, const std::vector<PublicRoom>& rooms);
+// Find Invasion's Lobby: the rows of MergeLobby that host a squad this player may invade (InvadableRooms), nothing else.
+std::vector<LobbyEntry> InvasionLobby(const std::vector<LobbyPlayer>& players, const std::vector<PublicRoom>& rooms,
+                                      int invasion_version, const std::string& build);
+// The whole status in one line, for text only readers: the primary line and the indicators joined with " · ".
+std::string LobbyEntryStatus(const LobbyEntry& entry);
+
+// How long the room has been open: "Room just opened", "Room opened 28 min ago", "Room opened 2 h ago", "Room opened 3
+// days ago". The time since the room opened, never a mission or player duration.
+std::string RoomOpenedText(int minutes);
+
+// One indicator of an entry's second line: its words, how it is coloured and the small mark before it.
+enum class LobbyTone { kGood, kWarn, kDanger, kMuted };
+enum class LobbyMark { kNone, kShield, kSwords, kClock };
+struct LobbyIndicator {
+    std::string text;
+    LobbyTone tone = LobbyTone::kMuted;
+    LobbyMark mark = LobbyMark::kNone;
+};
+// An entry's two lines. Primary: "In a squad · 1/4 players · Normal · v0.2.2" (or "Online · v0.2.2" without a room), plain.
+// Indicators of a room: Joinable or Full, the invasion state when the host's game says it, and the room's age.
+struct LobbyEntryLines {
+    std::string primary;
+    std::vector<LobbyIndicator> indicators;
+};
+LobbyEntryLines LobbyEntryLinesOf(const LobbyEntry& entry);
+
+// The buttons beside an entry, each with the reason it cannot be pressed (empty when it can).
+struct LobbyEntryActions {
+    std::string join_blocker, invade_blocker;
+    LobbyAction friend_action;
+    std::string friend_blocker; // why Add Friend cannot be used, when the entry has no handle
+};
+LobbyEntryActions LobbyEntryActionsOf(const LobbyEntry& entry, int invasion_version, const std::string& build);
+
 // When the Lobby list is read: rarely by itself, at once for a friend event or the button, one read at a time.
 class LobbyRefresh {
 public:
@@ -202,30 +266,33 @@ public:
     static constexpr double kRetrySeconds = 30.0;
 
     bool active() const { return active_; }
+    // Only a refresh the player asked for shows as Refreshing; automatic ones keep the button and the list as they are.
+    bool manual() const { return manual_; }
     bool Due(double now) const { return !active_ && now >= next_; }
     void Start(double now) {
         active_ = true;
         started_ = now;
         next_ = now + kAutoSeconds;
     }
-    void Finish() { active_ = false; }
+    void Finish() { active_ = manual_ = false; }
     void Fail(double now) {
-        active_ = false;
+        active_ = manual_ = false;
         next_ = next_ < now + kRetrySeconds ? next_ : now + kRetrySeconds;
     }
     void Soon(double now) { next_ = now; }
     bool Manual(double now) {
         if (active_ || now - started_ < kManualGapSeconds) return false;
         next_ = now;
+        manual_ = true;
         return true;
     }
     void Reset() {
-        active_ = false;
+        active_ = manual_ = false;
         next_ = 0;
     }
 
 private:
-    bool active_ = false;
+    bool active_ = false, manual_ = false;
     double next_ = 0;
     double started_ = -1e9;
 };

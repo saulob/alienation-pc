@@ -3,6 +3,7 @@
 #ifndef ALN_RUNTIME_PERF_H
 #define ALN_RUNTIME_PERF_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -12,6 +13,8 @@ extern "C" {
 
 void runtime_file_perf(uint64_t *read_count, uint64_t *read_bytes, uint64_t *read_time_ns);
 void runtime_savedata_perf(uint64_t *ops, uint64_t *ns);
+/* The level the game announced for its current mission (online missions only): copies it into out, returns its length. */
+size_t runtime_mission_name(char *out, size_t capacity);
 
 static inline uint64_t aln_runtime_perf_now_ns(void) {
     struct timespec t;

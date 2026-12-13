@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "aln_draw_load.h"
 #include "aln_early_submit.h"
 #include "aln_visual_diag.h"
 #include "common/recursive_lock.h"
@@ -161,7 +162,7 @@ private:
     void SampleGds(AlnVisualDiag::GdsSample& sample, bool final, bool detailed,
                    const std::vector<AlnVisualDiag::Event>& events, std::uint64_t first_frame,
                    std::uint64_t last_frame);
-    void RecordPass(const RenderState& state, bool general_feedback_loop);
+    void RecordPass(const GraphicsPipeline* pipeline, const RenderState& state, bool general_feedback_loop);
     void NoteImageUses();
     std::vector<std::string> VisualDiagHeader() const;
 
@@ -296,8 +297,7 @@ private:
     /// redirecting anything that records commands or touches the buffer cache.
     bool TexturesBindableOnHelper(const Shader::Info& stage, const PreparedStage* prepared);
     /// The depth-stencil image a sampled stencil texture redirects to, if any.
-    VideoCore::ImageId LinkedDepth(VideoCore::Image& image,
-                                   const VideoCore::SubresourceRange& view_range);
+    VideoCore::ImageId LinkedDepth(VideoCore::Image& image, const VideoCore::ImageViewInfo& view);
     static void RunTextureTask(void* rasterizer);
     static void JoinBindHelper(void* rasterizer);
 
@@ -522,6 +522,8 @@ private:
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
     std::unique_ptr<DrawPipe> draw_pipe;
     AlnEarlySubmit::Policy early_submit;
+    AlnDrawLoad::ShaderSampler draw_profile;
+    AlnDrawLoad::Reporter draw_load_report;
     AlnVisualDiag::Collector visual_diag;
 };
 

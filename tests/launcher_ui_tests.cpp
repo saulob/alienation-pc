@@ -35,13 +35,20 @@
 #include <imgui_internal.h>
 
 #include "aln_displays.h"
+#include "aln_launcher.h"
 #include "cheats_page.h"
+#include "country_flags.h"
 #include "graphics_cards.h"
 #include "settings.h"
 #include "incident_page.h"
 #include "launcher_quit.h"
+#include "net/countries.h"
+#include "net/hosting.h"
+#include "online_settings.h"
 #include "options.h"
 #include "placement.h"
+#include "rankings_page.h"
+#include "play_gate.h"
 #include "settings.h"
 #include "text_field.h"
 #include "trg/launcher.h"
@@ -274,6 +281,79 @@ void TestTracker() {
 struct TempFolder : TestTempDir {
     TempFolder() : TestTempDir("aln-launcher-ui") {}
 };
+
+// INV-C9F274: the Hosting Preferences keys: Use Game Setting by default and for a file without them, saved and read back,
+// a value that is not a choice is the game's own setting, and Reset puts them back.
+void TestHostingPreferences() {
+    TempFolder temp;
+    const fs::path file = temp.path / "alienation.ini";
+
+    LauncherSettings fresh(file);
+    net::OnlineConfig config = OnlineConfigOf(fresh);
+    CHECK(config.hosting_visibility == "game" && config.hosting_invasion == "game");
+
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << "online_enabled = 1\nonline_name = Saulo\n";
+    LauncherSettings old(file);
+    config = OnlineConfigOf(old);
+    CHECK(config.enabled && config.hosting_visibility == "game" && config.hosting_invasion == "game");
+
+    {
+        LauncherSettings settings(file);
+        CHECK(settings.SaveNow({{kHostingVisibilityKey, "friends"}, {kHostingInvasionKey, "off"}}));
+    }
+    LauncherSettings saved(file);
+    config = OnlineConfigOf(saved);
+    CHECK(config.hosting_visibility == "friends" && config.hosting_invasion == "off");
+    for (const char* choice : {"game", "public", "friends", "invite"}) CHECK(IsValidOnlineSetting(kHostingVisibilityKey, choice));
+    for (const char* choice : {"game", "on", "off"}) CHECK(IsValidOnlineSetting(kHostingInvasionKey, choice));
+    CHECK(!IsValidOnlineSetting(kHostingVisibilityKey, "everyone") && !IsValidOnlineSetting(kHostingInvasionKey, "friends"));
+    CHECK(!IsValidOnlineSetting(kHostingVisibilityKey, "") && !IsValidOnlineSetting(kHostingInvasionKey, "On"));
+
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << "hosting_visibility = everyone\nhosting_invasion = maybe\n";
+    LauncherSettings damaged(file);
+    config = OnlineConfigOf(damaged);
+    CHECK(config.hosting_visibility == "game" && config.hosting_invasion == "game");
+
+    LauncherSettings again(file);
+    again.Set(kHostingVisibilityKey, "invite");
+    again.Set(kHostingInvasionKey, "on");
+    again.ResetToDefaults();
+    config = OnlineConfigOf(again);
+    CHECK(config.hosting_visibility == "game" && config.hosting_invasion == "game");
+}
+
+// The choices the preferences turn into: the game's fields for each visibility, Hardcore and Invite Only rules, and a game
+// mode that is not known.
+void TestHostingStart() {
+    using namespace net;
+    constexpr HostMode normal = HostMode::kNormal, hardcore = HostMode::kHardcore, unknown = HostMode::kUnknown;
+    for (HostMode mode : {normal, hardcore, unknown}) {
+        const HostingStart start = HostingStartOf(HostVisibility::kGame, HostInvasion::kGame, mode);
+        CHECK(!start.visibility_set && !start.invasion_set);
+    }
+    HostingStart start = HostingStartOf(HostVisibility::kPublic, HostInvasion::kOff, normal);
+    CHECK(start.visibility_set && !start.friends_only && !start.is_private && start.invasion_set && !start.invasion_allowed);
+    start = HostingStartOf(HostVisibility::kFriendsOnly, HostInvasion::kOn, normal);
+    CHECK(start.friends_only && !start.is_private && start.invasion_set && start.invasion_allowed);
+    start = HostingStartOf(HostVisibility::kInviteOnly, HostInvasion::kOn, normal);
+    CHECK(start.is_private && !start.friends_only && start.invasion_set && !start.invasion_allowed);
+    start = HostingStartOf(HostVisibility::kInviteOnly, HostInvasion::kGame, normal);
+    CHECK(start.is_private && start.invasion_set && !start.invasion_allowed);
+    start = HostingStartOf(HostVisibility::kInviteOnly, HostInvasion::kGame, hardcore);
+    CHECK(start.is_private && !start.invasion_set);
+    // Hardcore invasion cannot be turned off: an explicit choice starts it allowed, Use Game Setting leaves the game's.
+    start = HostingStartOf(HostVisibility::kGame, HostInvasion::kOff, hardcore);
+    CHECK(start.invasion_set && start.invasion_allowed);
+    start = HostingStartOf(HostVisibility::kFriendsOnly, HostInvasion::kOn, hardcore);
+    CHECK(start.friends_only && start.invasion_set && start.invasion_allowed);
+    // A mode the screen does not name never starts invasion off.
+    start = HostingStartOf(HostVisibility::kGame, HostInvasion::kOff, unknown);
+    CHECK(!start.invasion_set);
+    start = HostingStartOf(HostVisibility::kPublic, HostInvasion::kOn, unknown);
+    CHECK(start.invasion_set && start.invasion_allowed);
+    CHECK(NormalizeHostVisibility("public") == "public" && NormalizeHostVisibility("PUBLIC") == "game" &&
+          NormalizeHostInvasion("on") == "on" && NormalizeHostInvasion("") == "game");
+}
 
 void TestSettingsRoundTrip() {
     TempFolder temp;
@@ -707,7 +787,7 @@ float SidebarBody(const LogicalWindow& window) {
 void TestSidebarScrollRange() {
     using namespace trg::layout;
     const int pages = int(std::size(kPageOrder));
-    CHECK(pages == 11 && kPageOrder[0] == PageId::kPlay && kPageOrder[pages - 1] == PageId::kAbout);
+    CHECK(pages == 12 && kPageOrder[0] == PageId::kPlay && kPageOrder[pages - 1] == PageId::kAbout);
 
     for (const LogicalWindow& window : kRoomyWindows) {
         const float body = SidebarBody(window), row = SidebarRowFor(pages, body);
@@ -1630,18 +1710,572 @@ const char* ImGuiTestEngine_FindItemDebugLabel(ImGuiContext*, ImGuiID) { return 
 namespace {
 } // namespace
 
+void TestUnlockUnxAssignmentsEarly(const fs::path& source) {
+    TempFolder temp;
+    const fs::path file = temp.path / "alienation.ini";
+    const std::string path = file.string();
+
+    CHECK(std::string(kUnlockUnxAssignmentsEarlyKey) == "unlock_unx_assignments_early");
+    CHECK(aln_unlock_unx_assignments_early(nullptr) == 0 && aln_unlock_unx_assignments_early("") == 0 &&
+          aln_unlock_unx_assignments_early(path.c_str()) == 0);
+    {
+        LauncherSettings settings(file);
+        CHECK(!settings.GetBool(kUnlockUnxAssignmentsEarlyKey, false));
+        CHECK(settings.Get(kUnlockUnxAssignmentsEarlyKey, "?") == "?");
+        settings.Set(kUnlockUnxAssignmentsEarlyKey, "1");
+        CHECK(settings.Get(kUnlockUnxAssignmentsEarlyKey, "?") == "1");
+        CHECK(settings.Save());
+    }
+    CHECK(ReadAll(file).find("unlock_unx_assignments_early") != std::string::npos);
+    CHECK(aln_unlock_unx_assignments_early(path.c_str()) == 1);
+    LauncherSettings reopened(file);
+    CHECK(reopened.GetBool(kUnlockUnxAssignmentsEarlyKey, false));
+    CHECK(SettingsSummary(reopened, nullptr, nullptr).find("Unlock UNX Assignments Early on") != std::string::npos);
+
+    reopened.ResetToDefaults();
+    CHECK(!reopened.GetBool(kUnlockUnxAssignmentsEarlyKey, true));
+    CHECK(reopened.Save());
+    CHECK(aln_unlock_unx_assignments_early(path.c_str()) == 0);
+    CHECK(SettingsSummary(LauncherSettings(file), nullptr, nullptr).find("Unlock UNX Assignments Early off") != std::string::npos);
+
+    for (const char* value : {"yes", "true", "on"}) {
+        std::ofstream(file, std::ios::binary | std::ios::trunc) << "unlock_unx_assignments_early = " << value << "\n";
+        CHECK(aln_unlock_unx_assignments_early(path.c_str()) == LauncherSettings(file).GetBool(kUnlockUnxAssignmentsEarlyKey, false));
+    }
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << "unlock_unx_assignments_early = maybe\n";
+    CHECK(aln_unlock_unx_assignments_early(path.c_str()) == 0);
+
+    const std::string app = ReadAll(source / "launcher" / "launcher.cpp");
+    const std::string gameplay = Between(app, "void PageGameplay(trg::Ui& ui) {", "void PageCheats(trg::Ui& ui) {");
+    CHECK(gameplay.find("ui.Toggle(\"Unlock UNX Assignments Early\", kUnlockUnxAssignmentsHelp, kUnlockUnxAssignmentsEarlyKey, false, "
+                        "\"Off\", \"On\");") != std::string::npos);
+    CHECK(app.find("\"Access UNX Assignments without completing the campaign or reaching World Level 2\"") != std::string::npos);
+    const std::string cheats = Between(app, "void PageCheats(trg::Ui& ui) {", "void PageOnline(");
+    CHECK(cheats.find("Assignments") == std::string::npos);
+}
+
+void TestPlayLifecycle(const fs::path& source) {
+    int saves = 0;
+    PlayGate gate;
+    CHECK(gate.Request(false, true, [&] { return ++saves > 0; }) == PlayRequest::kStarting && saves == 1);
+    CHECK(gate.starting());
+    CHECK(gate.Request(false, true, [&] { return ++saves > 0; }) == PlayRequest::kBusy && saves == 1);
+
+    PlayGate refused;
+    CHECK(refused.Request(true, true, [&] { return ++saves > 0; }) == PlayRequest::kBusy && !refused.starting());
+    CHECK(refused.Request(false, false, [&] { return ++saves > 0; }) == PlayRequest::kFilesNotReady && saves == 1);
+    CHECK(refused.Request(false, true, [] { return false; }) == PlayRequest::kSaveFailed && !refused.starting());
+    CHECK(refused.Request(false, true, [&] { return ++saves > 0; }) == PlayRequest::kStarting && saves == 2);
+    refused.Cancel();
+    CHECK(!refused.starting());
+
+    // The frame that accepted PLAY can take seconds; the message still gets its full time on screen afterwards.
+    PlayFeedback feedback(0.4);
+    double now = 10.0;
+    CHECK(!feedback.Elapsed(now));
+    now += 3.2;
+    CHECK(!feedback.Elapsed(now));
+    feedback.MessageDrawn();
+    int presented = 0;
+    for (; !feedback.Elapsed(now) && presented < 1000; ++presented) {
+        now += 1.0 / 60.0;
+        feedback.MessageDrawn();
+    }
+    CHECK(presented >= 24 && presented <= 26);
+    feedback.Reset();
+    CHECK(!feedback.Elapsed(now + 5.0));
+
+    PlayFeedback instant(0.0);
+    CHECK(!instant.Elapsed(1.0));
+    instant.MessageDrawn();
+    CHECK(instant.Elapsed(1.0));
+
+    const std::string app = ReadAll(source / "launcher" / "launcher.cpp");
+    const std::string frame = Between(app, "Outcome Frame() {", "std::filesystem::path InstallDir() const {");
+    CHECK(InOrder(frame, {"play_feedback_.Elapsed(ImGui::GetTime())", "StartGameProcess(config_, settings_, error)",
+                          "play_.Cancel();", "play_feedback_.Reset();", "launcher_->SetStatus(Tr(\"Could not start the game. \")",
+                          "RequestPlay();", "DrawStartingMessage();", "play_feedback_.MessageDrawn();",
+                          "return Outcome::kRunning;"}));
+    CHECK(Count(app, "DrawStartingMessage();") == 1);
+    const std::string request = Between(app, "void RequestPlay() {", "bool GraphicsUsable() {");
+    CHECK(InOrder(request, {"if (play_.starting()) {", "Recheck();", "play_.Request(", "launcher_->Save()", "case PlayRequest::kStarting:",
+                            "play_feedback_.Reset();", "case PlayRequest::kSaveFailed:", "could not save the settings"}));
+    CHECK(Count(request, "launcher_->Save()") == 1);
+    // Accept and play from an invitation goes through the same gate.
+    const std::string invitation = Between(app, "online_page_->TakePlayRequest()", "void PageOnline(");
+    CHECK(invitation.find("RequestPlay();") != std::string::npos && invitation.find("Save()") == std::string::npos);
+    CHECK(app.find("c.save_on_play = false;") != std::string::npos);
+}
+
+struct Rgb {
+    int r, g, b, a;
+};
+
+Rgb PixelAt(const FlagImage& flag, float fx, float fy) {
+    const int x = std::min(flag.width - 1, int(fx * float(flag.width))), y = std::min(flag.height - 1, int(fy * float(flag.height)));
+    const uint8_t* p = &flag.rgba[(size_t(y) * size_t(flag.width) + size_t(x)) * 4];
+    return {p[0], p[1], p[2], p[3]};
+}
+
+size_t CountPixels(const FlagImage& flag, bool (*match)(const Rgb&)) {
+    size_t n = 0;
+    for (int y = 0; y < flag.height; ++y)
+        for (int x = 0; x < flag.width; ++x) n += match(PixelAt(flag, (float(x) + 0.5f) / float(flag.width), (float(y) + 0.5f) / float(flag.height)));
+    return n;
+}
+
+bool Red(const Rgb& c) { return c.r > 170 && c.g < 70 && c.b < 90; }
+bool White(const Rgb& c) { return c.r > 230 && c.g > 230 && c.b > 230; }
+bool Blue(const Rgb& c) { return c.b > 90 && c.r < 70 && c.g < 90; }
+bool Yellow(const Rgb& c) { return c.r > 220 && c.g > 160 && c.b < 90; }
+
+void TestCountryFlagPixels() {
+    const auto flag = [](const char* code) { return RenderCountryFlag(code, 96); };
+    const FlagImage cn = flag("cn");
+    CHECK(Red(PixelAt(cn, 0.8f, 0.8f)) && Yellow(PixelAt(cn, 0.1875f, 0.25f)));
+    CHECK(Yellow(PixelAt(cn, 0.375f, 0.1f)) && Yellow(PixelAt(cn, 0.45f, 0.2f)) && Yellow(PixelAt(cn, 0.45f, 0.35f)) &&
+          Yellow(PixelAt(cn, 0.375f, 0.45f)));
+    const FlagImage in = flag("in");
+    const Rgb saffron = PixelAt(in, 0.5f, 0.1f), green = PixelAt(in, 0.5f, 0.9f), chakra = PixelAt(in, 0.5f, 0.5f);
+    CHECK(saffron.r > 220 && saffron.g > 120 && saffron.g < 180 && saffron.b < 90);
+    CHECK(green.g > 100 && green.r < 60 && White(PixelAt(in, 0.1f, 0.5f)));
+    CHECK(chakra.b > chakra.r + 40 && CountPixels(in, Blue) > 80);
+    const FlagImage ar = flag("ar");
+    CHECK(PixelAt(ar, 0.5f, 0.1f).b > 200 && PixelAt(ar, 0.5f, 0.1f).r < 150 && White(PixelAt(ar, 0.05f, 0.5f)));
+    CHECK(CountPixels(ar, Yellow) > 40 && PixelAt(ar, 0.5f, 0.9f).b > 200);
+    const FlagImage nz = flag("nz");
+    CHECK(Blue(PixelAt(nz, 0.9f, 0.95f)) && CountPixels(nz, Red) > 120 && CountPixels(nz, White) > 200);
+    const FlagImage pt = flag("pt");
+    CHECK(PixelAt(pt, 0.1f, 0.5f).g > 80 && PixelAt(pt, 0.1f, 0.5f).r < 60 && Red(PixelAt(pt, 0.9f, 0.5f)));
+    CHECK(CountPixels(pt, Yellow) > 30);
+    const FlagImage jp = flag("jp");
+    CHECK(White(PixelAt(jp, 0.05f, 0.05f)) && Red(PixelAt(jp, 0.5f, 0.5f)));
+}
+
+void TestCountryFlags() {
+    for (const net::Country& country : net::map_countries()) {
+        CHECK(HasCountryFlag(country.code));
+        const FlagImage flag = RenderCountryFlag(country.code, 24);
+        CHECK(flag.height == 24 && flag.width == 32 && flag.rgba.size() == size_t(32) * 24 * 4);
+        size_t opaque = 0;
+        for (size_t i = 3; i < flag.rgba.size(); i += 4) opaque += flag.rgba[i] == 255;
+        CHECK(opaque > flag.rgba.size() / 4 / 2);
+    }
+    for (const char* code : {"", "xx", "bra", "BR", "b"}) {
+        CHECK(!HasCountryFlag(code) && RenderCountryFlag(code, 24).rgba.empty());
+    }
+    CHECK(RenderCountryFlag("br", 2).rgba.empty() && RenderCountryFlag("br", 1000).rgba.empty());
+    CHECK(RenderCountryFlag("jp", 24).rgba != RenderCountryFlag("br", 24).rgba);
+}
+
+void TestRankingsReadOnlyAndStatisticsSync(const fs::path& source) {
+    const std::string page = ReadAll(source / "launcher" / "rankings_page.cpp");
+    const std::string model = ReadAll(source / "launcher" / "rankings_model.cpp");
+    CHECK(!page.empty() && !model.empty());
+    for (const char* write : {"score.record", "submitMissionEndStats", "joinLeague", "\"login\"", "profile.set", "SetCountry"}) {
+        CHECK(page.find(write) == std::string::npos && model.find(write) == std::string::npos);
+    }
+    CHECK(page.find("generation") != std::string::npos);
+
+    const std::string client = ReadAll(source / "launcher" / "online_client.cpp");
+    const std::string update = Between(client, "void OnlineClient::Update(", "void OnlineClient::SyncRooms(");
+    CHECK(update.find("TrackStatistics(config.unx_statistics);") != std::string::npos &&
+          update.find("TrackStatistics") < update.find("if (!on)"));
+    const std::string track = Between(client, "void OnlineClient::TrackStatistics(", "void OnlineClient::SyncStatistics(double now)");
+    CHECK(track.find("statistics_seen_ &&") != std::string::npos && Count(track, "statistics_dirty_ = true;") == 1);
+    const std::string sync = Between(client, "void OnlineClient::SyncStatistics(double now)", "void OnlineClient::SyncRooms(");
+    CHECK(sync.find("!statistics_dirty_") != std::string::npos && sync.find("Link::kUp") != std::string::npos);
+    CHECK(sync.find("country") == std::string::npos);
+}
+
+
+// ---- The Rankings page drawn for real (no window, no renderer) from canned Worker answers ----
+
+net::Json ParseJson(const std::string& text) { return net::Json::parse(text).value_or(net::Json()); }
+
+std::string Entries(int from, int count, int total, const std::string& long_name = {}) {
+    std::string text = "{\"status\":\"ok\",\"result\":{\"total\":" + std::to_string(total) + ",\"entries\":[";
+    for (int i = 0; i < count; ++i) {
+        const int index = from + i;
+        if (i) text += ",";
+        const std::string name = i == 1 && !long_name.empty() ? long_name : "Player " + std::to_string(index + 1);
+        text += "{\"index\":" + std::to_string(index) + ",\"rank\":" + std::to_string(index + 1) + ",\"name\":\"" + name +
+                "\",\"score\":" + std::to_string(900 - index) + ",\"info\":\"\",\"time\":1796119200000}";
+    }
+    return text + "]}}";
+}
+
+class RankingsFrames {
+public:
+    RankingsFrames(const LogicalWindow& window, float scale, bool flags = false) : scale_(scale) {
+        context_ = ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.LogFilename = nullptr;
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_HasGamepad;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+        io.Fonts->AddFontDefault();
+        ImGui::GetStyle().FontScaleDpi = scale;
+        GImGui->TestEngineHookItems = true;
+        Resize(window);
+
+        state_.link = aln::OnlineLink::kUp;
+        state_.unx_version = 1;
+        state_.profile_country = "br";
+        state_.name = "Player 3";
+        state_.server_time_ms = aln::rankings::ParseUtcMs("2026-12-03T00:00:00Z").value();
+        state_.server_time_local = 0.0;
+
+        aln::RankingsHooks hooks;
+        hooks.state = [this] { return &state_; };
+        hooks.build = [] { return std::string("CUSA00062-1.06"); };
+        hooks.flag = [flags](const std::string&, int) { return flags ? ImTextureID(7) : ImTextureID{}; };
+        hooks.open_online_page = [this] { ++online_opened_; };
+        page_ = std::make_unique<aln::RankingsPage>(std::move(hooks));
+
+        trg::LauncherConfig config;
+        config.settings = &settings_;
+        config.fonts.size = trg::layout::kTextBody;
+        config.start_page = SidebarIndex(PageId::kRankings);
+        for (const PageId id : kPageOrder) {
+            trg::Page page;
+            page.name = PageName(id);
+            page.draw = [this, id](trg::Ui& ui) {
+                if (id == PageId::kRankings) page_->Draw(ui);
+            };
+            config.pages.push_back(std::move(page));
+        }
+        launcher_ = std::make_unique<trg::Launcher>(std::move(config));
+        Frames(3);
+    }
+    ~RankingsFrames() {
+        launcher_.reset();
+        page_.reset();
+        ImGui::DestroyContext(context_);
+    }
+    RankingsFrames(const RankingsFrames&) = delete;
+    RankingsFrames& operator=(const RankingsFrames&) = delete;
+
+    void Resize(const LogicalWindow& window) { ImGui::GetIO().DisplaySize = ImVec2(window.width * scale_, window.height * scale_); }
+
+    void Frames(int count = 1) {
+        for (int i = 0; i < count; ++i) {
+            g_items.clear();
+            ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            launcher_->Frame();
+            ImGui::Render();
+        }
+    }
+
+    std::vector<SeenItem> Items(std::string_view label) const {
+        std::vector<SeenItem> found;
+        for (const SeenItem& item : g_items) {
+            const bool by_id = label.substr(0, 2) == "##" && item.label.size() >= label.size() &&
+                               item.label.compare(item.label.size() - label.size(), label.size(), label) == 0;
+            if (by_id || item.label == label || VisibleLabel(item.label) == label) found.push_back(item);
+        }
+        return found;
+    }
+    std::optional<SeenItem> One(std::string_view label) const {
+        const std::vector<SeenItem> found = Items(label);
+        return found.empty() ? std::nullopt : std::optional<SeenItem>(found.front());
+    }
+
+    bool Click(std::string_view label) {
+        const std::optional<SeenItem> item = One(label);
+        if (!item || item->disabled) return false;
+        const ImVec2 at = item->rect.GetCenter();
+        ImGui::GetIO().AddMousePosEvent(at.x, at.y);
+        Frames();
+        ImGui::GetIO().AddMouseButtonEvent(0, true);
+        Frames();
+        ImGui::GetIO().AddMouseButtonEvent(0, false);
+        Frames(2);
+        return true;
+    }
+
+    void Seed(double at = 0.0) {
+        using namespace aln::rankings;
+        aln::rankings::AnswerCache& cache = page_->cache();
+        const auto ok = [](const std::string& result) { return ParseJson("{\"status\":\"ok\",\"result\":" + result + "}"); };
+        cache.Answer(kCountryKey,
+                     ok(R"({"current_stats":{"created_at":"2026-12-03T10:00:00Z","stats":[
+            {"country":"jp","score_high_bits":0,"score_low_bits":2000,"score_ratio":2000,"total_aliens_killed_high_bits":0,"total_aliens_killed_low_bits":9},
+            {"country":"ar","score_high_bits":0,"score_low_bits":1800,"score_ratio":1800,"total_aliens_killed_high_bits":0,"total_aliens_killed_low_bits":9},
+            {"country":"nz","score_high_bits":0,"score_low_bits":1700,"score_ratio":1700,"total_aliens_killed_high_bits":0,"total_aliens_killed_low_bits":9},
+            {"country":"br","score_high_bits":0,"score_low_bits":1500,"score_ratio":1500,"total_aliens_killed_high_bits":0,"total_aliens_killed_low_bits":9}]}})"),
+                     at);
+        cache.Answer(kLeagueKey,
+                     ok(R"({"current":{"id":7,"tier_index":3,"starts_at":"2026-11-30T00:00:00Z","end_time":"2026-12-07T00:00:00Z",
+            "members_promote":[{"id":11,"user_id":"Ann","country":29282,"score":900},{"id":12,"user_id":"Bob","country":28261,"score":700}],
+            "members_remain":[{"id":13,"user_id":"Player 3","country":29282,"score":500},{"id":15,"user_id":"A Very Long Player Name That Does Not Fit Any Column At All","country":0,"score":300}],
+            "members_demote":[{"id":14,"user_id":"Di","country":29282,"score":0}]},"concluded":[{}]})"),
+                     at);
+        cache.Answer(kMeKey, ParseJson(R"({"known":true,"participating":true,"counted":true,"integrity":"verified","country":"br","player_id":13})"), at);
+        for (int board = 0; board < kBoardCount; ++board) {
+            const bool ranked = board == 0 || board == 7 || board == 12;
+            cache.Answer(OwnKey(board, false),
+                         ok(ranked ? R"({"entry_count":50,"own_index":25,"own":{"rank":26,"name":"Player 3","score":77,"info":"","time":1796119200000}})"
+                                   : R"({"entry_count":0,"own_index":-1})"),
+                         at);
+        }
+    }
+
+    void SeedBoard(int board, int page, int total, const std::string& long_name = {}) {
+        const int from = page * aln::rankings::kPageSize;
+        const int count = std::max(0, std::min(aln::rankings::kPageSize, total - from));
+        page_->cache().Answer(aln::rankings::RangeKey(board, page, false), ParseJson(Entries(from, count, total, long_name)), 0.0);
+    }
+
+    aln::RankingsPage& page() { return *page_; }
+    ImGuiWindow* PageBody() const {
+        for (ImGuiWindow* window : GImGui->Windows) {
+            if (window->Active && std::string_view(window->Name).find("/##page_body_") != std::string_view::npos) return window;
+        }
+        return nullptr;
+    }
+    // The tables drawn in the last frame.
+    std::vector<const ImGuiTable*> Tables() const {
+        std::vector<const ImGuiTable*> found;
+        for (int i = 0; i < GImGui->Tables.GetMapSize(); ++i) {
+            const ImGuiTable* table = GImGui->Tables.TryGetMapData(i);
+            if (table && table->LastFrameActive >= GImGui->FrameCount - 1) found.push_back(table);
+        }
+        return found;
+    }
+    // The combos under the tabs (they report no label), left to right.
+    std::vector<SeenItem> Filters() const {
+        const std::optional<SeenItem> tab = One("Country");
+        std::vector<SeenItem> found;
+        if (!tab) return found;
+        for (const SeenItem& item : g_items) {
+            if (!item.label.empty() || item.rect.Min.y <= tab->rect.Max.y || item.rect.Min.y > tab->rect.Max.y + 150.0f * scale_) continue;
+            if (item.rect.GetWidth() < 80.0f * scale_ || item.rect.GetWidth() > 300.0f * scale_ || item.rect.GetHeight() > 60.0f * scale_) continue;
+            found.push_back(item);
+        }
+        std::sort(found.begin(), found.end(), [](const SeenItem& a, const SeenItem& b) { return a.rect.Min.x < b.rect.Min.x; });
+        return found;
+    }
+    int online_opened() const { return online_opened_; }
+    aln::OnlineClient::State& state() { return state_; }
+
+private:
+    float scale_;
+    ImGuiContext* context_ = nullptr;
+    MemorySettings settings_;
+    aln::OnlineClient::State state_;
+    std::unique_ptr<aln::RankingsPage> page_;
+    std::unique_ptr<trg::Launcher> launcher_;
+    int online_opened_ = 0;
+};
+
+void SetOnline(bool on) {
+#ifdef _WIN32
+    _putenv_s("ALN_ONLINE", on ? "1" : "");
+#else
+    if (on) setenv("ALN_ONLINE", "1", 1);
+    else unsetenv("ALN_ONLINE");
+#endif
+}
+
+bool SameRow(const SeenItem& a, const SeenItem& b) { return std::fabs(a.rect.Min.y - b.rect.Min.y) < 2.0f; }
+
+void CheckRankingsLayout(RankingsFrames& frames, const char* tag, bool one_row = true) {
+    const ImGuiWindow* body = frames.PageBody();
+    CHECK(body != nullptr);
+    if (!body) return;
+    if (body->ScrollMax.x > 1.0f) std::printf("wide page %s: scroll %.1f content %.1f inner %.1f%c", tag, body->ScrollMax.x, body->ContentSize.x, body->InnerRect.GetWidth(), 10);
+    CHECK(body->ScrollMax.x <= 1.0f);
+    for (const ImGuiTable* table : frames.Tables()) {
+        if (table->OuterRect.Max.x > body->InnerRect.Max.x + 1.0f) std::printf("table too wide in %s\n", tag);
+        CHECK(table->OuterRect.Max.x <= body->InnerRect.Max.x + 1.0f);
+    }
+    if (!one_row) return;
+    // Tabs side by side with Refresh on their row, nothing overlapping or leaving the page.
+    std::vector<SeenItem> tabs;
+    for (const char* label : {"Country", "Ark Ship", "Invasion", "Leagues", "My Records"}) {
+        const std::optional<SeenItem> item = frames.One(label);
+        CHECK(item.has_value());
+        if (item) tabs.push_back(*item);
+    }
+    const std::optional<SeenItem> refresh = frames.One("Refresh");
+    CHECK(refresh.has_value());
+    if (tabs.size() != 5 || !refresh) return;
+    for (const SeenItem& tab : tabs) {
+        if (!SameRow(tab, *refresh)) std::printf("refresh row %s: %.0f vs %.0f%c", tag, tab.rect.Min.y, refresh->rect.Min.y, 10);
+        CHECK(SameRow(tab, *refresh) && tab.rect.Max.y <= refresh->rect.Max.y + 2.0f);
+    }
+    for (size_t i = 1; i < tabs.size(); ++i) CHECK(tabs[i].rect.Min.x >= tabs[i - 1].rect.Max.x);
+    CHECK(refresh->rect.Min.x >= tabs.back().rect.Max.x && refresh->rect.Max.x <= body->InnerRect.Max.x + 1.0f);
+}
+
+void TestRankingsPage(const fs::path& source) {
+    SetOnline(true);
+    for (const LogicalWindow& window : kRoomyWindows) {
+        for (const float scale : kDisplayScales) {
+            const std::string tag = std::to_string(int(window.width)) + "x" + std::to_string(int(window.height)) + " @" + std::to_string(scale);
+            RankingsFrames frames(window, scale, scale == 1.5f);
+            frames.Seed();
+            frames.SeedBoard(0, 0, 45, "A Very Long Player Name That Does Not Fit Any Column At All");
+            frames.Frames(3);
+            CheckRankingsLayout(frames, tag.c_str());
+
+            // Country: no settings rows, the table and the player's own country card.
+            CHECK(!frames.One("Squad Type") && !frames.One("Game Mode") && !frames.One("Friends Only"));
+            CHECK(frames.Tables().size() == 1);
+
+            // Ark Ship: the three filters side by side in one row, none of them full width.
+            CHECK(frames.Click("Ark Ship"));
+            CheckRankingsLayout(frames, tag.c_str());
+            const std::vector<SeenItem> filters = frames.Filters();
+            CHECK(filters.size() == 3);
+            if (filters.size() == 3) {
+                const std::optional<SeenItem> type = filters[0], mode = filters[1], scope = filters[2];
+                CHECK(SameRow(*type, *mode) && SameRow(*mode, *scope) && type->rect.Max.x <= mode->rect.Min.x &&
+                      mode->rect.Max.x <= scope->rect.Min.x);
+                const float width = frames.PageBody()->InnerRect.GetWidth();
+                CHECK(type->rect.GetWidth() < width * 0.45f && mode->rect.GetWidth() < width * 0.3f && scope->rect.GetWidth() < width * 0.3f);
+                CHECK(type->rect.GetHeight() < 48.0f * scale);
+            }
+            CHECK(frames.One("##show_me"));
+            if (frames.One("##show_me") && filters.size() == 3) CHECK(SameRow(filters[2], *frames.One("##show_me")));
+            CHECK(frames.Tables().size() == 1);
+
+            // Invasion: its own two filters in one row.
+            CHECK(frames.Click("Invasion"));
+            const std::vector<SeenItem> invasion_filters = frames.Filters();
+            CHECK(invasion_filters.size() == 2 && SameRow(invasion_filters[0], invasion_filters[1]));
+
+            // Leagues: standings beside the ladder at 70 / 30, nothing wider than the page.
+            CHECK(frames.Click("Leagues"));
+            CheckRankingsLayout(frames, tag.c_str());
+            int layout_tables = 0;
+            for (const ImGuiTable* table : frames.Tables()) {
+                if (table->ColumnsCount != 2) continue;
+                ++layout_tables;
+                const float first = table->Columns[0].WidthGiven, second = table->Columns[1].WidthGiven;
+                CHECK(std::fabs(first / (first + second) - aln::rankings::kLeagueTableShare) < 0.03f);
+            }
+            CHECK(layout_tables == 1 && frames.Tables().size() == 2);
+
+            CHECK(frames.Click("My Records"));
+            CheckRankingsLayout(frames, tag.c_str());
+            CHECK(frames.Tables().size() == 1);
+        }
+    }
+
+    {
+        // Narrower than the side-by-side width: the ladder moves above the standings.
+        RankingsFrames frames({760, 560}, 1.0f);
+        frames.Seed();
+        CHECK(frames.Click("Leagues"));
+        for (const ImGuiTable* table : frames.Tables()) CHECK(table->ColumnsCount != 2);
+        CHECK(frames.Tables().size() == 1);
+        CheckRankingsLayout(frames, "760x560", false);
+    }
+
+    {
+        // Paging: Next asks for the next page, whose answer makes Previous available again. The window is tall so the
+        // pager below the table is not clipped.
+        RankingsFrames frames({900, 2400}, 1.0f);
+        frames.Seed();
+        CHECK(frames.Click("Ark Ship"));
+        frames.SeedBoard(0, 0, 45);
+        frames.Frames(2);
+        CHECK(frames.One("##previous") && frames.One("##previous")->disabled && frames.One("##next") && !frames.One("##next")->disabled);
+        CHECK(frames.Click("##next"));
+        CHECK(!frames.One("##previous"));
+        frames.SeedBoard(0, 1, 45);
+        frames.Frames(2);
+        CHECK(frames.One("##previous") && !frames.One("##previous")->disabled && !frames.One("##next")->disabled);
+        frames.SeedBoard(0, 2, 45);
+        CHECK(frames.Click("##next"));
+        frames.Frames(2);
+        CHECK(frames.One("##next") && frames.One("##next")->disabled);
+        // Show Me goes to the page holding the player (index 25, the middle page), not the last one.
+        CHECK(frames.Click("##show_me"));
+        CHECK(frames.One("##next") && !frames.One("##next")->disabled && frames.One("##previous") && !frames.One("##previous")->disabled);
+    }
+
+    {
+        // An empty board has no pager; the empty state stays compact.
+        RankingsFrames frames({900, 2400}, 1.0f);
+        frames.Seed();
+        CHECK(frames.Click("Ark Ship"));
+        frames.SeedBoard(0, 0, 0);
+        frames.Frames(2);
+        CHECK(!frames.One("##next") && frames.One("##show_me"));
+        CheckRankingsLayout(frames, "empty");
+    }
+
+    for (const float scale : kDisplayScales) {
+        // INV-H8D462: a background read of a key already shown changes nothing in the header; only Refresh says Updating,
+        // and the tabs and the button keep their place either way.
+        RankingsFrames frames({900, 900}, scale);
+        frames.Seed();
+        frames.Frames(2);
+        const std::optional<SeenItem> before = frames.One("##rankings_refresh"), tab = frames.One("My Records");
+        CHECK(before && tab && !frames.page().cache().Updating());
+        frames.page().cache().Begin(aln::rankings::kCountryKey, ImGui::GetTime());
+        frames.Frames(2);
+        CHECK(frames.page().cache().Busy() && !frames.page().cache().Updating());
+        const std::optional<SeenItem> during = frames.One("##rankings_refresh");
+        CHECK(during && before && during->rect.Min.x == before->rect.Min.x && during->rect.Min.y == before->rect.Min.y);
+        frames.page().cache().Answer(aln::rankings::kCountryKey, ParseJson(R"({"status":"ok","result":{}})"), ImGui::GetTime());
+        // Past the gap after the refresh of opening the page.
+        frames.Frames(int(aln::rankings::AnswerCache::kManualGapSeconds * 60.0) + 2);
+        CHECK(frames.Click("##rankings_refresh") && frames.page().cache().Updating());
+        const std::optional<SeenItem> manual = frames.One("##rankings_refresh"), tab_after = frames.One("My Records");
+        CHECK(manual && before && manual->rect.Min.x == before->rect.Min.x && tab_after && tab && tab_after->rect.Min.x == tab->rect.Min.x);
+    }
+
+    {
+        // Offline: only the way to Online, no tabs data and no Refresh.
+        SetOnline(false);
+        RankingsFrames frames({900, 560}, 1.0f);
+        frames.Frames(2);
+        CHECK(!frames.One("Refresh") && frames.One("Go to Online"));
+        CHECK(frames.Click("Go to Online") && frames.online_opened() == 1);
+        SetOnline(true);
+    }
+
+    {
+        // Connecting and unreachable show no data and no controls that ask for it.
+        RankingsFrames frames({900, 560}, 1.0f);
+        frames.state().link = aln::OnlineLink::kConnecting;
+        frames.Frames(2);
+        CHECK(!frames.One("Refresh") && !frames.One("##ark_type"));
+        frames.state().link = aln::OnlineLink::kUp;
+        frames.state().unx_version = 0;
+        frames.Frames(2);
+        CHECK(!frames.One("Refresh"));
+    }
+    SetOnline(false);
+
+    const std::string page = ReadAll(source / "launcher" / "rankings_page.cpp");
+    CHECK(!page.empty());
+    for (const char* settings_row : {"ui.Segmented", "ui.Row(", "ui.InfoGrid", "ui.Choice", "ui.Combo("}) {
+        CHECK(page.find(settings_row) == std::string::npos);
+    }
+}
+
 int main() {
     const fs::path source(ALN_SOURCE_DIR);
     SetLobby(kClosedLobby);
     TestOpenPlacement();
     TestTracker();
     TestSettingsRoundTrip();
+    TestHostingPreferences();
+    TestHostingStart();
     TestPlacementLines();
     TestScaledSizes();
     TestDescriptionKeepsTypedText();
     TestHeldEscapeIsOnePress();
     TestEscapeClosesOnlyThePopup();
     TestQuitPolicy(source);
+    TestPlayLifecycle(source);
+    TestUnlockUnxAssignmentsEarly(source);
     TestStartupOrder(source);
     TestSidebarScrollRange();
     TestSidebarScrollFrames();
@@ -1653,6 +2287,10 @@ int main() {
     TestStillHappeningLeadsToANewReport();
     TestClosingWithWorkInFlight();
     TestCheatsPage();
+    TestCountryFlags();
+    TestCountryFlagPixels();
+    TestRankingsReadOnlyAndStatisticsSync(source);
+    TestRankingsPage(source);
     std::printf("%d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

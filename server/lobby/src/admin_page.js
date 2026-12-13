@@ -106,6 +106,12 @@ export const ADMIN_HTML = String.raw`<!doctype html>
       <p id="friends-note" class="muted"></p>
       <div class="cards" id="friend-cards"></div>
     </div>
+    <h2 class="section">UNX services and rankings</h2>
+    <div class="panel">
+      <p id="rankings-note" class="muted"></p>
+      <div class="cards" id="rankings-cards"></div>
+      <div class="cards" id="rankings-stats"></div>
+    </div>
     <h2 class="section">Abuse protection</h2>
     <details class="panel">
       <summary>Protection counters</summary>
@@ -567,11 +573,18 @@ export const ADMIN_JS = String.raw`(function () {
     ws_text_messages: 'Lobby messages handled', ws_binary_messages: 'Relay frames handled',
     ws_control_limited: 'Lobby messages refused: too many', ws_preauth_closed: 'Connections closed: too many frames before sign-in',
     relay_overrun: 'Relay frames over the sender budget', relay_invalid: 'Relay frames refused as invalid or stale',
-    relay_suspended: 'Relay suspended for a sender over its budget'
+    relay_suspended: 'Relay suspended for a sender over its budget',
+    unx_request: 'UNX requests handled', unx_limited: 'UNX requests refused: too many',
+    internal_errors: 'Requests that failed with an internal error'
   };
   var REJECTS = { lobby_protocol: 'Sign-in refused: different lobby protocol', lobby_game: 'Sign-in refused: unsupported game',
     online_protocol: 'Room join refused: different online protocol', build: 'Room join refused: different game build' };
-  var JOIN_FAILED = { not_found: 'Room not found', full: 'Room full', closed: 'Room closed', incompatible: 'Incompatible room' };
+  var JOIN_FAILED = { not_found: 'Room not found', full: 'Room full', closed: 'Room closed', incompatible: 'Incompatible room',
+    invasion_unknown: 'Invasion: room not described', invasion_disabled: 'Invasion: disabled by host',
+    invader_present: 'Invasion: invader present', mode_mismatch: 'Invasion: Hardcore room', not_public: 'Invasion: private room',
+    not_eligible: 'Invasion: character not verified', not_normal: 'Invasion: character not Normal',
+    squad_size: 'Invasion: squad of three or more', host_unknown: 'Invasion: host level unknown',
+    level_gap: 'Invasion: invader level above host + 1' };
 
   function readStored(key) {
     try { return sessionStorage.getItem(key) || ''; } catch (e) { return ''; }
@@ -772,7 +785,7 @@ export const ADMIN_JS = String.raw`(function () {
     node.appendChild(root);
   }
 
-  function rows(node, title, items, name) {
+  function rows(node, title, items, name, limit) {
     var box = el('div', 'dist');
     box.appendChild(el('h3', '', title));
     var total = items.reduce(function (a, b) { return a + b.count; }, 0);
@@ -782,7 +795,7 @@ export const ADMIN_JS = String.raw`(function () {
       return;
     }
     var top = Math.max.apply(null, items.map(function (i) { return i.count; }));
-    items.slice(0, 12).forEach(function (item) {
+    items.slice(0, limit || 12).forEach(function (item) {
       var row = el('div', 'row');
       var label = name ? name(item.value) : item.value;
       row.appendChild(el('span', 'name', label)).title = label;
@@ -921,7 +934,8 @@ export const ADMIN_JS = String.raw`(function () {
     clear(refused);
     rows(occ, 'Largest party reached', ordered(dim(history, 'occupancy'), OCCUPANCY), function (v) { return OCCUPANCY[v]; });
     rows(life, 'Room lifetime', ordered(dim(history, 'lifetime'), LIFETIME), function (v) { return LIFETIME[v]; });
-    rows(refused, 'Failed joins by reason', ordered(dim(history, 'join_failed'), JOIN_FAILED), function (v) { return JOIN_FAILED[v]; });
+    rows(refused, 'Failed joins by reason', ordered(dim(history, 'join_failed'), JOIN_FAILED), function (v) { return JOIN_FAILED[v]; },
+      Object.keys(JOIN_FAILED).length);
     platformRooms(history);
   }
 
@@ -1025,6 +1039,58 @@ export const ADMIN_JS = String.raw`(function () {
     node.appendChild(card('Invitations accepted', fmt(sum(items, ['invites_accepted']))));
     $('friends-note').textContent = requests + made > 0 ? 'Last ' + history.days + ' days. Counts only, never who.'
       : 'No data yet: no friend requests in the last ' + history.days + ' days.';
+  }
+
+  function rankings(summary) {
+    var r = summary.rankings;
+    var cards = $('rankings-cards');
+    var stats = $('rankings-stats');
+    clear(cards);
+    clear(stats);
+    if (!r) { $('rankings-note').textContent = 'This backend does not report rankings.'; return; }
+    var c = r.counters || {};
+    function pair(name) { var v = c[name] || { today: 0, month: 0 }; return fmt(v.today) + ' today, ' + fmt(v.month) + ' in 30 days'; }
+    $('rankings-note').textContent = 'Counts only: nothing here names a player. League round ' + fmt(r.league.round) + ' runs until ' +
+      r.league.ends_at + '.';
+    cards.appendChild(card('UNX players', fmt(r.players)));
+    cards.appendChild(card('Logged in, last 24 h', fmt(r.players_24h)));
+    cards.appendChild(card('Countries registered', fmt(r.countries)));
+    cards.appendChild(card('Country ranking entries', fmt(r.country_entries)));
+    cards.appendChild(card('Verified missions counted', fmt(r.counted_runs)));
+    cards.appendChild(card('Missions stored, all', fmt(r.stored_runs)));
+    cards.appendChild(card('Ark Ship entries, Normal', fmt(r.ark_ship_normal)));
+    cards.appendChild(card('Ark Ship entries, Hardcore', fmt(r.ark_ship_hardcore)));
+    cards.appendChild(card('Invasion entries', fmt(r.invasion)));
+    cards.appendChild(card('Scores stored, all', fmt(r.stored_scores)));
+    cards.appendChild(card('League players this round', fmt(r.league.participants)));
+    cards.appendChild(card('League groups by division', r.league.groups_by_tier.map(fmt).join(' / ')));
+    if (r.assignments) {
+      cards.appendChild(card('Assignments available', fmt(r.assignments.available)));
+      cards.appendChild(card('Assignment rotation', 'Day ' + fmt(r.assignments.rotation) + ', next ' + r.assignments.next_rotation));
+      cards.appendChild(card('Active, completed, claimed assignments', 'Not reported: the game keeps them in the save'));
+    }
+    cards.appendChild(card('Excluded as modified', fmt(r.excluded_saves)));
+    cards.appendChild(card('Not yet verified', fmt(r.unverified_saves)));
+    cards.appendChild(card('Unverified shown in rankings', r.policy && r.policy.include_unverified ? 'Yes' : 'No'));
+    stats.appendChild(card('UNX logins accepted', pair('login_ok')));
+    stats.appendChild(card('UNX logins refused', pair('login_refused')));
+    stats.appendChild(card('UNX request errors', pair('request_error')));
+    stats.appendChild(card('Missions counted (verified)', pair('stats_accepted')));
+    stats.appendChild(card('Missions kept apart (unverified)', pair('stats_unverified')));
+    stats.appendChild(card('Missions not shared (private)', pair('stats_private')));
+    stats.appendChild(card('Missions excluded (modified)', pair('stats_excluded')));
+    stats.appendChild(card('Missions duplicated', pair('stats_duplicate')));
+    stats.appendChild(card('Missions rejected', pair('stats_rejected')));
+    stats.appendChild(card('Scores counted (verified)', pair('score_recorded')));
+    stats.appendChild(card('Scores kept apart (unverified)', pair('score_unverified')));
+    stats.appendChild(card('Scores not shared (private)', pair('score_private')));
+    stats.appendChild(card('Scores excluded (modified)', pair('score_excluded')));
+    stats.appendChild(card('Scores duplicated', pair('score_duplicate')));
+    stats.appendChild(card('Scores rejected or not better', pair('score_rejected')));
+    stats.appendChild(card('Board reads', pair('score_read')));
+    stats.appendChild(card('League joins', pair('league_joined')));
+    stats.appendChild(card('Assignment lists served', pair('bounties_served')));
+    stats.appendChild(card('Assignment rotations made', pair('bounties_rotated')));
   }
 
   function dailyTable(daily) {
@@ -1497,6 +1563,7 @@ export const ADMIN_JS = String.raw`(function () {
     health(summary, history);
     relayUsage(history);
     friends(history);
+    rankings(summary);
     usageChart($('usage'), history);
     barChart($('h-sessions'), history.daily, 'sessions', 'Sessions');
     barChart($('h-rooms'), history.daily, 'rooms_created', 'Rooms created');

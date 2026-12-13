@@ -24,6 +24,7 @@ under SteamOS; it has not been tested on Steam Deck hardware.
 | Cheats (offline and local play) | SUPPORTED | SUPPORTED | SUPPORTED | all | the same script traps; Online Play turns every cheat Off |
 | No Clip | SUPPORTED | SUPPORTED | SUPPORTED | all | the same script traps and pad layer; manual ground reset (LB + RB or Home) headless-verified on every platform; crossing confirmed in game on Windows CUSA00062 1.06 only |
 | Stealth Mode | SUPPORTED | SUPPORTED | SUPPORTED | all | the same script traps; CUSA00062 1.06 confirmed in game on Windows, 1.00 and ASIA/KR headless only |
+| Unlock UNX Assignments Early | SUPPORTED | SUPPORTED | SUPPORTED | all | the same script patch |
 | Options menu controller shortcut | SUPPORTED | SUPPORTED | SUPPORTED | all | the same SDL controller layer |
 | Complete package form | SUPPORTED | SUPPORTED | SUPPORTED | all | runs as CUSA00062 1.06; an update over it is refused |
 | Online Play | SUPPORTED | SUPPORTED | SUPPORTED | all | one lobby protocol and online version on every platform |
@@ -34,7 +35,7 @@ under SteamOS; it has not been tested on Steam Deck hardware.
 | Cross-platform play | SUPPORTED | SUPPORTED | SUPPORTED | all | Windows and Linux players of the same build meet in one room |
 | Online status box | SUPPORTED | SUPPORTED | SUPPORTED | all | Online Off, Connecting, Connected, Unavailable |
 | Local co-op | SUPPORTED | SUPPORTED | SUPPORTED | CUSA00062 1.06 · EUR | one to four controllers; only where the game has it |
-| Frame rate (30, 60, 90, 120, 144, 165, 240, Unlimited) | SUPPORTED | SUPPORTED | SUPPORTED | all | one setting: 30 Original, 60 Enhanced; above 60 the game makes 60 and the latest frame is shown again; Gamescope paces presentation itself: rates above the display's refresh may not show |
+| Frame rate (30, 60, 90, 120, 144, 165, 240, Unlimited) | SUPPORTED | SUPPORTED | SUPPORTED | all | one setting: 30 FPS (Original), 60 FPS; above 60 the game makes 60 and the latest frame is shown again; Gamescope paces presentation itself: rates above the display's refresh may not show |
 | Frame counter, frame rate and render resolution in the title | SUPPORTED | SUPPORTED | SUPPORTED | all | the same overlay code |
 | Vulkan renderer | SUPPORTED | SUPPORTED | SUPPORTED | all | the only released renderer: v0.1.0 requires Vulkan, with no renderer setting |
 | Render resolution | SUPPORTED | SUPPORTED | SUPPORTED | all | the same guest patch |
@@ -60,7 +61,11 @@ under SteamOS; it has not been tested on Steam Deck hardware.
 
 Two things are missing on Linux, for want of a Windows API: Allow overlay programs (Linux overlays are Vulkan layers
 or `LD_PRELOAD` libraries that attach to the game process as it is) and the crash dump (`.dmp`) that the Windows build
-writes and Bug Report can attach; on Linux a crash is recorded in the session log only. Alienation PC requires Vulkan on Linux and
+writes and Bug Report can attach; on Linux a crash is recorded in the session log only. The log line carries the signal,
+its code and fault address, the general-purpose registers, the first stack words and the frame-pointer chain, with
+addresses inside the game image shown as guest offsets. When the Vulkan driver supplies
+a vendor fault binary (`VK_EXT_device_fault`), it is saved beside the log as `<session>.gpufault.bin` on both platforms;
+the file is local only and is never uploaded. Alienation PC requires Vulkan on Linux and
 the Steam Deck: there is no renderer setting and no fallback renderer. Online play uses the same lobby protocol, online
 version, room model (Matching2, a full mesh of up to four peers), P2P transport and relay on both platforms, so Windows
 and Linux players of the same build play together.
@@ -87,8 +92,8 @@ and Linux players of the same build play together.
 
 ## Frame rate, Gamescope and the Steam Deck
 
-The Frame rate setting works the same on both platforms. 30 FPS (Original, Recommended, the default) keeps the
-original timing: 30 FPS in gameplay and 60 in menus. 60 FPS (Enhanced) runs gameplay at 60. 90 to 240 and Unlimited
+The Frame rate setting works the same on both platforms. 30 FPS (Original, the default) keeps the
+original timing: 30 FPS in gameplay and 60 in menus. 60 FPS runs gameplay at 60. 90 to 240 and Unlimited
 also run gameplay at 60 and show the latest game frame again between new ones (repeated frames, no interpolation). A
 host that cannot keep the gameplay rate plays in slow motion, as the game never catches up; on a Steam Deck keep
 30 FPS (Original). The Vulkan presenter repeats frames, on Linux as on Windows.

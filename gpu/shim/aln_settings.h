@@ -61,7 +61,7 @@ struct Values {
     std::atomic<int> visual_diag_key{SDL_SCANCODE_F3};
     // Read once at start: the Options menu's controller shortcut (aln_options_shortcut.h).
     std::atomic<int> options_shortcut{ALN_OPTIONS_SHORTCUT_DEFAULT};
-    // Read once at start: Issue #13 GPU Write-Through (guest_write_through.h); anything but a true value is off.
+    // Read once at start: GPU Write-Through (guest_write_through.h), only through the developer switch below.
     std::atomic<bool> gpu_write_through{false};
 };
 
@@ -72,6 +72,9 @@ Values& Get();
 bool Read(const std::string& path, Values& values);
 /// Read() into Get() and the file SaveDisplayMode() updates. Once, before the window and the renderer start.
 void Load(const std::string& path);
+
+/// The developer switch for GPU Write-Through: ALN_DEV_GPU_WRITE_THROUGH set to exactly 1. No setting file turns it on.
+bool DevGpuWriteThrough();
 /// Writes the display mode alone (F11); every other line of the file is kept.
 bool SaveDisplayMode();
 

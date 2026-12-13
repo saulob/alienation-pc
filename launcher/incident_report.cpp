@@ -773,6 +773,29 @@ std::string_view FirstLines(std::string_view text, size_t most) {
     return line == std::string_view::npos ? std::string_view() : text.substr(0, line + 1);
 }
 
+// Button traces run all session; only the newest may take room from the errors in the log's end.
+std::string WithRecentPadTrace(std::string_view text) {
+    constexpr std::string_view kPadTrace = "PadTrace: ";
+    constexpr size_t kMostPadTraceBytes = 8 * 1024;
+    auto lines = [&](std::string_view rest, auto&& each) {
+        while (!rest.empty()) {
+            const size_t nl = rest.find('\n');
+            const std::string_view line = rest.substr(0, nl == std::string_view::npos ? rest.size() : nl + 1);
+            rest.remove_prefix(line.size());
+            each(line, line.find(kPadTrace) != std::string_view::npos);
+        }
+    };
+    size_t total = 0;
+    lines(text, [&](std::string_view line, bool trace) { total += trace ? line.size() : 0; });
+    std::string out;
+    out.reserve(text.size());
+    lines(text, [&](std::string_view line, bool trace) {
+        if (trace && total > kMostPadTraceBytes) total -= line.size();
+        else out += line;
+    });
+    return out;
+}
+
 // The log's end without what the sections in front already hold: timeline records and the session's minute line
 // when the timeline is there, performance records when they are.
 std::string WithoutSummarizedLines(std::string_view text, bool timeline, bool performance) {
@@ -859,7 +882,7 @@ LogDiagnostics DiagnosticsOf(const fs::path& log) {
 
 std::string ComposeReportLog(std::string_view scrubbed, std::string_view log_start, std::string_view timeline,
                              std::string_view performance, std::span<const std::string_view> blocks, size_t most) {
-    const std::string body = WithoutSummarizedLines(scrubbed, !timeline.empty(), !performance.empty());
+    const std::string body = WithoutSummarizedLines(WithRecentPadTrace(scrubbed), !timeline.empty(), !performance.empty());
     // At least a fifth stays for the log's end, where errors and crashes are.
     const size_t front_most = most - most / 5;
     struct Section {
@@ -975,7 +998,7 @@ std::optional<IncidentPackage> BuildIncidentPackage(std::string_view description
     const std::string timeline = ScrubText(diagnostics.timeline, private_facts);
     const std::string performance = ScrubText(diagnostics.performance, private_facts);
     std::string text = ComposeReportLog(scrubbed, log_start, timeline, performance, blocks, kMostLogBytes);
-    std::string legacy = text.size() > kLegacyLogBytes ? WithVisualDiagnostics(scrubbed, blocks, kLegacyLogBytes) : std::string();
+    std::string legacy = text.size() > kLegacyLogBytes ? WithVisualDiagnostics(WithRecentPadTrace(scrubbed), blocks, kLegacyLogBytes) : std::string();
     if (text.find_first_not_of(" \t\n") == std::string::npos) return std::nullopt;
     const bool clipped = offset > 0 || text.size() < scrubbed.size() || !scrubbed.ends_with(text);
 

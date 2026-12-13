@@ -519,6 +519,15 @@ public:
     /// (VK_EXT_memory_budget: what this process can use now, other processes included).
     [[nodiscard]] u64 GetDeviceMemoryBudgetNow() const;
 
+    /// aln: physical size of the heaps GetDeviceMemoryUsage counts.
+    [[nodiscard]] u64 GetCountedHeapBytes() const {
+        u64 bytes = 0;
+        for (const size_t heap : valid_heaps) {
+            bytes += GetMemoryProperties().memoryHeaps[heap].size;
+        }
+        return bytes;
+    }
+
     /// Returns the total memory budget available to the device.
     [[nodiscard]] u64 GetTotalMemoryBudget() const {
         return total_memory_budget;

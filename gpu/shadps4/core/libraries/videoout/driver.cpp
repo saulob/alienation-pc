@@ -21,7 +21,9 @@
 #include "aln_fault_mark.h"
 #include "aln_frame_pacing.h"
 #include "aln_flip_stall.h"
+#include "aln_draw_load.h"
 #include "aln_frame_report.h"
+#include "aln_gpu_time.h"
 #include "aln_latency_trace.h"
 #include "aln_perf_counters.h"
 #include "aln_perf_monitor.h"
@@ -797,6 +799,10 @@ AlnPerf::Metrics PerfMetrics() {
     m[AlnPerf::BatchedWaits] = load(readbacks.batched_waits);
     m[AlnPerf::FullOverwrites] = load(readbacks.full_overwrites);
     m[AlnPerf::EarlySubmits] = load(readbacks.early_submits);
+    m[AlnPerf::EarlySubmitNs] = load(readbacks.early_submit_ns);
+    m[AlnPerf::DrawRecordingBusyNs] = AlnDrawLoad::TicksToNs(load(AlnDrawLoad::draw_recording_busy_ticks));
+    m[AlnPerf::DrawRecordingWaitNs] = AlnDrawLoad::TicksToNs(load(AlnDrawLoad::draw_recording_wait_ticks));
+    m[AlnPerf::RecorderBusyNs] = load(AlnDrawLoad::recorder_busy_ns);
     m[AlnPerf::ImageUploadBytes] = load(AlnStats::image_upload_bytes);
     m[AlnPerf::BufferUploadBytes] = load(AlnStats::buffer_upload_bytes);
     m[AlnPerf::PipelinesBuilt] = load(AlnStats::pipelines_built);
@@ -835,7 +841,46 @@ AlnPerf::Metrics PerfMetrics() {
     m[AlnPerf::VideoStarts] = load(C::video_starts);
     runtime_file_perf(&m[AlnPerf::FileReads], &m[AlnPerf::FileReadBytes], &m[AlnPerf::FileReadNs]);
     runtime_savedata_perf(&m[AlnPerf::SaveOps], &m[AlnPerf::SaveNs]);
+    const auto& gpu_time = AlnGpuTime::counters;
+    m[AlnPerf::GpuBusyNs] = load(gpu_time.busy_ns);
+    m[AlnPerf::GpuTimedSubmissions] = load(gpu_time.timed);
+    m[AlnPerf::GpuUntimedSubmissions] = load(gpu_time.untimed);
+    m[AlnPerf::GpuDetailFrames] = load(gpu_time.detail_frames);
+    m[AlnPerf::GpuDetailBusyNs] = load(gpu_time.detail_busy_ns);
+    for (std::size_t c = 0; c < AlnGpuTime::NumCategories; ++c) {
+        m[AlnPerf::GpuOtherNs + c] = load(gpu_time.category_ns[c]);
+    }
     return m;
+}
+
+// The incident's context the counters do not carry: GPU memory as the texture GC last saw it, the compute shaders the
+// sampled frames spent GPU time on, and the settings that shape the GPU's work.
+std::vector<std::string> IncidentExtras() {
+    std::vector<std::string> lines;
+    {
+        auto& shared = AlnGpuTime::shared;
+        std::scoped_lock lock{shared.mutex};
+        lines.push_back("GPU memory at the last texture GC sample: " +
+                        (shared.memory.empty() ? std::string("not sampled yet") : shared.memory));
+        lines.push_back("compute shaders by GPU time on the sampled frames: " +
+                        AlnGpuTime::TopShadersText(shared.shaders, shared.shader_frames, 6));
+    }
+    const auto& settings = AlnSettings::Get();
+    const auto& wt = AlnWriteThroughStats::counters;
+    const auto load = [](const auto& value) { return static_cast<unsigned long long>(value.load(std::memory_order_relaxed)); };
+    char mission[96];
+    const std::size_t mission_size = runtime_mission_name(mission, sizeof(mission));
+    lines.push_back(AlnPerf::Fmt(
+        "settings: render %dx%d, output %dx%d, aspect ratio %s, SMAA %s, FSR %s; GPU Write-Through %s (session: %llu "
+        "writes through, %.1f MiB, %.1f ms; %llu write faults); Visual Diagnostics %s (its captures wait for the GPU, "
+        "counted with the readback and tick waits); mission %s",
+        settings.image_width.load(), settings.image_height.load(), settings.window_width.load(),
+        settings.window_height.load(), settings.aspect_ratio.c_str(), settings.smaa.load() ? "on" : "off",
+        settings.fsr1.load() ? "on" : "off", settings.gpu_write_through.load() ? "ON" : "OFF", load(wt.write_throughs),
+        double(load(wt.write_through_bytes)) / 1048576.0, double(load(wt.write_through_ns)) / 1e6,
+        load(wt.write_faults), AlnVisualDiag::SessionActive() ? "active" : "inactive",
+        mission_size ? std::string(mission, mission_size).c_str() : "not known"));
+    return lines;
 }
 
 // Present thread: the frame rate, the game's stepper, the GPU data downloads and buffer readbacks, a line each a minute
@@ -851,6 +896,7 @@ public:
                                        AlnStats::pipeline_builds_running.load(std::memory_order_relaxed), true,
                                        PerfMetrics()};
         });
+        AlnPerf::monitor.SetExtras(IncidentExtras);
         AlnPerf::runner.SetAlso([] { AlnVisualDiag::recorder.DrainIfQueued(); });
         AlnPerf::runner.Start();
     }

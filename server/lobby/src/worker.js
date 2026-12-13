@@ -47,6 +47,15 @@ class WorkerConn {
   }
 }
 
+// ALN_RANKING_POLICY: a JSON object overriding the league and ranking rules (src/rankings.js DEFAULT_POLICY).
+function rankingPolicy(env) {
+  try {
+    return env.ALN_RANKING_POLICY ? JSON.parse(env.ALN_RANKING_POLICY) : {};
+  } catch {
+    return {};
+  }
+}
+
 export class LobbyObject extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -68,7 +77,7 @@ export class LobbyObject extends DurableObject {
         now: () => Date.now(),
         setAlarm: (ms) => ctx.storage.setAlarm(ms),
         log: (text) => console.log(text),
-      }, { alarmAt: await ctx.storage.getAlarm() });
+      }, { alarmAt: await ctx.storage.getAlarm(), rankingPolicy: rankingPolicy(env) });
     });
   }
 

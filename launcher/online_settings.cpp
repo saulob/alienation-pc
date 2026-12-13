@@ -1,9 +1,12 @@
 #include "online_settings.h"
+#include "net/countries.h"
 
+#include <cctype>
 #include <cstdlib>
 #include <string>
 
 #include "net/connection_test.h"
+#include "net/hosting.h"
 #include "settings.h"
 
 namespace aln {
@@ -11,7 +14,7 @@ namespace aln {
 bool IsOnlineSetting(std::string_view key) {
     for (const std::string_view online :
          {kOnlineEnabledKey, kOnlineNameKey, kOnlineUdpPortKey, kOnlineStunKey, kConnectionTestPortKey,
-          kConnectionTestResultKey}) {
+          kConnectionTestResultKey, kUnxCountryKey}) {
         if (key == online) {
             return true;
         }
@@ -26,8 +29,18 @@ bool IsValidOnlineSetting(std::string_view key, std::string_view value) {
         }
         return std::atoi(std::string(value).c_str()) <= 65535;
     }
+    if (key == kHostingVisibilityKey) {
+        return value == net::kHostingGame || value == net::kHostingPublic || value == net::kHostingFriends || value == net::kHostingInvite;
+    }
+    if (key == kHostingInvasionKey) {
+        return value == net::kHostingGame || value == net::kHostingOn || value == net::kHostingOff;
+    }
     if (key == kOnlineNameKey) {
         return value.size() <= 64;
+    }
+    if (key == kUnxCountryKey) {
+        return value.empty() || (value.size() == 2 && std::isalpha(static_cast<unsigned char>(value[0])) &&
+                                 std::isalpha(static_cast<unsigned char>(value[1])));
     }
     if (key == kConnectionTestResultKey) {
         net::ConnectionFacts facts;
@@ -51,6 +64,11 @@ net::OnlineConfig OnlineConfigOf(const trg::SettingsStore& settings) {
     config.udp_port = static_cast<uint16_t>(std::atoi(settings.Get(kOnlineUdpPortKey, "0").c_str()));
     config.stun = settings.Get(kOnlineStunKey, net::kDefaultStunServers);
     config.lobby_visible = settings.GetBool(kLobbyVisibleKey, false);
+    config.hosting_visibility = net::NormalizeHostVisibility(settings.Get(kHostingVisibilityKey, net::kHostingGame));
+    config.hosting_invasion = net::NormalizeHostInvasion(settings.Get(kHostingInvasionKey, net::kHostingGame));
+    config.unx = settings.GetBool(kUnxEnabledKey, true);
+    config.unx_statistics = settings.GetBool(kUnxStatisticsKey, true);
+    config.unx_country = net::normalize_country(settings.Get(kUnxCountryKey, ""));
     return config;
 }
 

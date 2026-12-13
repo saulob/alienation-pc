@@ -9,7 +9,7 @@ import zlib
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT_DATA = ROOT / "launcher" / "controller_prompts_glyphs_data.c"
@@ -67,6 +67,17 @@ BUTTON_GLYPHS = (
     (0xE014, "circle", "RS"), (0xE008, "circle", "RS"), (0xE009, "circle", "LS"), (0xE013, "circle", "LS"),
     (0xE012, "text", "MENU"), (0xE00A, "text", "VIEW"),
 )
+
+
+# Every atlas of the three builds is a distance field: the outline is at EDGE and the value ramps over 12 pixels. A glyph
+# stored as plain coverage breaks up when the game draws it small.
+EDGE = 128
+LEVELS_PER_PIXEL = 255 / 12
+SUPERSAMPLE = 4
+QUANTUM, DISC_QUANTUM, KEEP_WITHIN = 15, 30, 20
+# Button outlines are 12 to 13 pixels wide in every atlas; cell sizes differ, so caption strokes follow the cell height.
+RING_WIDTH, FRAME_CUT, CAPTION_DEPTH, KEEP_DEPTH = 12.5, 13, 18, 7
+FACE_STEM, SHOULDER_STEM, STICK_STEM, TEXT_STEM, ENGRAVED_STEM = 0.11, 0.11, 0.085, 0.065, 0.085
 
 
 class FontCells:
@@ -143,12 +154,6 @@ def tile(buf: bytes, width: int, height: int) -> bytes:
     return out.tobytes()
 
 
-def morph(mask: np.ndarray, size: int, mode: str) -> np.ndarray:
-    image = Image.fromarray((mask * 255).astype(np.uint8))
-    kernel = ImageFilter.MinFilter(size) if mode == "erode" else ImageFilter.MaxFilter(size)
-    return np.array(image.filter(kernel)) > 127
-
-
 def fill_holes(mask: np.ndarray) -> np.ndarray:
     """Close the holes of a binary mask."""
     height, width = mask.shape
@@ -173,129 +178,162 @@ def fill_holes(mask: np.ndarray) -> np.ndarray:
     return ~outside
 
 
-def fit_label(size: tuple[int, int], label: str, box: tuple[int, int, int, int],
-              level: int = 255) -> Image.Image:
-    """Render the label centred in box (x0, y0, x1, y1) of the size canvas."""
-    image = Image.new("L", size, 0)
+def shape_of(block: Image.Image) -> np.ndarray:
+    """The supersampled shape a distance-field cell draws."""
+    large = block.resize((block.width * SUPERSAMPLE, block.height * SUPERSAMPLE), Image.BICUBIC)
+    return np.array(large) >= EDGE
+
+
+def pixel_centres(shape: np.ndarray) -> np.ndarray:
+    return shape[SUPERSAMPLE // 2::SUPERSAMPLE, SUPERSAMPLE // 2::SUPERSAMPLE]
+
+
+def edge_distance(shape: np.ndarray, cap: float) -> np.ndarray:
+    """Distance from each atlas pixel centre to the shape's boundary, in atlas pixels, up to cap."""
+    height, width = shape.shape[0] // SUPERSAMPLE, shape.shape[1] // SUPERSAMPLE
+    rows, columns = np.nonzero(shape[:, 1:] != shape[:, :-1])
+    below, across = np.nonzero(shape[1:] != shape[:-1])
+    px = np.concatenate([columns + 1.0, across + 0.5]) / SUPERSAMPLE
+    py = np.concatenate([rows + 0.5, below + 1.0]) / SUPERSAMPLE
+    xs = np.arange(width) + 0.5
+    distance = np.full((height, width), float(cap))
+    for y in range(height):
+        near = np.abs(py - (y + 0.5)) < cap
+        if near.any():
+            squared = (xs[:, None] - px[near][None, :]) ** 2 + (py[near] - (y + 0.5)) ** 2
+            distance[y] = np.minimum(cap, np.sqrt(squared.min(axis=1)))
+    return distance
+
+
+def quantised(field: np.ndarray, quantum: int = QUANTUM) -> np.ndarray:
+    """Coarser levels, with EDGE exact, keep the redrawn atlas inside its block."""
+    return np.clip(EDGE + np.rint((field - EDGE) / quantum) * quantum, 0, 255)
+
+
+def distance_field(shape: np.ndarray, original: Image.Image | None = None,
+                   untouched: np.ndarray | None = None, quantum: int = QUANTUM) -> Image.Image:
+    """The shape's field. Within the supersampled untouched mask, original pixels that already agree are kept, so the
+    frame's outer side stays byte for byte and the old caption cannot show through."""
+    signed = np.where(pixel_centres(shape), 1.0, -1.0) * edge_distance(shape, EDGE / LEVELS_PER_PIXEL + 1)
+    field = quantised(EDGE + signed * LEVELS_PER_PIXEL, quantum)
+    if original is not None:
+        source = np.array(original, dtype=np.float64)
+        field = np.where(pixel_centres(untouched) & (np.abs(field - source) <= KEEP_WITHIN), source, field)
+    return Image.fromarray(field.astype(np.uint8))
+
+
+def outlined(shape: np.ndarray, solid: np.ndarray) -> bool:
+    return (solid & ~shape).mean() > 0.02
+
+
+def interior_of(solid: np.ndarray, depth: float) -> np.ndarray:
+    """The part of a filled shape deeper than depth atlas pixels, supersampled."""
+    deep = pixel_centres(solid) & (edge_distance(solid, depth + 2) > depth)
+    return deep.repeat(SUPERSAMPLE, axis=0).repeat(SUPERSAMPLE, axis=1)
+
+
+def bounds(mask: np.ndarray, scale: int = 1) -> tuple[float, float, float, float]:
+    ys, xs = np.nonzero(mask)
+    return xs.min() / scale, ys.min() / scale, (xs.max() + 1) / scale, (ys.max() + 1) / scale
+
+
+def centred(block: Image.Image, width_share: float, height_share: float) -> tuple[float, float, float, float]:
+    width, height = block.width * width_share, block.height * height_share
+    left, top = (block.width - width) / 2, (block.height - height) / 2
+    return left, top, left + width, top + height
+
+
+def lettering(size: tuple[int, int], label: str, box: tuple[float, float, float, float], stem: float) -> np.ndarray:
+    """The label centred in box, as large as fits, with strokes stem atlas pixels wide; supersampled."""
+    image = Image.new("L", (size[0] * SUPERSAMPLE, size[1] * SUPERSAMPLE), 0)
     draw = ImageDraw.Draw(image)
-    x0, y0, x1, y1 = box
-    target_height = max(6, y1 - y0 + 1)
-    target_width = max(6, x1 - x0 + 1)
-    font_size = max(6, int(target_height * 1.4))
-    font = ImageFont.truetype(str(FONT), font_size)
-    metrics = draw.textbbox((0, 0), label, font=font)
-    while font_size > 6 and (metrics[3] - metrics[1] > target_height or
-                             metrics[2] - metrics[0] > target_width):
-        font_size -= 1
+    x0, y0, x1, y1 = (value * SUPERSAMPLE for value in box)
+    font_size = int((y1 - y0) * 1.4)
+    while True:
         font = ImageFont.truetype(str(FONT), font_size)
-        metrics = draw.textbbox((0, 0), label, font=font)
-    draw.text(((x0 + x1 - (metrics[2] - metrics[0])) / 2 - metrics[0],
-               (y0 + y1 - (metrics[3] - metrics[1])) / 2 - metrics[1]),
-              label, font=font, fill=level)
-    return image
+        stroke = max(0, round((stem * SUPERSAMPLE - 0.09 * font_size) / 2))
+        left, top, right, bottom = draw.textbbox((0, 0), label, font=font, stroke_width=stroke)
+        if font_size <= 8 or (right - left <= x1 - x0 and bottom - top <= y1 - y0):
+            break
+        font_size -= 1
+    draw.text(((x0 + x1 - left - right) / 2, (y0 + y1 - top - bottom) / 2), label, font=font, fill=255,
+              stroke_width=stroke, stroke_fill=255)
+    return np.array(image) >= EDGE
+
+
+def engraved(block: Image.Image, label: str, solid: np.ndarray) -> Image.Image:
+    """A filled button's caption is a shallow dip in the field, not a hole."""
+    source = np.array(block)
+    depth = edge_distance(solid, 14)
+    deep = pixel_centres(solid) & (depth > 7)
+    caption = (source < 240) & pixel_centres(solid) & (depth > 9)
+    if not caption.any():
+        raise ValueError("the filled button has no caption")
+    x0, y0, x1, y1 = bounds(caption)
+    base = source.copy()
+    base[deep & (edge_distance(shape_of(Image.fromarray((caption * 255).astype(np.uint8))), 6) < 5)] = 255
+    base[caption] = 255
+    letters = lettering(block.size, label, (x0 - 4, y0, x1 + 4, y1), ENGRAVED_STEM * block.height)
+    dip = quantised(255 - edge_distance(letters, 8) * LEVELS_PER_PIXEL)
+    return Image.fromarray(np.where(pixel_centres(letters), np.minimum(base, dip), base).astype(np.uint8))
 
 
 def shoulder(block: Image.Image, label: str) -> Image.Image:
     """Keep the original button shape and swap its caption for the Xbox name."""
-    source = np.array(block).astype(np.uint8)
-    width, height = block.size
-    ink = source > 96
-    core = morph(ink, 5, "erode")
-    solid = fill_holes(core)
-    hole = solid & ~core
+    shape = shape_of(block)
+    solid = fill_holes(shape)
+    if not outlined(shape, solid):
+        return engraved(block, label, solid)
+    caption = shape & interior_of(solid, CAPTION_DEPTH)
+    x0, y0, x1, y1 = bounds(caption if caption.any() else interior_of(solid, CAPTION_DEPTH), SUPERSAMPLE)
+    box = (x0 + 1, y0 + 1, x1 - 1, y1 - 1)
+    letters = lettering(block.size, label, box, SHOULDER_STEM * block.height)
+    frame = shape & ~interior_of(solid, FRAME_CUT)
+    return distance_field(frame | letters, block, ~interior_of(solid, KEEP_DEPTH))
 
-    if hole.sum() > 0.02 * width * height:
-        # Outlined button: keep the original frame, replace the caption inside.
-        interior = morph(morph(hole, 21, "dilate"), 21, "erode") & solid
-        inner = morph(solid, 25, "erode")
-        caption = core & interior
-        cys, cxs = np.nonzero(caption)
-        ixs = np.nonzero(interior)[1]
-        if len(cxs) and cxs.max() - cxs.min() < 0.4 * (ixs.max() - ixs.min()):
-            # A letter fused to the frame is outside the hole's interior; take the ink that gets blanked instead.
-            cys, cxs = np.nonzero(core & inner)
-        if len(cxs):
-            box = (int(cxs.min()), int(cys.min()), int(cxs.max()), int(cys.max()))
-        else:
-            ys, xs = np.nonzero(interior)
-            box = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
-        frame = solid & ~inner
-        keep = np.where(frame | ~solid, source, 0).astype(np.uint8)
-        text = fit_label((width, height), label, box)
-        keep = np.maximum(keep, np.array(text))
+
+def round_button(block: Image.Image, label: str, box: tuple[float, float, float, float], stem: float) -> Image.Image:
+    """Keep the outline (or, for a filled stick, a dark disc) and put the Xbox name inside."""
+    shape = shape_of(block)
+    solid = fill_holes(shape)
+    ys, xs = np.mgrid[0:shape.shape[0], 0:shape.shape[1]]
+    if outlined(shape, solid):
+        centre_y, centre_x = (values.mean() for values in np.nonzero(solid))
+        outer = np.sqrt(solid.sum() / np.pi)
+        distance = np.hypot(xs - centre_x, ys - centre_y)
+        kept = (distance <= outer) & (distance >= outer - RING_WIDTH * SUPERSAMPLE)
+        untouched = distance >= outer - KEEP_DEPTH * SUPERSAMPLE
+        quantum = QUANTUM
     else:
-        # Solid button: the caption is a darker grey stamped on the shape.
-        caption = morph(core, 15, "erode") & (source < 240)
-        cys, cxs = np.nonzero(caption)
-        if not len(cxs):
-            raise ValueError("the shoulder glyph has no caption")
-        x0, x1 = int(cxs.min()), int(cxs.max())
-        y0, y1 = int(cys.min()), int(cys.max())
-        level = int(np.median(source[caption]))
-        keep = source.copy()
-        widened = morph(caption, 5, "dilate")
-        keep[widened] = 255
-        text = fit_label((width, height), label, (x0, y0, x1, y1), level)
-        alpha = np.array(text, dtype=np.float32) / max(1, level)
-        keep = (keep.astype(np.float32) * (1.0 - alpha) + level * alpha).astype(np.uint8)
-    return Image.fromarray(keep, mode="L").filter(ImageFilter.GaussianBlur(0.4))
+        untouched = np.hypot(xs - shape.shape[1] / 2, ys - shape.shape[0] / 2) > min(shape.shape) * 0.34
+        kept = shape & untouched
+        quantum = DISC_QUANTUM  # the icon atlas has the least spare room
+    return distance_field(kept | lettering(block.size, label, box, stem * block.height), block, untouched, quantum)
 
 
 def face(block: Image.Image, letter: str) -> Image.Image:
-    block = block.copy()
-    width, height = block.size
-    draw = ImageDraw.Draw(block)
-    cx, cy = width / 2, height / 2
-    radius = min(width, height) * 0.34
-    draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=0)
-    font = ImageFont.truetype(str(FONT), int(height * 0.55))
-    box = draw.textbbox((0, 0), letter, font=font)
-    draw.text((cx - (box[2] - box[0]) / 2 - box[0], cy - (box[3] - box[1]) / 2 - box[1]),
-              letter, font=font, fill=255, stroke_width=1, stroke_fill=255)
-    return block.filter(ImageFilter.GaussianBlur(0.5))
+    return round_button(block, letter, centred(block, 0.44, 0.42), FACE_STEM)
 
 
 def circle(block: Image.Image, label: str) -> Image.Image:
-    block = block.copy()
-    width, height = block.size
-    draw = ImageDraw.Draw(block)
-    cx, cy = width / 2, height / 2
-    radius = min(width, height) * 0.32
-    draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=0)
-    font = ImageFont.truetype(str(FONT), int(height * 0.42))
-    box = draw.textbbox((0, 0), label, font=font)
-    draw.text((cx - (box[2] - box[0]) / 2 - box[0], cy - (box[3] - box[1]) / 2 - box[1]),
-              label, font=font, fill=255, stroke_width=1, stroke_fill=255)
-    return block.filter(ImageFilter.GaussianBlur(0.4))
+    return round_button(block, label, centred(block, 0.52, 0.34), STICK_STEM)
 
 
 def text(block: Image.Image, label: str) -> Image.Image:
-    block = Image.new("L", block.size, 0)
-    width, height = block.size
-    draw = ImageDraw.Draw(block)
-    size = int(height * 0.5)
-    while size > 8:
-        font = ImageFont.truetype(str(FONT), size)
-        if draw.textlength(label, font=font) <= width * 0.86:
-            break
-        size -= 1
-    box = draw.textbbox((0, 0), label, font=font)
-    draw.text(((width - (box[2] - box[0])) / 2 - box[0], (height - (box[3] - box[1])) / 2 - box[1]),
-              label, font=font, fill=255)
-    return block
+    return distance_field(lettering(block.size, label, centred(block, 0.9, 0.5), TEXT_STEM * block.height))
 
 
 def view(block: Image.Image) -> Image.Image:
-    block = Image.new("L", block.size, 0)
-    width, height = block.size
-    draw = ImageDraw.Draw(block)
+    width, height = block.width * SUPERSAMPLE, block.height * SUPERSAMPLE
+    image = Image.new("L", (width, height), 0)
+    draw = ImageDraw.Draw(image)
     margin = min(width, height) * 0.12
-    stroke = max(2, int(height * 0.06))
+    stroke = int(TEXT_STEM * block.height * SUPERSAMPLE)
     draw.rounded_rectangle([margin, margin, width * 0.62, height - margin], radius=height * 0.12,
                            outline=255, width=stroke)
     draw.rounded_rectangle([width * 0.38, height * 0.38, width - margin, height * 0.78], radius=height * 0.12,
                            outline=255, width=stroke)
-    return block
+    return distance_field(np.array(image) >= EDGE)
 
 
 def c_array(name: str, data: bytes) -> str:

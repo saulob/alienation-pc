@@ -6,12 +6,20 @@ import { PROTECTION, RateLimiter } from './abuse.js';
 import { ipGroup } from './edge.js';
 import { DUMP_FRAME, INCIDENT, INCIDENT_LIMITED, IncidentDesk, isMinidump, sessionEndOf, readClaim, readClaims, readFeedback, readIncident } from './incidents.js';
 import { CAPABILITIES, Relay } from './relay.js';
+import { Unx, ONLINE_MISSION_REQUESTS, UNX_CAPABILITY, UNX_MIGRATION, PROFILE_MIGRATION } from './unx.js';
+import { OnlineMissions, ONLINE_MISSIONS_MIGRATION } from './online_missions.js';
+import { RANKINGS_MIGRATION, RUNS_MIGRATION, resolvePolicy } from './rankings.js';
+import { BOUNTIES_MIGRATION, BOUNTIES_CATALOGUE_MIGRATION } from './bounties.js';
+import { INVADER, INVASION_CAPABILITY, invaderRefusal, invasionOf, readDescription, requestedRole } from './invasion.js';
+import { DEFENDER_SIDE, INVADER_SIDE, INVASION_ENCOUNTER_MIGRATION, recordEncounter, repairEncounters,
+  revokeEncounters,
+  settleEncounterSides } from './encounters.js';
 import { Metrics, countryCode, platformBit, platformCategory, sampleBucket, versionCategory, SAMPLE_MS } from './metrics.js';
 import { sha256Hex, toHex } from './sha256.js';
 
 export const PROTOCOL = 1;
 // This service's own version, shown on the dashboard and in the hello answer; the protocol alone decides compatibility.
-export const BACKEND_VERSION = '1.1.0';
+export const BACKEND_VERSION = '1.2.0';
 // The only game this lobby serves; another game's client is refused at hello.
 export const GAME = 'Alienation';
 // A supported game build, "<title id>-<version>". Lockstep play needs the same executable, so only rooms of the same build
@@ -39,6 +47,8 @@ export const LIMITS = {
   socketsPerIp: 16,
   heldEvents: 32,
   graceMs: 30000,
+  // An unannounced invader admission given up later than this keeps what it recorded.
+  cancelAdmissionMs: 20000,
   versionChars: 16,
   platformChars: 16,
   lobbyPlayers: 100,
@@ -135,7 +145,23 @@ const MIGRATIONS = [
   [`ALTER TABLE members ADD COLUMN public_ip TEXT NOT NULL DEFAULT ''`],
   [`ALTER TABLE rooms ADD COLUMN platforms INTEGER NOT NULL DEFAULT 0`],
   [`ALTER TABLE rooms ADD COLUMN build TEXT NOT NULL DEFAULT ''`],
+  UNX_MIGRATION,
+  RANKINGS_MIGRATION,
+  RUNS_MIGRATION,
+  PROFILE_MIGRATION,
+  BOUNTIES_MIGRATION,
+  BOUNTIES_CATALOGUE_MIGRATION,
+  [], // step 13 is kept empty so the numbers of later steps stay as deployed
+  [`ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT ''`],
+  INVASION_ENCOUNTER_MIGRATION,
+  [repairEncounters],
+  [settleEncounterSides],
+  ONLINE_MISSIONS_MIGRATION,
+  [`ALTER TABLE members ADD COLUMN admission TEXT NOT NULL DEFAULT ''`],
 ];
+
+// {seq: the room.join, at, written: what it recorded while it can still be taken back}
+const admissionOf = (member) => (member.admission ? JSON.parse(member.admission) : null);
 
 // ---- input validation ----
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -179,6 +205,17 @@ function intAttrs(v) {
     if (!Array.isArray(e) || e.length !== 2 || !isInt(e[0], 0, 0xffff)) fail('bad_request', 'attribute expected');
     return [e[0], uint32(e[1])];
   });
+}
+
+// The character's World Level, the game's searchable room attribute 0x4f (0 is World Level 1). A launcher before
+// 0.3.0 published room world 1 for a World Level 1 host and still carried the level here; only that clamp is corrected.
+const WORLD_LEVEL_ATTR = 0x4f;
+function worldOf(ints, fallback) {
+  const found = ints.find((e) => e[0] === WORLD_LEVEL_ATTR);
+  return found && isInt(found[1], 0, 0xffff) ? found[1] : fallback;
+}
+function correctedWorld(ints, world) {
+  return world === 1 && worldOf(ints, world) === 0 ? 0 : world;
 }
 
 function merge(old, changes, cap) {
@@ -251,15 +288,24 @@ export class Lobby {
     this.local = Boolean(options.local);
     for (const statement of SCHEMA) host.sql.run(statement);
     for (let done = Number(this.meta('schema') ?? 0); done < MIGRATIONS.length; done++) {
-      for (const statement of MIGRATIONS[done]) host.sql.run(statement);
-      this.setMeta('schema', done + 1);
+      host.sql.transaction(() => {
+        for (const step of MIGRATIONS[done]) {
+          if (typeof step === 'function') step(host.sql);
+          else host.sql.run(step);
+        }
+        this.setMeta('schema', done + 1);
+      });
     }
     if (!this.meta('salt')) this.setMeta('salt', this.randomHex(16));
     this.salt = this.meta('salt');
     this.metrics = new Metrics(host.sql, () => host.now());
     this.incidents = new IncidentDesk(host.sql, this.meta('salt'));
     this.alarmAt = options.alarmAt ?? null;
+    this.unx = new Unx(host.sql, () => host.now(), resolvePolicy(options.rankingPolicy));
     this.guards = {
+      unxAccount: new RateLimiter(PROTECTION.unxAccount),
+      scoreAccount: new RateLimiter(PROTECTION.scoreAccount),
+      unxAddress: new RateLimiter(PROTECTION.unxAddress),
       hello: new RateLimiter(PROTECTION.hello),
       roomCreateAccount: new RateLimiter(PROTECTION.roomCreateAccount),
       roomCreateAddress: new RateLimiter(PROTECTION.roomCreateAddress),
@@ -286,6 +332,7 @@ export class Lobby {
       rejects: new RateLimiter({ burst: 1, perSecond: 1000 / PROTECTION.rejectWindowMs }),
     };
     this.relays = new Relay(this);
+    this.missions = new OnlineMissions(this);
     this.reconcileSeats();
   }
 
@@ -308,6 +355,8 @@ export class Lobby {
     this.host.sql.run('DELETE FROM rooms');
     this.host.sql.run('DELETE FROM invitations');
     this.host.sql.run('DELETE FROM room_sessions');
+    this.host.sql.run('DELETE FROM online_missions');
+    this.host.sql.run('DELETE FROM online_mission_viewers');
     return rooms;
   }
 
@@ -385,7 +434,9 @@ export class Lobby {
       if (!any) this.slowDown();
       att.ra = any;
       if (att.lobby) att.lobby.seen = now;
-      if (ROOM_OPS.has(msg.op)) {
+      // Leaving the held seat is free: a counted create or join took it, and a refused leave would keep it.
+      const releases = msg.op === 'room.leave' && att.room > 0 && msg.room === String(att.room);
+      if (ROOM_OPS.has(msg.op) && !releases) {
         const room = takeToken(att.rr, BUCKETS.room, now);
         if (!room) this.slowDown();
         att.rr = room;
@@ -393,17 +444,18 @@ export class Lobby {
       if (!Object.hasOwn(HANDLERS, msg.op)) fail('bad_request', UNKNOWN_OP);
       if (!NO_SESSION_OPS.has(msg.op) && !att.hello) fail('no_session');
       this.index = null;
+      this.failure = { op: msg.op, stage: '', committed: false };
       const body = HANDLERS[msg.op].call(this, att, msg, conn, text) ?? {};
       conn.setAttachment(att);
       conn.send(JSON.stringify({ re: seq, code: 'ok', ...body }));
-      this.runDeferred();
+      this.afterAnswer(msg.op);
       if (GROWING_OPS.has(msg.op)) this.observe();
     } catch (error) {
       this.deferred = null;
       const abusive = error instanceof LobbyError && this.strike(att, error, seq);
       conn.setAttachment(att);
       if (!(error instanceof LobbyError)) {
-        this.host.log(`lobby: internal error in request ${seq}: ${error?.stack ?? error}`);
+        this.logInternal(seq, error);
         conn.send(JSON.stringify({ re: seq, code: 'internal' }));
       } else {
         conn.send(JSON.stringify({ re: seq, code: error.code, ...error.body }));
@@ -412,7 +464,44 @@ export class Lobby {
     } finally {
       this.current = null;
       this.index = null;
+      this.failure = null;
     }
+  }
+
+  // Events after an answer already sent: a failure there is logged, never answered a second time.
+  afterAnswer(op) {
+    try {
+      this.runDeferred();
+    } catch (error) {
+      this.deferred = null;
+      this.failure = { ...this.failure, stage: `${this.failure?.stage || op} events` };
+      this.logInternal(null, error);
+    }
+  }
+
+  // What an internal failure was doing, for the Worker log: never the request, a token, an account or an address.
+  logInternal(seq, error) {
+    const f = this.failure ?? { op: '', stage: '', committed: false };
+    const name = error?.name ?? typeof error;
+    const message = String(error?.message ?? error).replace(/\s+/g, ' ').slice(0, 300);
+    this.track(() => this.diagnose('internal_errors'));
+    this.host.log(`lobby: internal error in ${f.op || 'request'} ${seq ?? '-'}: stage ${f.stage || 'handler'}, schema `
+      + `${this.schemaText()}, ${f.committed ? 'stored before the failure' : 'nothing stored'}: ${name}: ${message}`);
+    this.host.log(`lobby: internal error stack: ${error?.stack ?? error}`);
+  }
+
+  schemaText() {
+    try {
+      return `${this.meta('schema') ?? 'none'}/${MIGRATIONS.length}`;
+    } catch {
+      return 'unreadable';
+    }
+  }
+
+  // Runs `work` as a named stage of the current request, for logInternal.
+  stage(name, work) {
+    if (this.failure) this.failure.stage = name;
+    return work();
   }
 
   // One binary message: crash dump bytes of the report this socket announced, else a relay frame (relay.js).
@@ -507,6 +596,7 @@ export class Lobby {
   closed(conn) {
     const att = conn.attachment();
     if (att) this.relays.forgetConnection(att.cid);
+    if (att) this.missions.forget(att.cid);
     if (!att?.hello) return;
     this.index = null;
     if (att.room) {
@@ -632,7 +722,7 @@ export class Lobby {
   }
 
   metricsSummary() {
-    return { ...this.metrics.summary(this.liveMetrics()), backend: BACKEND_VERSION, proto: PROTOCOL };
+    return { ...this.metrics.summary(this.liveMetrics()), backend: BACKEND_VERSION, proto: PROTOCOL, rankings: { ...this.unx.rankings.summary(), assignments: this.unx.bounties.summary() } };
   }
 
   metricsHistory(days) {
@@ -695,6 +785,14 @@ export class Lobby {
   }
 
   // ---- rooms ----
+  isCompatible(att, room) {
+    return compatible(att, room);
+  }
+
+  isPublic(room) {
+    return publicRoom(room);
+  }
+
   roomRow(id) {
     return this.host.sql.get('SELECT * FROM rooms WHERE id = ?', id) ?? null;
   }
@@ -770,10 +868,61 @@ export class Lobby {
     if (s) this.send(s.conn, this.peerEvent(roomId, about, to));
   }
 
+  saveAdmission(roomId, memberId, admission) {
+    this.host.sql.run('UPDATE members SET admission = ? WHERE room = ? AND member = ?', JSON.stringify(admission), roomId, memberId);
+  }
+
+  // The squad's own game counts an invader only after letting it in: nothing recorded for it is taken back from then on.
+  establishInvasion(roomId) {
+    for (const member of this.memberRows(roomId)) {
+      const admission = admissionOf(member);
+      if (admission?.written) this.saveAdmission(roomId, member.member, { seq: admission.seq });
+    }
+  }
+
+  // An invader given up before that leaves no board open: its own, the squad's, or a player's seated beside it.
+  forfeitAdmission(roomId, seat, lostAt) {
+    const own = seat.role === INVADER ? admissionOf(seat) : null;
+    if (!own?.written || lostAt - own.at > LIMITS.cancelAdmissionMs) return;
+    const admissions = this.memberRows(roomId).map(admissionOf).filter((a) => a?.written && a.at >= own.at);
+    this.host.sql.transaction(() => {
+      for (const { at, written } of admissions.sort((a, b) => b.at - a.at)) revokeEncounters(this.host.sql, at, written);
+    });
+  }
+
+  // The socket may still look open: it loses its seat before another connection acts on it.
+  unseat(found) {
+    this.relays.forgetConnection(found.att.cid);
+    found.att.room = 0;
+    found.conn.setAttachment(found.att);
+    try {
+      found.conn.close(4001, 'seat taken by a new connection');
+    } catch {
+      // Already closing.
+    }
+  }
+
+  // The sender never received the answer to its invader join, so it can neither resume nor otherwise leave that seat.
+  releaseAbandoned(att, msg) {
+    const roomId = Number(decimalId(msg.room));
+    const seat = this.memberRows(roomId).find((m) => m.account === att.account && m.role === INVADER && m.conn !== att.cid
+      && admissionOf(m)?.seq === msg.abandoned);
+    if (!seat) return {};
+    const old = this.socketByCid(seat.conn);
+    if (old) this.unseat(old);
+    this.removeMember(roomId, seat.member, 'disconnect');
+    this.tally('activity', 'room_leaves');
+    return {};
+  }
+
   removeMember(roomId, memberId, why) {
     const room = this.roomRow(roomId);
     const member = room && this.memberRow(roomId, memberId);
     if (!member) return;
+    if (why === 'disconnect') {
+      const lostAt = member.grace_until === null ? this.host.now() : member.grace_until - LIMITS.graceMs;
+      this.forfeitAdmission(roomId, member, lostAt);
+    }
     this.host.sql.run('DELETE FROM members WHERE room = ? AND member = ?', roomId, memberId);
     this.relays.forgetMember(roomId, memberId);
     const rest = this.memberRows(roomId);
@@ -783,6 +932,7 @@ export class Lobby {
       this.host.sql.run('DELETE FROM rooms WHERE id = ?', roomId);
       this.dropSessions(roomId);
       this.relays.forgetRoom(roomId);
+      this.missions.roomGone(roomId);
       return;
     }
     const id = String(roomId);
@@ -790,6 +940,9 @@ export class Lobby {
       const next = (rest.find((m) => m.conn) ?? rest[0]).member;
       this.host.sql.run('UPDATE rooms SET owner = ? WHERE id = ?', next, roomId);
       this.toRoom(roomId, { ev: 'room.owner', room: id, from: memberId, to: next });
+      this.missions.ownerChanged(roomId);
+    } else {
+      this.missions.changed();
     }
     this.toRoom(roomId, { ev: 'peer.gone', room: id, member: memberId });
     this.toRoom(roomId, { ev: 'room.member_left', room: id, member: memberId, why });
@@ -815,13 +968,12 @@ export class Lobby {
     if (room.owner !== att.member) fail('not_owner');
   }
 
-  insertMember(att, roomId, memberId, bin) {
+  insertMember(att, roomId, memberId, bin, role = '') {
     const udp = memberEndpoint(att);
     this.host.sql.run(`INSERT INTO members (room, member, account, name, joined, bin, conn, ip, public_ip, port, lan, version,
-      platform) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, roomId, memberId, att.account, att.name, this.host.now(),
-      JSON.stringify(bin), att.cid, udp.ip, udp.public_ip, udp.port, JSON.stringify(udp.lan), att.version ?? '', att.platform ?? '');
-    att.room = roomId;
-    att.member = memberId;
+      platform, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, roomId, memberId, att.account, att.name, this.host.now(),
+      JSON.stringify(bin), att.cid, udp.ip, udp.public_ip, udp.port, JSON.stringify(udp.lan), att.version ?? '', att.platform ?? '',
+      role);
   }
 
   exchangeEndpoints(roomId, joinerId) {
@@ -962,6 +1114,7 @@ export class Lobby {
     this.host.sql.run('INSERT OR IGNORE INTO friends (account, friend, since) VALUES (?, ?, ?)', b, a, now);
     this.host.sql.run('DELETE FROM friend_requests WHERE (sender = ? AND target = ?) OR (sender = ? AND target = ?)', a, b, b, a);
     this.tally('activity', 'friendships');
+    this.missions.changed();
   }
 
   // Counted after the secret matched, so nobody can lock out another account by guessing at it.
@@ -1171,6 +1324,12 @@ export class Lobby {
     };
   }
 
+  // The country only for a player who shares statistics; someone who opted out shows no profile information at all.
+  lobbyCountry(account) {
+    const row = this.host.sql.get('SELECT country, statistics FROM unx_players WHERE account = ?', account);
+    return row && row.statistics === 1 && row.country ? { country: row.country } : {};
+  }
+
   lobbyRefused(what) {
     this.diagnose('public_lobby_limited');
     fail('limit', what);
@@ -1257,8 +1416,65 @@ const HANDLERS = {
     if (newSession) this.track(() => this.metrics.session(att));
     else if (presence) this.diagnose('hello_reconnect_deduped');
     this.diagnose('hello_accepted');
-    return { account, name, friend_code: formatFriendCode(row.code), ip: att.ip, time: now, capabilities: CAPABILITIES,
-      backend: BACKEND_VERSION };
+    return { account, name, friend_code: formatFriendCode(row.code), ip: att.ip, time: now,
+      capabilities: { ...CAPABILITIES, unx: UNX_CAPABILITY, invasion: INVASION_CAPABILITY }, profile: this.unx.profile(account), backend: BACKEND_VERSION };
+  },
+
+  'profile.get'(att) {
+    return this.unx.profile(att.account);
+  },
+
+  'profile.set'(att, msg) {
+    if (!this.exempt(att)) {
+      const now = this.host.now();
+      if (!this.guards.unxAccount.allows(att.account, now)) fail('limit', 'too many profile changes');
+      this.guards.unxAccount.take(att.account, now);
+    }
+    if (msg.statistics !== undefined && typeof msg.statistics !== 'boolean') fail('bad_request', 'statistics');
+    if (msg.country === undefined && msg.statistics === undefined) fail('bad_request', 'country');
+    let saved = {};
+    if (msg.country !== undefined) {
+      saved = this.unx.setCountry(att.account, msg.country);
+      if (!saved) fail('bad_request', 'country');
+    }
+    if (typeof msg.statistics === 'boolean') saved = { ...saved, ...this.unx.setStatistics(att.account, msg.statistics) };
+    return saved;
+  },
+
+  // The launcher's Rankings page: the account's own ranking eligibility (rankings.js standing). Read-only.
+  'rankings.me'(att) {
+    if (!this.exempt(att)) {
+      const now = this.host.now();
+      if (!this.guards.unxAccount.allows(att.account, now)) fail('limit', 'too many requests');
+      this.guards.unxAccount.take(att.account, now);
+    }
+    return this.unx.rankings.standing(att.account);
+  },
+
+  // The original UNX services for the game's virtual endpoint (unx.js). Its own limits refuse quietly: a flood of UNX
+  // requests must never close the socket that carries rooms, friends and invitations.
+  'unx.request'(att, msg) {
+    if (typeof msg.req !== 'string' || msg.req.length > 40) fail('bad_request', 'req');
+    if (msg.data !== undefined && !isObject(msg.data)) fail('bad_request', 'data');
+    if (msg.client !== undefined && !isObject(msg.client)) fail('bad_request', 'client');
+    if (!this.exempt(att)) {
+      const now = this.host.now();
+      const group = ipGroup(att.ip);
+      const score = msg.req.startsWith('score.');
+      const account = score ? this.guards.scoreAccount : this.guards.unxAccount;
+      if (!account.allows(att.account, now) || !this.guards.unxAddress.allows(group, now)) {
+        this.diagnose('unx_limited');
+        return { status: 'bad_req', limited: true, retry_ms: Math.ceil(1000 / (score ? PROTECTION.scoreAccount : PROTECTION.unxAccount).perSecond) };
+      }
+      account.take(att.account, now);
+      this.guards.unxAddress.take(group, now);
+    }
+    this.diagnose('unx_request');
+    if (ONLINE_MISSION_REQUESTS.includes(msg.req)) return this.missions.handle(att, msg);
+    const answer = this.unx.handle(att, msg);
+    // A successful login empties the game's own list (remove_all_online_missions): its next view needs the whole list.
+    if (msg.req === 'login' && answer?.status === 'ok') this.missions.forget(att.cid);
+    return answer;
   },
 
   worlds(att) {
@@ -1299,9 +1515,10 @@ const HANDLERS = {
   'room.create'(att, msg) {
     if (att.room) fail('in_room');
     requireBuild(att);
-    if (!isInt(msg.world, 1, 0xffff) || !isInt(msg.slots, 1, MEMBER_IDS.length)) fail('bad_request', 'room');
+    if (!isInt(msg.world, 0, 0xffff) || !isInt(msg.slots, 1, MEMBER_IDS.length)) fail('bad_request', 'room');
     const flags = uint32(msg.flags ?? 0);
     const ints = merge([], intAttrs(msg.ints), LIMITS.intAttrsPerRoom);
+    const world = correctedWorld(ints, msg.world);
     const binInt = merge([], binAttrs(msg.bin_int), LIMITS.binAttrsPerArray);
     const binExt = merge([], binAttrs(msg.bin_ext), LIMITS.binAttrsPerArray);
     const memberBin = binAttrs(msg.member_bin);
@@ -1314,9 +1531,11 @@ const HANDLERS = {
     while (this.host.sql.get('SELECT 1 AS x FROM rooms WHERE code = ?', code));
     this.host.sql.run(`INSERT INTO rooms (id, game, world, slots, flags, owner, code, key, ints, bin_int, bin_ext, created,
       online_protocol, peak_members, platforms, build) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`, id, att.game,
-    msg.world, msg.slots, (flags & ~FLAG_FULL) >>> 0, MEMBER_IDS[0], code, this.randomHex(16), JSON.stringify(ints),
+    world, msg.slots, (flags & ~FLAG_FULL) >>> 0, MEMBER_IDS[0], code, this.randomHex(16), JSON.stringify(ints),
     JSON.stringify(binInt), JSON.stringify(binExt), this.host.now(), att.online_protocol ?? 0, platformBit(att.platform), att.build);
     this.insertMember(att, id, MEMBER_IDS[0], memberBin);
+    att.room = id;
+    att.member = MEMBER_IDS[0];
     this.track(() => this.metrics.count('rooms_created'));
     this.diagnose('room_create_accepted');
     return { room: this.fullRoom(this.roomRow(id)), me: MEMBER_IDS[0] };
@@ -1379,9 +1598,13 @@ const HANDLERS = {
       const owner = this.memberRow(room.id, room.owner);
       this.joinFailed('incompatible', { online_protocol: room.online_protocol, build: room.build, ...clientOf(owner) });
     }
+    const role = requestedRole(msg.role);
+    if (role === undefined) fail('bad_request', 'role');
     const members = this.memberRows(room.id);
     if (members.length >= room.slots) this.joinFailed('full');
     if (room.flags & FLAG_CLOSED) this.joinFailed('closed');
+    const refusal = role === INVADER ? invaderRefusal(this.host.sql, att.account, room, members, publicRoom(room)) : null;
+    if (refusal) this.joinFailed(refusal);
     // The game finds its own player among the members by online id: two members must never share one.
     if (members.some((m) => m.name.toLowerCase() === att.name.toLowerCase())) this.joinFailed('name_taken');
     const taken = new Set(members.map((m) => m.member));
@@ -1389,16 +1612,37 @@ const HANDLERS = {
     if (!memberId) this.joinFailed('full');
     const memberBin = binAttrs(msg.member_bin);
     this.limitRoomJoin(att);
-    this.insertMember(att, room.id, memberId, memberBin);
-    this.host.sql.run('UPDATE rooms SET peak_members = MAX(peak_members, ?) WHERE id = ? AND peak_members > 0', members.length + 1,
-      room.id);
-    this.host.sql.run('UPDATE rooms SET platforms = platforms | ? WHERE id = ? AND platforms > 0', platformBit(att.platform), room.id);
-    const joined = this.memberView(this.memberRow(room.id, memberId));
-    this.toRoom(room.id, { ev: 'room.member_joined', room: String(room.id), member: joined }, memberId);
     const roomId = room.id;
-    this.later(() => this.exchangeEndpoints(roomId, memberId));
+    const now = this.host.now();
+    // One transaction: a failure part way must leave no seat, no encounter and no room change behind.
+    const { joined, answer } = this.stage('admission', () => this.host.sql.transaction(() => {
+      this.insertMember(att, roomId, memberId, memberBin, role);
+      let written = [];
+      if (role === INVADER) {
+        written = [...recordEncounter(this.host.sql, now, INVADER_SIDE, [att.account]),
+          ...recordEncounter(this.host.sql, now, DEFENDER_SIDE, members.map((m) => m.account))];
+      } else if (members.some((m) => m.role === INVADER)) {
+        written = recordEncounter(this.host.sql, now, DEFENDER_SIDE, [att.account]);
+      }
+      if (role === INVADER || written.length) this.saveAdmission(roomId, memberId, { seq: msg.seq, at: now, written });
+      this.host.sql.run('UPDATE rooms SET peak_members = MAX(peak_members, ?) WHERE id = ? AND peak_members > 0', members.length + 1,
+        roomId);
+      this.host.sql.run('UPDATE rooms SET platforms = platforms | ? WHERE id = ? AND platforms > 0', platformBit(att.platform), roomId);
+      return { joined: this.memberView(this.memberRow(roomId, memberId)), answer: { room: this.fullRoom(this.roomRow(roomId)), me: memberId } };
+    }));
+    this.failure.committed = true;
+    att.room = roomId;
+    att.member = memberId;
+    if (role === INVADER) this.track(() => this.tally('activity', 'invasions_admitted'));
+    // Sent once the seat is stored: the host must never learn of a member whose join then fails.
+    this.later(() => {
+      this.toRoom(roomId, { ev: 'room.member_joined', room: String(roomId), member: { ...joined, ...(role === INVADER && { role: INVADER }) } },
+        memberId);
+      this.exchangeEndpoints(roomId, memberId);
+    });
+    this.missions.changed();
     this.track(() => this.metrics.count('room_joins'));
-    return { room: this.fullRoom(this.roomRow(room.id)), me: memberId };
+    return answer;
   },
 
   // A room's external data as a search shows it (GetRoomDataExternalList): own room, or a room the game could find.
@@ -1421,7 +1665,14 @@ const HANDLERS = {
   },
 
   'room.leave'(att, msg) {
+    if (msg.abandoned !== undefined) return this.releaseAbandoned(att, msg);
     if (!att.room || Number(decimalId(msg.room)) !== att.room) return {};
+    // `cancel` names the room.join its sender no longer waits for; the seat of any other join stays.
+    if (msg.cancel !== undefined) {
+      const seat = this.memberRow(att.room, att.member);
+      if (!seat || admissionOf(seat)?.seq !== msg.cancel) return {};
+      this.forfeitAdmission(att.room, seat, this.host.now());
+    }
     const { room, member } = att;
     att.room = 0;
     att.member = 0;
@@ -1443,16 +1694,7 @@ const HANDLERS = {
     const old = found && found.att.cid !== att.cid ? found : null;
     if (!old && member.grace_until === null && member.conn !== null) fail('not_found');
     this.relays.forgetMember(roomId, msg.member);
-    if (old) {
-      this.relays.forgetConnection(old.att.cid);
-      old.att.room = 0;
-      old.conn.setAttachment(old.att);
-      try {
-        old.conn.close(4001, 'seat taken by a new connection');
-      } catch {
-        // Already closing.
-      }
-    }
+    if (old) this.unseat(old);
     const udp = memberEndpoint(att);
     this.host.sql.run(`UPDATE members SET conn = ?, grace_until = NULL, held = '[]', name = ?, ip = ?, public_ip = ?, port = ?,
       lan = ? WHERE room = ? AND member = ?`, att.cid, att.name, udp.ip, udp.public_ip, udp.port, JSON.stringify(udp.lan), roomId,
@@ -1482,6 +1724,7 @@ const HANDLERS = {
     const count = this.memberRows(room.id).length;
     this.toRoom(room.id, { ev: 'room.internal', room: String(room.id), flags: this.roomFlags({ ...room, flags }, count),
       bin_int: changed }, att.member);
+    this.missions.changed();
     return {};
   },
 
@@ -1489,12 +1732,17 @@ const HANDLERS = {
     const room = this.requireRoom(att, msg.room);
     this.requireOwner(att, room);
     const ints = merge(JSON.parse(room.ints), intAttrs(msg.ints), LIMITS.intAttrsPerRoom);
-    const binExt = merge(JSON.parse(room.bin_ext), binAttrs(msg.bin_ext), LIMITS.binAttrsPerArray);
+    const world = worldOf(ints, room.world);
+    const sent = binAttrs(msg.bin_ext);
+    const binExt = merge(JSON.parse(room.bin_ext), sent, LIMITS.binAttrsPerArray);
+    // Counted before the write budget, which must not lose it, and never from the invader should it own the room.
+    if (readDescription(sent)?.invaders && this.memberRow(room.id, att.member).role !== INVADER) this.establishInvasion(room.id);
     const intsText = JSON.stringify(ints);
     const binExtText = JSON.stringify(binExt);
-    if (intsText === room.ints && binExtText === room.bin_ext) return {};
+    if (world === room.world && intsText === room.ints && binExtText === room.bin_ext) return {};
     this.limitWrite(att, 'state');
-    this.host.sql.run('UPDATE rooms SET ints = ?, bin_ext = ? WHERE id = ?', intsText, binExtText, room.id);
+    this.host.sql.run('UPDATE rooms SET world = ?, ints = ?, bin_ext = ? WHERE id = ?', world, intsText, binExtText, room.id);
+    this.missions.changed();
     return {};
   },
 
@@ -1745,6 +1993,7 @@ const HANDLERS = {
     this.host.sql.run('DELETE FROM friend_requests WHERE (sender = ? AND target = ?) OR (sender = ? AND target = ?)', other,
       att.account, att.account, other);
     if (were) this.notifyAccount(other, { ev: 'friend.removed', account: att.account });
+    if (were) this.missions.changed();
     return {};
   },
 
@@ -1774,7 +2023,8 @@ const HANDLERS = {
     const ranked = others.map((e) => ({ e, state: relation(e.att.account) }));
     ranked.sort((a, b) => LOBBY_RANK[a.state] - LOBBY_RANK[b.state]);
     const players = ranked.slice(0, LIMITS.lobbyPlayers).map(({ e, state }) => ({ player: e.att.lobby.player,
-      name: this.displayName(e.att.account, e.att.name), version: LOBBY_VERSION.test(e.att.version) ? e.att.version : '', state }));
+      name: this.displayName(e.att.account, e.att.name), version: LOBBY_VERSION.test(e.att.version) ? e.att.version : '', state,
+      ...this.lobbyCountry(e.att.account) }));
     const rev = sha256Hex(JSON.stringify(players)).slice(0, 16);
     return rev === msg.rev ? { rev, total: others.length, unchanged: true } : { rev, total: others.length, players };
   },
@@ -1785,6 +2035,9 @@ const HANDLERS = {
     if (msg.rev !== undefined && (typeof msg.rev !== 'string' || !LOBBY_REV.test(msg.rev))) fail('bad_request', 'rev');
     this.limitRoomList(att);
     const rows = this.host.sql.all('SELECT * FROM rooms WHERE game = ? ORDER BY id DESC', att.game);
+    // Only a listed caller can read the lobby list, so only then is a host's listing handle of any use: it lets the launcher
+    // show one entry for a listed host who also has a public room.
+    const listed = att.lobby ? new Map(this.lobbyEntries().map((e) => [e.att.account, e.att.lobby.player])) : new Map();
     const rooms = [];
     let incompatible = 0;
     let total = 0;
@@ -1801,10 +2054,14 @@ const HANDLERS = {
       const owner = members.find((m) => m.member === room.owner) ?? members[0];
       const joinable = members.length < room.slots && !(room.flags & FLAG_CLOSED);
       const session = joinable ? this.roomSession(room.id) : null;
-      rooms.push({ host: this.displayName(owner.account, owner.name), players: members.length, slots: room.slots,
+      const invasion = invasionOf(room, members, true);
+      const handle = owner.account === att.account ? undefined : listed.get(owner.account);
+      rooms.push({ host: this.displayName(owner.account, owner.name), ...(handle && { host_player: handle }),
+        players: members.length, slots: room.slots,
         joinable, ints: JSON.parse(room.ints), version: LOBBY_VERSION.test(owner.version) ? owner.version : '',
         minutes: Math.floor((this.host.now() - room.created) / 60000),
-        ...(session && !session.private && { session: session.id }) });
+        ...(session && !session.private && { session: session.id }),
+        ...(invasion && { invasion: invasion.state, invadable: invasion.invadable && joinable }) });
     }
     const rev = sha256Hex(JSON.stringify(rooms)).slice(0, 16);
     return rev === msg.rev ? { rev, total, incompatible, unchanged: true } : { rev, total, incompatible, rooms };

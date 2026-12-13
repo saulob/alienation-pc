@@ -15,12 +15,15 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "alngpu.h"
+#include "net/countries.h"
 #include "net/json.h"
 #include "net/lobby_link.h"
 #include "runtime.h"
+#include "runtime_invasion.h"
 #include "runtime_online.h"
 
 #define ALN_SYSV __attribute__((sysv_abi))
@@ -135,9 +138,11 @@ Reply CreateSession(const std::string& body, const std::string& content_type) {
         return {HttpStatus(code), ""};
     }
     uint64_t room = 0;
+    uint32_t world = 0;
     std::memcpy(&room, request.data.data(), sizeof(room));
-    std::printf("Session: created %s for room %llu (%s, %lld seats)\n", reply["session"].as_string().c_str(),
-                (unsigned long long)room, is_private ? "private" : "public", (long long)max);
+    std::memcpy(&world, request.data.data() + 8, sizeof(world));
+    std::printf("Session: created %s for room %llu (world level %u, %s, %lld seats)\n", reply["session"].as_string().c_str(),
+                (unsigned long long)room, world, is_private ? "private" : "public", (long long)max);
     Json answer = Json::Object();
     answer.set("sessionId", reply["session"].as_string());
     return {200, answer.dump()};
@@ -155,8 +160,15 @@ Reply SessionCall(const char* op, const std::string& session, Json body = Json::
     std::vector<uint8_t> data;
     net::hex_decode(reply["data"].as_string(), data);
     uint64_t room = 0;
+    uint32_t world = 0;
     if (data.size() >= 8) std::memcpy(&room, data.data(), sizeof(room));
-    std::printf("Session: %s leads to room %llu\n", session.c_str(), (unsigned long long)room);
+    if (data.size() >= 12) std::memcpy(&world, data.data() + 8, sizeof(world));
+    std::printf("Session: %s leads to room %llu (world level %u)\n", session.c_str(), (unsigned long long)room, world);
+    const int64_t local = matching2_world_level();
+    if (data.size() >= 12 && local >= 0 && int64_t(world) != local)
+        std::printf("Session: room %llu requires world level %u; this PC's character is world level %lld (Join_Invite refuses it)\n",
+                    (unsigned long long)room, world, (long long)local);
+    runtime_invasion_session_room(session.c_str(), room);
     return {200, std::string(data.begin(), data.end())};
 }
 
@@ -283,6 +295,63 @@ Reply Presence(const std::string& who) {
     return {200, body.dump()};
 }
 
+// The player's country comes from the Worker's account profile; the launcher's copy only stands in while the Worker cannot
+// answer, and seeds an account that has no country yet.
+struct CountryChoice {
+    std::string country;
+    const char* source = "";
+};
+
+CountryChoice ProfileCountry() {
+    static std::mutex mutex;
+    static std::string cached_account, cached_country;
+    const std::string local = settings().config.unx_country;
+    Json reply;
+    std::string code;
+    if (lobby_call("profile.get", Json::Object(), &reply, &code, 3000)) {
+        std::string country = net::normalize_country(reply["country"].as_string());
+        const char* source = "the Worker profile";
+        if (country.empty() && !local.empty() && !reply["chosen"].as_bool()) {
+            Json body = Json::Object();
+            body.set("country", local);
+            lobby_send("profile.set", std::move(body));
+            country = local;
+            source = "the launcher choice, saved to the Worker profile";
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        cached_account = settings().online_id;
+        cached_country = country;
+        return {country, source};
+    }
+    std::printf("UNX: the Worker profile did not answer (%s)\n", code.c_str());
+    std::lock_guard<std::mutex> lock(mutex);
+    if (cached_account == settings().online_id) return {cached_country, "the last Worker profile of this account"};
+    return {local, "the launcher copy"};
+}
+
+// The game reads its own country from the top-level "region" of its profile, as two lowercase letters.
+Reply Profile(const std::string& who) {
+    const bool own = who == "me" || who == settings().online_id;
+    std::string region;
+    if (own) {
+        const CountryChoice choice = ProfileCountry();
+        region = choice.country;
+        static std::string logged = "?";
+        if (logged != region) {
+            logged = region;
+            if (region.empty()) std::printf("UNX: no country chosen; the game shows it as unknown\n");
+            else if (!net::is_map_country(region))
+                std::printf("UNX: country %s is not on the original Country map; the game shows it as unknown\n", region.c_str());
+            else std::printf("UNX: country %s from %s returned to the game as its profile region\n", region.c_str(), choice.source);
+        }
+    }
+    Json body = Json::Object();
+    body.set("region", region);
+    body.set("personalDetail", Json::Object());
+    body.set("isOfficiallyVerified", false);
+    return {200, body.dump()};
+}
+
 std::mutex g_unknown_mutex;
 std::set<std::string> g_unknown;
 
@@ -302,6 +371,7 @@ Reply Route(const std::string& group, int method, const std::string& path, const
     if (group == "sessionInvitation") {
         if (method == kPost && is({"v1", "sessions"})) return CreateSession(body, content_type);
         if (method == kPost && is({"v1", "sessions", "", "members"})) {
+            if (!runtime_invasion_session_join(p[2].c_str())) return {403, ""};
             std::printf("Session: joining %s\n", p[2].c_str());
             return SessionCall("session.join", p[2]);
         }
@@ -314,6 +384,7 @@ Reply Route(const std::string& group, int method, const std::string& path, const
             return SessionCall("session.update", p[2], std::move(update));
         }
         if (method == kDelete && (is({"v1", "sessions", ""}) || is({"v1", "sessions", "", "members", ""}))) {
+            runtime_invasion_after_failure("the game leaves its NP session");
             return SessionCall("session.leave", p[2]);
         }
         if (method == kPut && is({"v1", "users", "", "invitations", ""})) {
@@ -326,7 +397,7 @@ Reply Route(const std::string& group, int method, const std::string& path, const
         if (method == kGet && p[3] == "friendList") return FriendList(path);
         if (method == kGet && p[3] == "blockList") return {200, "{\"start\":0,\"size\":0,\"totalResults\":0,\"blockList\":[]}"};
         if (method == kGet && p[3] == "presence") return Presence(p[2]);
-        if (method == kGet && p[3] == "profile") return {200, "{\"region\":\"\",\"personalDetail\":{},\"isOfficiallyVerified\":false}"};
+        if (method == kGet && p[3] == "profile") return Profile(p[2]);
         if (method == kPut && p[3] == "presence") return {204, ""};
     }
     const std::string what = group + " " + std::to_string(method) + " " + (p.size() > 3 ? p[0] + "/" + p[1] + "/*/" + p[3] : path);
@@ -449,7 +520,10 @@ ALN_SYSV int32_t web_parse_np_id(const char* text, uint8_t* np_id) {
 }
 
 // ---- session invitation events ----
-void PushSessionEvent(const std::string& session, const std::string& invitation) {
+// Every call is a join the player asked for; the game's own retries push no event.
+void PushSessionEvent(const std::string& session, const std::string& invitation, bool invade = false) {
+    // Before the push: the game may join on its own thread as soon as the event is queued.
+    if (!invade) runtime_invasion_cooperative_request(session.c_str());
     uint8_t event[0xc0] = {};
     Wr<uint32_t>(event, 0, kSessionInvitationEvent);
     std::memcpy(event + 4, session.data(), std::min(session.size(), kSessionIdChars));
@@ -481,6 +555,7 @@ Dialog g_dialog;
 std::deque<Invitation> g_incoming;
 std::optional<Invitation> g_prompt;
 std::optional<Invitation> g_pending_join;
+bool g_pending_invade = false;
 
 std::string FriendLabel(const Json& f) {
     const std::string name = f["display_name"].as_string().empty() ? f["name"].as_string() : f["display_name"].as_string();
@@ -762,20 +837,48 @@ void sessions_event(const std::string& event, const Json& body) {
     g_incoming.push_back(std::move(invitation));
 }
 
+// An invasion that did not start is told to the player in the game's own choice list, one at a time, never over another.
+void InvasionNotice() {
+    static bool open = false;
+    static std::string waiting;
+    if (open) {
+        if (alngpu_choice_poll() != -1) open = false;
+        return;
+    }
+    char text[512];
+    if (waiting.empty() && runtime_invasion_take_notice(text, sizeof(text))) waiting = text;
+    if (waiting.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_dialog_mutex);
+        if (g_prompt || g_dialog.status == kStatusRunning || alngpu_overlay_captures_input()) return;
+    }
+    if (!alngpu_notice_begin(waiting.c_str())) std::printf("Invasion: no window to show the player: %s\n", waiting.c_str());
+    else open = true;
+    waiting.clear();
+}
+
 void sessions_pump() {
     std::optional<Invitation> join, answered;
     int choice = -1;
+    bool invade = false;
     {
         std::lock_guard<std::mutex> lock(g_dialog_mutex);
         join.swap(g_pending_join);
+        invade = std::exchange(g_pending_invade, false);
         if (g_prompt && (choice = alngpu_choice_poll()) != -1) answered.swap(g_prompt);
+    }
+    if (join && invade && !runtime_invasion_available()) {
+        runtime_invasion_cancel("the game's invader join is not available in this build or session");
+        join.reset();
     }
     if (join) {
         std::printf("Online: joining the squad chosen in the launcher (%s)\n",
-                    join->invitation.empty() ? "Join" : "invitation accepted");
-        PushSessionEvent(join->session, join->invitation);
+                    invade ? "Invade" : join->invitation.empty() ? "Join" : "invitation accepted");
+        PushSessionEvent(join->session, join->invitation, invade);
+        if (invade) runtime_invasion_dispatched();
     }
     if (answered) AnswerPrompt(*answered, choice);
+    InvasionNotice();
     std::lock_guard<std::mutex> lock(g_dialog_mutex);
     PromptNext();
 }
@@ -786,6 +889,7 @@ void load_pending_join(const std::string& user_dir) {
     if (!in) return;
     Invitation join;
     int64_t written = 0;
+    bool invade = false;
     for (std::string line; std::getline(in, line);) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         const size_t eq = line.find('=');
@@ -794,6 +898,7 @@ void load_pending_join(const std::string& user_dir) {
         if (key == "session") join.session = value.substr(0, kSessionIdChars);
         if (key == "invitation") join.invitation = value.substr(0, kInvitationIdChars);
         if (key == "time") written = std::atoll(value.c_str());
+        if (key == "mode") invade = value == "invade";
     }
     in.close();
     std::error_code ec;
@@ -803,8 +908,11 @@ void load_pending_join(const std::string& user_dir) {
         std::printf("Online: a Join from the launcher was too old and is dropped\n");
         return;
     }
+    invade = invade && join.invitation.empty();
+    if (invade) runtime_invasion_set_intent(join.session.c_str());
     std::lock_guard<std::mutex> lock(g_dialog_mutex);
     g_pending_join = std::move(join);
+    g_pending_invade = invade;
 }
 
 } // namespace aln::online

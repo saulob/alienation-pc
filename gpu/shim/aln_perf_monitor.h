@@ -81,6 +81,20 @@ enum Metric : unsigned {
     SaveNs,
     VideoStarts,
     GpuCpuCycles, // exact thread cycles (Windows QueryThreadCycleTime); 0 elsewhere
+    DrawRecordingBusyNs, // draw recording thread running packets
+    DrawRecordingWaitNs, // GPU command thread waiting for the draw recording thread
+    RecorderBusyNs,      // Vulkan recording thread executing chunks
+    EarlySubmitNs,       // flushes of early submission, their waits included
+    GpuBusyNs,           // GPU execution of draw submissions, from GPU timestamps (AlnGpuTime)
+    GpuTimedSubmissions,
+    GpuUntimedSubmissions,
+    GpuDetailFrames,     // frames that also stamped categories
+    GpuDetailBusyNs,
+    GpuOtherNs,          // per category on those frames, in AlnGpuTime::Category order
+    GpuRenderPassNs,
+    GpuComputeNs,
+    GpuGdsComputeNs,
+    GpuPostProcessNs,
     MetricCount
 };
 
@@ -215,12 +229,14 @@ struct Span {
 };
 
 // Measured time a frame, grouped by the thread it holds back.
-enum class Group { GpuThread, GameThread, PresentThread, Background };
+enum class Group { GpuThread, GameThread, PresentThread, Background, DrawPipeline, GpuExecution };
+inline constexpr unsigned NumGroups = 6;
 
 struct Cost {
     const char* name;
     Group group;
     double before, during;
+    bool waits_for_gpu = false;
     double Growth() const { return during - before; }
 };
 
@@ -237,8 +253,10 @@ inline std::vector<Cost> Costs(const Span& b, const Span& d) {
     };
     const auto other_waits = [&](const Span& s) { return std::max(0.0, ms(s, GpuTickWaitNs) - ms(s, ReadbackWaitNs)); };
     return {
-        {"GPU buffer readback waits", Group::GpuThread, ms(b, ReadbackWaitNs), ms(d, ReadbackWaitNs)},
-        {"other GPU tick waits", Group::GpuThread, other_waits(b), other_waits(d)},
+        {"GPU buffer readback waits", Group::GpuThread, ms(b, ReadbackWaitNs), ms(d, ReadbackWaitNs), true},
+        {"other GPU tick waits", Group::GpuThread, other_waits(b), other_waits(d), true},
+        {"waits for the draw recording thread", Group::GpuThread, ms(b, DrawRecordingWaitNs),
+         ms(d, DrawRecordingWaitNs)},
         {"host copy waits", Group::GpuThread, ms(b, HostCopyWaitNs), ms(d, HostCopyWaitNs)},
         {"recording thread waits", Group::GpuThread, ms(b, RecordingWaitNs), ms(d, RecordingWaitNs)},
         {"presentation slot waits", Group::GpuThread, ms(b, PresentWaitNs), ms(d, PresentWaitNs)},
@@ -249,6 +267,9 @@ inline std::vector<Cost> Costs(const Span& b, const Span& d) {
         {"texture upload preparation", Group::GpuThread, ms(b, UploadNs), ms(d, UploadNs)},
         {"queue submission", Group::GpuThread, ms(b, QueueSubmitNs), ms(d, QueueSubmitNs)},
         {"other GPU command thread CPU", Group::GpuThread, other_cpu(b), other_cpu(d)},
+        {"early submissions (waits above included)", Group::DrawPipeline, ms(b, EarlySubmitNs), ms(d, EarlySubmitNs)},
+        {"draw recording thread work", Group::DrawPipeline, ms(b, DrawRecordingBusyNs), ms(d, DrawRecordingBusyNs)},
+        {"Vulkan recording thread work", Group::DrawPipeline, ms(b, RecorderBusyNs), ms(d, RecorderBusyNs)},
         {"simulation stepper", Group::GameThread, PerFrameMs(b, StepperUs, 1e-3), PerFrameMs(d, StepperUs, 1e-3)},
         {"file reads (asset streaming)", Group::GameThread, ms(b, FileReadNs), ms(d, FileReadNs)},
         {"save data operations", Group::GameThread, ms(b, SaveNs), ms(d, SaveNs)},
@@ -257,8 +278,14 @@ inline std::vector<Cost> Costs(const Span& b, const Span& d) {
         {"background pipeline compilation", Group::Background, ms(b, PipelineBackgroundNs), ms(d, PipelineBackgroundNs)},
         {"background shader translation", Group::Background, ms(b, TranslationBackgroundNs),
          ms(d, TranslationBackgroundNs)},
+        {"GPU execution (timestamps; the GPU command thread's waits overlap it)", Group::GpuExecution,
+         ms(b, GpuBusyNs), ms(d, GpuBusyNs)},
     };
 }
+
+// GPU timestamps settle what waits alone cannot: a GPU busy for nearly the whole frame is the bottleneck, a GPU idle
+// for much of it while the GPU command thread waits means the work is serialized.
+inline constexpr double GpuBoundShare = 0.85, SerializedShare = 0.6;
 
 struct Attribution {
     std::string costs, cause, short_cause;
@@ -270,7 +297,7 @@ inline Attribution Attribute(const Span& before, const Span& slow, double expect
     Attribution a;
     const std::vector<Cost> costs = Costs(before, slow);
     const double excess = std::max(0.0, slow.FrameMs() - expected_ms);
-    const Cost* best[4] = {};
+    const Cost* best[NumGroups] = {};
     for (const Cost& c : costs) {
         if (c.before > 0.005 || c.during > 0.005)
             a.costs += Fmt("%s%s %.2f -> %.2f", a.costs.empty() ? "" : ", ", c.name, c.before, c.during);
@@ -278,16 +305,28 @@ inline Attribution Attribute(const Span& before, const Span& slow, double expect
         if (!b || c.Growth() > b->Growth()) b = &c;
     }
     const Cost* gpu = best[unsigned(Group::GpuThread)];
+    const char* where = "the GPU command thread";
+    if (const Cost* pipe = best[unsigned(Group::DrawPipeline)];
+        pipe && pipe->Growth() > std::max(0.0, gpu ? gpu->Growth() : 0.0)) {
+        gpu = pipe;
+        where = "the draw pipeline threads";
+    }
     const Cost* game = best[unsigned(Group::GameThread)];
     const Cost* present = best[unsigned(Group::PresentThread)];
     const Cost* background = best[unsigned(Group::Background)];
     a.costs += Fmt("; the slow frames took %.2f ms against %.2f ms", slow.FrameMs(), expected_ms);
+    const bool timed = slow.d[GpuTimedSubmissions] != 0;
+    const double busy = PerFrameMs(slow, GpuBusyNs, 1e-6);
     if (excess <= 0) {
         a.cause = "unknown (the frames did not run over on average)";
+    } else if (timed && busy >= GpuBoundShare * slow.FrameMs()) {
+        a.cause = Fmt("GPU execution (measured by GPU timestamps: busy %.2f ms of the %.2f ms a slow frame took, "
+                      "%.2f ms before; the GPU command thread's waits are this work, not added to it)",
+                      busy, slow.FrameMs(), PerFrameMs(before, GpuBusyNs, 1e-6));
     } else if (gpu && gpu->Growth() >= 0.5 * excess) {
-        a.cause = Fmt("%s (measured on the GPU command thread: +%.2f ms a slow frame, at least half of the %.2f ms "
+        a.cause = Fmt("%s (measured on %s: +%.2f ms a slow frame, at least half of the %.2f ms "
                       "they ran over)",
-                      gpu->name, gpu->Growth(), excess);
+                      gpu->name, where, gpu->Growth(), excess);
     } else if (gpu && gpu->Growth() >= 0.2 * excess) {
         a.cause = Fmt("%s suspected (+%.2f ms of the %.2f ms over; the rest is not measured)", gpu->name, gpu->Growth(),
                       excess);
@@ -302,11 +341,44 @@ inline Attribution Attribute(const Span& before, const Span& slow, double expect
                       "measured: GPU execution time and the game's own CPU work)",
                       excess);
     }
+    if (excess > 0 && timed && gpu && gpu->waits_for_gpu && busy < SerializedShare * slow.FrameMs())
+        a.cause += Fmt("; GPU timestamps: busy only %.2f of the %.2f ms, so these waits include GPU idle time "
+                       "(serialization, not GPU work)",
+                       busy, slow.FrameMs());
     a.short_cause = a.cause.substr(0, a.cause.find(" ("));
     if (background && background->during > 0.05)
         a.cause += Fmt("; %s ran meanwhile (%.2f ms a frame, off the GPU command thread: not counted as the cause)",
                        background->name, background->during);
     return a;
+}
+
+// Measured GPU time of a span: all of it from timestamps; the categories only from the frames that also stamped them.
+inline std::string GpuExecutionText(const Span& s) {
+    if (s.d[GpuTimedSubmissions] == 0) {
+        return s.d[GpuUntimedSubmissions] ? Fmt("not measured (%llu submissions had no free query block)",
+                                                U(s.d[GpuUntimedSubmissions]))
+                                          : std::string("not measured (no GPU timestamps on this GPU)");
+    }
+    const double frame_ms = s.FrameMs(), busy = PerFrameMs(s, GpuBusyNs, 1e-6);
+    std::string out = Fmt("busy %.2f ms a frame of %.2f ms (%.0f%%, GPU timestamps around every draw submission), "
+                          "%llu submissions timed, %llu not timed",
+                          busy, frame_ms, frame_ms > 0 ? 100.0 * busy / frame_ms : 0.0, U(s.d[GpuTimedSubmissions]),
+                          U(s.d[GpuUntimedSubmissions]));
+    const std::uint64_t sampled = s.d[GpuDetailFrames];
+    if (sampled == 0) {
+        return out + "; no frame sampled by category";
+    }
+    const double n = double(sampled);
+    const auto per = [&](Metric m) { return Ms(s.d[m]) / n; };
+    const std::uint64_t rest_frames = s.frames > sampled ? s.frames - sampled : 0;
+    const std::uint64_t rest_busy = s.d[GpuBusyNs] > s.d[GpuDetailBusyNs] ? s.d[GpuBusyNs] - s.d[GpuDetailBusyNs] : 0;
+    out += Fmt("; sampled %llu frames by category: %.2f ms busy a sampled frame against %.2f ms unsampled (the "
+               "difference estimates the sampling's own cost); a sampled frame: render passes %.2f, compute %.2f (GDS "
+               "%.2f), copies, barriers and other %.2f, presentation post-processing %.2f ms",
+               U(sampled), per(GpuDetailBusyNs), rest_frames ? Ms(rest_busy) / double(rest_frames) : 0.0,
+               per(GpuRenderPassNs), per(GpuComputeNs) + per(GpuGdsComputeNs), per(GpuGdsComputeNs), per(GpuOtherNs),
+               per(GpuPostProcessNs));
+    return out;
 }
 
 inline std::string EventsText(const Span& s) {
@@ -335,6 +407,11 @@ public:
 
     void SetSink(Sink sink) { sink_ = std::move(sink); }
     void SetProbe(Probe probe) { probe_ = std::move(probe); }
+    // Lines appended to each full incident (GPU memory, settings), asked on the monitor's thread when it is written.
+    void SetExtras(std::function<std::vector<std::string>()> extras) { extras_ = std::move(extras); }
+
+    // The open incident still degraded, 0 when none: the GPU samples time categories only then.
+    std::uint64_t OpenIncident() const { return open_incident_.load(std::memory_order_relaxed); }
 
     // GPU command thread, at each guest flip: one sample into a single-producer ring, no allocation, no lock.
     void OnFrame(std::uint64_t ns, std::uint64_t frame, double target_fps, std::uint32_t ctx, const Metrics& m) noexcept {
@@ -516,6 +593,7 @@ private:
         in.gap |= gap;
         if (state_ == State::After && trigger) {
             state_ = State::Active;
+            open_incident_.store(in.id, std::memory_order_relaxed);
             in.during.Merge(in.after);
             in.rows.push_back(in.after);
             in.after = {};
@@ -532,6 +610,7 @@ private:
         if (!healthy_since_ns_) healthy_since_ns_ = f.ns;
         if (f.ns - healthy_since_ns_ >= o_.recovery_ns) {
             state_ = State::After;
+            open_incident_.store(0, std::memory_order_relaxed);
             recovered_ns_ = f.ns;
             in.recovered_ns = healthy_since_ns_;
         }
@@ -542,6 +621,7 @@ private:
         healthy_since_ns_ = 0;
         incident_ = {};
         incident_.id = ++totals_.incidents;
+        open_incident_.store(incident_.id, std::memory_order_relaxed);
         incident_.target = f.target;
         const double expected = ExpectedNs(f.target);
         // The late frames just before the trigger belong to the degraded interval; earlier ones are the 5 s before.
@@ -622,6 +702,7 @@ private:
         }
         if (state_ == State::After) state_ = State::Active;
         Incident& in = incident_;
+        open_incident_.store(in.id, std::memory_order_relaxed);
         in.severity = Severe;
         in.live_stall = true;
         in.live_stall_ns = waiting;
@@ -684,12 +765,12 @@ private:
         if (!s.frames) return "no frames";
         return Fmt("%.1f s: %.1f FPS, worst %.1f ms, %llu missed; a frame: readback waits %.2f ms, GPU tick waits %.2f ms, "
                    "host copies %.2f ms, present waits %.2f ms, GPU thread CPU %.2f ms, uploads %.2f ms, pipelines %llu "
-                   "(%.2f ms), file reads %.2f ms, stepper %.2f ms, %.0f draws",
+                   "(%.2f ms), file reads %.2f ms, stepper %.2f ms, %.0f draws, GPU busy %.2f ms",
                    s.Seconds(), s.Fps(), Ms(s.worst_ns), U(s.Missed()), s.PerFrame(ReadbackWaitNs) / 1e6,
                    s.PerFrame(GpuTickWaitNs) / 1e6, s.PerFrame(HostCopyWaitNs) / 1e6, s.PerFrame(PresentWaitNs) / 1e6,
                    s.PerFrame(GpuCpuUs) / 1e3, s.PerFrame(UploadNs) / 1e6, U(s.d[PipelinesBlocking] + s.d[PipelinesBackground]),
                    s.PerFrame(PipelineBlockingNs) / 1e6, s.PerFrame(FileReadNs) / 1e6, s.PerFrame(StepperUs) / 1e3,
-                   s.PerFrame(Draws));
+                   s.PerFrame(Draws), s.PerFrame(GpuBusyNs) / 1e6);
     }
 
     std::string SlowFrameText(const SlowFrame& w) const {
@@ -760,6 +841,9 @@ private:
         out.push_back(id + " after " + (in.after.frames ? RowText(in.after) : std::string("none: ") +
                                                                                 (incomplete ? "the game closed first" : "-")));
         out.push_back(id + " cost a frame, before -> slow frames (ms): " + a.costs);
+        out.push_back(id + " GPU execution: " + GpuExecutionText(d));
+        if (extras_)
+            for (const std::string& line : extras_()) out.push_back(id + " " + line);
         out.push_back(id + " during it: " + EventsText(d) + Fmt("; VRAM images %.0f MiB", double(d.vram) / 1048576));
         if (in.live_stall) out.push_back(id + " gap: " + OngoingText(in.live_since_ns + in.live_stall_ns));
         out.push_back(id + " likely cause: " + a.cause);
@@ -844,6 +928,7 @@ private:
         state_ = State::Idle;
         incident_ = {};
         healthy_since_ns_ = 0;
+        open_incident_.store(0, std::memory_order_relaxed);
     }
 
     void Write(std::string line) {
@@ -854,6 +939,8 @@ private:
     Options o_;
     Sink sink_;
     Probe probe_;
+    std::function<std::vector<std::string>()> extras_;
+    std::atomic<std::uint64_t> open_incident_{0};
     std::array<Sample, RingFrames> ring_{};
     std::atomic<std::uint64_t> head_{0}, tail_{0}, overrun_{0};
 

@@ -26,12 +26,17 @@
 
 #include "aln_log_repeat.h"
 #include "common/lru_cache.h"
+#include "common/slot_vector.h"
 #include "core/signals.h"
 #include "shader_recompiler/ir/passes/srt.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#include "video_core/texture_cache/aliasing.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/image_gc.h"
+#include "video_core/texture_cache/image_info.h"
+#include "video_core/texture_cache/image_reuse.h"
+#include "video_core/texture_cache/recheck_range.h"
 
 #include <vk_mem_alloc.h>
 
@@ -1178,6 +1183,232 @@ void LiveBudgetBelowCriticalKeepsUsageUnderIt() {
     CHECK(live_marks.peak_total < startup_marks.peak_total && live_marks.peak_total < live + 64 * kMiB);
 }
 
+// ALN-8JRN3K (RTX 3060 Laptop, CachyOS, 3440x1440): the summary line's "pressure ... of 2722 MiB (critical 3072)" is
+// the startup marks of a ~4282 MiB driver budget less its 1/8 reserve, under a live budget of 4267 MiB; usage 3520 MiB,
+// device images 2041 MiB. The live marks drop that second reserve and follow the budget both ways.
+constexpr u64 Report8jStartupBudget = 4282 * kMiB, Report8jBudget = 4267 * kMiB, Report8jUsage = 3520 * kMiB,
+              Report8jImages = 2041 * kMiB;
+
+void DiscreteMarksFollowTheLiveBudget() {
+    const GcMemoryThresholds startup = ComputeGcThresholds(DiscreteGcBudget(Report8jStartupBudget));
+    const u64 fixed = Report8jUsage - Report8jImages;
+    const GcLimits old = GcLimitsWithinBudget({GcPressureWithFixedUsage(startup, fixed), startup.critical},
+                                              Report8jBudget);
+    CHECK(old.pressure / kMiB == 2722 && old.critical / kMiB == 3072);
+    CHECK(Report8jUsage > old.critical);
+
+    const GcPassMarks live = DiscreteGcMarks(startup, Report8jBudget, Report8jUsage, Report8jImages);
+    std::printf("  ALN-8JRN3K: startup marks %llu/%llu MiB, live marks %llu/%llu MiB (trigger %llu) of a %llu MiB "
+                "budget\n",
+                (unsigned long long)(old.pressure / kMiB), (unsigned long long)(old.critical / kMiB),
+                (unsigned long long)(live.limits.pressure / kMiB), (unsigned long long)(live.limits.critical / kMiB),
+                (unsigned long long)(live.trigger / kMiB), (unsigned long long)(Report8jBudget / kMiB));
+    const GcMemoryThresholds t = ComputeGcThresholds(s64(Report8jBudget));
+    const GcLimits composed = GcLimitsWithinBudget({GcPressureWithFixedUsage(t, fixed), t.critical, t.trigger},
+                                                   Report8jBudget);
+    CHECK(live.limits.pressure == composed.pressure && live.limits.critical == composed.critical &&
+          live.limits.aggressive == composed.aggressive && live.trigger == t.trigger);
+    CHECK(live.limits.pressure / kMiB == 3185 && live.limits.critical / kMiB == 3413);
+    CHECK(live.limits.critical <= Report8jBudget - Report8jBudget / 10);
+    CHECK(live.limits.pressure <= Report8jBudget - Report8jBudget / 4);
+
+    // No budget reported: the startup marks, raised and unclamped exactly as before.
+    const GcPassMarks unknown = DiscreteGcMarks(startup, 0, Report8jUsage, Report8jImages);
+    CHECK(unknown.limits.pressure == GcPressureWithFixedUsage(startup, fixed) &&
+          unknown.limits.critical == startup.critical && unknown.limits.aggressive == 0);
+
+    // Started while another process held video memory (budget 2800 MiB): the startup marks stay pressured at 1536 MiB
+    // for the whole run after the budget came back; the live ones return to the marks of a fresh start.
+    const GcMemoryThresholds low = ComputeGcThresholds(DiscreteGcBudget(2800 * kMiB));
+    const GcLimits stuck = GcLimitsWithinBudget({GcPressureWithFixedUsage(low, fixed), low.critical}, Report8jBudget);
+    CHECK(stuck.pressure / kMiB == 1536);
+    const GcPassMarks back = DiscreteGcMarks(low, Report8jBudget, Report8jUsage, Report8jImages);
+    CHECK(back.limits.pressure == live.limits.pressure && back.limits.critical == live.limits.critical);
+
+    // A budget that shrinks during play still pulls the marks under it.
+    const GcPassMarks shrunk = DiscreteGcMarks(startup, 2800 * kMiB, Report8jUsage, Report8jImages);
+    CHECK(shrunk.limits.critical <= 2520 * kMiB && shrunk.limits.pressure <= 2100 * kMiB);
+}
+
+// Low-, mid- and high-memory budgets: the live marks never pass the clamps under the budget and rise over the startup
+// marks by at most the reserve they no longer take twice.
+void DiscreteMarksPerBudget() {
+    for (const u64 mib : {2048ull, 3072ull, 4096ull, 4267ull, 5226ull, 6144ull, 8192ull, 12288ull, 16384ull, 24576ull}) {
+        const u64 budget = mib * kMiB;
+        const GcMemoryThresholds startup = ComputeGcThresholds(DiscreteGcBudget(budget));
+        for (const u64 fixed : {u64{0}, 900 * kMiB, 1800 * kMiB}) {
+            const u64 images = 600 * kMiB;
+            const GcPassMarks live = DiscreteGcMarks(startup, budget, fixed + images, images);
+            const GcLimits old =
+                GcLimitsWithinBudget({GcPressureWithFixedUsage(startup, fixed), startup.critical}, budget);
+            CHECK(live.limits.pressure <= live.limits.critical && live.limits.critical < budget);
+            CHECK(live.limits.critical <= budget - budget / 10 && live.limits.pressure <= budget - budget / 4);
+            CHECK(live.limits.pressure >= old.pressure && live.limits.critical >= old.critical);
+            const u64 reserve = std::min<u64>(budget / 8, 1ull << 30);
+            CHECK(live.limits.critical - old.critical <= reserve && live.limits.pressure - old.pressure <= reserve);
+        }
+    }
+}
+
+struct ReportCacheRun {
+    size_t evictions = 0, recreated = 0, recreated_last_quarter = 0, critical_passes = 0, over_budget_passes = 0,
+           live_targets = 0;
+    u64 peak_total = 0;
+};
+
+// A synthetic cache beside the report's 1479 MiB of buffers and 305 MiB of other images: ten 3440x1440 RGBA16F render
+// targets the GC may never evict, 200 textures reused every 90-150 GC ticks and streamed ones, about 1.3 GiB in all,
+// between the startup and the live pressure marks (the report's own working set is not known). `budget_at(tick)` is
+// the driver's budget; `live_marks` selects DiscreteGcMarks, otherwise the startup marks clamped to it as before.
+template <typename BudgetAt>
+ReportCacheRun RunReportCache(bool live_marks, u64 startup_budget, BudgetAt&& budget_at, u64 ticks, u64 seed) {
+    constexpr u64 buffers = 1479 * kMiB, other_images = 305 * kMiB;
+    constexpr u64 target_bytes = 3440ull * 1440 * 8;
+    const GcMemoryThresholds startup = ComputeGcThresholds(DiscreteGcBudget(startup_budget));
+    ImageCache cache;
+    std::mt19937_64 random{seed};
+    constexpr u64 start = 2 * GcMinimumAge(false, false);
+    for (int i = 0; i < 10; ++i) {
+        cache.Add(target_bytes, true, start);
+    }
+    struct Reuse {
+        u32 id;
+        u64 bytes, period, next;
+    };
+    std::vector<Reuse> working_set;
+    std::vector<u64> used_until(cache.images.size(), ~0ull);
+    for (int i = 0; i < 200; ++i) {
+        const u64 bytes = 2 * kMiB + (random() % 4) * kMiB;
+        working_set.push_back({cache.Add(bytes, false, start), bytes, 90 + random() % 61, start + 1 + random() % 90});
+        used_until.push_back(0);
+    }
+    ReportCacheRun run;
+    for (u64 tick = start + 1; tick <= start + ticks; ++tick) {
+        for (Reuse& image : working_set) {
+            if (tick < image.next) {
+                continue;
+            }
+            image.next = tick + image.period;
+            if (!cache.images[image.id].alive) {
+                image.id = cache.Add(image.bytes, false, tick);
+                used_until.push_back(0);
+                ++run.recreated;
+                run.recreated_last_quarter += tick > start + ticks - ticks / 4;
+            } else {
+                cache.lru.Touch(cache.images[image.id].lru_id, tick);
+            }
+        }
+        if (tick % 4 == 0) {
+            cache.Add(kMiB + (random() % 2048) * 1024, false, tick);
+            used_until.push_back(tick + 30 + random() % 570);
+        }
+        for (u32 id = 0; id < cache.images.size(); ++id) {
+            if (cache.images[id].alive && used_until[id] >= tick && (cache.images[id].pinned || (random() & 7) == 0)) {
+                cache.lru.Touch(cache.images[id].lru_id, tick);
+            }
+        }
+        const u64 budget = budget_at(tick);
+        const u64 total = buffers + other_images + cache.usage;
+        const GcLimits limits =
+            live_marks ? DiscreteGcMarks(startup, budget, total, other_images + cache.usage).limits
+                       : GcLimitsWithinBudget({GcPressureWithFixedUsage(startup, buffers), startup.critical}, budget);
+        run.critical_passes += total >= limits.critical;
+        const auto offset = [&](u64 mark) { return mark > buffers + other_images ? mark - buffers - other_images : 0; };
+        const GcLimits cache_limits{offset(limits.pressure), offset(limits.critical), 0,
+                                    limits.aggressive ? offset(limits.aggressive) : 0};
+        run.evictions += cache.Collect(tick, cache_limits).evicted;
+        const u64 after = buffers + other_images + cache.usage;
+        run.peak_total = std::max(run.peak_total, after);
+        run.over_budget_passes += after > budget;
+    }
+    run.live_targets = cache.Live(true);
+    return run;
+}
+
+// A working set that fits under the live marks but not the startup ones: with the startup marks every pass is
+// pressured and the reused textures are evicted and created again each cycle (the log: 890 of 1049 evictions
+// re-created); with the live marks they stay, the render targets are never touched and the total stays under the
+// driver's budget.
+void ReportWorkingSetStaysResident() {
+    const auto steady = [](u64) { return Report8jBudget; };
+    const ReportCacheRun old = RunReportCache(false, Report8jStartupBudget, steady, 6000, 0x8e);
+    const ReportCacheRun live = RunReportCache(true, Report8jStartupBudget, steady, 6000, 0x8e);
+    std::printf("  ALN-8JRN3K working set: startup marks %zu evictions, %zu re-created, %zu/6000 over critical, peak "
+                "%llu MiB; live marks %zu evictions, %zu re-created, %zu over critical, peak %llu MiB of %llu\n",
+                old.evictions, old.recreated, old.critical_passes, (unsigned long long)(old.peak_total / kMiB),
+                live.evictions, live.recreated, live.critical_passes, (unsigned long long)(live.peak_total / kMiB),
+                (unsigned long long)(Report8jBudget / kMiB));
+    CHECK(old.recreated > 1000);
+    CHECK(live.recreated * 10 < old.recreated);
+    CHECK(live.over_budget_passes == 0 && live.peak_total < Report8jBudget - Report8jBudget / 10 + 64 * kMiB);
+    CHECK(old.live_targets == 10 && live.live_targets == 10);
+}
+
+// Another process takes 1.5 GiB of video memory for a while, then frees it: the live marks follow it down (the total
+// goes under the smaller budget) and back up (the re-creation rate returns to the steady state's), so a temporary
+// shortage leaves no lasting eviction pressure. Started during such a shortage, the startup marks never recover.
+void TemporaryShortageRecovers() {
+    const u64 shortage = Report8jBudget - 1536 * kMiB;
+    const auto dip = [shortage](u64 tick) { return tick >= 2500 && tick < 4500 ? shortage : Report8jBudget; };
+    const ReportCacheRun first = RunReportCache(true, Report8jStartupBudget, dip, 2100, 0x51);
+    const ReportCacheRun whole = RunReportCache(true, Report8jStartupBudget, dip, 8000, 0x51);
+    const ReportCacheRun steady = RunReportCache(true, Report8jStartupBudget, [](u64) { return Report8jBudget; }, 8000,
+                                                 0x51);
+    std::printf("  ALN-8JRN3K shortage: %zu re-created over 8000 ticks with a 2000-tick dip (%zu without), %zu passes "
+                "over the budget\n",
+                whole.recreated, steady.recreated, whole.over_budget_passes);
+    CHECK(first.over_budget_passes == 0);
+    CHECK(whole.over_budget_passes < 200);
+    CHECK(whole.live_targets == 10);
+    CHECK(whole.recreated > steady.recreated);
+    CHECK(whole.recreated_last_quarter <= steady.recreated_last_quarter + 10);
+
+    const auto later = [](u64) { return Report8jBudget; };
+    const ReportCacheRun started_low_old = RunReportCache(false, 2800 * kMiB, later, 6000, 0x52);
+    const ReportCacheRun started_low_live = RunReportCache(true, 2800 * kMiB, later, 6000, 0x52);
+    std::printf("  ALN-8JRN3K started at 2800 MiB: startup marks %zu re-created, live marks %zu\n",
+                started_low_old.recreated, started_low_live.recreated);
+    CHECK(started_low_live.recreated * 10 < started_low_old.recreated);
+}
+
+// What a performance incident quotes: measured driver and allocation figures, the estimates named as differences, the
+// live marks and their state, evictions by content and the last images created again.
+void MemorySnapshotLine() {
+    GcSessionLog log;
+    log.Evicted(EvictedContent::GuestMemory);
+    log.Evicted(EvictedContent::GuestMemory);
+    log.Evicted(EvictedContent::GpuOnlyDropped);
+    for (u64 i = 0; i < 6; ++i) {
+        log.Recreated({0x1000000 + i * 0x100000, 4 * kMiB, 7});
+    }
+    const GcPassMarks marks = DiscreteGcMarks(ComputeGcThresholds(DiscreteGcBudget(Report8jStartupBudget)),
+                                              Report8jBudget, Report8jUsage, Report8jImages);
+    const GcMemorySnapshot snapshot{.heap_bytes = 6144 * kMiB,
+                                    .budget_bytes = Report8jBudget,
+                                    .usage_bytes = Report8jUsage,
+                                    .device_image_bytes = Report8jImages,
+                                    .cache_images = 2400,
+                                    .cache_image_bytes = 1736 * kMiB,
+                                    .awaiting_release_bytes = 12 * kMiB,
+                                    .backing_device_local_bytes = 419 * kMiB,
+                                    .backing_system_bytes = 0,
+                                    .marks = marks};
+    const std::string line = GcMemoryText(snapshot, log, [](u32 format) { return "fmt" + std::to_string(format); });
+    std::printf("  ALN-8JRN3K memory line (%zu bytes): %s\n", line.size(), line.c_str());
+    CHECK(line.find("heaps 6144 MiB; driver budget 4267 MiB, usage 3520 MiB") == 0);
+    CHECK(line.find("texture cache 2400 images 1736 MiB, other images 305 MiB by difference") != std::string::npos);
+    CHECK(line.find("buffers and other driver memory 1479 MiB by difference (sparse backing 419 MiB device-local, 0 MiB "
+                    "system memory)") != std::string::npos);
+    CHECK(line.find("pressure 3185, critical 3413 MiB, over the critical mark") != std::string::npos);
+    CHECK(line.find("evicted guest 2, GPU buffers 0, CPU overwritten 0, GPU-only dropped 1, written back 0; 6 "
+                    "re-created (last: 0x1500000 4096 KiB fmt7, 0x1400000") != std::string::npos);
+    CHECK(line.find("0x1100000") == std::string::npos && line.size() < 900);
+    const std::string unreported = GcMemoryText(GcMemorySnapshot{.heap_bytes = 2048 * kMiB}, GcSessionLog{},
+                                                [](u32) { return std::string{}; });
+    CHECK(unreported.find("driver budget and usage not reported") != std::string::npos &&
+          unreported.find("usage unknown") != std::string::npos && unreported.find("(last:") == std::string::npos);
+}
+
 // A recovery pass after device memory was found full evicts every unpinned image a critical pass could, at once.
 void RecoveryPassEvictsEverythingOldEnough() {
     ImageCache cache;
@@ -1221,8 +1452,15 @@ void CollectorUsesTheLiveBudget() {
     CHECK(gc.find("instance.GetDeviceMemoryState()") != std::string::npos);
     CHECK(gc.find("GetDeviceMemoryBudgetNow") == std::string::npos);
     CHECK(gc.find("memory_recovery_requested.exchange(false") < gc.find("if (total_used_memory < trigger_gc_memory && !recovery)"));
-    CHECK(gc.find("limits = GcLimitsWithinBudget(limits, budget_now);") > gc.find("GcPressureWithFixedUsage("));
-    CHECK(gc.find("limits = GcRecoveryLimits();") > gc.find("GcLimitsWithinBudget("));
+    // ALN-8JRN3K: discrete GPUs take DiscreteGcMarks (fixed-usage raise, then the live-budget clamp) from the same
+    // query; integrated GPUs keep their own budget percentages.
+    const auto discrete = gc.find("if (reports_usage && !instance.IsIntegrated()) {");
+    CHECK(discrete != std::string::npos && gc.find("instance.IsIntegrated() && budget_now != 0") < discrete);
+    CHECK(gc.find("DiscreteGcMarks(startup_gc_thresholds, budget_now, total_used_memory,") > discrete);
+    CHECK(gc.find("GcPressureWithFixedUsage(") == std::string::npos && gc.find("GcLimitsWithinBudget(") == std::string::npos);
+    CHECK(gc.find("PublishMemorySnapshot(budget_now, limits);") > gc.find("DiscreteGcMarks("));
+    CHECK(gc.find("PublishMemorySnapshot(budget_now, limits);") < gc.find("memory_recovery_requested.exchange(false"));
+    CHECK(gc.find("limits = GcRecoveryLimits();") > gc.find("DiscreteGcMarks("));
     CHECK(gc.find("limits = GcRecoveryLimits();") < gc.find("CollectUnused("));
     CHECK(gc.find("GcEffectiveUsage(") < gc.find("gc_schedule.Due("));
     CHECK(gc.find("gc_schedule.Due(") < gc.find("CollectUnused("));
@@ -1585,6 +1823,445 @@ void BelowPressureFloorPreventsChurnOnEightGibBudget() {
     CHECK(s_evict > 500 && s_peak < budget);
 }
 
+using AmdGpu::ImageType;
+
+struct SlotImage {
+    explicit SlotImage(u64 uid, ImageType image_type) : image_uid{uid}, type{image_type} {}
+    u64 image_uid;
+    ImageType type;
+};
+
+// ALN-9GRNM5: a 3D view of a 2D image is not a Vulkan view; the 2D view of a volume is.
+void ViewTypesFollowVulkansRules() {
+    const ImageType all[] = {ImageType::Color1D, ImageType::Color1DArray, ImageType::Color2D,
+                             ImageType::Color2DArray, ImageType::Color2DMsaa, ImageType::Color2DMsaaArray,
+                             ImageType::Color3D};
+    for (const ImageType view : all) {
+        CHECK(IsViewTypeCompatible(view, view == ImageType::Color1DArray ? ImageType::Color1D
+                                         : view == ImageType::Color2DArray || view == ImageType::Color2DMsaa ||
+                                                 view == ImageType::Color2DMsaaArray
+                                             ? ImageType::Color2D
+                                             : view));
+    }
+    CHECK(!IsViewTypeCompatible(ImageType::Color3D, ImageType::Color2D));
+    CHECK(!IsViewTypeCompatible(ImageType::Color3D, ImageType::Color1D));
+    CHECK(!IsViewTypeCompatible(ImageType::Color2D, ImageType::Color1D));
+    CHECK(!IsViewTypeCompatible(ImageType::Color1D, ImageType::Color2D));
+    CHECK(IsViewTypeCompatible(ImageType::Color2D, ImageType::Color3D));
+    CHECK(IsViewTypeCompatible(ImageType::Color2DArray, ImageType::Color3D));
+    CHECK(!IsViewTypeCompatible(ImageType::Invalid, ImageType::Color2D));
+    CHECK(!IsViewTypeCompatible(ImageType::Cube, ImageType::Color2DArray));
+}
+
+// The lookup's old rule: any image of the same bytes served a single texel, whatever its type.
+bool LegacyExactTypeMatch(ImageType requested, ImageType cached, const Extent3D& size) {
+    return requested == cached || size == Extent3D{1, 1, 1};
+}
+
+void SingleTexelDoesNotBorrowAnImageTypeVulkanRejects() {
+    const Extent3D texel{1, 1, 1};
+    const Extent3D flat{4, 4, 1};
+    const Extent3D volume{4, 4, 4};
+    CHECK(LegacyExactTypeMatch(ImageType::Color3D, ImageType::Color2D, texel));
+    CHECK(!IsExactTypeMatch(ImageType::Color3D, ImageType::Color2D, texel));
+    CHECK(!IsExactTypeMatch(ImageType::Color1D, ImageType::Color2D, texel));
+    CHECK(!IsExactTypeMatch(ImageType::Color2D, ImageType::Color1D, texel));
+    CHECK(IsExactTypeMatch(ImageType::Color2D, ImageType::Color3D, texel));
+    CHECK(IsExactTypeMatch(ImageType::Color3D, ImageType::Color3D, texel));
+    CHECK(IsExactTypeMatch(ImageType::Color2D, ImageType::Color2D, flat));
+    CHECK(!IsExactTypeMatch(ImageType::Color3D, ImageType::Color2D, volume));
+    CHECK(!IsExactTypeMatch(ImageType::Color2D, ImageType::Color3D, flat));
+}
+
+// A guest address reused by a pool: every request type against every cached type, and a request
+// is served by a cached image only when Vulkan has the requested view of it.
+void ReusedAddressServesOnlyCompatibleRequests() {
+    const ImageType types[] = {ImageType::Color1D, ImageType::Color2D, ImageType::Color3D};
+    const Extent3D sizes[] = {{1, 1, 1}, {8, 8, 1}, {8, 8, 8}};
+    int served = 0;
+    for (const ImageType requested : types) {
+        for (const ImageType cached : types) {
+            for (const Extent3D& size : sizes) {
+                if (IsExactTypeMatch(requested, cached, size)) {
+                    ++served;
+                    CHECK(requested == cached || IsViewTypeCompatible(requested, cached));
+                }
+            }
+        }
+    }
+    CHECK(served == 9 + 1);
+}
+
+// Slots are handed out last-freed first: a remembered id alone names whatever image lives there.
+void RememberedImagesAreNamedBySlotAndUid() {
+    Common::SlotVector<SlotImage> slots;
+    u64 next_uid = 0;
+    const Common::SlotId first = slots.insert(++next_uid, ImageType::Color3D);
+    const u64 first_uid = slots[first].image_uid;
+    CHECK(IsLiveImage(slots, first, first_uid));
+    CHECK(!IsLiveImage(slots, Common::SlotId{}, 0));
+
+    slots.erase(first);
+    CHECK(!IsLiveImage(slots, first, first_uid));
+
+    const Common::SlotId second = slots.insert(++next_uid, ImageType::Color2D);
+    CHECK(second == first);
+    CHECK(!IsLiveImage(slots, first, first_uid));
+    CHECK(IsLiveImage(slots, second, slots[second].image_uid));
+}
+
+struct LookupEntry {
+    Common::SlotId id;
+    u64 uid;
+};
+
+bool LegacyLookupServes(const Common::SlotVector<SlotImage>& slots, const LookupEntry& entry) {
+    return entry.id && slots.is_allocated(entry.id);
+}
+
+void FreedAndReusedSlotsNeverServeAStaleLookup() {
+    Common::SlotVector<SlotImage> slots;
+    u64 next_uid = 0;
+    int legacy_wrong = 0;
+    int wrong = 0;
+    for (int round = 0; round < 2000; ++round) {
+        const Common::SlotId volume = slots.insert(++next_uid, ImageType::Color3D);
+        const LookupEntry entry{volume, slots[volume].image_uid};
+        slots.erase(volume);
+        const Common::SlotId flat = slots.insert(++next_uid, ImageType::Color2D);
+        CHECK(flat == volume);
+        legacy_wrong += LegacyLookupServes(slots, entry) && slots[entry.id].type != ImageType::Color3D;
+        wrong += IsLiveImage(slots, entry.id, entry.uid);
+        slots.erase(flat);
+    }
+    CHECK(legacy_wrong == 2000);
+    CHECK(wrong == 0);
+}
+
+void DestructionKeepsOtherImagesLive() {
+    Common::SlotVector<SlotImage> slots;
+    u64 next_uid = 0;
+    std::vector<LookupEntry> entries;
+    for (int i = 0; i < 64; ++i) {
+        const Common::SlotId id = slots.insert(++next_uid, i % 2 ? ImageType::Color3D : ImageType::Color2D);
+        entries.push_back({id, slots[id].image_uid});
+    }
+    for (size_t i = 0; i < entries.size(); i += 3) {
+        slots.erase(entries[i].id);
+    }
+    for (size_t i = 0; i < entries.size(); ++i) {
+        CHECK(IsLiveImage(slots, entries[i].id, entries[i].uid) == (i % 3 != 0));
+    }
+    for (size_t i = 0; i < entries.size(); i += 3) {
+        slots.insert(++next_uid, ImageType::Color2D);
+    }
+    for (size_t i = 0; i < entries.size(); ++i) {
+        CHECK(IsLiveImage(slots, entries[i].id, entries[i].uid) == (i % 3 != 0));
+    }
+}
+
+ViewTarget Target(ImageType dimension, u32 levels, u32 layers, u32 depth, bool array_flag,
+                  bool view_flag = false) {
+    return {.dimension = dimension,
+            .levels = levels,
+            .layers = layers,
+            .depth = depth,
+            .create_2d_array_compatible = array_flag,
+            .create_2d_view_compatible = view_flag};
+}
+
+ViewRequest Request(ImageType type, u32 base_level, u32 levels, u32 base_layer, u32 layers) {
+    return {type, base_level, levels, base_layer, layers};
+}
+
+constexpr auto ShaderUse = ViewUse::Shader;
+constexpr auto TargetUse = ViewUse::Attachment;
+
+void ViewsFollowTheImagesCreationAndTheDevice() {
+    const ViewTarget volume = Target(ImageType::Color3D, 4, 1, 16, true, true);
+    const ViewTarget array_only = Target(ImageType::Color3D, 4, 1, 16, true, false);
+    const ViewTarget bare = Target(ImageType::Color3D, 4, 1, 16, false, false);
+    const ViewTarget flat = Target(ImageType::Color2D, 5, 6, 1, false);
+
+    CHECK(ValidateView(Request(ImageType::Color3D, 0, 4, 0, 1), volume, true) == ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color3D, 0, 4, 1, 1), volume, true) == ViewVerdict::LayerRange);
+    CHECK(ValidateView(Request(ImageType::Color3D, 0, 5, 0, 1), volume, true) == ViewVerdict::LevelRange);
+    CHECK(ValidateView(Request(ImageType::Color3D, 0, 1, 0, 1), flat, true) == ViewVerdict::WrongDimension);
+
+    // A shader samples a slice of a volume as a 2D view, which needs the 2D-view create flag and
+    // the device features; the slice and level are checked against the volume's depth at that level.
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 15, 1), volume, true, ShaderUse) == ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2D, 2, 1, 3, 1), volume, true, ShaderUse) == ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2D, 2, 1, 4, 1), volume, true, ShaderUse) == ViewVerdict::LayerRange);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 2, 0, 1), volume, true, ShaderUse) == ViewVerdict::LevelRange);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 1), volume, false, ShaderUse) ==
+          ViewVerdict::MissingDeviceFeature);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 1), array_only, true, ShaderUse) ==
+          ViewVerdict::MissingDeviceFeature);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 1), bare, true, ShaderUse) ==
+          ViewVerdict::MissingCreateFlag);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 0, 1, 0, 4), volume, true, ShaderUse) ==
+          ViewVerdict::ArrayViewOfVolume);
+
+    // A render target writes the slices of a volume through a 2D or 2D-array view: it needs only
+    // the 2D-array-compatible create flag, one level and slices inside the volume.
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 0, 1, 0, 16), array_only, false, TargetUse) ==
+          ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 1, 1, 2, 6), array_only, false, TargetUse) ==
+          ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 1, 1, 2, 7), array_only, false, TargetUse) ==
+          ViewVerdict::LayerRange);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 0, 2, 0, 4), array_only, false, TargetUse) ==
+          ViewVerdict::LevelRange);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 7, 1), array_only, false, TargetUse) ==
+          ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 0, 1, 0, 4), bare, false, TargetUse) ==
+          ViewVerdict::MissingCreateFlag);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 1), bare, false, TargetUse) ==
+          ViewVerdict::MissingCreateFlag);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 1),
+                       Target(ImageType::Color3D, 4, 1, 16, false, true), false, TargetUse) ==
+          ViewVerdict::Valid);
+
+    CHECK(ValidateView(Request(ImageType::Color2D, 4, 1, 0, 1), flat, true) == ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2D, 5, 1, 0, 1), flat, true) == ViewVerdict::LevelRange);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 0, 5, 2, 4), flat, true) == ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 0, 5, 3, 4), flat, true) == ViewVerdict::LayerRange);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 0, 0, 1), flat, true) == ViewVerdict::LevelRange);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 0), flat, true) == ViewVerdict::LayerRange);
+    CHECK(ValidateView(Request(ImageType::Color2DMsaa, 0, 1, 0, 1), flat, true) == ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color1D, 0, 1, 0, 1), flat, true) == ViewVerdict::WrongDimension);
+    CHECK(ValidateView(Request(ImageType::Color2DArray, 0, 5, 2, 4), flat, false, TargetUse) ==
+          ViewVerdict::Valid);
+}
+
+// Every combination of view type, image dimension, create flags, device support and use: a view
+// is accepted only when all of Vulkan's conditions hold.
+void ViewMatrixAcceptsOnlyWhatVulkanAllows() {
+    const ImageType types[] = {ImageType::Color1D, ImageType::Color1DArray, ImageType::Color2D,
+                               ImageType::Color2DArray, ImageType::Color2DMsaa, ImageType::Color3D};
+    const ImageType dimensions[] = {ImageType::Color1D, ImageType::Color2D, ImageType::Color3D};
+    int accepted = 0;
+    for (const ImageType type : types) {
+        for (const ImageType dimension : dimensions) {
+            for (const bool array_flag : {false, true}) {
+                for (const bool view_flag : {false, true}) {
+                    for (const bool feature : {false, true}) {
+                        for (const ViewUse use : {ShaderUse, TargetUse}) {
+                            const bool volume = dimension == ImageType::Color3D;
+                            const ViewTarget image = Target(dimension, 3, volume ? 1 : 2, volume ? 8 : 1,
+                                                            array_flag, view_flag);
+                            const auto verdict =
+                                ValidateView(Request(type, 0, 1, 0, 1), image, feature, use);
+                            const bool of_volume = volume && type != ImageType::Color3D;
+                            const bool array = IsArrayViewType(type);
+                            const bool created =
+                                !of_volume || (array ? array_flag : (array_flag || view_flag));
+                            const bool bound = !of_volume || use == TargetUse ||
+                                               (!array && view_flag && feature);
+                            const bool allowed = IsViewTypeCompatible(type, dimension) && created && bound;
+                            CHECK((verdict == ViewVerdict::Valid) == allowed);
+                            accepted += verdict == ViewVerdict::Valid;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Of the 16 flag, feature and use combinations: always valid are 1D and 1D-array views of 1D (2 types),
+    // 2D, 2D-array and MSAA views of 2D (3) and the 3D view of a volume (1); a 2D or MSAA view of a volume
+    // needs a target with either flag (6) or a shader with the view flag and feature (2); a 2D-array view
+    // of a volume needs a target with the array flag (4).
+    CHECK(accepted == 32 + 48 + 16 + 2 * (6 + 2) + 4);
+}
+
+// The dimension-only rule the cache used to apply accepted a 2D view of a volume whatever the image
+// was created with and the device enables.
+void DimensionOnlyRuleWasNotEnough() {
+    const ViewTarget bare = Target(ImageType::Color3D, 1, 1, 4, false);
+    CHECK(IsViewTypeCompatible(ImageType::Color2D, ImageType::Color3D));
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 1), bare, true) != ViewVerdict::Valid);
+    CHECK(ValidateView(Request(ImageType::Color2D, 0, 1, 0, 1), Target(ImageType::Color3D, 1, 1, 4, true, true),
+                       false) != ViewVerdict::Valid);
+}
+
+ImageInfo AliasInfo(ImageType type, u32 width, u32 height, u32 depth, u32 layers) {
+    ImageInfo info{};
+    info.type = type;
+    info.guest_address = 0x4000;
+    info.guest_size = 0x10000;
+    info.pixel_format = vk::Format::eR8G8B8A8Unorm;
+    info.size = {width, height, depth};
+    info.resources = {1, layers};
+    info.num_bits = 32;
+    info.pitch = width;
+    info.tile_mode = AmdGpu::TileMode::Thin1DThin;
+    info.array_mode = AmdGpu::ArrayMode::Array1DTiledThin1;
+    return info;
+}
+
+bool LegacyAliasNeedsEqualTypes(const ImageInfo& a, const ImageInfo& b) {
+    return a.type == b.type;
+}
+
+void SliceLayoutsAliasAcrossDimensions() {
+    const ImageInfo flat = AliasInfo(ImageType::Color2D, 64, 64, 1, 8);
+    const ImageInfo volume = AliasInfo(ImageType::Color3D, 64, 64, 8, 1);
+    CHECK(!LegacyAliasNeedsEqualTypes(flat, volume));
+    const auto to_volume = GetAliasCopyExtent(flat, volume);
+    const auto to_flat = GetAliasCopyExtent(volume, flat);
+    CHECK(to_volume && to_flat);
+    if (to_volume && to_flat) {
+        CHECK(to_volume->width == 64 && to_volume->height == 64 && to_volume->depth == 8);
+        CHECK(to_flat->width == 64 && to_flat->height == 64 && to_flat->depth == 8);
+        const auto up = MakeAliasCopyRegion(flat, volume, *to_volume);
+        CHECK(up.src_layers == 8 && up.dst_layers == 1 && up.extent.depth == 8);
+        const auto down = MakeAliasCopyRegion(volume, flat, *to_flat);
+        CHECK(down.src_layers == 1 && down.dst_layers == 8 && down.extent.depth == 8);
+    }
+    const auto same = MakeAliasCopyRegion(flat, AliasInfo(ImageType::Color2D, 64, 64, 1, 4),
+                                          {64, 64, 1});
+    CHECK(same.src_layers == 4 && same.dst_layers == 4);
+    const auto same_volume = GetAliasCopyExtent(volume, AliasInfo(ImageType::Color3D, 64, 64, 8, 1));
+    CHECK(same_volume && same_volume->depth == 8);
+}
+
+void MemoryLaidOutDifferentlyDoesNotAlias() {
+    const ImageInfo flat = AliasInfo(ImageType::Color2D, 64, 64, 1, 8);
+    ImageInfo volume = AliasInfo(ImageType::Color3D, 64, 64, 8, 1);
+    CHECK(GetAliasCopyExtent(flat, volume));
+
+    ImageInfo other = volume;
+    other.guest_size = 0x20000;
+    CHECK(!GetAliasCopyExtent(flat, other) && !GetAliasCopyExtent(other, flat));
+    other = volume;
+    other.size.depth = 7;
+    CHECK(!GetAliasCopyExtent(flat, other));
+    other = volume;
+    other.tile_mode = AmdGpu::TileMode::Thin2DThin;
+    CHECK(!GetAliasCopyExtent(flat, other));
+    other = volume;
+    other.array_mode = AmdGpu::ArrayMode::Array2DTiledThin1;
+    CHECK(!GetAliasCopyExtent(flat, other));
+    other = volume;
+    other.pixel_format = vk::Format::eR16G16Sfloat;
+    CHECK(!GetAliasCopyExtent(flat, other));
+    other = volume;
+    other.resources.levels = 2;
+    CHECK(!GetAliasCopyExtent(flat, other));
+    other = volume;
+    other.size.width = 32;
+    CHECK(!GetAliasCopyExtent(flat, other));
+    other = volume;
+    other.pitch = 128;
+    CHECK(!GetAliasCopyExtent(flat, other));
+    ImageInfo cube = flat;
+    cube.resources.layers = 6;
+    CHECK(!GetAliasCopyExtent(cube, volume));
+    CHECK(!GetAliasCopyExtent(AliasInfo(ImageType::Color1D, 64, 1, 1, 1), flat));
+}
+
+// Allocate, free and request images of both dimensions over one address, as a pool does: a lookup
+// only ever picks a live image the request can use, never one from a freed slot.
+void RepeatedOverlappingAllocationsOnlyServeUsableImages() {
+    Common::SlotVector<SlotImage> slots;
+    u64 next_uid = 0;
+    std::vector<LookupEntry> live;
+    std::mt19937_64 random{9};
+    int served = 0;
+    for (int round = 0; round < 4000; ++round) {
+        const ImageType type = random() & 1 ? ImageType::Color3D : ImageType::Color2D;
+        if (live.size() > 12 || (random() % 3 == 0 && !live.empty())) {
+            const size_t victim = random() % live.size();
+            slots.erase(live[victim].id);
+            live.erase(live.begin() + victim);
+        } else {
+            const Common::SlotId id = slots.insert(++next_uid, type);
+            live.push_back({id, slots[id].image_uid});
+        }
+        const ImageType requested = random() & 1 ? ImageType::Color3D : ImageType::Color2D;
+        const Extent3D size{1, 1, 1};
+        for (const LookupEntry& entry : live) {
+            CHECK(IsLiveImage(slots, entry.id, entry.uid));
+            const ImageType cached = slots[entry.id].type;
+            if (IsExactTypeMatch(requested, cached, size)) {
+                ++served;
+                const ViewTarget image = Target(cached, 1, 1, 1, cached == ImageType::Color3D);
+                CHECK(ValidateView(Request(requested, 0, 1, 0, 1), image, true, TargetUse) ==
+                      ViewVerdict::Valid);
+            }
+        }
+    }
+    CHECK(served > 0);
+}
+
+// The first IsUpToDate: it ignored the content check of an image the guest rewrites without faults.
+bool LegacyIsUpToDate(const Image& image, u64 gc_tick) {
+    constexpr u32 Mask = ImageFlagBits::Dirty | ImageFlagBits::Registered | ImageFlagBits::Aliased;
+    return (u32(image.flags) & Mask) == ImageFlagBits::Registered && image.track_addr == image.guest_begin &&
+           image.track_addr_end == image.guest_end && image.lru_touched_tick == gc_tick;
+}
+
+void RewrittenTablesAreVerifiedByEveryBindingPath() {
+    ImageInfo info{};
+    info.guest_address = 0x11280c8100;
+    info.guest_size = 2048;
+    Image image{info};
+    constexpr u64 tick = 40;
+    image.flags = ImageFlagBits::Registered;
+    image.track_addr = image.guest_begin;
+    image.track_addr_end = image.guest_end;
+    image.lru_touched_tick = tick;
+    CHECK(IsImageCurrent(image, tick) && LegacyIsUpToDate(image, tick));
+
+    image.cpu_rewritten = true;
+    image.rewrite_tick = tick - 1;
+    CHECK(LegacyIsUpToDate(image, tick));
+    CHECK(!IsImageCurrent(image, tick));
+    image.rewrite_tick = tick;
+    CHECK(IsImageCurrent(image, tick));
+    CHECK(!IsImageCurrent(image, tick + 1));
+
+    image.cpu_rewritten = false;
+    for (const ImageFlagBits dirty : {ImageFlagBits::MaybeCpuDirty, ImageFlagBits::CpuDirty, ImageFlagBits::GpuDirty,
+                                      ImageFlagBits::Aliased}) {
+        image.flags = ImageFlagBits::Registered | dirty;
+        CHECK(!IsImageCurrent(image, tick));
+    }
+    image.flags = ImageFlagBits::Empty;
+    CHECK(!IsImageCurrent(image, tick));
+    image.flags = ImageFlagBits::Registered;
+    image.track_addr_end = image.guest_end - 4096;
+    CHECK(!IsImageCurrent(image, tick));
+    image.track_addr_end = image.guest_end;
+    image.track_addr = 0;
+    CHECK(!IsImageCurrent(image, tick));
+    image.track_addr = image.guest_begin;
+    image.lru_touched_tick = tick - 1;
+    CHECK(!IsImageCurrent(image, tick));
+}
+
+// The v0.2.2 tables of alienation_305: 2048 bytes at offset 0x100 of a page the guest also writes elsewhere. A write
+// next to the image unprotects the page, so the page's snapshot must cover every byte of the image; an image across
+// a page boundary keeps its own part of each page.
+void SharedPageImagesAreRecheckedWhole() {
+    constexpr VAddr page = 0x11280c8000;
+    constexpr VAddr next = page + 4096;
+    const RecheckRange head = HeadRecheckRange(page + 0x100, page + 0x900, next);
+    const RecheckRange tail = TailRecheckRange(page + 0x100, page + 0x900, page);
+    CHECK((head == RecheckRange{page + 0x100, page + 0x900}));
+    CHECK((tail == RecheckRange{page + 0x100, page + 0x900}));
+    CHECK(!head.Empty() && !tail.Empty());
+
+    const RecheckRange across_head = HeadRecheckRange(page + 0xC00, next + 0x400, next);
+    const RecheckRange across_tail = TailRecheckRange(page + 0xC00, next + 0x400, next);
+    CHECK((across_head == RecheckRange{page + 0xC00, next}));
+    CHECK((across_tail == RecheckRange{next, next + 0x400}));
+
+    const RecheckRange page_aligned_end = TailRecheckRange(page + 0x100, next, next);
+    CHECK(page_aligned_end.Empty());
+}
+
 int main() {
     AgesShrinkWithPressure();
     NonPressuredPassesWaitBetweenCollections();
@@ -1616,6 +2293,11 @@ int main() {
     RaisedMarkKeepsTheBudgetUnderStreaming();
     RestoredSrtWalkersAreFaultHandled();
     GcLimitsFollowTheLiveBudget();
+    DiscreteMarksFollowTheLiveBudget();
+    DiscreteMarksPerBudget();
+    ReportWorkingSetStaysResident();
+    TemporaryShortageRecovers();
+    MemorySnapshotLine();
     LiveBudgetBelowCriticalKeepsUsageUnderIt();
     RecoveryPassEvictsEverythingOldEnough();
     PressureSummaryNamesBackingAndRecoveries();
@@ -1623,6 +2305,20 @@ int main() {
     SustainedCriticalPressurePreventsThrashing();
     PendingReleaseAndBudgetChangesStayBounded();
     BelowPressureFloorPreventsChurnOnEightGibBudget();
+    ViewTypesFollowVulkansRules();
+    SingleTexelDoesNotBorrowAnImageTypeVulkanRejects();
+    ReusedAddressServesOnlyCompatibleRequests();
+    RememberedImagesAreNamedBySlotAndUid();
+    FreedAndReusedSlotsNeverServeAStaleLookup();
+    DestructionKeepsOtherImagesLive();
+    ViewsFollowTheImagesCreationAndTheDevice();
+    ViewMatrixAcceptsOnlyWhatVulkanAllows();
+    DimensionOnlyRuleWasNotEnough();
+    SliceLayoutsAliasAcrossDimensions();
+    MemoryLaidOutDifferentlyDoesNotAlias();
+    RepeatedOverlappingAllocationsOnlyServeUsableImages();
+    RewrittenTablesAreVerifiedByEveryBindingPath();
+    SharedPageImagesAreRecheckedWhole();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -42,6 +42,17 @@ inline bool GamescopeSession() {
     return session;
 }
 
+/// A Gamescope session, Proton's included, shows only this game and may not report it focused.
+inline bool SessionAlwaysFocused(const char* gamescope_wayland_display, const char* current_desktop) {
+    return IsGamescope(gamescope_wayland_display, false) || (current_desktop && std::strstr(current_desktop, "gamescope"));
+}
+
+inline bool SessionAlwaysFocused() {
+    static const bool session =
+        SessionAlwaysFocused(std::getenv("GAMESCOPE_WAYLAND_DISPLAY"), std::getenv("XDG_CURRENT_DESKTOP"));
+    return session;
+}
+
 /// One image beyond the surface minimum to work on. Gamescope queues frames in its compositor and already reports a
 /// 3-image minimum, so there the extra image only adds a frame of latency; never a single image.
 inline std::uint32_t ImageCount(std::uint32_t surface_min, std::uint32_t surface_max, bool gamescope) {

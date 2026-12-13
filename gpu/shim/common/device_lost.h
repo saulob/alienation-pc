@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <string_view>
+#include <vector>
 #include "common/gpu_trace.h"
 #include "common/types.h"
 
@@ -42,6 +43,7 @@ enum class FaultStatus : u32 { NotQueried, Unsupported, Failed, Captured, Skippe
 
 inline constexpr u32 MaxFaultAddresses = 8;
 inline constexpr u32 MaxVendorFaults = 4;
+inline constexpr u32 MaxVendorBinaryBytes = 1024u * 1024u;
 
 struct FaultInfo {
     FaultStatus status = FaultStatus::NotQueried;
@@ -51,6 +53,10 @@ struct FaultInfo {
     u32 address_count = 0;
     u32 vendor_count = 0;
     u64 vendor_binary_size = 0;
+    std::vector<u8> vendor_binary;
+    bool vendor_binary_truncated = false;
+    u64 vendor_binary_saved = 0;
+    char vendor_binary_path[1024]{};
     struct Address {
         u32 type;
         u64 address;
@@ -62,6 +68,11 @@ struct FaultInfo {
         char description[128];
     } vendors[MaxVendorFaults]{};
 };
+
+// Writes the driver's vendor fault binary beside the crash log. Returns 1 and fills the path
+// when the file was written; 0 when it is unavailable or the write failed.
+using VendorFaultSaver = int (*)(const void* data, size_t size, char* path, size_t path_size);
+void SetVendorFaultSaver(VendorFaultSaver saver) noexcept;
 
 const char* FaultAddressTypeName(u32 type) noexcept;
 // Driver text without line breaks or control characters, always terminated.

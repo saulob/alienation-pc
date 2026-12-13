@@ -1166,7 +1166,7 @@ void TestAddonRemoval(const fs::path& scratch) {
 }
 
 void TestLauncherContracts() {
-    CHECK(std::size(kPageOrder) == 11);
+    CHECK(std::size(kPageOrder) == 12);
     CHECK(kPageOrder[0] == PageId::kPlay);
     CHECK(kPageOrder[1] == PageId::kDlc);
     CHECK(std::string(PageName(PageId::kDlc)) == "DLC");

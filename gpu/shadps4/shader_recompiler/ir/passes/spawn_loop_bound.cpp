@@ -63,14 +63,16 @@ std::optional<Loop> LoopEndingAt(const IR::Program& program, size_t repeat) {
     return std::nullopt;
 }
 
+constexpr size_t MaxAppendsPerIteration = 4;
+
 struct Candidate {
     IR::Inst* counter{};    // header Phi of the iteration index
     IR::Inst* increment{};  // IAdd32(counter, 1)
     IR::Value bound;        // loop-invariant end of the lane's range
-    IR::Inst* append{};     // GDS BufferAtomicIAdd32 adding 1
-    IR::Inst* budget_test{};
+    std::vector<IR::Inst*> appends;  // GDS BufferAtomicIAdd32 adding 1, in program order, one counter
+    std::vector<IR::Inst*> budget_tests;
     u32 budget{};
-    IR::Inst* last{};       // the later of append and increment: the bound goes after it
+    IR::Inst* last{};       // the later of the last append and increment: the bound goes after it
 };
 
 // The append index compared against an immediate budget, as `budget > idx` or `idx < budget`.
@@ -95,6 +97,49 @@ std::optional<std::pair<IR::Inst*, u32>> BudgetTest(IR::Inst* append) {
         }
     }
     return std::nullopt;
+}
+
+// The same address computed twice from user data and constants.
+bool SameAddress(const IR::Value& a, const IR::Value& b, int depth = 0) {
+    if (a.IsImmediate() || b.IsImmediate()) {
+        return a.IsImmediate() && b.IsImmediate() && a == b;
+    }
+    const IR::Inst* x = a.Inst();
+    const IR::Inst* y = b.Inst();
+    if (x == y) {
+        return true;
+    }
+    if (depth > 6 || x->GetOpcode() != y->GetOpcode() || x->NumArgs() != y->NumArgs()) {
+        return false;
+    }
+    switch (x->GetOpcode()) {
+    case IR::Opcode::GetUserData:
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::ShiftLeftLogical32:
+    case IR::Opcode::ShiftRightLogical32:
+    case IR::Opcode::BitFieldUExtract:
+    case IR::Opcode::BitwiseAnd32:
+        break;
+    default:
+        return false;
+    }
+    for (size_t k = 0; k < x->NumArgs(); ++k) {
+        if (!SameAddress(x->Arg(k), y->Arg(k), depth + 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A trip count a constant already caps cannot spin, so a loop with several appends per iteration is only rewritten
+// when its bound is not.
+bool CappedByConstant(const IR::Value& bound) {
+    const IR::Inst* inst = InstOf(bound);
+    if (!inst) {
+        return true;
+    }
+    return (inst->GetOpcode() == IR::Opcode::SMin32 || inst->GetOpcode() == IR::Opcode::UMin32) &&
+           (inst->Arg(0).IsImmediate() || inst->Arg(1).IsImmediate());
 }
 
 bool IsGdsHandle(const IR::Program& program, const IR::Value& handle) {
@@ -125,8 +170,8 @@ bool GdsCountersOnlyGrow(const IR::Program& program) {
     return true;
 }
 
-// Matches: header Phi i; break unless (... && i < bound); one unconditional GDS append per
-// iteration; every other side effect guarded by `idx < budget`; i += 1; nothing leaves the loop.
+// Matches: header Phi i; break unless (... && i < bound); unconditional GDS appends to one counter
+// per iteration; every other side effect guarded by `idx < budget`; i += 1; nothing leaves the loop.
 std::optional<Candidate> Match(const IR::Program& program, const Loop& loop) {
     const auto& list = program.syntax_list;
     const auto in_loop = [&](const IR::Inst* inst) {
@@ -185,11 +230,13 @@ std::optional<Candidate> Match(const IR::Program& program, const Loop& loop) {
         return std::nullopt;
     }
 
-    // The append must run exactly once per iteration: at loop level, outside any If or inner loop.
+    // The appends must run once per iteration each: at loop level, outside any If or inner loop.
     std::vector<IR::Value> guards;
     int nested_loops = 0;
-    size_t append_node = 0;
-    size_t increment_node = 0;
+    using Position = std::pair<size_t, size_t>;
+    std::vector<Position> append_positions;
+    Position increment_position{};
+    bool increment_found = false;
     for (size_t n = loop.begin + 1; n < loop.end; ++n) {
         const auto& node = list[n];
         switch (node.type) {
@@ -215,17 +262,19 @@ std::optional<Candidate> Match(const IR::Program& program, const Loop& loop) {
             break;
         case Node::Type::Block:
             if (guards.empty() && nested_loops == 0) {
-                if (node.data.block == c.increment->GetParent()) {
-                    increment_node = n;
-                }
-            }
-            for (IR::Inst& inst : *node.data.block) {
-                if (guards.empty() && nested_loops == 0 && IsGdsAppend(program, inst)) {
-                    if (c.append) {
-                        return std::nullopt;
+                size_t index = 0;
+                for (IR::Inst& inst : *node.data.block) {
+                    if (&inst == c.increment) {
+                        increment_position = {n, index};
+                        increment_found = true;
+                    } else if (IsGdsAppend(program, inst)) {
+                        if (c.appends.size() == MaxAppendsPerIteration) {
+                            return std::nullopt;
+                        }
+                        c.appends.push_back(&inst);
+                        append_positions.emplace_back(n, index);
                     }
-                    c.append = &inst;
-                    append_node = n;
+                    ++index;
                 }
             }
             break;
@@ -233,25 +282,25 @@ std::optional<Candidate> Match(const IR::Program& program, const Loop& loop) {
             return std::nullopt;
         }
     }
-    if (!c.append || increment_node == 0) {
+    if (c.appends.empty() || !increment_found || (c.appends.size() > 1 && CappedByConstant(c.bound))) {
         return std::nullopt;
     }
-    c.last = increment_node > append_node ? c.increment : c.append;
-    if (increment_node == append_node) {
-        const auto& block = *c.append->GetParent();
-        for (const IR::Inst& inst : block) {
-            if (&inst == c.append || &inst == c.increment) {
-                c.last = &inst == c.append ? c.increment : c.append;
-                break;
-            }
+    c.last = increment_position > append_positions.back() ? c.increment : c.appends.back();
+
+    // One counter and one budget: once the last append of an iteration is past the budget, every
+    // append of every later iteration is as well.
+    for (IR::Inst* append : c.appends) {
+        if (append->Arg(0) != c.appends.front()->Arg(0) ||
+            !SameAddress(append->Arg(1), c.appends.front()->Arg(1))) {
+            return std::nullopt;
         }
+        const auto test = BudgetTest(append);
+        if (!test || test->second == 0 || (c.budget != 0 && test->second != c.budget)) {
+            return std::nullopt;
+        }
+        c.budget = test->second;
+        c.budget_tests.push_back(test->first);
     }
-    const auto test = BudgetTest(c.append);
-    if (!test || test->second == 0) {
-        return std::nullopt;
-    }
-    c.budget_test = test->first;
-    c.budget = test->second;
 
     // Every other side effect must sit under the budget test, so skipped iterations do nothing.
     guards.clear();
@@ -262,10 +311,13 @@ std::optional<Candidate> Match(const IR::Program& program, const Loop& loop) {
         } else if (node.type == Node::Type::EndIf) {
             guards.pop_back();
         } else if (node.type == Node::Type::Block) {
-            const bool guarded = std::ranges::any_of(
-                guards, [&](const IR::Value& g) { return Reaches(g, c.budget_test); });
+            const bool guarded = std::ranges::any_of(guards, [&](const IR::Value& g) {
+                return std::ranges::any_of(c.budget_tests,
+                                           [&](IR::Inst* test) { return Reaches(g, test); });
+            });
             for (IR::Inst& inst : *node.data.block) {
-                if (&inst == c.append || inst.GetOpcode() == IR::Opcode::ConditionRef ||
+                if (std::ranges::find(c.appends, &inst) != c.appends.end() ||
+                    inst.GetOpcode() == IR::Opcode::ConditionRef ||
                     !inst.MayHaveSideEffects()) {
                     continue;
                 }
@@ -294,13 +346,15 @@ void Bound(const Candidate& c) {
     IR::Inst* step = &*header->PrependNewInst(header->begin(), IR::Opcode::Phi);
     step->SetFlags(IR::Type::U32);
 
-    c.append->SetArg(2, IR::Value{step});
+    for (IR::Inst* append : c.appends) {
+        append->SetArg(2, IR::Value{step});
+    }
     c.increment->SetArg(1, IR::Value{step});
 
     auto after = IR::Block::InstructionList::s_iterator_to(*c.last);
     IR::IREmitter ir{*c.last->GetParent(), ++after};
     const IR::U32 next{IR::Value{c.increment}};
-    const IR::U1 spent = ir.IGreaterThanEqual(IR::U32{IR::Value{c.append}}, ir.Imm32(c.budget), false);
+    const IR::U1 spent = ir.IGreaterThanEqual(IR::U32{IR::Value{c.appends.back()}}, ir.Imm32(c.budget), false);
     const IR::U32 rest = ir.ISub(IR::U32{c.bound}, next);
     const IR::Value step_next = ir.Select(spent, rest, ir.Imm32(1u));
 

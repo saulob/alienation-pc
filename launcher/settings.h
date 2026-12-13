@@ -46,10 +46,9 @@ inline constexpr char kDefaultAspectRatio[] = "16:9";
 inline constexpr char kGraphicsCardKey[] = "graphics_card";
 // Written by earlier versions; ignored, and removed from the file on the next save.
 inline constexpr char kObsoleteRendererKey[] = "renderer";
+inline constexpr char kObsoleteGpuWriteThroughKey[] = "gpu_write_through";
 inline constexpr char kAntiAliasingKey[] = "smaa";
 inline constexpr char kAnisotropyKey[] = "anisotropy";
-// Issue #13 experiment, read when the game starts (gpu/shim/aln_settings.h).
-inline constexpr char kGpuWriteThroughKey[] = "gpu_write_through";
 // The two keys of the one Frame rate setting (src/aln_frame_rate_choice.h): presentation (gpu/shim/aln_frame_pacing.h)
 // and the game's own rate in gameplay, read when the game starts (launcher/aln_frame_rate.h).
 inline constexpr char kFrameRateKey[] = "frame_rate";
@@ -60,6 +59,8 @@ inline constexpr char kShowResolutionTitleKey[] = "show_resolution_title";
 inline constexpr char kShowFrameCounterKey[] = "show_fps";
 // Skips the intro video; the title screen follows (src/skip_intro.h). Read when the game starts.
 inline constexpr char kSkipIntroKey[] = "skip_intro";
+// Shows UNX ASSIGNMENTS before World Level 2 (launcher/unx_assignments_script.h). Not a cheat. Read when the game starts.
+inline constexpr char kUnlockUnxAssignmentsEarlyKey[] = "unlock_unx_assignments_early";
 // On: Circle confirms and Cross cancels in the menus, as in the Asian release (launcher/aln_menu_buttons.h).
 inline constexpr char kAsianMenuButtonsKey[] = "asian_menu_buttons";
 // The controller shortcut of the in-game Options menu (src/aln_options_shortcut.h). Read when the game starts.

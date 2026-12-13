@@ -194,6 +194,143 @@ void MovesOutsideDivergentBranch(const char* name, const Condition& cond) {
     CHECK(ok);
 }
 
+void SubgroupLtMaskIsLowered() {
+    ComputeShader shader;
+    IR::Block* entry = shader.Block();
+    IR::IREmitter ir{*entry};
+    const IR::U32 low = ir.GetAttributeU32(IR::Attribute::SubgroupLtMask, 0);
+    const IR::U32 high = ir.GetAttributeU32(IR::Attribute::SubgroupLtMask, 1);
+    ir.WriteShared(32, low, ir.Imm32(0u));
+    ir.WriteShared(32, high, ir.Imm32(4u));
+    shader.Lower();
+    size_t masks = 0, selects = 0, shifts = 0, compares = 0;
+    for (const IR::Block* block : shader.program.blocks) {
+        for (const IR::Inst& inst : *block) {
+            if (inst.GetOpcode() == IR::Opcode::GetAttributeU32 &&
+                inst.Arg(0).Attribute() == IR::Attribute::SubgroupLtMask) {
+                ++masks;
+            }
+            selects += inst.GetOpcode() == IR::Opcode::SelectU32;
+            shifts += inst.GetOpcode() == IR::Opcode::ShiftLeftLogical32;
+            compares += inst.GetOpcode() == IR::Opcode::UGreaterThanEqual32;
+        }
+    }
+    CHECK(masks == 0);
+    if (!(selects == 2 && shifts == 2 && compares == 2)) {
+        std::printf("  SubgroupLtMask lowering: masks=%zu selects=%zu shifts=%zu compares=%zu\n", masks, selects,
+                    shifts, compares);
+    }
+    CHECK(selects == 2 && shifts == 2 && compares == 2);
+    CHECK(shader.info.wave64_subgroup_lt_mask);
+    CHECK(Optimization::Wave64BinaryRevision(shader.info) == Optimization::Wave64LoweringRevision);
+    // The two selects split a 64-lane mask: below the lane within its half, and all ones below the
+    // upper half, exactly what SubgroupLtMask means for a GCN wave.
+    for (u32 lane = 0; lane < 64; ++lane) {
+        const u32 below = (u32{1} << (lane & 31)) - 1;
+        const bool upper = lane >= 32;
+        const u32 low_mask = upper ? ~0u : below;
+        const u32 high_mask = upper ? below : 0u;
+        const u64 mask = u64(low_mask) | (u64(high_mask) << 32);
+        CHECK(mask == (u64{1} << lane) - 1);
+    }
+}
+
+void FallbackBallotKeepsItsGuestHalf() {
+    ComputeShader shader;
+    IR::Block* entry = shader.Block();
+    IR::Block* loop_body = shader.Loop([](IR::Block* body) { ComputeShader::Ballot(body); });
+    shader.Lower();
+    size_t placed = 0;
+    for (const IR::Inst& inst : *loop_body) {
+        if (inst.GetOpcode() != IR::Opcode::SelectU64) {
+            continue;
+        }
+        const IR::Value shifted = inst.Arg(1);
+        const IR::Value host = inst.Arg(2);
+        CHECK(!shifted.IsImmediate() && shifted.Inst()->GetOpcode() == IR::Opcode::ShiftLeftLogical64);
+        CHECK(!host.IsImmediate() && host.Inst()->GetOpcode() == IR::Opcode::Ballot);
+        ++placed;
+    }
+    CHECK(placed == 1);
+    CHECK(Ballots(loop_body) == 1);
+    CHECK(Barriers(loop_body) == 0);
+    CHECK(shader.info.wave64_fallback_ballot);
+    CHECK(Optimization::Wave64BinaryRevision(shader.info) == Optimization::Wave64LoweringRevision);
+}
+
+// InverseBallot and BallotFindLsb read a mask by subgroup-local lane: a placed mask would hide the upper half's
+// own bits from them, so only the integer user sees the placed ballot.
+void FallbackBallotKeepsSubgroupReadersOnTheHostMask() {
+    ComputeShader shader;
+    IR::Block* loop_body = shader.Loop([](IR::Block* body) {
+        IR::IREmitter ir{*body};
+        const IR::U1 lane0 =
+            ir.IEqual(ir.GetAttributeU32(IR::Attribute::LocalInvocationId), ir.Imm32(0u));
+        const IR::U64 mask = ir.Ballot(lane0);
+        ir.WriteShared(32, ir.CompositeExtract(ir.UnpackUint2x32(mask), 0), ir.Imm32(0u));
+        ir.WriteShared(32, ir.Select(ir.InverseBallot(mask), ir.Imm32(1u), ir.Imm32(0u)), ir.Imm32(4u));
+        ir.WriteShared(32, ir.BallotFindLsb(mask), ir.Imm32(8u));
+    });
+    shader.Lower();
+    size_t host_readers = 0, placed_readers = 0;
+    for (const IR::Inst& inst : *loop_body) {
+        const IR::Opcode op = inst.GetOpcode();
+        if (op != IR::Opcode::InverseBallot && op != IR::Opcode::BallotFindLsb &&
+            op != IR::Opcode::UnpackUint2x32) {
+            continue;
+        }
+        CHECK(!inst.Arg(0).IsImmediate());
+        if (inst.Arg(0).IsImmediate()) {
+            continue;
+        }
+        const IR::Opcode source = inst.Arg(0).Inst()->GetOpcode();
+        if (op == IR::Opcode::UnpackUint2x32) {
+            placed_readers += source == IR::Opcode::SelectU64;
+        } else {
+            host_readers += source == IR::Opcode::Ballot;
+        }
+    }
+    CHECK(host_readers == 2 && placed_readers == 1);
+    CHECK(Ballots(loop_body) == 1);
+    CHECK(shader.info.wave64_fallback_ballot);
+}
+
+void MaskedBitCountSeesThePlacedBallot() {
+    ComputeShader shader;
+    IR::Block* loop_body = shader.Loop([](IR::Block* body) {
+        IR::IREmitter ir{*body};
+        const IR::U1 exec =
+            ir.IEqual(ir.GetAttributeU32(IR::Attribute::LocalInvocationId), ir.Imm32(0u));
+        const IR::U64 mask = ir.Ballot(exec);
+        const IR::Value parts = ir.UnpackUint2x32(mask);
+        const IR::U32 high{
+            ir.MaskedBitCount(IR::U32{ir.CompositeExtract(parts, 1)}, ir.Imm32(0u), true)};
+        const IR::U32 low{ir.MaskedBitCount(IR::U32{ir.CompositeExtract(parts, 0)}, high, false)};
+        ir.WriteShared(32, low, ir.Imm32(0u));
+    });
+    shader.Lower();
+    size_t placed = 0;
+    for (const IR::Inst& inst : *loop_body) {
+        if (inst.GetOpcode() != IR::Opcode::BitCount32 || inst.Arg(0).IsImmediate()) {
+            continue;
+        }
+        const IR::Inst* value = inst.Arg(0).Inst();
+        if (value->GetOpcode() == IR::Opcode::BitwiseAnd32 && !value->Arg(0).IsImmediate()) {
+            value = value->Arg(0).Inst();
+        }
+        if (value->GetOpcode() == IR::Opcode::CompositeExtractU32x2 && !value->Arg(0).IsImmediate()) {
+            value = value->Arg(0).Inst();
+        }
+        if (value->GetOpcode() == IR::Opcode::UnpackUint2x32 && !value->Arg(0).IsImmediate()) {
+            value = value->Arg(0).Inst();
+        }
+        placed += value->GetOpcode() == IR::Opcode::SelectU64;
+    }
+    CHECK(placed == 2);
+    CHECK(shader.info.wave64_masked_bit_count);
+    CHECK(Optimization::Wave64BinaryRevision(shader.info) != 0);
+}
+
 void UniformBallotIsLowered() {
     ComputeShader shader;
     IR::Block* entry = shader.Block();
@@ -409,6 +546,10 @@ void DivergentConditionsKeepBarriersOut() {
     MovesOutsideDivergentBranch("shared memory read", [](IR::IREmitter& ir) {
         return ir.IEqual(IR::U32{ir.LoadShared(32, false, ir.Imm32(0u))}, ir.Imm32(0u));
     });
+    MovesOutsideDivergentBranch("masked bit count", [](IR::IREmitter& ir) {
+        const IR::U32 rank{ir.MaskedBitCount(ir.Imm32(0xffffffffu), ir.Imm32(0u), false)};
+        return ir.IEqual(rank, ir.Imm32(0u));
+    });
     MovesOutsideDivergentBranch("wave-uniform value", [](IR::IREmitter& ir) {
         return ir.IEqual(ir.ReadFirstLane(ir.Imm32(7u)), ir.Imm32(7u));
     });
@@ -545,7 +686,8 @@ void SharedMemoryLimitPreventsExchange() {
     shader.Lower();
     CHECK(Barriers(shader) == 0 && Ballots(entry) == 1);
     CHECK(shader.info.shared_memory_scratch_size == 0);
-    CHECK(Optimization::Wave64BinaryRevision(shader.info) == 0);
+    CHECK(shader.info.wave64_fallback_ballot);
+    CHECK(Optimization::Wave64BinaryRevision(shader.info) == Optimization::Wave64LoweringRevision);
 }
 
 void BallotAfterLoopIsHoisted() {
@@ -949,6 +1091,10 @@ int main(int argc, char** argv) {
         return 0;
     }
     UniformBallotIsLowered();
+    SubgroupLtMaskIsLowered();
+    FallbackBallotKeepsItsGuestHalf();
+    FallbackBallotKeepsSubgroupReadersOnTheHostMask();
+    MaskedBitCountSeesThePlacedBallot();
     LoweredShadersGetANewBinaryRevision();
     MultipleWavePairsAndPartialWorkgroups();
     BallotSpirv();

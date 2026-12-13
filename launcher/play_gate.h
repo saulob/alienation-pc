@@ -31,4 +31,31 @@ private:
     bool starting_ = false;
 };
 
+// How long the "starting" message stays on screen. The time runs from the first frame after one that drew the message,
+// so the slow frame that accepted PLAY (file re-check, settings write) never uses it up unseen.
+class PlayFeedback {
+public:
+    explicit PlayFeedback(double seconds) : seconds_(seconds) {}
+
+    void Reset() {
+        drawn_ = false;
+        since_ = -1.0;
+    }
+    void MessageDrawn() { drawn_ = true; }
+    bool Elapsed(double now) {
+        if (!drawn_) {
+            return false;
+        }
+        if (since_ < 0.0) {
+            since_ = now;
+        }
+        return now - since_ >= seconds_;
+    }
+
+private:
+    double seconds_;
+    bool drawn_ = false;
+    double since_ = -1.0;
+};
+
 } // namespace aln

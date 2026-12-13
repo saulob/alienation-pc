@@ -12,6 +12,7 @@
 #include <functional>
 
 #include "aln_copy_pool.h"
+#include "aln_draw_load.h"
 #include "aln_flip_stall.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "aln_toggles.h"
@@ -44,6 +45,9 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording,
 #if TRACY_GPU_ENABLED
     profiler_scope = reinterpret_cast<tracy::VkCtxScope*>(std::malloc(sizeof(tracy::VkCtxScope)));
 #endif
+    if (timeline == Common::GpuTrace::Timeline::Draw) {
+        gpu_time = GpuTimeQueries::Create(instance);
+    }
     AllocateWorkerCommandBuffers();
     priority_pending_ops_thread =
         std::jthread([this](std::stop_token stop) { PriorityPendingOpsThread(stop); });
@@ -68,6 +72,8 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     EndRendering();
     is_rendering = true;
     render_state = new_state;
+    SyncReusedAttachments();
+    MarkGpuTime({AlnGpuTime::Category::RenderPass});
 
     std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
     for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
@@ -188,12 +194,37 @@ void Scheduler::FailForeignRecording(u32 tid, std::source_location origin) {
     std::abort();
 }
 
+void Scheduler::SyncReusedAttachments() {
+    std::array<AttachmentUse, 9> uses{};
+    const u32 num_color = render_state.num_color_attachments;
+    for (u32 i = 0; i < num_color; ++i) {
+        uses[i] = {render_state.color_attachments[i].image_view, true};
+    }
+    const auto& db = render_state.depth_stencil_attachment;
+    if (db.has_depth || db.has_stencil) {
+        const bool read_only = db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+                               db.image_layout == vk::ImageLayout::eDepthReadOnlyOptimal ||
+                               db.image_layout == vk::ImageLayout::eStencilReadOnlyOptimal;
+        uses[num_color] = {db.image_view, !read_only};
+    }
+    if (!attachment_reuse.BeginInstance(std::span{uses}.first(num_color + 1))) {
+        return;
+    }
+    Record([](vk::CommandBuffer cmdbuf) {
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &AttachmentReuse::Barrier,
+        });
+    });
+}
+
 void Scheduler::EndRendering() {
     if (!is_rendering) {
         return;
     }
     is_rendering = false;
     Record([this](vk::CommandBuffer cmdbuf) { ReplayEndRendering(cmdbuf); });
+    MarkGpuTime({AlnGpuTime::Category::Other});
 }
 
 void Scheduler::TraceDirectRecording(void* caller) {
@@ -376,7 +407,9 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
             recorder_busy = true;
         }
         // current_cmdbuf only changes after SyncRecording(), which waits for this thread.
+        const u64 executing = AlnDrawLoad::SteadyNs();
         chunk->Execute(current_cmdbuf);
+        AlnDrawLoad::recorder_busy_ns.fetch_add(AlnDrawLoad::SteadyNs() - executing, std::memory_order_relaxed);
         {
             std::scoped_lock lk{recorder_mutex};
             free_chunks.push_back(std::move(chunk));
@@ -467,6 +500,9 @@ void Scheduler::AllocateWorkerCommandBuffers() {
     current_cmdbuf = command_pool.Commit();
     replay_rendering.Reset();
     Check<"begin a command buffer">(current_cmdbuf.begin(begin_info));
+    if (gpu_time) {
+        gpu_time->Begin(current_cmdbuf);
+    }
 
     // Invalidate dynamic and bound state so they are applied to the new command buffer.
     dynamic_state.Invalidate();
@@ -487,6 +523,11 @@ void Scheduler::TraceSubmission(u64 signal_value, const SubmitInfo& info, vk::Re
     Common::GpuTrace::Record(Common::GpuTrace::Event::Submit, signal_value, info.num_wait_semas,
                              info.num_wait_semas ? info.wait_ticks[0] : 0,
                              u32(result) | u64(trace_timeline) << 32);
+    if (trace_timeline == Common::GpuTrace::Timeline::Draw) {
+        Common::GpuTrace::NoteSubmission(
+            Common::GpuTrace::CurrentThreadId(), info.num_wait_semas,
+            info.num_wait_semas ? info.wait_ticks[0] : 0, s32(result));
+    }
     Common::GpuTrace::SetSubmittedTick(trace_timeline, signal_value);
     if (trace_timeline == Common::GpuTrace::Timeline::Draw) {
         Common::GpuTrace::SetPendingWork(num_pending_ops.load(std::memory_order_relaxed),
@@ -526,6 +567,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     if (replay_rendering.IsOpen()) {
         ReportRenderingMismatch(RenderingMismatch::OpenAtSubmit);
         ReplayEndRendering(current_cmdbuf);
+    }
+    if (gpu_time) {
+        gpu_time->End(current_cmdbuf, signal_value);
     }
     Check<"end a command buffer">(current_cmdbuf.end());
 
@@ -573,6 +617,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     (void)first_submission;
 
     work_semaphore.Refresh();
+    if (gpu_time) {
+        gpu_time->Collect(work_semaphore);
+    }
     AllocateWorkerCommandBuffers();
     direct_mode = false;
 

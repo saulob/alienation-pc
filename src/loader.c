@@ -22,9 +22,12 @@
 #include "video_side_fill.h"
 #include "stepper_diag.h"
 #include "runtime_cheats.h"
+#include "runtime_hosting.h"
+#include "runtime_invasion.h"
 #include "script_hook.h"
 #include "exit_game.h"
 #include "online_status.h"
+#include "custom_value_guard.h"
 #include "exit_game_stream.h"
 #include "text_fix.h"
 #include "controller_prompts.h"
@@ -32,6 +35,7 @@
 #include "ultrawide_layout.h"
 #include "ultrawide_screen.h"
 #include "runtime_log.h"
+#include "gpu_fault_artifact.h"
 #include "aln_image_format.h"
 #include "isa_emulate.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
@@ -334,14 +338,24 @@ static void fault(int sig, siginfo_t *info, void *context) {
             return;
         }
     }
-    if (!aln_fault_begin()) aln_fault_end(sig);
+    if (!aln_fault_begin()) {
+        /* A fault inside the report: the lines already written still reach the session log before the original signal. */
+        runtime_log_drain();
+        aln_fault_end(sig);
+    }
     runtime_log_mark_crash();
-    /* The process is terminating: dladdr/snprintf are acceptable here. */
+    /* The process is terminating: dladdr/snprintf are acceptable here, but a lock held by another thread (the loader's
+     * or a dlopen's) must not turn the report into a hang: the original signal ends it within 5 s. */
+    aln_fault_arm_deadline(sig, 5, runtime_log_drain_brief);
     ucontext_t *uc = context;
-    uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    const uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
     char line[512];
     Dl_info where;
+    aln_fault_write_header(2, sig, info);
     aln_fault_write_context(2);
+    aln_fault_write_thread(2);
+    aln_fault_write_registers(2, uc);
+    aln_fault_write_stack(2, uc);
     if (image && rip - (uintptr_t)image < 0x10000000)
         snprintf(line, sizeof(line), "Guest fault (signal %d) at guest offset 0x%lx, address %p\n",
                  sig, (unsigned long)(rip - (uintptr_t)image), info->si_addr);
@@ -454,7 +468,7 @@ static void install_ultrawide_layout(const char *app0, const char *build_key, co
 /* Each script patch goes in with its hooks: the bytecode is patched only when the hooked code is the known one. */
 static void install_scripts(const char *app0, const char *build_key, uint8_t *code, uint64_t size, uint8_t *exit_stubs,
                             size_t exit_stubs_size, uint8_t *status_stubs, size_t status_stubs_size,
-                            uint8_t *cheat_stubs, size_t cheat_stubs_size) {
+                            uint8_t *cheat_stubs, size_t cheat_stubs_size, int unx_assignments_early) {
     const ExitGameSite *site = exit_game_site(build_key);
     const char *why = "";
     int wanted = 0;
@@ -462,21 +476,44 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
     else printf("Exit Game: unavailable: %s\n", why);
     if (online_status_install(code, size, build_key, runtime_online_status, status_stubs, status_stubs_size))
         wanted |= ALN_SCRIPT_ONLINE_STATUS;
+    const int online = runtime_online_requested();
     if (cheat_stubs_size && script_hook_install(code, size, build_key, cheat_stubs, cheat_stubs_size))
-        wanted |= ALN_SCRIPT_CHEATS;
+        wanted |= online ? ALN_SCRIPT_INVASION | (runtime_hosting_wanted() ? ALN_SCRIPT_HOSTING : 0) : ALN_SCRIPT_CHEATS;
+    else if (online)
+        printf("Invasion: unavailable: the script interpreter is not hooked; joins stay cooperative\n");
     const int ultrawide_key = !strcmp(aspect_ratio->key, "21:9") || !strcmp(aspect_ratio->key, "32:9");
     const int ultrawide = ultrawide_key && aln_ultrawide_active(render_target.width, render_target.height);
     if (ultrawide) wanted |= ALN_SCRIPT_ULTRAWIDE;
     video_side_fill_enable(ultrawide);
-    wanted |= ALN_SCRIPT_STORE_SHORTCUT;
+    wanted |= ALN_SCRIPT_STORE_SHORTCUT | ALN_SCRIPT_UNX_EVENT;
+    if (unx_assignments_early) wanted |= ALN_SCRIPT_UNX_ASSIGNMENTS;
+    if (online) wanted |= ALN_SCRIPT_ROOM_LEAVE | ALN_SCRIPT_STALE_MISSIONS;
     AlnScriptPatches patches;
     aln_script_stream_install(app0, build_key, wanted, &patches);
     printf("Store shortcut: %s\n", patches.store_shortcut);
+    printf("UNX Assignments event: %s%s\n", patches.applied & ALN_SCRIPT_UNX_EVENT ? "" : "unavailable: ", patches.unx_event);
+    if (wanted & ALN_SCRIPT_ROOM_LEAVE)
+        printf("Squad description: %s%s\n", patches.applied & ALN_SCRIPT_ROOM_LEAVE ? "" : "unavailable: ", patches.room_leave);
+    if (wanted & ALN_SCRIPT_STALE_MISSIONS)
+        printf("Battles map missions: %s%s\n", patches.applied & ALN_SCRIPT_STALE_MISSIONS ? "" : "unavailable: ",
+               patches.stale_missions);
+    if (!unx_assignments_early)
+        printf("UNX Assignments: early unlock off; the game's own World Level 2 requirement is kept\n");
+    else if (patches.applied & ALN_SCRIPT_UNX_ASSIGNMENTS)
+        printf("UNX Assignments: early unlock on, original world level checks located and lowered: %s\n", patches.unx_assignments);
+    else
+        printf("UNX Assignments: early unlock on but not applied: %s; the game's own World Level 2 requirement is kept\n",
+               patches.unx_assignments);
     if (ultrawide) install_ultrawide_layout(app0, build_key, &patches);
     if (wanted & ALN_SCRIPT_CHEATS) {
         runtime_cheats_set_supported(patches.cheat_mask & script_owner_cheats());
         printf("Cheats: script sites %s%s\n", patches.cheat_mask ? "" : "unavailable: ", patches.cheats);
     }
+    runtime_invasion_set_available((patches.applied & ALN_SCRIPT_INVASION) != 0);
+    if (wanted & ALN_SCRIPT_INVASION)
+        printf("Invasion: %s%s\n", patches.applied & ALN_SCRIPT_INVASION ? "" : "unavailable: ", patches.invasion);
+    if (wanted & ALN_SCRIPT_HOSTING)
+        printf("Hosting Preferences: %s%s\n", patches.applied & ALN_SCRIPT_HOSTING ? "" : "unavailable: ", patches.hosting);
     if (wanted & ALN_SCRIPT_ONLINE_STATUS)
         printf("Online status: %s%s\n", patches.applied & ALN_SCRIPT_ONLINE_STATUS ? "" : "unavailable: ",
                patches.online_status);
@@ -520,6 +557,10 @@ static const char *command_line(int argc, char **argv) {
     return line;
 #endif
 }
+static int save_gpu_vendor_fault(const void *data, size_t size, char *path, size_t path_size) {
+    return aln_gpu_fault_artifact_write(runtime_log_session_path(), data, size, path, path_size, NULL);
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     /* The current directory leaves the DLL search path: every DLL the game ships lies beside it. */
@@ -627,6 +668,7 @@ int main(int argc, char **argv) {
     aln_fault_install(fault);
 #endif
     alngpu_set_fatal_stop(runtime_log_fatal);
+    alngpu_set_vendor_fault_saver(save_gpu_vendor_fault);
     if (game_child) {
         puts("Startup: game-only child process");
 #ifdef _WIN32
@@ -724,6 +766,7 @@ int main(int argc, char **argv) {
         trophy_runtime_configure(app0, user_dir ? user_dir : "user");
     }
     if (!check_imports) runtime_online_configure(settings_file, user_dir ? user_dir : "user", known_build ? build_key : NULL);
+    runtime_integrity_configure(user_dir ? user_dir : "user");
     runtime_cheats_set_online(runtime_online_requested());
     {
         int saved_cheats[ALN_CHEAT_COUNT];
@@ -843,12 +886,14 @@ int main(int argc, char **argv) {
     const size_t exit_game_bytes = known_build ? exit_game_stub_bytes() : 0;
     const size_t status_bytes = known_build ? online_status_stub_bytes() : 0;
     const size_t stepper_bytes = known_build ? stepper_diag_stub_bytes() : 0;
-    const size_t cheat_bytes = known_build && runtime_cheats_hooks_wanted(build_key) ? script_hook_stub_bytes() : 0;
+    const int script_traps = runtime_cheats_hooks_wanted(build_key) || runtime_online_requested();
+    const size_t cheat_bytes = known_build && script_traps ? script_hook_stub_bytes() : 0;
     const int ultrawide_menu_fov = known_build && (!strcmp(aspect_ratio->key, "21:9") || !strcmp(aspect_ratio->key, "32:9")) &&
                                    aln_ultrawide_active(render_target.width, render_target.height);
     const size_t ultrawide_camera_bytes = ultrawide_menu_fov ? ultrawide_camera_stub_bytes() : 0;
+    const size_t custom_value_bytes = known_build ? aln_custom_value_guard_stub_bytes() : 0;
     const size_t all_hook_bytes = skip_intro_bytes + exit_game_bytes + status_bytes + stepper_bytes + cheat_bytes +
-        ultrawide_camera_bytes;
+        ultrawide_camera_bytes + custom_value_bytes;
     const size_t hook_bytes = all_hook_bytes ? round_page(all_hook_bytes) : 0;
     /* The hook stubs follow the image, within a jump of it. */
     image = allocate(round_page(size) + hook_bytes);
@@ -1004,11 +1049,18 @@ int main(int argc, char **argv) {
     if (known_build)
         install_scripts(app0,build_key,image,size,image+round_page(size)+skip_intro_bytes,exit_game_bytes,
                         image+round_page(size)+skip_intro_bytes+exit_game_bytes,status_bytes,
-                        image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes,cheat_bytes);
+                        image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes,cheat_bytes,
+                        aln_unlock_unx_assignments_early(settings_file));
+    else if (aln_unlock_unx_assignments_early(settings_file))
+        puts("UNX Assignments: early unlock on but not applied: not a supported build; the game's own World Level 2 requirement is kept");
     if (ultrawide_camera_bytes)
         ultrawide_camera_install(image,size,build_key,aln_ultrawide_fov_multiplier(render_target.width,render_target.height),
                                  image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes,
                                  ultrawide_camera_bytes);
+    if (custom_value_bytes)
+        aln_custom_value_guard_install(image,size,build_key,
+            image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes+ultrawide_camera_bytes,
+            custom_value_bytes);
     runtime_cheats_log_state();
     if (known_build)
         stepper_diag_install(image,size,build_key,game_build.label,
@@ -1038,6 +1090,8 @@ int main(int argc, char **argv) {
     aln_startup_phase("guest image mapped");
 #ifdef _WIN32
     aln_crash_guard_set_guest((uintptr_t)image,size);
+#else
+    aln_fault_set_guest(image,size);
 #endif
     if (native_libc) {
         for (uint64_t m=0;m<module_count;++m) {

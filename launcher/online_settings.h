@@ -26,6 +26,16 @@ inline constexpr char kConnectionTestResultKey[] = "online_connection_test_resul
 inline constexpr char kPingDisplayKey[] = "show_ping";
 // Opt-in to the public Lobby; Reset turns it off with the display preferences.
 inline constexpr char kLobbyVisibleKey[] = "show_in_lobby";
+// Hosting Preferences (src/net/hosting.h): the initial choice for who may join a new mission (game, public, friends,
+// invite) and whether it may be invaded (game, on, off). "game", the default and what an old file lacks, keeps the game's
+// own options.
+inline constexpr char kHostingVisibilityKey[] = "hosting_visibility";
+inline constexpr char kHostingInvasionKey[] = "hosting_invasion";
+// The original UNX services (docs/UNX.md): on by default with Online play, the player's own country (two letters, never
+// guessed) and whether their statistics may be shown to others.
+inline constexpr char kUnxEnabledKey[] = "unx_enabled";
+inline constexpr char kUnxCountryKey[] = "unx_country";
+inline constexpr char kUnxStatisticsKey[] = "unx_statistics";
 
 // Kept by "Reset all settings": the player's name is not a display preference.
 bool IsOnlineSetting(std::string_view key);

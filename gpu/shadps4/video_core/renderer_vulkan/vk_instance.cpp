@@ -6,12 +6,15 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
 #include "common/assert.h"
 #include "common/debug.h"
+#include "aln_abi_probe.h"
+#include "aln_driver_version.h"
 #include "aln_vk_layers.h"
 #include "common/device_lost.h"
 #include "common/gpu_trace.h"
@@ -23,6 +26,7 @@
 #include "video_core/buffer_cache/arena_layout.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_pipeline_binary_policy.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 #include <vk_mem_alloc.h>
@@ -281,10 +285,11 @@ void Instance::LogDispatchModules() const {
         return AlnVkLayers::ModuleOf(reinterpret_cast<const void*>(function));
     };
     const std::string dispatch =
-        fmt::format("vkQueueSubmit {}, vkQueuePresentKHR {}, vkCmdDraw {}, vkCmdBeginRendering {}, "
-                    "vkCmdPushDescriptorSetKHR {}",
-                    module(d.vkQueueSubmit), module(d.vkQueuePresentKHR), module(d.vkCmdDraw),
-                    module(d.vkCmdBeginRendering), module(d.vkCmdPushDescriptorSetKHR));
+        fmt::format("vkGetPipelineKeyKHR {}, vkQueueSubmit {}, vkQueuePresentKHR {}, vkCmdDraw {}, "
+                    "vkCmdBeginRendering {}, vkCmdPushDescriptorSetKHR {}",
+                    module(d.vkGetPipelineKeyKHR), module(d.vkQueueSubmit),
+                    module(d.vkQueuePresentKHR), module(d.vkCmdDraw), module(d.vkCmdBeginRendering),
+                    module(d.vkCmdPushDescriptorSetKHR));
     fmt::print("GPU: Vulkan dispatch: {}\n", dispatch);
     Common::GpuTrace::SetDispatchSummary(dispatch.c_str());
 }
@@ -344,12 +349,25 @@ void Instance::QueryDeviceFault(Common::DeviceLost::FaultInfo& info) const {
     info.vendor_binary_size = counts.vendorBinarySize;
     std::array<vk::DeviceFaultAddressInfoEXT, MaxFaultAddresses> addresses{};
     std::array<vk::DeviceFaultVendorInfoEXT, MaxVendorFaults> vendor_infos{};
+    std::vector<u8> vendor_binary;
+    const u64 reported_binary = counts.vendorBinarySize;
+    if (reported_binary != 0) {
+        const size_t kept = static_cast<size_t>(
+            std::min<u64>(reported_binary, MaxVendorBinaryBytes));
+        try {
+            vendor_binary.resize(kept);
+            counts.vendorBinarySize = static_cast<u32>(kept);
+        } catch (const std::bad_alloc&) {
+            vendor_binary.clear();
+            counts.vendorBinarySize = 0;
+        }
+    }
     counts.addressInfoCount = std::min<u32>(counts.addressInfoCount, MaxFaultAddresses);
     counts.vendorInfoCount = std::min<u32>(counts.vendorInfoCount, MaxVendorFaults);
-    counts.vendorBinarySize = 0;
     vk::DeviceFaultInfoEXT fault{
         .pAddressInfos = addresses.data(),
         .pVendorInfos = vendor_infos.data(),
+        .pVendorBinaryData = vendor_binary.empty() ? nullptr : vendor_binary.data(),
     };
     const vk::Result result = device->getFaultInfoEXT(&counts, &fault);
     if (result != vk::Result::eSuccess && result != vk::Result::eIncomplete) {
@@ -359,6 +377,8 @@ void Instance::QueryDeviceFault(Common::DeviceLost::FaultInfo& info) const {
     }
     info.status = FaultStatus::Captured;
     info.result = s32(result);
+    info.vendor_binary = std::move(vendor_binary);
+    info.vendor_binary_truncated = reported_binary > info.vendor_binary.size();
     CopyDriverText(info.description, sizeof(info.description), fault.description.data(),
                    fault.description.size());
     for (u32 i = 0; i < std::min<u32>(counts.addressInfoCount, MaxFaultAddresses); ++i) {
@@ -379,11 +399,7 @@ std::string Instance::GetDriverVersionName() {
     // https://github.com/SaschaWillems/vulkan.gpuinfo.org/blob/5dddea46ea1120b0df14eef8f15ff8e318e35462/functions.php#L308-L314
     const u32 version = properties.driverVersion;
     if (driver_id == vk::DriverId::eNvidiaProprietary) {
-        const u32 major = (version >> 22) & 0x3ff;
-        const u32 minor = (version >> 14) & 0x0ff;
-        const u32 secondary = (version >> 6) & 0x0ff;
-        const u32 tertiary = version & 0x003f;
-        return fmt::format("{}.{}.{}.{}", major, minor, secondary, tertiary);
+        return aln::FormatNvidiaDriverVersion(version);
     }
     if (driver_id == vk::DriverId::eIntelProprietaryWindows) {
         const u32 major = version >> 14;
@@ -407,7 +423,27 @@ bool InitializePipelineBinaryCache(vk::Device device, bool supported,
         LOG_WARNING(Render_Vulkan, "Pipeline binary cache functions unavailable; using normal compilation");
         return false;
     }
-    const auto result = device.getPipelineKeyKHR(nullptr, &global_key);
+    aln::AbiProbeResult probe;
+    const auto raw = aln::AbiProbeCall3(reinterpret_cast<const void*>(dispatch.vkGetPipelineKeyKHR),
+                                        reinterpret_cast<std::uintptr_t>(static_cast<VkDevice>(device)), 0,
+                                        reinterpret_cast<std::uintptr_t>(&global_key), probe);
+    if (probe.changed) {
+        // A driver or layer that returns with callee-saved registers changed corrupts its caller; the registers were
+        // restored, and the call is not trusted again this session.
+        std::string changed;
+        for (int i = 0; i < 8; ++i) {
+            if (probe.changed & (1u << i)) {
+                changed += fmt::format(" {} {:#x} -> {:#x}", aln::kAbiProbeRegisters[i], probe.before[i],
+                                       probe.after[i]);
+            }
+        }
+        fmt::print("GPU: vkGetPipelineKeyKHR ({}) changed callee-saved registers:{}; the pipeline binary cache is off "
+                   "this session\n",
+                   AlnVkLayers::ModuleOf(reinterpret_cast<const void*>(dispatch.vkGetPipelineKeyKHR)), changed);
+        global_key = {};
+        return false;
+    }
+    const auto result = static_cast<vk::Result>(static_cast<std::int32_t>(raw));
     if (result != vk::Result::eSuccess || !global_key.keySize ||
         global_key.keySize > VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR) {
         const auto key_size = global_key.keySize;
@@ -487,10 +523,15 @@ bool Instance::CreateDevice() {
 
     // Optional
     maintenance_5 = add_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
-    pipeline_binaries = maintenance_5 &&
-        feature_chain.get<vk::PhysicalDeviceMaintenance5FeaturesKHR>().maintenance5 &&
-        feature_chain.get<vk::PhysicalDevicePipelineBinaryFeaturesKHR>().pipelineBinaries &&
+    const bool maintenance5_feature =
+        feature_chain.get<vk::PhysicalDeviceMaintenance5FeaturesKHR>().maintenance5;
+    const bool pipeline_binaries_feature =
+        feature_chain.get<vk::PhysicalDevicePipelineBinaryFeaturesKHR>().pipelineBinaries;
+    const bool pipeline_binary_extension =
+        maintenance_5 && maintenance5_feature && pipeline_binaries_feature &&
         add_extension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+    pipeline_binaries = PipelineBinaryPolicy::Usable(
+        maintenance_5, maintenance5_feature, pipeline_binaries_feature, pipeline_binary_extension);
     maintenance_8 = add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
     attachment_feedback_loop = add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
     if (attachment_feedback_loop) {

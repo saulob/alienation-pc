@@ -35,7 +35,9 @@ std::string ReadAll(const fs::path& path) {
     std::ifstream file(path, std::ios::binary);
     std::ostringstream text;
     text << file.rdbuf();
-    return text.str();
+    std::string result = text.str();
+    std::erase(result, '\r');
+    return result;
 }
 
 std::string Between(const std::string& text, const std::string& from, const std::string& to) {

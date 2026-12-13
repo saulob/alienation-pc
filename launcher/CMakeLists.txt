@@ -37,6 +37,7 @@ find_package(PNG REQUIRED)
 # sources itself, so it never links these copies.
 add_library(aln_site_checks STATIC ${PROJECT_SOURCE_DIR}/src/exit_game.c ${PROJECT_SOURCE_DIR}/src/guest_hook.c
     ${PROJECT_SOURCE_DIR}/src/online_status.c ${PROJECT_SOURCE_DIR}/src/runtime_cheats.cpp ${PROJECT_SOURCE_DIR}/src/script_hook.cpp
+    ${PROJECT_SOURCE_DIR}/src/runtime_hosting.cpp ${PROJECT_SOURCE_DIR}/src/runtime_invasion.cpp
     ${PROJECT_SOURCE_DIR}/src/skip_intro.c ${PROJECT_SOURCE_DIR}/src/stepper_diag.c ${PROJECT_SOURCE_DIR}/src/ultrawide_camera.c)
 target_include_directories(aln_site_checks PUBLIC ${PROJECT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 set_target_properties(aln_site_checks PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
@@ -46,10 +47,11 @@ add_library(aln_launcher_core STATIC addon_install.cpp boot_image.cpp build_diag
     dlc_catalog.cpp dlc_diagnostics.cpp dlc_view.cpp
     file_browser.cpp game_files.cpp game_install.cpp game_process.cpp
     game_profile.cpp header_art.cpp incident_report.cpp install_source.cpp log_scrubber.cpp report_history.cpp online_client.cpp online_settings.cpp
-    online_view.cpp options.cpp page_icons.cpp paths.cpp recomplauncher.cpp frame_rate.c menu_buttons.c pkg_extract.cpp resolution.c settings.cpp
+    online_view.cpp options.cpp page_icons.cpp paths.cpp rankings_model.cpp recomplauncher.cpp frame_rate.c menu_buttons.c pkg_extract.cpp resolution.c settings.cpp
     controller_prompts.cpp controller_prompts_style.c controller_prompts_data.c
     controller_prompts_glyphs_data.c exit_game_script.c exit_game_stream.cpp online_status_script.c text_fix.c text_fix_stream.cpp
-    ultrawide_layout.cpp ultrawide_screen.cpp ultrawide_screen_pieces.c ultrawide_script.c store_shortcut_script.c
+    ultrawide_layout.cpp ultrawide_screen.cpp ultrawide_screen_pieces.c ultrawide_script.c store_shortcut_script.c unx_assignments_script.c
+    room_leave_script.c
     trophy_content.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trophy_data.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_key.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_pack.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trophy_runtime.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_service.cpp
@@ -84,7 +86,20 @@ add_custom_command(OUTPUT ${ALN_PAGE_ICON_SOURCE}
     COMMENT "Embedding the page icons")
 target_sources(aln_launcher_core PRIVATE ${ALN_PAGE_ICON_SOURCE})
 
-add_library(aln_launcher STATIC cheats_page.cpp dlc_page.cpp host.cpp incident_page.cpp launcher.cpp my_reports.cpp online_page.cpp package_browser.cpp problem_dialog.cpp shift_key.cpp text_field.cpp trophy_page.cpp update_config.cpp
+# The country flags of the Rankings page (assets/launcher/flags/*.svg), the same way, country_flags.cpp.
+file(GLOB ALN_COUNTRY_FLAGS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/assets/launcher/flags/*.svg)
+list(SORT ALN_COUNTRY_FLAGS)
+set(ALN_COUNTRY_FLAG_LIST ${CMAKE_BINARY_DIR}/generated/country_flags.txt)
+file(CONFIGURE OUTPUT ${ALN_COUNTRY_FLAG_LIST} CONTENT "${ALN_COUNTRY_FLAGS}")
+set(ALN_COUNTRY_FLAG_SOURCE ${CMAKE_BINARY_DIR}/generated/country_flag_data.cpp)
+add_custom_command(OUTPUT ${ALN_COUNTRY_FLAG_SOURCE}
+    COMMAND ${CMAKE_COMMAND} -DINPUT_LIST=${ALN_COUNTRY_FLAG_LIST} -DOUTPUT=${ALN_COUNTRY_FLAG_SOURCE} -DSYMBOL=kCountryFlagFiles
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/embed_files.cmake
+    DEPENDS ${ALN_COUNTRY_FLAG_LIST} ${ALN_COUNTRY_FLAGS} ${CMAKE_CURRENT_SOURCE_DIR}/embed_files.cmake
+    COMMENT "Embedding the country flags")
+target_sources(aln_launcher_core PRIVATE ${ALN_COUNTRY_FLAG_SOURCE} country_flags.cpp)
+
+add_library(aln_launcher STATIC cheats_page.cpp dlc_page.cpp host.cpp incident_page.cpp launcher.cpp my_reports.cpp online_page.cpp package_browser.cpp problem_dialog.cpp rankings_page.cpp shift_key.cpp text_field.cpp trophy_page.cpp update_config.cpp
     updater/github_release.cpp updater/json.cpp updater/sha256.cpp updater/third_party/miniz/miniz.c
     updater/update_controller.cpp updater/update_job.cpp updater/update_paths.cpp updater/update_platform.cpp
     updater/update_ui.cpp updater/update_zip.cpp updater/version.cpp)
@@ -180,7 +195,7 @@ target_link_libraries(aln-gameplay-frame-rate-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-gameplay-frame-rate-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-gameplay-frame-rate-tests PRIVATE -Wall -Wextra -Werror)
 
-# Issue #13: the launcher's GPU Write-Through choice as the video core reads it at start (tools/test.ps1).
+# GPU Write-Through is no launcher setting: old files stay off, only the developer switch turns it on (tools/test.ps1).
 add_executable(aln-gpu-write-through-settings-tests EXCLUDE_FROM_ALL ../tests/gpu_write_through_settings_tests.cpp
     ${PROJECT_SOURCE_DIR}/gpu/shim/aln_settings.cpp)
 target_include_directories(aln-gpu-write-through-settings-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/shim
@@ -223,7 +238,7 @@ target_compile_definitions(trg_launcher_headless PRIVATE _CRT_SECURE_NO_WARNINGS
 target_link_libraries(trg_launcher_headless PUBLIC trg_core)
 set_target_properties(trg_launcher_headless PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 add_executable(aln-launcher-ui-tests EXCLUDE_FROM_ALL ../tests/launcher_ui_tests.cpp text_field.cpp incident_page.cpp my_reports.cpp
-    cheats_page.cpp)
+    cheats_page.cpp rankings_page.cpp)
 target_compile_definitions(aln-launcher-ui-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(aln-launcher-ui-tests PRIVATE aln_launcher_core trg_launcher_headless)
 target_include_directories(aln-launcher-ui-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/shim)

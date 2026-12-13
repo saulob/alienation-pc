@@ -27,7 +27,7 @@ $verdict = 0
 $infos = @()
 foreach ($pkg in $packages) {
     Write-Step $pkg.FullName
-    $json = & $python.Exe @($python.Args) '-I' (Join-Path $script:RepoRoot 'scripts\pkg_info.py') $pkg.FullName '--json'
+    $json = & $python.Exe @($python.Args) '-I' '-B' (Join-Path $script:RepoRoot 'scripts\pkg_info.py') $pkg.FullName '--json'
     if ($LASTEXITCODE -ne 0) { Stop-Tool "$($pkg.Name) is not a readable PS4 PKG" }
     $info = ($json -join "`n") | ConvertFrom-Json
     $infos += $info
@@ -43,7 +43,7 @@ foreach ($pkg in $packages) {
     Write-Host ("  delta info   : {0}" -f $info.has_delta_info)
     if ($List) {
         if (-not (Test-PythonModule 'cryptography')) { Stop-Tool 'Listing needs cryptography: run tools\setup.ps1 -InstallPython' }
-        & $python.Exe @($python.Args) '-I' (Join-Path $script:RepoRoot 'scripts\pkg_extract.py') $pkg.FullName '--list' |
+        & $python.Exe @($python.Args) '-I' '-B' (Join-Path $script:RepoRoot 'scripts\pkg_extract.py') $pkg.FullName '--list' |
             Where-Object { $_ -match '^(files|pfs image)|^[d-]\s+\d+\s+[^/]+(/[^/]+)?$' }
     }
 }

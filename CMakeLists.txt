@@ -55,8 +55,8 @@ target_compile_options(aln_keys PRIVATE -Wall -Wextra -Werror)
 
 # The online layer of the launcher's Online page and the game's online play (identity, lobby link, STUN, UPnP, peer
 # transport); nothing in it runs unless Online play is on.
-add_library(aln_net STATIC src/net/addr.cpp src/net/connection_test.cpp src/net/crypto.cpp src/net/identity.cpp
-    src/net/json.cpp src/net/lobby_link.cpp src/net/online_config.cpp src/net/online_version.cpp src/net/peer_socket.cpp
+add_library(aln_net STATIC src/net/addr.cpp src/net/connection_test.cpp src/net/countries.cpp src/net/crypto.cpp src/net/identity.cpp
+    src/net/invasion_find.cpp src/net/json.cpp src/net/lobby_link.cpp src/net/online_config.cpp src/net/online_version.cpp src/net/peer_socket.cpp
     src/net/relay_frame.cpp src/net/stun.cpp src/net/upnp.cpp src/net/websocket.cpp
     $<IF:$<BOOL:${WIN32}>,src/net/websocket_win.cpp,src/net/websocket_posix.cpp>)
 target_include_directories(aln_net PUBLIC src)
@@ -84,10 +84,20 @@ add_subdirectory(gpu)
 add_subdirectory(launcher)
 find_package(ZLIB REQUIRED)
 
+# The original UNX Global Matrix protocol and the per-character integrity bookkeeping (docs/UNX.md); pure C++, no game
+# or window.
+add_library(aln_unx STATIC src/unx/aes256.cpp src/unx/unx_value.cpp src/unx/unx_session.cpp src/unx/unx_router.cpp
+    src/unx/unx_integrity.cpp src/unx/save_preview.cpp src/score/np_score.cpp)
+target_include_directories(aln_unx PUBLIC src)
+set_target_properties(aln_unx PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln_unx PRIVATE -Wall -Wextra)
+target_link_libraries(aln_unx PUBLIC aln_net ZLIB::ZLIB)
+
 set(ALN_RUNTIME_SOURCES
     src/boot_diagnostic.c
     src/exit_game.c
     src/guest_hook.c
+    src/gpu_fault_artifact.c
     src/runtime.c
     src/runtime_ajm.c
     src/runtime_json.cpp
@@ -108,6 +118,11 @@ set(ALN_RUNTIME_SOURCES
     src/runtime_np.c
     src/runtime_online.cpp
     src/runtime_p2p.cpp
+    src/runtime_integrity.cpp
+    src/runtime_hosting.cpp
+    src/runtime_invasion.cpp
+    src/runtime_unx.cpp
+    src/runtime_score.cpp
     src/runtime_pad.c
     src/runtime_rtc.c
     src/runtime_rwlock.c
@@ -121,6 +136,7 @@ set(ALN_RUNTIME_SOURCES
     src/runtime_webapi.cpp
     src/script_hook.cpp
     src/online_status.c
+    src/custom_value_guard.c
     src/skip_intro.c
     src/ultrawide_camera.c
     src/stepper_diag.c
@@ -188,6 +204,8 @@ else()
     target_link_libraries(alienation PRIVATE aln_launcher alngpu SDL3::SDL3 Freetype::Freetype ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS} m)
 endif()
 
+target_link_libraries(alienation PRIVATE aln_unx)
+
 # The launcher reads its images next to the executable; each copy is a build output, so an image-only change syncs.
 set(ALN_LAUNCHER_ASSET_DIR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/assets/launcher")
 set(ALN_LAUNCHER_ASSET_COPIES)
@@ -249,6 +267,15 @@ target_compile_options(aln-exit-game-menu-tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aln-exit-game-menu-tests PRIVATE ZLIB::ZLIB)
 
 # The PlayStation Store shortcut removal on each prepared build's real bytecode (tools/test.ps1); not part of the default build.
+add_executable(aln-unx-assignments-tests EXCLUDE_FROM_ALL tests/unx_assignments_script_tests.cpp launcher/unx_assignments_script.c
+    launcher/room_leave_script.c launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c launcher/store_shortcut_script.c
+    src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp)
+set_target_properties(aln-unx-assignments-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-unx-assignments-tests PRIVATE src launcher)
+target_compile_definitions(aln-unx-assignments-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_options(aln-unx-assignments-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-unx-assignments-tests PRIVATE ZLIB::ZLIB)
+
 add_executable(aln-store-shortcut-tests EXCLUDE_FROM_ALL tests/store_shortcut_tests.c launcher/store_shortcut_script.c
     launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c)
 target_include_directories(aln-store-shortcut-tests PRIVATE launcher src)
@@ -276,7 +303,7 @@ target_compile_options(aln-skip-intro-tests PRIVATE -Wall -Wextra -Werror)
 # Focused tests of the Issue5Diag stepper sites, hook and accounting (tools/test.ps1); not part of the default build.
 # Cheat hooks in the Stated bytecode: site verification, traps, the trap handler on a synthetic interpreter, the table
 # stub; the prepared builds' real bytecode when present.
-add_executable(aln-script-hook-tests EXCLUDE_FROM_ALL tests/script_hook_tests.cpp src/script_hook.cpp src/guest_hook.c
+add_executable(aln-script-hook-tests EXCLUDE_FROM_ALL tests/script_hook_tests.cpp src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c
     src/runtime_cheats.cpp launcher/exit_game_script.c)
 set_target_properties(aln-script-hook-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(aln-script-hook-tests PRIVATE src launcher)
@@ -375,6 +402,11 @@ else()
     target_link_libraries(aln-guest-wait-chain-tests PRIVATE aln_launcher alngpu SDL3::SDL3 Freetype::Freetype ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS} m)
 endif()
 
+# The runtime sources include the UNX endpoint, its integrity record and the NpScore library, which live in aln_unx.
+foreach(target aln-rtc-tests aln-ime-keyboard-tests aln-json2-tests aln-thread-cancel-tests aln-guest-wait-chain-tests)
+    target_link_libraries(${target} PRIVATE aln_unx)
+endforeach()
+
 # Focused tests of the GPU tiling parameters and macro-tiled addresses (tools/test.ps1); not part of the default build.
 add_executable(aln-tiling-tests EXCLUDE_FROM_ALL tests/tiling_tests.cpp)
 set_target_properties(aln-tiling-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
@@ -410,6 +442,14 @@ set_target_properties(aln-shader-interface-tests PROPERTIES CXX_STANDARD 20 CXX_
 target_include_directories(aln-shader-interface-tests PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
     gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
 target_link_libraries(aln-shader-interface-tests PRIVATE alngpu)
+
+# Which DMA sources are read from a render target's image, and which texel (tools/test.ps1); not part of the default build.
+add_executable(aln-texel-readback-tests EXCLUDE_FROM_ALL tests/texel_readback_tests.cpp)
+set_target_properties(aln-texel-readback-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-texel-readback-tests PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
+    gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+target_compile_options(aln-texel-readback-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-texel-readback-tests PRIVATE alngpu)
 
 # Focused tests of buffer arenas: sparse arenas and their barrier tracking, fully resident arenas without sparse buffers
 # (tools/test.ps1); not part of the default build.
@@ -471,7 +511,14 @@ set_target_properties(aln-spawn-loop-bound-tests PROPERTIES CXX_STANDARD 20 CXX_
 target_include_directories(aln-spawn-loop-bound-tests PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
     gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
 target_compile_definitions(aln-spawn-loop-bound-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-target_link_libraries(aln-spawn-loop-bound-tests PRIVATE alngpu)
+target_link_libraries(aln-spawn-loop-bound-tests PRIVATE alngpu $<$<BOOL:${WIN32}>:onecore>)
+
+# Focused tests of GCN float semantics in the shader translator (tools/test.ps1); not part of the default build.
+add_executable(aln-shader-translate-tests EXCLUDE_FROM_ALL tests/shader_translate_tests.cpp)
+set_target_properties(aln-shader-translate-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-shader-translate-tests PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
+    gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+target_link_libraries(aln-shader-translate-tests PRIVATE alngpu $<$<BOOL:${WIN32}>:onecore>)
 
 # Focused tests of the wave64 Ballot lowering on hand-built IR (tools/test.ps1); not part of the default build.
 add_executable(aln-wave64-lowering-tests EXCLUDE_FROM_ALL tests/wave64_lowering_tests.cpp)
@@ -488,6 +535,15 @@ target_include_directories(aln-gpu-crash-trace-tests PRIVATE gpu/shim gpu/shadps
     gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
 target_compile_definitions(aln-gpu-crash-trace-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(aln-gpu-crash-trace-tests PRIVATE alngpu)
+
+# Focused tests of the local VK_EXT_device_fault vendor binary artifact (tools/test.ps1); no Vulkan device.
+add_executable(aln-gpu-fault-artifact-tests EXCLUDE_FROM_ALL tests/gpu_fault_artifact_tests.cpp
+    src/gpu_fault_artifact.c)
+set_target_properties(aln-gpu-fault-artifact-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF)
+target_include_directories(aln-gpu-fault-artifact-tests PRIVATE tests src)
+target_compile_definitions(aln-gpu-fault-artifact-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_options(aln-gpu-fault-artifact-tests PRIVATE -Wall -Wextra -Werror)
 
 # Focused tests of the graceful device-lost path: first-fault ownership, stopped submissions and waits, the crash report
 # reason (tools/test.ps1); no Vulkan device. Not part of the default build.
@@ -683,11 +739,30 @@ endif()
 # The classic Matching2, NpWebApi sessions, the Invitation dialog, DGRAM_P2P entry points and the launcher's online client
 # against a loopback development lobby (tools/test.ps1 starts one).
 add_executable(aln-online-hle-tests EXCLUDE_FROM_ALL tests/online_hle_tests.cpp src/runtime_matching2.cpp src/runtime_p2p.cpp
-    src/runtime_webapi.cpp src/online_status.c src/guest_hook.c launcher/online_client.cpp launcher/online_view.cpp)
+    src/runtime_unx.cpp    src/runtime_webapi.cpp src/runtime_invasion.cpp src/online_status.c src/guest_hook.c launcher/online_client.cpp launcher/online_view.cpp)
 target_include_directories(aln-online-hle-tests PRIVATE src launcher)
 set_target_properties(aln-online-hle-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-online-hle-tests PRIVATE -Wall -Wextra)
-target_link_libraries(aln-online-hle-tests PRIVATE aln_net aln_startup_phase)
+target_link_libraries(aln-online-hle-tests PRIVATE aln_unx aln_net aln_startup_phase)
+# The foreign-call register probe and the pipeline binary guard (ALN-VLP793, ALN-ZLYNBF); no game, no window.
+add_executable(aln-abi-probe-tests EXCLUDE_FROM_ALL tests/abi_probe_tests.cpp gpu/shim/aln_abi_probe.cpp)
+target_include_directories(aln-abi-probe-tests PRIVATE gpu/shim gpu/shadps4)
+target_compile_definitions(aln-abi-probe-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+set_target_properties(aln-abi-probe-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-abi-probe-tests PRIVATE -Wall -Wextra)
+# The NpScore library on a fake Worker: entry layouts, the request lifecycle and the results the game takes specially.
+add_executable(aln-score-tests EXCLUDE_FROM_ALL tests/score_tests.cpp)
+target_include_directories(aln-score-tests PRIVATE src)
+set_target_properties(aln-score-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-score-tests PRIVATE -Wall -Wextra)
+target_link_libraries(aln-score-tests PRIVATE aln_unx aln_net $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+# The original UNX protocol, the virtual endpoint on a fake lobby, and the per-character integrity marks; no game, no window.
+add_executable(aln-unx-tests EXCLUDE_FROM_ALL tests/unx_tests.cpp src/runtime_unx.cpp src/runtime_invasion.cpp)
+target_include_directories(aln-unx-tests PRIVATE src)
+set_target_properties(aln-unx-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-unx-tests PRIVATE -Wall -Wextra)
+target_compile_definitions(aln-unx-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(aln-unx-tests PRIVATE aln_unx aln_net $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
 # Local co-op input: SDL3 virtual gamepads through libScePad and libSceUserService; no window, no physical controller.
 add_executable(aln-local-pad-tests EXCLUDE_FROM_ALL tests/local_pad_tests.c src/runtime_pad.c src/runtime_users.c)
 target_include_directories(aln-local-pad-tests PRIVATE src)
@@ -701,6 +776,13 @@ set_target_properties(aln-online-view-tests PROPERTIES CXX_STANDARD 20 CXX_STAND
 target_compile_options(aln-online-view-tests PRIVATE -Wall -Wextra)
 target_link_libraries(aln-online-view-tests PRIVATE aln_net)
 
+# The launcher's Rankings page model (boards, requests, answers, countdown, request cache); no window.
+add_executable(aln-rankings-tests EXCLUDE_FROM_ALL tests/rankings_tests.cpp launcher/rankings_model.cpp)
+target_include_directories(aln-rankings-tests PRIVATE launcher src)
+set_target_properties(aln-rankings-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-rankings-tests PRIVATE -Wall -Wextra)
+target_link_libraries(aln-rankings-tests PRIVATE aln_net)
+
 foreach(target IN ITEMS aln-paths-tests aln-online-hle-tests aln-trophy-tests
                         aln-update-network-tests aln-incident-upload-tests aln-opengl-backend-tests
                         aln-update-helper-tests aln-local-pad-tests aln-content-tests
@@ -709,6 +791,12 @@ foreach(target IN ITEMS aln-paths-tests aln-online-hle-tests aln-trophy-tests
         target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
     endif()
 endforeach()
+
+# ALN-C94WCH: the Stated custom-value destroy guard's decision and stub size.
+add_executable(aln-custom-value-guard-tests EXCLUDE_FROM_ALL tests/custom_value_guard_tests.cpp src/custom_value_guard.c
+    src/guest_hook.c)
+target_include_directories(aln-custom-value-guard-tests PRIVATE src)
+target_compile_options(aln-custom-value-guard-tests PRIVATE -Wall -Wextra -Werror)
 
 if (NOT WIN32)
     # Focused tests of the memory and fiber layers (tools/build.sh --test); not part of the default build.

@@ -16,6 +16,7 @@
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "aln_flip_stall.h"
 #include "aln_overlay.h"
+#include "aln_perf_monitor.h"
 #include "aln_present_blit.h"
 #include "aln_settings.h"
 #include "aln_graphics.h"
@@ -374,6 +375,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     draw_scheduler.EndRendering();
     const auto cmdbuf = draw_scheduler.CommandBuffer();
+    draw_scheduler.MarkGpuTime({AlnGpuTime::Category::PostProcess});
     cmdbuf.pipelineBarrier2(vk::DependencyInfo{
         .imageMemoryBarrierCount = 1,
         .pImageMemoryBarriers = &pre_barrier,
@@ -422,6 +424,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // Flush frame creation commands.
     frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
     frame->ready_tick = draw_scheduler.CurrentTick();
+    draw_scheduler.EndGpuTimeFrame(AlnPerf::monitor.OpenIncident());
     SubmitInfo info{};
     draw_scheduler.Flush(info);
 

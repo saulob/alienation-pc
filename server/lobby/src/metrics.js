@@ -1,6 +1,8 @@
 // Aggregate service metrics for the private dashboard (README.md, Telemetry): daily counters, daily counts of sessions
 // per platform, version and country, and 15-minute usage samples. No row names a player, an account, an address or a
 // room, and nothing here keeps per-session state: live numbers come from the lobby's sockets and tables.
+import { INVASION_REFUSALS } from './invasion.js';
+
 // The most seats a room has (lobby.js MEMBER_IDS).
 export const MAX_PARTY = 4;
 export const METRICS_TIME_ZONE = 'America/Sao_Paulo';
@@ -11,10 +13,10 @@ export const DIMENSIONS = ['platform', 'platform_mix', 'version', 'country', 're
   'join_failed', 'relay', 'activity'];
 // Counted in memory and written with the diagnostics: the values each may take, so a client never adds a row.
 export const TALLIES = {
-  join_failed: new Set(['not_found', 'full', 'closed', 'incompatible', 'name_taken']),
+  join_failed: new Set(['not_found', 'full', 'closed', 'incompatible', 'name_taken', ...INVASION_REFUSALS]),
   relay: new Set(['frames', 'bytes']),
   activity: new Set(['room_leaves', 'friend_requests', 'friendships', 'sessions_created', 'invites_sent', 'invites_accepted',
-    'invites_declined']),
+    'invites_declined', 'invasions_admitted']),
 };
 export const LIFETIMES = [['under_1m', 60e3], ['1_5m', 5 * 60e3], ['5_15m', 15 * 60e3], ['15_60m', 60 * 60e3], ['over_1h', Infinity]];
 export const DIAGNOSTICS = new Set(['ws_upgrade_accepted', 'ws_upgrade_limited', 'ws_upgrade_ip_cap', 'hello_accepted',
@@ -22,7 +24,7 @@ export const DIAGNOSTICS = new Set(['ws_upgrade_accepted', 'ws_upgrade_limited',
   'relay_abuse_closed', 'room_list_limited', 'public_endpoint_limited', 'incident_filed', 'incident_dump_stored', 'incident_limited',
   'incident_hourly_limited', 'incident_daily_limited', 'public_lobby_limited', 'write_limited', 'lobby_abuse_closed',
   'ws_text_messages', 'ws_binary_messages', 'ws_control_limited', 'ws_preauth_closed', 'relay_overrun', 'relay_invalid',
-  'relay_suspended']);
+  'relay_suspended', 'unx_request', 'unx_limited', 'internal_errors']);
 export const PLATFORMS = ['Windows', 'Linux', 'Steam Deck', 'Android'];
 export const PLATFORM_ORDER = [...PLATFORMS, 'Other'];
 const PC_PLATFORMS = ['Windows', 'Linux', 'Steam Deck'];

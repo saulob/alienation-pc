@@ -135,15 +135,19 @@ int runtime_log_start(const char *dir, const char *file, char *path, size_t size
 
 void runtime_log_release(void) {}
 
-void runtime_log_drain(void) {
+static void drain_for(int waits) {
     if (echo_source < 0) return;
     const struct timespec pause = {0, 5000000};
-    for (int wait = 0; wait < 400; ++wait) {
+    for (int wait = 0; wait < waits; ++wait) {
         int pending = 0;
         if (!ioctl(echo_source, FIONREAD, &pending) && !pending && !atomic_load(&echo_busy)) return;
         nanosleep(&pause, NULL);
     }
 }
+
+void runtime_log_drain(void) { drain_for(400); }
+
+void runtime_log_drain_brief(void) { drain_for(50); }
 
 void runtime_log_flush(void) {
     fflush(NULL);

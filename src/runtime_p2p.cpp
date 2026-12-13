@@ -14,6 +14,7 @@
 
 #include "net/upnp.h"
 #include "runtime_online.h"
+#include "runtime_unx.h"
 
 #define ALN_SYSV __attribute__((sysv_abi))
 
@@ -28,6 +29,7 @@ constexpr int32_t kEMsgSize = int32_t(0x80410128);
 constexpr int32_t kEAddrInUse = int32_t(0x80410130);
 constexpr int32_t kENetUnreach = int32_t(0x80410133);
 constexpr int32_t kENoBufs = int32_t(0x80410137);
+constexpr int32_t kSockStream = 1;
 constexpr int32_t kSockDgramP2P = 6;
 constexpr int32_t kAfInet = 2;
 constexpr int32_t kSolSocket = 0xffff, kSoNbio = 0x1200;
@@ -155,6 +157,7 @@ bool TakeDatagram(std::vector<uint8_t>& data, uint16_t& from) {
 // ---- sockets ----
 ALN_SYSV int32_t net_socket(const char* name, int32_t family, int32_t type, int32_t protocol) {
     (void)protocol;
+    if (family == kAfInet && type == kSockStream) return unx_socket();
     if (family != kAfInet || type != kSockDgramP2P) return kENetUnreach;
     std::lock_guard<std::mutex> lock(g_mutex);
     const int32_t id = g_next_id++;
@@ -164,6 +167,7 @@ ALN_SYSV int32_t net_socket(const char* name, int32_t family, int32_t type, int3
 }
 
 ALN_SYSV int32_t net_setsockopt(int32_t s, int32_t level, int32_t option, const void* value, uint32_t size) {
+    if (unx_owns(s)) return unx_setsockopt(s, level, option, value, size);
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_sockets.find(s);
     if (it == g_sockets.end()) return kEBadF;
@@ -277,6 +281,7 @@ ALN_SYSV int64_t net_recvfrom(int32_t s, void* buffer, uint64_t size, int32_t fl
 
 ALN_SYSV int32_t net_shutdown(int32_t s, int32_t how) {
     (void)how;
+    if (unx_owns(s)) return unx_shutdown(s);
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_sockets.find(s);
     if (it == g_sockets.end()) return kEBadF;
@@ -286,6 +291,7 @@ ALN_SYSV int32_t net_shutdown(int32_t s, int32_t how) {
 
 ALN_SYSV int32_t net_socket_abort(int32_t s, int32_t flags) {
     (void)flags;
+    if (unx_owns(s)) return unx_abort(s);
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_sockets.find(s);
     if (it == g_sockets.end()) return kEBadF;
@@ -294,6 +300,7 @@ ALN_SYSV int32_t net_socket_abort(int32_t s, int32_t flags) {
 }
 
 ALN_SYSV int32_t net_socket_close(int32_t s) {
+    if (unx_owns(s)) return unx_close(s);
     std::unique_ptr<net::upnp::PortMapping> upnp;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -375,6 +382,23 @@ ALN_SYSV int32_t net_epoll_abort(int32_t ep, int32_t flags) {
 // Every other socket the game opens (debug consoles, HTTP) stays unreachable, as offline.
 ALN_SYSV int32_t net_unreachable() { return kENetUnreach; }
 
+// The original UNX connection's TCP socket (runtime_unx.cpp); any other address is refused there.
+ALN_SYSV int32_t net_connect(int32_t s, const uint8_t* address, uint32_t size) {
+    return unx_owns(s) ? unx_connect(s, address, size) : kENetUnreach;
+}
+ALN_SYSV int64_t net_send(int32_t s, const void* data, uint64_t size, int32_t flags) {
+    (void)flags;
+    return unx_owns(s) ? unx_send(s, data, size) : kENetUnreach;
+}
+ALN_SYSV int64_t net_recv(int32_t s, void* buffer, uint64_t size, int32_t flags) {
+    (void)flags;
+    return unx_owns(s) ? unx_recv(s, buffer, size) : kENetUnreach;
+}
+ALN_SYSV int32_t net_get_sock_info(int32_t s, uint8_t* info, int32_t count, int32_t flags) {
+    (void)count, (void)flags;
+    return unx_owns(s) ? unx_getsockinfo(s, info) : kENetUnreach;
+}
+
 struct Export {
     const char* name;
     void* function;
@@ -397,11 +421,13 @@ const Export kExports[] = {
     FN("sceNetEpollControl", net_epoll_control),
     FN("sceNetEpollWait", net_epoll_wait),
     FN("sceNetEpollAbort", net_epoll_abort),
-    FN("sceNetConnect", net_unreachable),
+    FN("sceNetConnect", net_connect),
     FN("sceNetListen", net_unreachable),
     FN("sceNetAccept", net_unreachable),
-    FN("sceNetSend", net_unreachable),
-    FN("sceNetRecv", net_unreachable),
+    FN("sceNetSend", net_send),
+    FN("sceNetRecv", net_recv),
+    FN("sceNetGetSockInfo", net_get_sock_info),
+    FN("sceNetResolverStartNtoa", unx_resolve_ntoa),
 };
 #undef FN
 

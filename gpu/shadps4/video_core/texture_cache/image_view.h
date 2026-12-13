@@ -6,6 +6,7 @@
 #include "video_core/amdgpu/regs_depth.h"
 #include "video_core/amdgpu/resource.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/texture_cache/image_reuse.h"
 #include "video_core/texture_cache/types.h"
 
 namespace AmdGpu {
@@ -41,6 +42,11 @@ struct ImageViewInfo {
 };
 
 struct Image;
+
+/// Whether Vulkan accepts `info` as a view of the image's current backing on this device.
+[[nodiscard]] ViewVerdict ValidateImageView(const Vulkan::Instance& instance,
+                                            const ImageViewInfo& info, const Image& image,
+                                            ViewUse use);
 
 struct ImageView {
     ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info, const Image& image);

@@ -26,6 +26,8 @@ void runtime_log_flush(void);
 /* The same wait without fflush, for a fault handler: the faulting thread may hold a stdio lock (loader.c keeps stdout
  * unbuffered, so nothing waits in stdio). */
 void runtime_log_drain(void);
+/* At most 0.25 s: the fault deadline already spent its own 5 s. */
+void runtime_log_drain_brief(void);
 #endif
 
 /* Points stdout and stderr away from the log runtime_log_start opened. On Windows the C runtime opens them without

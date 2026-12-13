@@ -11,9 +11,12 @@
 #include <functional>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -25,7 +28,11 @@
 #include "shader_recompiler/ir/passes/spawn_loop_bound.h"
 #include "shader_recompiler/ir/passes/wave64_revision.h"
 #include "shader_recompiler/ir/program.h"
+#include "real_shader_harness.h"
 #include "video_core/pipeline_cache_policy.h"
+
+// The recompiler passes read the runtime toggles.
+extern "C" std::uint64_t runtime_disabled_optimizations = 0;
 
 namespace {
 
@@ -65,7 +72,13 @@ enum class Variant {
     IncrementBesideAppend,
     CounterConsumedElsewhere,
     VertexStage,
+    TwoAppends,
+    SecondAppendOtherCounter,
+    SecondAppendOtherBudget,
+    TwoAppendsConstantCap,
 };
+
+constexpr u32 SecondParticleOffset = 0x10000;
 
 // The loop as the recompiler leaves cs 0xe114750a: count = int(18.849556 * r^2 * float(density)), 64 lanes split
 // it, each appends once per index and writes a particle while the index is below 4096.
@@ -76,6 +89,7 @@ struct Spawner {
     IR::Program program{info};
     IR::Inst* count{};
     IR::Inst* append{};
+    IR::Inst* second_append{};
     IR::Inst* increment{};
 
     explicit Spawner(Variant variant = Variant::Exact) {
@@ -107,6 +121,9 @@ struct Spawner {
         IR::Block* body = NewBlock();
         IR::Block* write = NewBlock();
         IR::Block* latch = NewBlock();
+        const bool second = variant == Variant::TwoAppends || variant == Variant::SecondAppendOtherCounter ||
+                            variant == Variant::SecondAppendOtherBudget || variant == Variant::TwoAppendsConstantCap;
+        IR::Block* mid = second ? NewBlock() : nullptr;
         IR::Block* cont = NewBlock();
         IR::Block* merge = NewBlock();
 
@@ -122,7 +139,10 @@ struct Spawner {
         const IR::U32 per_lane{p.ShiftRightLogical(p.IAdd(total, p.Imm32(63u)), p.Imm32(6u))};
         const IR::U32 start{p.IMul(lane, per_lane)};
         const IR::U32 end{p.IAdd(per_lane, start)};
-        const IR::U32 bound = p.SMin(total, end);
+        IR::U32 bound = p.SMin(total, end);
+        if (variant == Variant::TwoAppendsConstantCap) {
+            bound = p.SMin(p.Imm32(96u), bound);
+        }
         if (variant == Variant::CounterConsumedElsewhere) {
             (void)p.BufferAtomicISub(p.Imm32(GdsCounter), p.Imm32(0u), p.Imm32(1u), {});
         }
@@ -193,14 +213,36 @@ struct Spawner {
         }
 
         Node open{.type = Node::Type::If};
-        open.data.if_node = {guard, write, latch};
+        open.data.if_node = {guard, write, second ? mid : latch};
         program.syntax_list.push_back(open);
         IR::IREmitter w{*write};
         w.StoreBufferU32(1, w.Imm32(ParticleBuffer), slot, IR::Value{index}, {});
         Place(write);
         Node close{.type = Node::Type::EndIf};
-        close.data.end_if.merge = latch;
+        close.data.end_if.merge = second ? mid : latch;
         program.syntax_list.push_back(close);
+
+        if (second) {
+            IR::IREmitter m2{*mid};
+            const u32 address = variant == Variant::SecondAppendOtherCounter ? 1u : 0u;
+            const u32 budget = variant == Variant::SecondAppendOtherBudget ? Budget / 2 : Budget;
+            const IR::U32 slot2{m2.BufferAtomicIAdd(m2.Imm32(GdsCounter), m2.Imm32(address), m2.Imm32(1u), {})};
+            second_append = slot2.Inst();
+            const IR::U1 under2 = m2.IGreaterThan(m2.Imm32(budget), slot2, false);
+            const IR::U1 guard2 = m2.ConditionRef(m2.LogicalAnd(still, under2));
+            Place(mid);
+            IR::Block* write2 = NewBlock();
+            Node open2{.type = Node::Type::If};
+            open2.data.if_node = {guard2, write2, latch};
+            program.syntax_list.push_back(open2);
+            IR::IREmitter w2{*write2};
+            w2.StoreBufferU32(1, w2.Imm32(ParticleBuffer), w2.IAdd(slot2, w2.Imm32(SecondParticleOffset)),
+                              IR::Value{index}, {});
+            Place(write2);
+            Node close2{.type = Node::Type::EndIf};
+            close2.data.end_if.merge = latch;
+            program.syntax_list.push_back(close2);
+        }
 
         IR::IREmitter l{*latch};
         const IR::U32 next =
@@ -551,7 +593,7 @@ Info ComputeInfo(bool gds) {
 
 // Any compute shader using GDS may be rewritten, whatever its hash; nothing else changes.
 void TestRevision() {
-    CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(true)) == 2);
+    CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(true)) == 3);
     CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(false)) == 0);
     Info vertex = ComputeInfo(true);
     vertex.hw_stage = HwStage::Vertex;
@@ -769,6 +811,539 @@ void TestWorkgroupBounded() {
     CHECK(m.counter == u32(expected));
 }
 
+// 0x8cdf3073 appends twice per particle to one counter, each under the same budget test: both
+// appends take the step, and the second tells whether the budget is spent.
+void TestTwoAppendsToOneCounter() {
+    {
+        Spawner s{Variant::TwoAppends};
+        CHECK(Optimization::BoundSpawnAppendLoops(s.program) == 1);
+        const IR::Value step = s.append->Arg(2);
+        CHECK(!step.IsImmediate() && step.Inst()->GetOpcode() == IR::Opcode::Phi);
+        CHECK(s.second_append->Arg(2) == step);
+        CHECK(s.increment->Arg(1) == step);
+        const IR::Inst* next = step.IsImmediate() ? nullptr : step.Inst()->Arg(0).TryInst();
+        const IR::Inst* other = step.IsImmediate() ? nullptr : step.Inst()->Arg(1).TryInst();
+        const IR::Inst* select = next && next->GetOpcode() == IR::Opcode::SelectU32 ? next : other;
+        CHECK(select && select->GetOpcode() == IR::Opcode::SelectU32);
+        const IR::Inst* spent = select ? select->Arg(0).TryInst() : nullptr;
+        CHECK(spent && spent->GetOpcode() == IR::Opcode::UGreaterThanEqual32);
+        CHECK(spent && spent->Arg(0) == IR::Value{s.second_append});
+    }
+    for (const Variant v : {Variant::SecondAppendOtherCounter, Variant::SecondAppendOtherBudget,
+                            Variant::TwoAppendsConstantCap}) {
+        Spawner s{v};
+        const size_t before = s.InstCount();
+        CHECK(Optimization::BoundSpawnAppendLoops(s.program) == 0);
+        CHECK(s.InstCount() == before);
+        CHECK(s.append->Arg(2).IsImmediate() && s.second_append->Arg(2).IsImmediate());
+    }
+
+    for (const u32 target : {1u, 63u, 64u, 1000u, 2047u, 2048u, 2049u, 4095u, 4096u, 8192u}) {
+        const auto inputs = InputsFor(target);
+        CHECK(inputs.has_value());
+        if (!inputs) {
+            continue;
+        }
+        for (const u32 start : {0u, 1u, 2000u, Budget - 1, Budget, Budget + 7}) {
+            const Outcome original = RunOne(false, inputs->first, inputs->second, start, 1u << 16, Variant::TwoAppends);
+            const Outcome bounded = RunOne(true, inputs->first, inputs->second, start, 1u << 16, Variant::TwoAppends);
+            CHECK(original.finished && bounded.finished);
+            CHECK(bounded.writes == original.writes);
+            CHECK(bounded.counter == original.counter);
+            CHECK(original.counter == start + 2 * OriginalIncrements(target));
+        }
+    }
+
+    // The saturated emitter ends within the budget plus two iterations per lane and leaves the counter where the
+    // original two appends per index would.
+    for (const auto& [radius, density] : {std::pair{1.0e6f, s32{1000}}, std::pair{1.0f, s32{113923000}}}) {
+        const u32 count = CountOf(radius, density);
+        for (const u32 start : {0u, 3000u, Budget, 1000000u}) {
+            const Outcome o = RunOne(true, radius, density, start, MaxAtomicsPerEmitter, Variant::TwoAppends);
+            CHECK(o.finished);
+            CHECK(o.atomics <= 2 * MaxAtomicsPerEmitter);
+            CHECK(o.counter == start + 2 * OriginalIncrements(count));
+            const u32 room = start < Budget ? std::min(Budget - start, 2 * OriginalIncrements(count)) : 0;
+            CHECK(o.writes.size() == room);
+        }
+    }
+    const Outcome original =
+        RunOne(false, 1.0e6f, 1000, 0, 16 * MaxAtomicsPerEmitter, Variant::TwoAppends);
+    CHECK(!original.finished);
+}
+
+// The real cs 0x8cdf3073 (two appends per particle to one GDS counter, 10624 particles), decoded from each prepared
+// build's stream.dat and run lane by lane before and after the bound: the counter, the writes, the order of the lanes'
+// atomics and partial waves are compared. A build without its stream.dat or without the shader is reported, not run.
+namespace RealSpawner {
+using namespace RealShader;
+
+constexpr u32 Capacity = 10624;
+
+std::vector<std::vector<u32>> Emitters(const std::vector<float>& scales, float length) {
+    std::vector<std::vector<u32>> out;
+    for (const float scale : scales) {
+        std::vector<u32> record(25, 0);
+        record[3] = std::bit_cast<u32>(length);
+        record[8] = std::bit_cast<u32>(scale);
+        record[15] = std::bit_cast<u32>(0.5f);
+        for (u32 i = 16; i < 24; ++i) {
+            record[i] = std::bit_cast<u32>(0.25f * float(i - 15));
+        }
+        out.push_back(record);
+    }
+    return out;
+}
+
+std::map<const IR::Inst*, u32> StoreSites(const IR::Program& program) {
+    std::map<const IR::Inst*, u32> sites;
+    for (const IR::Block* block : program.blocks) {
+        for (const IR::Inst& inst : *block) {
+            const auto op = inst.GetOpcode();
+            if (op == IR::Opcode::StoreBufferU32x2 || op == IR::Opcode::StoreBufferU32x3 ||
+                op == IR::Opcode::StoreBufferU32x4) {
+                sites.emplace(&inst, u32(sites.size()));
+            }
+        }
+    }
+    return sites;
+}
+
+using Reference = std::map<std::tuple<u32, u32, u32>, std::pair<u32, std::array<u32, 4>>>;
+
+bool HasError(const RunResult& result) {
+    for (const auto& lane : result.lanes) {
+        if (!lane.error.empty()) {
+            std::printf("  interpreter: %s\n", lane.error.c_str());
+            return true;
+        }
+    }
+    return false;
+}
+
+u64 TotalIterations(const RunResult& result) {
+    u64 total = 0;
+    for (const auto& lane : result.lanes) {
+        if (lane.ran && lane.init && lane.bound && lane.active) {
+            total += u64(std::max<s64>(0, s64(*lane.bound) - *lane.init));
+        }
+    }
+    return total;
+}
+
+void CheckBuild(const std::string& build, const std::filesystem::path& stream) {
+    constexpr u64 Hash = 0x8cdf3073;
+    const auto code = FindComputeShader(stream, Hash);
+    if (!code) {
+        std::printf("  %s: cs 0x8cdf3073 is not in this build\n", build.c_str());
+        return;
+    }
+    const auto original = Translate(*code, Hash, false);
+    const auto bounded = Translate(*code, Hash, true);
+    CHECK(original->loops_bounded == 0);
+    CHECK(bounded->loops_bounded == 1);
+    const auto sites_original = StoreSites(*original->program);
+    const auto sites_bounded = StoreSites(*bounded->program);
+    CHECK(sites_original.size() == 8 && sites_bounded.size() == 8);
+
+    struct Scenario {
+        const char* name;
+        std::vector<float> scales;
+        float length;
+        u64 mask;
+        bool interleave;
+    };
+    const Scenario scenarios[] = {
+        {"tiny", {0.0049f}, 1.0f, ~0ull, false},
+        {"one wave of 1000", {1.0f}, 0.98f, ~0ull, false},
+        {"below capacity", {9.0f}, 1.0f, ~0ull, false},
+        {"above capacity", {12.0f}, 1.0f, ~0ull, true},
+        {"partial wave", {7.0f}, 1.0f, 0x1FFFFull, true},
+        {"two waves", {6.0f, 3.0f}, 1.0f, ~0ull, true},
+        {"no particles", {0.0f}, 1.0f, ~0ull, false},
+    };
+    for (const auto& scenario : scenarios) {
+        const auto emitters = Emitters(scenario.scales, scenario.length);
+        for (const u32 start : {0u, 10000u, 10623u, 10700u}) {
+            RunConfig config;
+            config.emitter = [&](u32 index, u32 offset) {
+                return index < emitters.size() ? emitters[index][offset / 4] : 0u;
+            };
+            config.counter_start = start;
+            config.lanes = 64 * u32(emitters.size());
+            config.lane_mask = scenario.mask;
+
+            RunConfig every_iteration = config;
+            every_iteration.atomics_return_zero = true;
+            every_iteration.iteration_cap = 4000;
+            const RunResult all = Interpreter{*original->program, every_iteration}.Run();
+            CHECK(!HasError(all));
+            Reference reference;
+            for (const auto& e : all.stores) {
+                reference[{e.lane, sites_original.at(e.site), e.ordinal}] = {e.offset, e.data};
+            }
+            const u64 appends = 2 * TotalIterations(all);
+
+            const RunResult before = Interpreter{*original->program, config}.Run();
+            const RunResult after = Interpreter{*bounded->program, config}.Run();
+            CHECK(!HasError(before) && !HasError(after));
+            CHECK(before.counter == u32(start + appends) && after.counter == before.counter);
+            bool same = before.stores.size() == after.stores.size();
+            for (size_t i = 0; same && i < before.stores.size(); ++i) {
+                const auto& x = before.stores[i];
+                const auto& y = after.stores[i];
+                same = x.lane == y.lane && x.index == y.index && x.offset == y.offset && x.data == y.data &&
+                       sites_original.at(x.site) == sites_bounded.at(y.site);
+            }
+            CHECK(same);
+            CHECK(after.atomics <= before.atomics);
+
+            // Every slot below the capacity is written once, by one of the appends; none above it.
+            const auto slots_hold = [&](const RunResult& r) {
+                std::set<u32> slots;
+                for (const auto& e : r.stores) {
+                    if (e.index >= Capacity || e.index < start) {
+                        return false;
+                    }
+                    slots.insert(e.index);
+                }
+                return slots.size() == (start < Capacity ? std::min<u64>(Capacity - start, appends) : 0);
+            };
+            CHECK(slots_hold(before) && slots_hold(after));
+
+            // Other interleavings: each store is a particle the unbounded run makes, at a slot taken once.
+            for (const bool use_bounded : {false, true}) {
+                if (!scenario.interleave || (start != 0 && start != 10623)) {
+                    break;
+                }
+                const IR::Program& program = use_bounded ? *bounded->program : *original->program;
+                const auto& sites = use_bounded ? sites_bounded : sites_original;
+                for (const Order order : {Order::RoundRobin, Order::Random}) {
+                    RunConfig interleaved = config;
+                    interleaved.order = order;
+                    interleaved.seed = 7;
+                    const RunResult r = Interpreter{program, interleaved}.Run();
+                    CHECK(!HasError(r));
+                    CHECK(r.counter == u32(start + appends));
+                    CHECK(slots_hold(r));
+                    bool made = true;
+                    for (const auto& e : r.stores) {
+                        const auto it = reference.find({e.lane, sites.at(e.site), e.ordinal});
+                        made &= it != reference.end() && it->second.first == e.offset && it->second.second == e.data;
+                    }
+                    CHECK(made);
+                }
+            }
+        }
+    }
+
+    // Emitter counts far past any pool: the bounded loop ends within its budget and leaves the counter where every
+    // append of the original would.
+    struct Extreme {
+        float length;
+        float scale;
+    };
+    for (const Extreme extreme : {Extreme{1.0e6f, 1000.0f}, Extreme{INFINITY, 1.0f}, Extreme{NAN, 1.0f},
+                                  Extreme{-5.0e4f, 9.0f}, Extreme{3.0f, 1.0e9f}}) {
+        std::vector<u32> record(25, 0);
+        record[3] = std::bit_cast<u32>(extreme.length);
+        record[8] = std::bit_cast<u32>(extreme.scale);
+        record[15] = std::bit_cast<u32>(0.5f);
+        for (const u32 start : {0u, 9000u, 10624u, 1000000u}) {
+            for (const Order order : {Order::Serial, Order::Random}) {
+                RunConfig config;
+                config.emitter = [&](u32 index, u32 offset) { return index == 0 ? record[offset / 4] : 0u; };
+                config.counter_start = start;
+                config.order = order;
+                config.seed = 3;
+                config.iteration_cap = 100000;
+                const RunResult r = Interpreter{*bounded->program, config}.Run();
+                bool capped = false;
+                for (const auto& lane : r.lanes) {
+                    capped |= lane.capped;
+                }
+                CHECK(!capped && !HasError(r));
+                CHECK(r.counter == u32(start + 2 * TotalIterations(r)));
+                CHECK(r.atomics <= 2ull * (Capacity + 2 * 64) + 64 * 4);
+            }
+        }
+    }
+
+    // The counter passing 2^32 inside the loop still ends at the original's value.
+    const auto emitters = Emitters({5.0f}, 1.0f);
+    for (const u32 start : {0xFFFFFF00u, 0xFFFFFFFFu}) {
+        RunConfig config;
+        config.emitter = [&](u32 index, u32 offset) { return index < 1 ? emitters[0][offset / 4] : 0u; };
+        config.counter_start = start;
+        config.lanes = 64;
+        const RunResult before = Interpreter{*original->program, config}.Run();
+        const RunResult after = Interpreter{*bounded->program, config}.Run();
+        CHECK(before.counter == after.counter);
+    }
+    std::printf("  %s: cs 0x8cdf3073 checked against its decoded instructions\n", build.c_str());
+}
+
+} // namespace RealSpawner
+
+// cs 0x7e147ee8 (a 64-invocation workgroup) and cs 0x1016fb25 (1024) use a wave64 ballot under divergent control
+// flow, which the lowering cannot place at a rendezvous on 32-lane subgroups. Both run lane by lane under the native
+// 64-lane ballot and under a 32-lane subgroup-local one: nothing a lane stores or counts may differ.
+namespace RealWave64 {
+using namespace RealShader;
+
+std::map<const IR::Inst*, u32> StoreSites(const IR::Program& program) {
+    std::map<const IR::Inst*, u32> sites;
+    for (const IR::Block* block : program.blocks) {
+        for (const IR::Inst& inst : *block) {
+            const auto op = inst.GetOpcode();
+            if (op == IR::Opcode::StoreBufferU32 || op == IR::Opcode::StoreBufferU32x2 ||
+                op == IR::Opcode::StoreBufferU32x3 || op == IR::Opcode::StoreBufferU32x4) {
+                sites.emplace(&inst, u32(sites.size()));
+            }
+        }
+    }
+    return sites;
+}
+
+u32 FieldValue(u64 seed, u32 index, u32 offset) {
+    u64 x = seed * 7919ull + index * 104729ull + offset * 31ull;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ull;
+    x ^= x >> 33;
+    switch (u32(x >> 20) % 8) {
+    case 0:
+        return std::bit_cast<u32>(float((x >> 32) % 1000) / 100.0f);
+    case 1:
+        return u32((x >> 32) % 8);
+    case 2:
+        return 0;
+    case 3:
+        return 1;
+    case 4:
+        return std::bit_cast<u32>(float((x >> 32) % 64));
+    case 5:
+        return std::bit_cast<u32>(-float((x >> 32) % 8));
+    default:
+        return u32(x >> 32);
+    }
+}
+
+void CheckShader(const std::string& build, const std::filesystem::path& stream, u64 hash, u32 lanes) {
+    const auto code = FindComputeShader(stream, hash);
+    if (!code) {
+        std::printf("  %s: cs %#llx is not in this build\n", build.c_str(), static_cast<unsigned long long>(hash));
+        return;
+    }
+    const auto translated = Translate(*code, hash, false, false);
+    const auto sites = StoreSites(*translated->program);
+    int active_ballots = 0;
+    for (u64 seed = 1; seed <= 40; ++seed) {
+        RunConfig config;
+        config.emitter = [&](u32 index, u32 offset) { return FieldValue(seed, index, offset); };
+        config.lanes = lanes;
+        const RunResult first = Interpreter{*translated->program, config}.Run();
+        CHECK(!RealSpawner::HasError(first));
+        bool any = false;
+        for (const auto& [inst, predicates] : first.ballots) {
+            for (const u8 predicate : predicates) {
+                any |= predicate != 0;
+            }
+        }
+        if (!any) {
+            continue;
+        }
+        ++active_ballots;
+        config.ballot_predicates = &first.ballots;
+        config.subgroup_size = 64;
+        const RunResult wave = Interpreter{*translated->program, config}.Run();
+        config.subgroup_size = 32;
+        const RunResult subgroup = Interpreter{*translated->program, config}.Run();
+        CHECK(!RealSpawner::HasError(wave) && !RealSpawner::HasError(subgroup));
+        CHECK(wave.counter == subgroup.counter && wave.stores.size() == subgroup.stores.size());
+        bool same = wave.stores.size() == subgroup.stores.size();
+        for (size_t i = 0; same && i < wave.stores.size(); ++i) {
+            const auto& x = wave.stores[i];
+            const auto& y = subgroup.stores[i];
+            same = x.lane == y.lane && x.index == y.index && x.offset == y.offset && x.data == y.data &&
+                   x.count == y.count && sites.at(x.site) == sites.at(y.site);
+        }
+        CHECK(same);
+    }
+    // The spawn-loop bound leaves what the ballots feed alone: bounded and original runs agree under the native ballot.
+    const auto bounded = Translate(*code, hash, true, false);
+    const auto bounded_sites = StoreSites(*bounded->program);
+    for (u64 seed = 1; seed <= 12; ++seed) {
+        RunConfig config;
+        config.emitter = [&](u32 index, u32 offset) { return FieldValue(seed, index, offset); };
+        config.lanes = lanes;
+        config.iteration_cap = 3000;
+        const RunResult first = Interpreter{*translated->program, config}.Run();
+        config.ballot_predicates = &first.ballots;
+        const RunResult before = Interpreter{*translated->program, config}.Run();
+        bool capped = false;
+        for (const auto& lane : before.lanes) {
+            capped |= lane.capped;
+        }
+        if (capped) {
+            continue;
+        }
+        config.ballot_predicates = nullptr;
+        const RunResult bounded_first = Interpreter{*bounded->program, config}.Run();
+        config.ballot_predicates = &bounded_first.ballots;
+        const RunResult after = Interpreter{*bounded->program, config}.Run();
+        CHECK(before.counter == after.counter && before.stores.size() == after.stores.size());
+        bool same = before.stores.size() == after.stores.size();
+        for (size_t i = 0; same && i < before.stores.size(); ++i) {
+            same = before.stores[i].lane == after.stores[i].lane && before.stores[i].index == after.stores[i].index &&
+                   before.stores[i].data == after.stores[i].data &&
+                   sites.at(before.stores[i].site) == bounded_sites.at(after.stores[i].site);
+        }
+        CHECK(same);
+    }
+    CHECK(active_ballots > 0);
+    std::printf("  %s: cs %#llx ballots under both models give the same stores\n", build.c_str(),
+                static_cast<unsigned long long>(hash));
+}
+
+} // namespace RealWave64
+
+void TestRealWave64Ballots() {
+    const std::filesystem::path prepared = std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared";
+    for (const char* build : {"CUSA00062-1.06", "CUSA04430-1.00"}) {
+        const auto stream = prepared / build / "stream.dat";
+        if (!std::filesystem::exists(stream)) {
+            std::printf("  SKIPPED %s: no prepared stream.dat\n", build);
+            continue;
+        }
+        RealWave64::CheckShader(build, stream, 0x7e147ee8, 64);
+        RealWave64::CheckShader(build, stream, 0x1016fb25, 1024);
+    }
+}
+
+// ALN-Q57YTZ: the reported spawners stay bounded and the warned shaders' production subgroup-32 translation matches the
+// native 64-lane run.
+void TestReportedShaders() {
+    using namespace RealShader;
+    const std::filesystem::path prepared = std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared";
+    constexpr u64 Spawners[] = {0xb662691bULL, 0x31f41dfeULL, 0xcb3a572eULL, 0x1016fb25ULL, 0x7bdef89eULL};
+    constexpr u64 Wave64[] = {0xb662691bULL, 0x1016fb25ULL, 0x7d39f28aULL, 0x8c0c9537ULL};
+    const auto count = [](const IR::Program& program, IR::Opcode opcode) {
+        size_t n = 0;
+        for (const IR::Block* block : program.blocks) {
+            for (const IR::Inst& inst : *block) {
+                n += inst.GetOpcode() == opcode;
+            }
+        }
+        return n;
+    };
+    const auto subgroup_masks = [](const IR::Program& program) {
+        size_t n = 0;
+        for (const IR::Block* block : program.blocks) {
+            for (const IR::Inst& inst : *block) {
+                n += inst.GetOpcode() == IR::Opcode::GetAttributeU32 &&
+                     inst.Arg(0).Attribute() == IR::Attribute::SubgroupLtMask;
+            }
+        }
+        return n;
+    };
+    const auto same_stores = [](const RealSpawner::RunResult& a, const RealSpawner::RunResult& b) {
+        if (a.counter != b.counter || a.stores.size() != b.stores.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < a.stores.size(); ++i) {
+            const auto& x = a.stores[i];
+            const auto& y = b.stores[i];
+            if (x.lane != y.lane || x.index != y.index || x.offset != y.offset || x.data != y.data) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto no_errors = [](const RealSpawner::RunResult& result) {
+        return std::ranges::all_of(result.lanes, [](const auto& lane) { return lane.error.empty(); });
+    };
+    const auto run_model = [](const IR::Program& program, u32 subgroup, u64 seed, u32 image) {
+        RealSpawner::RunConfig config;
+        config.emitter = [seed](u32 index, u32 offset) { return RealWave64::FieldValue(seed, index, offset); };
+        config.lanes = 64;
+        config.iteration_cap = 2000;
+        config.subgroup_size = subgroup;
+        config.image_sample = {image, image, image, 0};
+        const RealSpawner::RunResult probe = RealSpawner::Interpreter{program, config}.Run();
+        config.ballot_predicates = &probe.ballots;
+        return RealSpawner::Interpreter{program, config}.Run();
+    };
+    bool any = false;
+    for (const char* build : {"CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"}) {
+        const auto stream = prepared / build / "stream.dat";
+        if (!std::filesystem::exists(stream)) {
+            std::printf("  SKIPPED %s: no prepared stream.dat\n", build);
+            continue;
+        }
+        for (const u64 hash : Spawners) {
+            const auto code = FindComputeShader(stream, hash);
+            if (!code) {
+                continue;
+            }
+            any = true;
+            const auto original = Translate(*code, hash, false, false);
+            const auto bounded = Translate(*code, hash, true, false);
+            CHECK(Optimization::SpawnLoopBoundRevision(original->info) != 0);
+            CHECK(bounded->loops_bounded > 0);
+            std::printf("  %s: cs %#llx spawn loop bounded (%u loop(s))\n", build,
+                        static_cast<unsigned long long>(hash), bounded->loops_bounded);
+        }
+        for (const u64 hash : Wave64) {
+            const auto code = FindComputeShader(stream, hash);
+            if (!code) {
+                continue;
+            }
+            any = true;
+            const auto native = Translate(*code, hash, false, false, 64, 1024);
+            const auto lowered = Translate(*code, hash, false, false, 32, 1024);
+            CHECK(subgroup_masks(*lowered->program) == 0);
+            CHECK(lowered->info.wave64_masked_bit_count || lowered->info.wave64_subgroup_lt_mask);
+            CHECK(lowered->info.wave64_fallback_ballot);
+            CHECK(Optimization::Wave64BinaryRevision(lowered->info) != 0);
+            CHECK(count(*lowered->program, IR::Opcode::Ballot) == 1); // still a subgroup-local fallback
+            bool match = true;
+            for (const u64 seed : {1ULL, 7ULL, 17ULL, 23ULL, 31ULL}) {
+                for (const u32 image : {0u, 0x3f000000u, 0x3f800000u}) {
+                    const auto a = run_model(*native->program, 64, seed, image);
+                    const auto b = run_model(*lowered->program, 32, seed, image);
+                    CHECK(no_errors(a) && no_errors(b));
+                    match &= same_stores(a, b);
+                }
+            }
+            CHECK(match);
+            std::printf("  %s: cs %#llx subgroup32 production %s the native 64-lane run\n", build,
+                        static_cast<unsigned long long>(hash), match ? "matches" : "differs from");
+        }
+    }
+    if (!any) {
+        std::printf("  SKIPPED: no prepared build carries the report's shaders\n");
+    }
+}
+
+void TestRealSpawner() {
+    const std::filesystem::path prepared = std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared";
+    bool any = false;
+    for (const char* build : {"CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"}) {
+        const auto stream = prepared / build / "stream.dat";
+        if (!std::filesystem::exists(stream)) {
+            std::printf("  SKIPPED %s: no prepared stream.dat\n", build);
+            continue;
+        }
+        any = true;
+        RealSpawner::CheckBuild(build, stream);
+    }
+    if (!any) {
+        std::printf("  SKIPPED: no prepared game build, the real cs 0x8cdf3073 was not checked\n");
+    }
+}
+
 std::string ReadSource(const char* relative) {
     std::ifstream stream(std::filesystem::path{ALN_SOURCE_DIR} / relative, std::ios::binary);
     std::ostringstream text;
@@ -802,10 +1377,10 @@ void TestStaleCacheBypassed() {
         }
     }
     CHECK(ShaderBinaryName(Spawner106, 0, 0) == "0x00000000e114750a_0");
-    CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r2");
+    CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r3");
     CHECK(ShaderBinaryName(Spawner106, 0, gds + 100) ==
-          "0x00000000e114750a_0_r102");
-    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r106");
+          "0x00000000e114750a_0_r103");
+    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r109");
     CHECK(ShaderBinaryName(0x03813bb4ULL, 2, Optimization::SpawnLoopBoundRevision(ComputeInfo(false))) ==
           "0x0000000003813bb4_2");
 
@@ -842,6 +1417,100 @@ void TestStaleCacheBypassed() {
     CHECK(cache.find("RegisterShaderBinary(std::move(spv), info, perm_idx);") != std::string::npos);
 }
 
+// ALN-P4LV6G: the five compute shaders recorded in the unfinished Ark Ship ticks are post-process
+// passes, not GDS spawners: their guest binaries carry storage-image writes, read-only buffers and no
+// GDS append, subgroup ballot or loop the spawn bound may rewrite. The reported dispatch sizes are
+// therefore not evidence that the r3 cache invalidation missed them; their cache names stay unversioned.
+void TestReportedArkShipShaders() {
+    using namespace RealShader;
+    const std::filesystem::path stream =
+        std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared" / "CUSA00062-1.06" / "stream.dat";
+    if (!std::filesystem::exists(stream)) {
+        std::printf("  SKIPPED ALN-P4LV6G: no prepared CUSA00062-1.06 stream.dat\n");
+        return;
+    }
+    constexpr u64 Shaders[] = {0xe89ed7bbULL, 0x1f90b7c4ULL, 0x7900c557ULL, 0x3f995ebbULL, 0x8b26ff05ULL};
+    for (const u64 hash : Shaders) {
+        const auto code = FindComputeShader(stream, hash);
+        if (!code) {
+            std::printf("  ALN-P4LV6G: cs %#llx is not in this build\n", static_cast<unsigned long long>(hash));
+            continue;
+        }
+        const auto translated = Translate(*code, hash, false, false);
+        u32 image_stores = 0, image_loads = 0, buffer_stores = 0, buffer_loads = 0, barriers = 0, shared = 0;
+        u32 gds_appends = 0, gds_shared = 0;
+        for (const Gcn::GcnInst& inst : translated->program->ins_list) {
+            switch (inst.opcode) {
+            case Gcn::Opcode::DS_APPEND:
+            case Gcn::Opcode::DS_CONSUME:
+                ++gds_appends;
+                break;
+            case Gcn::Opcode::IMAGE_STORE:
+            case Gcn::Opcode::IMAGE_STORE_MIP:
+            case Gcn::Opcode::IMAGE_STORE_PCK:
+            case Gcn::Opcode::IMAGE_STORE_MIP_PCK:
+                ++image_stores;
+                break;
+            case Gcn::Opcode::IMAGE_LOAD:
+            case Gcn::Opcode::IMAGE_LOAD_MIP:
+            case Gcn::Opcode::IMAGE_LOAD_PCK:
+            case Gcn::Opcode::IMAGE_LOAD_MIP_PCK:
+            case Gcn::Opcode::IMAGE_LOAD_PCK_SGN:
+            case Gcn::Opcode::IMAGE_LOAD_MIP_PCK_SGN:
+                ++image_loads;
+                break;
+            case Gcn::Opcode::BUFFER_STORE_BYTE:
+            case Gcn::Opcode::BUFFER_STORE_SHORT:
+            case Gcn::Opcode::BUFFER_STORE_DWORD:
+            case Gcn::Opcode::BUFFER_STORE_DWORDX2:
+            case Gcn::Opcode::BUFFER_STORE_DWORDX3:
+            case Gcn::Opcode::BUFFER_STORE_DWORDX4:
+            case Gcn::Opcode::BUFFER_STORE_FORMAT_X:
+            case Gcn::Opcode::BUFFER_STORE_FORMAT_XY:
+            case Gcn::Opcode::BUFFER_STORE_FORMAT_XYZ:
+            case Gcn::Opcode::BUFFER_STORE_FORMAT_XYZW:
+                ++buffer_stores;
+                break;
+            case Gcn::Opcode::BUFFER_LOAD_UBYTE:
+            case Gcn::Opcode::BUFFER_LOAD_SBYTE:
+            case Gcn::Opcode::BUFFER_LOAD_USHORT:
+            case Gcn::Opcode::BUFFER_LOAD_SSHORT:
+            case Gcn::Opcode::BUFFER_LOAD_DWORD:
+            case Gcn::Opcode::BUFFER_LOAD_DWORDX2:
+            case Gcn::Opcode::BUFFER_LOAD_DWORDX3:
+            case Gcn::Opcode::BUFFER_LOAD_DWORDX4:
+            case Gcn::Opcode::BUFFER_LOAD_FORMAT_X:
+            case Gcn::Opcode::BUFFER_LOAD_FORMAT_XY:
+            case Gcn::Opcode::BUFFER_LOAD_FORMAT_XYZ:
+            case Gcn::Opcode::BUFFER_LOAD_FORMAT_XYZW:
+                ++buffer_loads;
+                break;
+            case Gcn::Opcode::S_BARRIER:
+                ++barriers;
+                break;
+            default:
+                if (inst.category == Gcn::InstCategory::DataShare) {
+                    if (inst.control.ds.gds) {
+                        ++gds_shared;
+                    } else {
+                        ++shared;
+                    }
+                }
+                break;
+            }
+        }
+        CHECK(gds_appends == 0);
+        CHECK(gds_shared == 0);
+        CHECK(buffer_stores == 0);
+        CHECK(image_loads != 0);
+        CHECK(image_stores == ((hash == 0xe89ed7bbULL || hash == 0x7900c557ULL) ? 2u : 1u));
+        std::printf("  ALN-P4LV6G: cs %#llx %zu instructions, %u image loads, %u image stores, "
+                    "%u buffer loads, %u buffer stores, %u barriers\n",
+                    static_cast<unsigned long long>(hash), translated->program->ins_list.size(), image_loads,
+                    image_stores, buffer_loads, buffer_stores, barriers);
+    }
+}
+
 // Every translation runs the pass and a bounded loop is printed to the normal log, not a hidden log level.
 void TestRecompilerContract() {
     const std::string recompiler = ReadSource("gpu/shadps4/shader_recompiler/recompiler.cpp");
@@ -866,6 +1535,11 @@ int main() {
     TestRangesAndSlots();
     TestIncrementPlacement(Variant::IncrementBesideAppend);
     TestIncrementPlacement(Variant::IncrementFirst);
+    TestTwoAppendsToOneCounter();
+    TestRealSpawner();
+    TestRealWave64Ballots();
+    TestReportedShaders();
+    TestReportedArkShipShaders();
     TestPathologicalBounded();
     TestWorkgroupBounded();
     TestStaleCacheBypassed();

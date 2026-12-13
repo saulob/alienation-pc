@@ -69,6 +69,10 @@ PLAYING
   play Off the game makes no online connection.
 - Local co-op (CUSA00062 1.06): up to four controllers; press
   OPTIONS on another controller to join.
+- Optional Unlock UNX Assignments Early (Gameplay page, off by default): shows
+  BATTLES > UNX ASSIGNMENTS before World Level 2. It is not a cheat, changes no
+  save and does not mark a character as modified. The assignments need Online
+  play On.
 
 
 UPDATES

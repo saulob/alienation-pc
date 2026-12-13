@@ -167,6 +167,28 @@ void runtime_np_configure(int enabled, uint64_t account, const char *online_id, 
 int runtime_np_enabled(void);
 /* Called at the end of every sceNpCheckCallback while online play is on. */
 void runtime_np_set_pump(void (*pump)(void));
+/* Asked by sceNpAuthPollAsync: nonzero once the UNX service may start (docs/UNX.md). */
+void runtime_np_set_unx_ready(int (*ready)(void));
+/* 1 when the online id is the signed-in user's. */
+int runtime_np_is_local_online_id(const char *online_id);
+
+/* The NpScore calls of the game, served by the host (runtime_score.cpp). Null hooks answer "signed out". */
+typedef struct NpScoreHooks {
+    int32_t (*create_request)(void);
+    int32_t (*delete_request)(int32_t request);
+    int32_t (*abort_request)(int32_t request);
+    int32_t (*poll)(int32_t request, int32_t *result);
+    int32_t (*record_score)(int32_t request, int32_t board, int64_t score, const void *game_info, uint32_t *tmp_rank);
+    int32_t (*get_range)(int32_t request, int32_t board, int32_t start, void *ranks, uint64_t ranks_size, void *infos,
+                         uint64_t infos_size, uint64_t count, uint64_t *last_sort, uint32_t *total);
+    int32_t (*get_friends)(int32_t request, int32_t board, void *ranks, uint64_t ranks_size, void *infos, uint64_t infos_size,
+                           uint64_t count, uint64_t *last_sort, uint32_t *total, const void *option);
+    int32_t (*get_by_np_id)(int32_t request, int32_t board, const void *np_ids, uint64_t np_ids_size, void *ranks,
+                            uint64_t ranks_size, void *infos, uint64_t infos_size, uint64_t count, uint64_t *last_sort,
+                            uint32_t *total);
+    int32_t (*get_board_info)(int32_t request, int32_t board, void *info);
+} NpScoreHooks;
+void runtime_services_set_score_hooks(const NpScoreHooks *hooks);
 /* The game was told its user signed in. */
 int runtime_np_signed_in(void);
 uintptr_t runtime_np_resolve(const char *name);
@@ -212,6 +234,12 @@ int runtime_memory_prepare(void);
 uintptr_t runtime_rtc_resolve(const char *name);
 const char *runtime_file_user_dir(void);
 void runtime_savedata_configure(const char *title);
+/* The profile's per-character integrity marks (unx_integrity.json), kept from here on (docs/UNX.md). */
+void runtime_integrity_configure(const char *user_dir);
+/* Called with the host directory of a save after it was mounted and after the game's commit of it succeeded. */
+void runtime_savedata_set_listener(void (*mounted)(const char *host), void (*committed)(const char *host));
+/* Called with a save folder when it is mounted, before the game reads it; nonzero means the folder was changed. */
+void runtime_savedata_set_normalizer(int (*normalize)(const char *dir));
 uintptr_t runtime_savedata_resolve(const char *name);
 void runtime_savedata_report(void);
 /* Tests only: a controlled clock (NULL restores the host clock) and a callback as each save phase begins. */

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -37,10 +38,28 @@ public:
         double lobby_updated_at = 0; // on the clock passed to Update, when lobby_fetched
         std::string lobby_problem;
         std::vector<PublicRoom> rooms;
+        // The account's country as the Worker holds it; the epoch counts the sign-ins that told it.
+        std::string profile_country;
+        bool profile_known = false, profile_chosen = false, profile_saving = false, profile_failed = false;
+        int profile_epoch = 0;
         size_t rooms_total = 0, rooms_incompatible = 0;
         bool rooms_fetched = false;
         std::string rooms_problem;
+        // Find Invasion: what the last search found or is doing; empty when there is nothing to say.
+        std::string find_status;
+        // Find Invasion's filter: the Lobby lists only the squads this player may invade, until it is turned off.
+        bool invasion_filter = false;
+        // The lobby's UNX version from its greeting: 0 for a lobby that does not serve the original rankings.
+        int unx_version = 0;
+        // The lobby's Invasion version from its greeting: 0 for a lobby that does not judge invader joins.
+        int invasion_version = 0;
+        // The player's name and the lobby's clock from its greeting; the clock was read when `server_time_local` (the
+        // clock passed to Update) said so.
+        std::string name;
+        int64_t server_time_ms = 0;
+        double server_time_local = 0;
     };
+    using Reply = std::function<void(const net::LobbyMessage& message)>;
 
     static constexpr double kNameSettleSeconds = 1.5;
     static constexpr double kRetrySeconds = 20.0;
@@ -49,6 +68,8 @@ public:
     static constexpr double kLobbyWatchSeconds = 1.0;
     // The public rooms are read while the Lobby tab is on screen; the lobby allows one read every 5 s.
     static constexpr double kRoomsSeconds = 15.0;
+    // A search that gets no answer in this time judges the list already read, if any.
+    static constexpr double kFindSeconds = 10.0;
 
     explicit OnlineClient(std::filesystem::path user_dir) : user_dir_(std::move(user_dir)) {}
     ~OnlineClient() {
@@ -65,12 +86,17 @@ public:
     void Decline(const std::string& account); // also withdraws an outgoing request
     void Remove(const std::string& account);
     // A squad invitation: Accept asks the lobby for the session, then leaves the pending join; Decline only answers.
+    // Saves the player's explicit country choice ('' clears it) to the account's Worker profile.
+    void SetCountry(const std::string& country);
     void AcceptInvitation(const std::string& invitation);
     void DeclineInvitation(const std::string& invitation);
     // A friend's squad or a public room, through its session.
     void Join(const std::string& session, const std::string& who);
+    // A public room the player invades: the game joins it as the invader.
+    void Invade(const std::string& session, const std::string& who);
     struct PendingJoin {
         std::string session, invitation, who;
+        bool invade = false;
     };
     std::optional<PendingJoin> TakeJoin() { return std::exchange(join_, std::nullopt); }
     // Sends a friend request to a listed player, or accepts the one they sent.
@@ -79,20 +105,31 @@ public:
     // The Refresh lobby button; a read already running, or one that just ran, answers for it.
     void RefreshLobby(double now);
     void RefreshRooms(double now) { rooms_at_ = std::min(rooms_at_, now); }
-    bool LobbyRefreshing() const { return lobby_refresh_.active(); }
+    bool LobbyRefreshing() const { return lobby_refresh_.manual(); }
+    // Find Invasion: a fresh read of the public rooms, then the Lobby lists only the squads this player may invade; the
+    // player chooses one with its own Invade. Called again while it searches or filters, it shows every squad again.
+    void FindInvasion(double now);
+    bool FindingInvasion() const { return find_ != Find::kIdle; }
     // Every frame the list is on screen: nothing reads it otherwise.
     void WatchLobby(double now) { lobby_watched_at_ = now; }
+
+    // A read for another page (Rankings). False when there is no link; otherwise `reply` runs once from Update, with the
+    // answer or with net::kLinkLost when the link stops first.
+    bool Call(const std::string& op, net::Json body, Reply reply);
 
     const State& state() const { return state_; }
 
 private:
     enum class Purpose {
         kFriends, kRequests, kAdd, kChange, kLobbyPublish, kLobbyList, kLobbyAdd, kLobbyChange, kRooms, kInvites,
-        kInviteAccept, kInviteDecline
+        kInviteAccept, kInviteDecline, kProfile, kStatistics
     };
 
     void Start(const net::OnlineConfig& config, const std::string& game, const std::string& name, double now);
     void SyncRooms(double now);
+    void FinishFind(bool read);
+    void TrackStatistics(bool wanted);
+    void SyncStatistics(double now);
     void Stop();
     void Fetch(double now);
     void SyncLobby(bool visible, double now);
@@ -120,9 +157,19 @@ private:
     std::string lobby_rev_;
     double lobby_retry_at_ = 0;
     double lobby_watched_at_ = -1e9;
+    int profile_epochs_ = 0;
+    // Share statistics: a change made while the launcher runs goes to the account at once, so the game need not sign in.
+    std::optional<bool> statistics_seen_;
+    bool statistics_dirty_ = false, statistics_busy_ = false, statistics_failed_ = false, statistics_sent_ = false;
+    double statistics_retry_at_ = 0;
     std::map<uint32_t, Purpose> pending_;
+    std::map<uint32_t, Reply> calls_;
     std::map<uint32_t, SquadInvitation> accepting_;
     std::optional<PendingJoin> join_;
+    // Find Invasion: kWaiting until its read of the rooms is sent, kSent until it is answered.
+    enum class Find { kIdle, kWaiting, kSent };
+    Find find_ = Find::kIdle;
+    double find_deadline_ = 0;
     State state_;
 };
 

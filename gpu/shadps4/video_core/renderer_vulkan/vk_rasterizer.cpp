@@ -4,6 +4,7 @@
 #include <chrono>
 #include <memory>
 #include <xxhash.h>
+#include "aln_runtime_perf.h"
 #include "aln_toggles.h"
 #include "aln_write_through_stats.h"
 #include "log_line.h"
@@ -36,6 +37,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/texture_cache/image_view.h"
+#include "video_core/texture_cache/texel_readback.h"
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace Vulkan {
@@ -67,6 +69,10 @@ bool UsesGds(const Shader::Info& info) {
     return std::ranges::any_of(info.buffers, [](const Shader::BufferResource& buffer) {
         return buffer.buffer_type == Shader::BufferType::GdsBuffer;
     });
+}
+
+AlnGpuTime::Category ComputeCategory(const Shader::Info& info) {
+    return UsesGds(info) ? AlnGpuTime::Category::GdsCompute : AlnGpuTime::Category::Compute;
 }
 
 // Stencil writes can be enabled while depth writes are off.
@@ -1028,6 +1034,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const u32 first_vertex = vertex_offset;
     const u32 first_instance = instance_offset;
     pipeline->TraceUse();
+    if (draw_profile.Due()) {
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        draw_profile.Add(AlnDrawLoad::Kind::Draw, vs_info.pgm_hash, ps ? ps->pgm_hash : 0,
+                         u64(num_indices) * num_instances);
+    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         const auto draw = [&] {
             if (is_indexed) {
@@ -1182,6 +1193,10 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
     const u64 counts_offset = count_address != 0 ? count_offset : 0;
     pipeline->TraceUse();
+    if (draw_profile.Due()) {
+        draw_profile.Add(AlnDrawLoad::Kind::IndirectDraw, stage_hash(Shader::SwStage::Vertex),
+                         stage_hash(Shader::SwStage::Fragment), max_count);
+    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         const auto draw = [&] {
             if (is_indexed) {
@@ -1262,6 +1277,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 
     scheduler.EndRendering();
     mark();
+    scheduler.MarkGpuTime({ComputeCategory(cs), cs.pgm_hash});
     pipeline->BindResources(set_writes, push_data);
 
     const vk::Pipeline handle = pipeline->Handle();
@@ -1277,12 +1293,17 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                               Common::GpuTrace::PackGroups(dim_x, dim_y, dim_z));
     }
     const bool bind_pipeline = scheduler.GetBoundState().BindComputePipeline(handle);
+    if (draw_profile.Due()) {
+        draw_profile.Add(UsesGds(cs) ? AlnDrawLoad::Kind::GdsDispatch : AlnDrawLoad::Kind::Dispatch, cs.pgm_hash, 0,
+                         u64(dim_x) * dim_y * dim_z);
+    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (bind_pipeline) {
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
         }
         cmdbuf.dispatch(dim_x, dim_y, dim_z);
     });
+    scheduler.MarkGpuTime({AlnGpuTime::Category::Other});
     DebugState.IncDispatch();
 
     ResetBindings(true);
@@ -1338,6 +1359,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     }
 
     scheduler.EndRendering();
+    scheduler.MarkGpuTime({ComputeCategory(cs), cs.pgm_hash});
     pipeline->BindResources(set_writes, push_data);
 
     const vk::Pipeline handle = pipeline->Handle();
@@ -1345,12 +1367,16 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     const u64 args_offset = base;
     pipeline->TraceUse(Common::GpuTrace::IndirectGroups);
     const bool bind_pipeline = scheduler.GetBoundState().BindComputePipeline(handle);
+    if (draw_profile.Due()) {
+        draw_profile.Add(UsesGds(cs) ? AlnDrawLoad::Kind::GdsDispatch : AlnDrawLoad::Kind::Dispatch, cs.pgm_hash, 0, 0);
+    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (bind_pipeline) {
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
         }
         cmdbuf.dispatchIndirect(args, args_offset);
     });
+    scheduler.MarkGpuTime({AlnGpuTime::Category::Other});
     DebugState.IncDispatch();
 
     ResetBindings(true);
@@ -1370,6 +1396,32 @@ void Rasterizer::Finish() {
     scheduler.Finish();
 }
 
+namespace {
+AlnDrawLoad::Totals DrawLoadTotals() {
+    const auto load = [](const auto& value) { return std::uint64_t(value.load(std::memory_order_relaxed)); };
+    const auto& readbacks = AlnWriteThroughStats::counters;
+    const auto& visual = AlnVisualDiag::counters;
+    return {load(AlnStats::guest_flip_requests),
+            load(AlnStats::draws),
+            load(AlnStats::dispatches),
+            load(visual[std::size_t(AlnVisualDiag::Count::IndirectDraws)]),
+            load(visual[std::size_t(AlnVisualDiag::Count::GdsDispatches)]),
+            load(readbacks.early_submits),
+            load(readbacks.early_submit_ns),
+            load(readbacks.downloads),
+            load(readbacks.download_waits),
+            load(readbacks.wait_ns),
+            AlnDrawLoad::TicksToNs(load(AlnDrawLoad::draw_recording_busy_ticks)),
+            AlnDrawLoad::TicksToNs(load(AlnDrawLoad::draw_recording_wait_ticks)),
+            load(AlnDrawLoad::recorder_busy_ns)};
+}
+
+std::string MissionName() {
+    char name[96];
+    return std::string(name, runtime_mission_name(name, sizeof(name)));
+}
+} // namespace
+
 void Rasterizer::EndRecordedCommand() {
     scheduler.KickRecording();
     if (AlnToggle::Disabled(AlnToggle::EarlySubmit)) {
@@ -1379,8 +1431,14 @@ void Rasterizer::EndRecordedCommand() {
         AlnWriteThroughStats::counters.wait_ns.load(std::memory_order_relaxed);
     if (early_submit.OnCommand(scheduler.CurrentTick(), readback_wait_ns,
                                [] { return AlnEarlySubmit::Clock::now(); })) {
+        const auto begin = AlnEarlySubmit::Clock::now();
         scheduler.Flush();
-        AlnWriteThroughStats::counters.early_submits.fetch_add(1, std::memory_order_relaxed);
+        const auto spent = std::uint64_t(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(AlnEarlySubmit::Clock::now() - begin).count());
+        early_submit.OnFlushed(spent);
+        auto& counters = AlnWriteThroughStats::counters;
+        counters.early_submits.fetch_add(1, std::memory_order_relaxed);
+        counters.early_submit_ns.fetch_add(spent, std::memory_order_relaxed);
     }
 }
 
@@ -1388,6 +1446,13 @@ void Rasterizer::OnSubmit() {
     DrainDrawPipe();
     early_submit.EndGuestSubmission(
         AlnWriteThroughStats::counters.wait_ns.load(std::memory_order_relaxed));
+    AlnWriteThroughStats::counters.early_submit_limited.store(early_submit.GetStats().budget_limited,
+                                                              std::memory_order_relaxed);
+    if (const auto now = std::chrono::steady_clock::now(); draw_load_report.Due(now)) {
+        for (const auto& line : draw_load_report.OnSubmit(now, DrawLoadTotals(), draw_profile, MissionName())) {
+            aln_log_line(stdout, line.c_str());
+        }
+    }
     if (fault_process_pending) {
         fault_process_pending = false;
         buffer_cache.ProcessFaultBuffer();
@@ -1764,7 +1829,7 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& stage,
         }
         VideoCore::ImageId image_id = entry.found_id;
         auto* image = &texture_cache.GetImage(image_id);
-        if (const auto depth_image_id = LinkedDepth(*image, entry.found_desc.view_info.range)) {
+        if (const auto depth_image_id = LinkedDepth(*image, entry.found_desc.view_info)) {
             image_id = depth_image_id;
             image = &texture_cache.GetImage(image_id);
         }
@@ -1777,8 +1842,8 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& stage,
 }
 
 VideoCore::ImageId Rasterizer::LinkedDepth(VideoCore::Image& image,
-                                           const VideoCore::SubresourceRange& view_range) {
-    return texture_cache.GetAssociatedDepth(image, view_range);
+                                           const VideoCore::ImageViewInfo& view) {
+    return texture_cache.GetAssociatedDepth(image, view.range, view.type);
 }
 
 void Rasterizer::RunTextureTask(void* context) {
@@ -2176,6 +2241,52 @@ void Rasterizer::RefreshArenaBindings() {
 void Rasterizer::ResetBindings(bool is_compute) {
     if (AlnVisualDiag::SessionActive()) {
         NoteImageUses();
+    }
+    {
+        std::array<Common::GpuTrace::ResourceUse, Common::GpuTrace::MaxTickResources> resources{};
+        u32 count = 0;
+        for (const auto image_id : bound_images) {
+            const auto& image = texture_cache.GetImage(image_id);
+            if (count >= resources.size()) {
+                ++count;
+                continue;
+            }
+            auto& use = resources[count++];
+            use.kind = u64(Common::GpuTrace::ResourceKind::Image);
+            use.id = image.image_uid;
+            use.guest = image.info.guest_address;
+            use.offset = 0;
+            use.range = image.info.resources.layers;
+            use.extent = Common::GpuTrace::PackResourceExtent(
+                image.info.size.width, image.info.size.height, image.info.size.depth);
+            const u32 flags = (image.binding.is_target || image.usage.storage ? 1u : 0u) |
+                              (image.usage.storage ? 2u : 0u) |
+                              (image.binding.is_target ? 4u : 0u) |
+                              (image.binding.is_bound ? 8u : 0u);
+            use.info = Common::GpuTrace::PackResourceInfo(
+                u32(image.info.pixel_format), u32(image.info.type), image.info.resources.levels,
+                image.info.resources.layers, flags);
+        }
+        for (const auto& bound : bound_buffers) {
+            if (count >= resources.size()) {
+                ++count;
+                continue;
+            }
+            auto& use = resources[count++];
+            use.kind = u64(Common::GpuTrace::ResourceKind::Buffer);
+            use.id = u64(static_cast<VkBuffer>(bound.buffer->Handle()));
+            use.guest = bound.buffer->CpuAddr() ? u64(bound.buffer->CpuAddr()) + bound.offset : 0;
+            use.address = u64(bound.buffer->buffer.bda_addr);
+            use.allocation = bound.buffer->SizeBytes();
+            use.offset = bound.offset;
+            use.range = bound.size;
+            use.info = Common::GpuTrace::PackResourceInfo(
+                0, 0, 0, 0,
+                (bound.src_access & vk::AccessFlagBits2::eShaderWrite) ? 1u : 0u);
+        }
+        Common::GpuTrace::NoteResources(is_compute ? Common::GpuTrace::PipelineKind::Compute
+                                                   : Common::GpuTrace::PipelineKind::Graphics,
+                                        resources.data(), count, needs_barrier, bind_generation);
     }
     for (auto& image_id : bound_images) {
         texture_cache.GetImage(image_id).binding = {};
@@ -2621,7 +2732,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 texture_cache.MarkFound(image_id);
                 auto* image = &texture_cache.GetImage(image_id);
                 if (auto depth_image_id =
-                        LinkedDepth(*image, desc_entry.found_desc.view_info.range)) {
+                        LinkedDepth(*image, desc_entry.found_desc.view_info)) {
                     image_id = depth_image_id;
                     image = &texture_cache.GetImage(image_id);
                 }
@@ -2656,7 +2767,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 desc_entry.view_memo = {};
             }
             auto* image = &texture_cache.GetImage(image_id);
-            if (auto depth_image_id = LinkedDepth(*image, desc.view_info.range)) {
+            if (auto depth_image_id = LinkedDepth(*image, desc.view_info)) {
                 // If this image has an associated depth image, it's a stencil attachment.
                 // Redirect the access to the actual depth-stencil buffer.
                 image_id = depth_image_id;
@@ -3247,12 +3358,13 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
     }
     if (AlnVisualDiag::RecordingPasses()) {
-        RecordPass(state, general_feedback_loop);
+        RecordPass(pipeline, state, general_feedback_loop);
     }
     return state;
 }
 
-void Rasterizer::RecordPass(const RenderState& state, bool general_feedback_loop) {
+void Rasterizer::RecordPass(const GraphicsPipeline* pipeline, const RenderState& state,
+                            bool general_feedback_loop) {
     u32 colors = 0;
     VAddr color_address = 0;
     u64 color_image = 0;
@@ -3272,6 +3384,11 @@ void Rasterizer::RecordPass(const RenderState& state, bool general_feedback_loop
                         (general_feedback_loop ? AlnVisualDiag::PassGeneralLayout : 0) |
                         (clears ? AlnVisualDiag::PassClear : 0) | (std::min(colors ? colors - 1 : 0, 15u) << 4));
     AlnVisualDiag::Record(AlnVisualDiag::Kind::Pass, flags, color_address, color_image, depth_address);
+    const auto stages = pipeline->GetStages();
+    const auto* vs = stages[u32(Shader::SwStage::Vertex)];
+    const auto* ps = stages[u32(Shader::SwStage::Fragment)];
+    AlnVisualDiag::Record(AlnVisualDiag::Kind::PassShaders, 0, vs ? vs->pgm_hash : 0, ps ? ps->pgm_hash : 0,
+                          color_address);
     if (AlnVisualDiag::session.Active()) {
         using AlnVisualDiag::Count;
         AlnVisualDiag::Add(Count::SessionPasses);
@@ -3307,8 +3424,15 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
         regs.depth_buffer, regs.depth_view, regs.depth_control,
         regs.depth_htile_data_base.GetAddress(), DbExtent(), true);
 
-    auto& read_image = texture_cache.GetImage(texture_cache.FindImage(read_desc));
-    auto& write_image = texture_cache.GetImage(texture_cache.FindImage(write_desc));
+    const auto read_id = texture_cache.FindImage(read_desc);
+    const auto write_id = texture_cache.FindImage(write_desc);
+    // The copy destination is never bound as a target, so its own stencil plane is linked here.
+    if (regs.depth_buffer.StencilWriteAddress() != regs.depth_buffer.StencilAddress()) {
+        texture_cache.AssociateStencil(write_id, write_desc.info);
+    }
+    // Image inserts can move every image: take the references last.
+    auto& read_image = texture_cache.GetImage(read_id);
+    auto& write_image = texture_cache.GetImage(write_id);
 
     VideoCore::SubresourceRange sub_range;
     sub_range.base.layer = Regs().depth_view.slice_start;
@@ -3346,11 +3470,18 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
         }
         return buffer_cache.ObtainBuffer(address, num_bytes, true);
     }();
+    if (!is_gds) {
+        texture_cache.NoteBufferWrite(address, num_bytes);
+    }
     runtime.FillBuffer(buffer, offset, num_bytes, value);
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
     DrainDrawPipe();
+    if (!dst_gds && !src_gds && num_bytes == VideoCore::TexelReadbackBytes &&
+        texture_cache.ReadTargetTexel(dst, src)) {
+        return;
+    }
     if (!dst_gds && !buffer_cache.IsRegionGpuModified(dst, num_bytes)) {
         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {

@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 import sys
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import game_profiles  # noqa: E402
 from ps4_module import procparam_sdk_version, read_module  # noqa: E402

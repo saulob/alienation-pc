@@ -13,7 +13,9 @@
 #include "net/online_config.h"
 #include "net/online_version.h"
 #include "online_settings.h"
+#include "runtime_hosting.h"
 #include "runtime_online.h"
+#include "runtime_unx.h"
 
 namespace aln::online {
 namespace {
@@ -29,6 +31,7 @@ using namespace aln;
 extern "C" void runtime_online_configure(const char* settings_file, const char* user_dir, const char* build) {
     online::Settings& s = online::g_settings;
     s = online::Settings{};
+    runtime_hosting_configure(nullptr, nullptr);
     s.config = ReadOnlineConfig(settings_file ? settings_file : "");
     net::apply_environment(s.config);
     s.game = net::kOnlineGame;
@@ -49,10 +52,13 @@ extern "C" void runtime_online_configure(const char* settings_file, const char* 
     s.build = build;
     s.online_id = net::online_id(s.config.name, s.identity.account);
     s.enabled = true;
+    runtime_hosting_configure(s.config.hosting_visibility.c_str(), s.config.hosting_invasion.c_str());
     uint32_t ip = net::default_route_ip();
     if (!ip) ip = 0x7f000001;
     runtime_np_configure(1, s.identity.account, s.online_id.c_str(), ip);
     runtime_np_set_pump(runtime_online_pump);
+    runtime_np_set_unx_ready([]() -> int { return online::unx_service_ready() ? 1 : 0; });
+    online::score_install();
     online::matching2_configure();
     online::load_pending_join(user_dir ? user_dir : "user");
     online::start_presence();

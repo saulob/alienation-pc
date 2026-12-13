@@ -30,7 +30,6 @@ static void say(const char *text) {
 
 /* The loader's handler without the game: a fault it can resolve returns; any other is reported once and ends. */
 static void handler(int sig, siginfo_t *info, void *context) {
-    (void)context;
     char *page = guarded_page;
     if (page && sig == SIGSEGV && (char *)info->si_addr == page) {
         mprotect(page, 4096, PROT_READ | PROT_WRITE);
@@ -40,6 +39,7 @@ static void handler(int sig, siginfo_t *info, void *context) {
     }
     if (!aln_fault_begin()) {
         say("Test: fault inside the report\n");
+        runtime_log_drain();
         aln_fault_end(sig);
     }
     runtime_log_mark_crash();
@@ -47,14 +47,26 @@ static void handler(int sig, siginfo_t *info, void *context) {
     line[20] = (char)('0' + sig / 10);
     line[21] = (char)('0' + sig % 10);
     say(line);
+    aln_fault_write_header(2, sig, info);
     aln_fault_write_context(2);
+    aln_fault_write_thread(2);
+    aln_fault_write_registers(2, context);
+    aln_fault_write_stack(2, context);
+    if (!strcmp(mode, "deadline")) {
+        /* The rest of a report that cannot finish ends by the original signal, not by a hang. */
+        aln_fault_arm_deadline(sig, 1, runtime_log_drain_brief);
+        for (;;) pause();
+    }
     if (!strcmp(mode, "nested")) {
         /* Another fault signal while this one is reported enters the handler again; the same one is blocked here. */
         volatile int one = 1, zero = 0, quotient;
         quotient = one / zero;
         (void)quotient;
     }
-    if (!strcmp(mode, "nested_same")) *(volatile int *)8 = 1;
+    if (!strcmp(mode, "nested_same")) {
+        runtime_log_drain();
+        *(volatile int *)8 = 1;
+    }
     if (!strcmp(mode, "concurrent")) {
         const struct timespec wait = {0, 300000000};
         nanosleep(&wait, NULL);
@@ -101,7 +113,7 @@ static int run_child(const char *which, const char *dir, long core_limit) {
     aln_checkpoint_note("Launcher: shown");
 
     if (!strcmp(which, "segv") || !strcmp(which, "segv_core") || !strcmp(which, "nested") || !strcmp(which, "nested_same") ||
-        !strcmp(which, "legacy"))
+        !strcmp(which, "deadline") || !strcmp(which, "legacy"))
         *(volatile int *)0 = 1;
     if (!strcmp(which, "bus")) {
         const int file = memfd_create("aln-fault-signal", 0);
@@ -221,6 +233,12 @@ static int run_case(const char *self, const Case *test, long core_limit, int *co
             CHECK(strstr(log, "Crash: startup phase: launcher running\n") != NULL);
             CHECK(strstr(log, "Crash: context phase=launcher running, ") != NULL);
             CHECK(strstr(log, "last checkpoint=[thread ") != NULL && strstr(log, "] Launcher: shown\n") != NULL);
+            CHECK(strstr(log, "Crash: signal ") != NULL);
+            if (!strcmp(test->mode, "segv")) {
+                CHECK(strstr(log, "Crash: thread ") != NULL);
+                CHECK(strstr(log, "Crash: registers:") != NULL);
+                CHECK(strstr(log, "Crash: stack:") != NULL);
+            }
         }
     }
     for (const char *const *text = test->expect; log && text && *text; ++text)
@@ -251,8 +269,13 @@ static void source_contract(void) {
     body[length] = 0;
     /* The loader's handler is the one these children model: it claims the report, drains without stdio and ends by
      * the signal. */
-    CHECK(strstr(body, "if (!aln_fault_begin()) aln_fault_end(sig);") != NULL);
+    CHECK(strstr(body, "if (!aln_fault_begin()) {") != NULL);
+    CHECK(strstr(body, "runtime_log_drain();\n        aln_fault_end(sig);") != NULL);
     CHECK(strstr(body, "aln_fault_write_context(2);") != NULL);
+    CHECK(strstr(body, "aln_fault_write_header(2, sig, info);") != NULL);
+    CHECK(strstr(body, "aln_fault_write_registers(2, uc);") != NULL);
+    CHECK(strstr(body, "aln_fault_write_stack(2, uc);") != NULL);
+    CHECK(strstr(body, "aln_fault_arm_deadline(sig, 5, runtime_log_drain_brief);") != NULL);
     CHECK(strstr(body, "runtime_log_drain();\n    aln_fault_end(sig);") != NULL);
     CHECK(!strstr(body, "_exit(") && !strstr(body, "runtime_log_flush()"));
     CHECK(count_of(text, "aln_fault_install(fault);") == 2 && !strstr(text, "sigaction(SIGSEGV"));
@@ -263,6 +286,7 @@ int main(int argc, char **argv) {
     source_contract();
 
     static const char *const nested_text[] = {"Test: fault inside the report\n", NULL};
+    static const char *const deadline_text[] = {"Crash: the rest of the report timed out; ending by the original signal\n", NULL};
     static const char *const recover_text[] = {"Test: recovered\n", "Test: continued after the recovered fault\n", NULL};
     static const Case cases[] = {
         {"segv", SIGSEGV, 1, NULL},
@@ -274,6 +298,7 @@ int main(int argc, char **argv) {
         {"nested_same", SIGSEGV, 1, NULL},
         {"recover", SIGSEGV, 1, recover_text},
         {"concurrent", SIGSEGV, 1, NULL},
+        {"deadline", SIGSEGV, 1, deadline_text},
     };
     /* RLIMIT_CORE 1 writes no core anywhere: a core_pattern pipe ignores 0, not 1. */
     const long no_core = 1, small_core = 64L * 1024 * 1024;

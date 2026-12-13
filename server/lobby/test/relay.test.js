@@ -61,8 +61,11 @@ const lastDelivered = (client) => parseRelayFrame(client.binary.at(-1));
 test('hello advertises the relay and its largest payload; a client that did not ask still gets a normal answer', () => {
   const e = env();
   const modern = player(e);
-  assert.deepEqual(modern.helloReply.capabilities, { relay_supported: true, relay_max_payload: RELAY.maxPayload });
-  assert.deepEqual(CAPABILITIES, modern.helloReply.capabilities);
+  const { unx, invasion, ...relayCapabilities } = modern.helloReply.capabilities;
+  assert.deepEqual(relayCapabilities, { relay_supported: true, relay_max_payload: RELAY.maxPayload });
+  assert.deepEqual(CAPABILITIES, relayCapabilities);
+  assert.equal(unx.version, 2); // the UNX service is offered beside the relay (unx.test.js)
+  assert.equal(invasion.version, 1); // invasion.test.js
   const legacy = player(e, { relay: false });
   assert.equal(legacy.helloReply.code, 'ok');
   assert.ok(e.logs.some((l) => l.includes('relay: negotiated')));
@@ -389,7 +392,7 @@ test('relay fields are additive: older clients and the room protocol are unaffec
   const reply = legacy.hello({ online_protocol: undefined, version: undefined, platform: undefined });
   assert.equal(reply.code, 'ok');
   for (const field of ['account', 'name', 'friend_code', 'ip', 'time']) assert.ok(field in reply, field);
-  assert.deepEqual(Object.keys(reply).sort(), ['account', 'backend', 'capabilities', 'code', 'friend_code', 'ip', 're', 'name', 'time'].sort());
+  assert.deepEqual(Object.keys(reply).sort(), ['account', 'backend', 'capabilities', 'code', 'friend_code', 'ip', 're', 'name', 'profile', 'time'].sort());
   const created = legacy.call('room.create', ROOM);
   assert.equal(created.code, 'ok');
   assert.ok(!('relay' in created) && !('relay_token' in created.room));

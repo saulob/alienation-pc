@@ -44,13 +44,13 @@ constexpr ManagedSetting kBaseSettings[] = {
     {kGraphicsCardKey, ""},
     {kAntiAliasingKey, "0"},
     {kAnisotropyKey, "0"},
-    {kGpuWriteThroughKey, "0"},
     {kFrameRateKey, "60"},
     {kGameplayFrameRateKey, kDefaultGameplayFrameRate},
     {kShowFpsTitleKey, "0"},
     {kShowResolutionTitleKey, "0"},
     {kShowFrameCounterKey, "0"},
     {kSkipIntroKey, "0"},
+    {kUnlockUnxAssignmentsEarlyKey, "0"},
     {kAsianMenuButtonsKey, "0"},
     {kControllerOptionsMenuKey, "l3+r3"},
     {kVisualDiagKeyKey, ALN_VISUAL_DIAG_KEY_DEFAULT},
@@ -58,12 +58,16 @@ constexpr ManagedSetting kBaseSettings[] = {
     {kAllowOverlayProgramsKey, "0"},
     {kOnlineEnabledKey, "0"},
     {kOnlineNameKey, net::kDefaultOnlineName},
+    {kUnxCountryKey, ""},
+    {kUnxStatisticsKey, "1"},
     {kOnlineUdpPortKey, "0"},
     {kOnlineStunKey, net::kDefaultStunServers},
     {kConnectionTestPortKey, "0"},
     {kConnectionTestResultKey, ""},
     {kPingDisplayKey, "0"},
     {kLobbyVisibleKey, "0"},
+    {kHostingVisibilityKey, "game"},
+    {kHostingInvasionKey, "game"},
     {kLauncherXKey, ""},
     {kLauncherYKey, ""},
     {kLauncherWidthKey, ""},
@@ -86,7 +90,8 @@ void RemoveObsoleteSettings(const std::filesystem::path& file) {
         std::ifstream in(file, std::ios::binary);
         for (std::string line; std::getline(in, line);) {
             std::string key, value;
-            if (trg::ParseSettingLine(line, false, key, value) && key == kObsoleteRendererKey) {
+            if (trg::ParseSettingLine(line, false, key, value) &&
+                (key == kObsoleteRendererKey || key == kObsoleteGpuWriteThroughKey)) {
                 found = true;
                 continue;
             }
@@ -164,7 +169,7 @@ bool IsValidSetting(std::string_view key, std::string_view value) {
         return std::any_of(std::begin(aln_aspect_ratios), std::end(aln_aspect_ratios),
                            [&](const AlnAspectRatio& aspect) { return value == aspect.key; });
     }
-    if (IsOnlineSetting(key)) {
+    if (IsOnlineSetting(key) || key == kHostingVisibilityKey || key == kHostingInvasionKey) {
         return IsValidOnlineSetting(key, value);
     }
     for (const cheats::CheatInfo& cheat : cheats::kCheats) {
@@ -389,6 +394,15 @@ extern "C" int aln_skip_intro(const char* settings_file) {
     return settings.GetBool(kSkipIntroKey, false) ? 1 : 0;
 }
 
+extern "C" int aln_unlock_unx_assignments_early(const char* settings_file) {
+    using namespace aln;
+    if (!settings_file || !*settings_file) {
+        return 0;
+    }
+    const LauncherSettings settings(PathFromUtf8(settings_file));
+    return settings.GetBool(kUnlockUnxAssignmentsEarlyKey, false) ? 1 : 0;
+}
+
 extern "C" int aln_gameplay_frame_rate(const char* settings_file) {
     using namespace aln;
     if (!settings_file || !*settings_file) {
@@ -478,7 +492,8 @@ std::string SettingsSummary(const LauncherSettings& settings, const GameBuild* b
 
     line(std::string("Overlay programs ") +
          (kSeparateGameProcessAvailable ? OnOff(settings.GetBool(kAllowOverlayProgramsKey, false)) : "unsupported"));
-    line(std::string("Skip Intro ") + OnOff(settings.GetBool(kSkipIntroKey, false)) + ", Asian Menu Buttons " +
+    line(std::string("Skip Intro ") + OnOff(settings.GetBool(kSkipIntroKey, false)) + ", Unlock UNX Assignments Early " +
+         OnOff(settings.GetBool(kUnlockUnxAssignmentsEarlyKey, false)) + ", Asian Menu Buttons " +
          OnOff(settings.GetBool(kAsianMenuButtonsKey, false)) + ", Options menu shortcut " +
          settings.Get(kControllerOptionsMenuKey, aln_options_shortcut(ALN_OPTIONS_SHORTCUT_DEFAULT)->key) +
          ", Visual Diagnostics key " + settings.Get(kVisualDiagKeyKey, ALN_VISUAL_DIAG_KEY_DEFAULT));

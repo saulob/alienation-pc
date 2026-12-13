@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "launcher" / "controller_prompts_data.c"
 
@@ -127,8 +128,13 @@ FACE_COLOURS = {
 }
 
 
+# A distance field climbs about 21 levels a pixel; a glyph drawn as plain coverage jumps by more and breaks up when the
+# game draws it small.
+FIELD_STEP_LIMIT = 64
+
+
 def verify_glyphs() -> list[str]:
-    """The shoulder glyphs must keep the button outline instead of plain text."""
+    """Every glyph is a distance field like the atlas around it, and the shoulder glyphs keep the button outline."""
     sys.path.insert(0, str(Path(__file__).parent))
     import build_prompt_glyphs as generator
 
@@ -160,11 +166,17 @@ def verify_glyphs() -> list[str]:
             failures.append(f"the {name} atlas has no glyph table")
             continue
         for index, (kind, _, _, _, _, label) in enumerate(table):
-            if kind != "shoulder":
-                continue
             _, _, width, height, _, _, data = rows[index]
             raw = zlib.decompress(arrays[data])
             pixels = np.frombuffer(raw, dtype=np.uint8).reshape(height, width)
+            levels = pixels.astype(np.int16)
+            step = max(int(np.abs(np.diff(levels, axis=0)).max()), int(np.abs(np.diff(levels, axis=1)).max()))
+            if step > FIELD_STEP_LIMIT:
+                failures.append(f"the {name} {label or kind} glyph is not a distance field (step {step})")
+            if (pixels >= 128).mean() < 0.05:
+                failures.append(f"the {name} {label or kind} glyph draws nothing")
+            if kind != "shoulder":
+                continue
             ys, xs = np.nonzero(pixels > 32)
             if not len(xs):
                 failures.append(f"the {name} {label} glyph is empty")

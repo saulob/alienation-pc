@@ -50,10 +50,12 @@
 #include "log_scrubber.h"
 #include "options.h"
 #include "package_browser.h"
+#include "country_flags.h"
 #include "page_icons.h"
 #include "placement.h"
 #include "play_gate.h"
 #include "online_page.h"
+#include "rankings_page.h"
 #include "online_settings.h"
 #include "online_view.h"
 #include "problem_dialog.h"
@@ -149,8 +151,6 @@ constexpr char kControllerPromptsHelp[] =
     "PlayStation keeps the game's original symbols. Xbox shows Xbox buttons and an Xbox controller. Applies after a restart.";
 constexpr char kAntiAliasingHelp[] =
     "SMAA smooths jagged edges on the finished picture, at a small cost in performance.";
-constexpr char kGpuPerformanceHelp[] =
-    "May reduce slowdowns during gameplay. If you notice issues, turn it Off and restart the game.";
 constexpr char kAnisotropyHelp[] =
     "Sharper textures on floors and walls seen at an angle. Game uses the game's own filtering.";
 constexpr char kShowFpsTitleHelp[] =
@@ -161,6 +161,8 @@ constexpr char kShowResolutionTitleHelp[] =
 constexpr char kFrameCounterHelp[] =
     "Shows the game's frame rate and frame time in a corner of the game, and the presented rate when it differs.";
 constexpr char kSkipIntroHelp[] = "Skip startup videos and go directly to the title screen";
+constexpr char kUnlockUnxAssignmentsHelp[] =
+    "Access UNX Assignments without completing the campaign or reaching World Level 2";
 constexpr char kAsianMenuButtonsHelp[] =
     "Off: %s confirms and %s cancels in menus. On: %s confirms and %s cancels, as in the Asian release. Gameplay "
     "controls do not change. Applies at the next game start.";
@@ -349,6 +351,16 @@ public:
         steps.Done("dlc", SDL_GetTicks());
         trophy_page_ = std::make_unique<TrophyPage>(host_, UserDir());
         online_page_ = std::make_unique<OnlinePage>(UserDir());
+        online_page_->SetFlagSource([this](const std::string& code, int height) { return FlagTexture(code, height); });
+        rankings_page_ = std::make_unique<RankingsPage>(RankingsHooks{
+            [this] { return online_page_ ? &online_page_->Client() : nullptr; },
+            [this](const std::string& code, int height) { return FlagTexture(code, height); },
+            [this] { return online_page_ ? online_page_->Build() : std::string(); },
+            [this] {
+                const auto online = std::find(std::begin(kPageOrder), std::end(kPageOrder), PageId::kOnline);
+                if (launcher_) launcher_->GoToPage(static_cast<int>(online - std::begin(kPageOrder)));
+            },
+            {}});
         incident_page_ = std::make_unique<IncidentPage>(IncidentPlaces());
         {
             net::OnlineConfig online = ReadOnlineConfig(settings_.file());
@@ -453,6 +465,7 @@ public:
         launcher_.reset();
         dlc_page_.reset();
         trophy_page_.reset();
+        rankings_page_.reset();
         online_page_.reset();
         host_.Close();
         Log(outcome == Outcome::kPlay ? "closed, starting the game" : "closed");
@@ -469,7 +482,7 @@ private:
         KeepCheatsOffOnline();
         NormalizeGraphicsCard();
         NormalizeGraphicsSettings();
-        if (play_.starting() && ImGui::GetTime() - play_started_ >= kPlayFeedbackSeconds) {
+        if (play_.starting() && play_feedback_.Elapsed(ImGui::GetTime())) {
             if (!SeparateGameProcess(config_, settings_)) {
                 return Outcome::kPlay;
             }
@@ -481,6 +494,7 @@ private:
                 return Outcome::kPlay;
             }
             play_.Cancel();
+            play_feedback_.Reset();
             launcher_->SetStatus(Tr("Could not start the game. ") + TrValue(error), 10.0);
         }
         ImGuiIO& io = ImGui::GetIO();
@@ -508,9 +522,6 @@ private:
                 StartInstall(Utf8(*picked), browsing_for_);
             }
         }
-        if (play_.starting()) {
-            DrawStartingMessage();
-        }
         problem_.Draw(fonts_, LauncherTheme());
         switch (result) {
         case trg::Result::kPlay:
@@ -523,6 +534,10 @@ private:
             break;
         case trg::Result::kNone:
             break;
+        }
+        if (play_.starting()) {
+            DrawStartingMessage();
+            play_feedback_.MessageDrawn();
         }
         return Outcome::kRunning;
     }
@@ -592,7 +607,7 @@ private:
         }
         switch (play_.Request(install_.running(), files_ == GameFileState::kValid, [this] { return launcher_->Save(); })) {
         case PlayRequest::kStarting:
-            play_started_ = ImGui::GetTime();
+            play_feedback_.Reset();
             launcher_->SetStatus("", 0.0);
             Log("settings saved, starting the game");
             break;
@@ -787,6 +802,15 @@ private:
         return header_art_;
     }
 
+    ImTextureID FlagTexture(const std::string& code, int height) {
+        const auto [flag, is_new] = flag_textures_.try_emplace({code, height});
+        if (is_new) {
+            const FlagImage image = RenderCountryFlag(code, height);
+            if (!image.rgba.empty()) flag->second = host_.CreateTexture(image.rgba.data(), image.width, image.height);
+        }
+        return flag->second;
+    }
+
     ImTextureID PageIconTexture(PageId page, int pixels) {
         const auto [icon, is_new] = page_icons_.try_emplace({page, pixels});
         if (is_new) {
@@ -826,6 +850,9 @@ private:
             return {name, "Online co-op over the Internet: connection status, friends, invitations and public rooms.",
                     [this](trg::Ui& ui) { PageOnline(ui); }, nullptr,
                     [this] { return online_page_ ? static_cast<int>(online_page_->PendingRequests()) : 0; }};
+        case PageId::kRankings:
+            return {name, "Country, Ark Ship, Invasion and league rankings, and your own records.",
+                    [this](trg::Ui& ui) { PageRankings(ui); }, nullptr, nullptr};
         case PageId::kTrophies:
             return {name, "Your trophies on this PC.", [this](trg::Ui& ui) { PageTrophies(ui); }, nullptr, nullptr};
         case PageId::kBugReport:
@@ -1539,8 +1566,6 @@ private:
         ui.Toggle("Anti-aliasing", kAntiAliasingHelp, kAntiAliasingKey, false, "Off", "SMAA");
         ui.Combo("Texture filtering", kAnisotropyHelp, kAnisotropyKey, "0",
                  {{"0", "Game"}, {"2", "2x"}, {"4", "4x"}, {"8", "8x"}, {"16", "16x"}});
-        ui.Toggle("GPU Performance (Experimental)", kGpuPerformanceHelp, kGpuWriteThroughKey, false, "Off (Default)",
-                  "On");
         ui.Spacer(4);
         ui.Help(VisualDiagnosticsHelp(settings_).c_str());
         ui.EndRows();
@@ -1607,6 +1632,7 @@ private:
         ui.Toggle("Render resolution in title", kShowResolutionTitleHelp, kShowResolutionTitleKey, false, "Off", "On");
         ui.Toggle("Frame counter", kFrameCounterHelp, kShowFrameCounterKey, false, "Hidden", "Shown");
         ui.Toggle("Skip Intro", kSkipIntroHelp, kSkipIntroKey, false, "Off", "On");
+        ui.Toggle("Unlock UNX Assignments Early", kUnlockUnxAssignmentsHelp, kUnlockUnxAssignmentsEarlyKey, false, "Off", "On");
         if (kSeparateGameProcessAvailable) {
             ui.Toggle("Allow overlay programs", kAllowOverlayProgramsHelp, kAllowOverlayProgramsKey, false, "Off", "On");
         }
@@ -1734,6 +1760,8 @@ private:
 
     void PageOnline(trg::Ui& ui) { online_page_->Draw(ui); }
 
+    void PageRankings(trg::Ui& ui) { rankings_page_->Draw(ui); }
+
     void PageTrophies(trg::Ui& ui) {
         trophy_page_->SetGame(files_ == GameFileState::kValid ? paths_.app0 : std::filesystem::path());
         trophy_page_->Draw(ui);
@@ -1841,6 +1869,7 @@ private:
     int header_art_height_ = 0;
     float header_art_aspect_ = kHeaderArtAspect;
     std::map<std::pair<PageId, int>, ImTextureID> page_icons_;
+    std::map<std::pair<std::string, int>, ImTextureID> flag_textures_;
     std::vector<Display> displays_;
     std::vector<std::string> gpu_names_;
     GraphicsCards cards_;
@@ -1852,12 +1881,13 @@ private:
     std::unique_ptr<DlcPage> dlc_page_;
     std::unique_ptr<TrophyPage> trophy_page_;
     std::unique_ptr<OnlinePage> online_page_;
+    std::unique_ptr<RankingsPage> rankings_page_;
     std::unique_ptr<IncidentPage> incident_page_;
     PlayAttemptDetector play_attempts_;
     PlayGate play_;
     ProblemDialog problem_;
     PlacementTracker placement_;
-    double play_started_ = 0.0;
+    PlayFeedback play_feedback_{kPlayFeedbackSeconds};
     enum class InstallJobKind { kGame, kDlcSingle, kDlcFolder };
     InstallJobKind install_job_ = InstallJobKind::kGame;
     std::shared_ptr<InstallResult> outcome_;

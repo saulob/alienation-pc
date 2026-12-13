@@ -1,6 +1,7 @@
 /* Interface between the loader/runtime and the video core (shadPS4-derived, gpu/shim/alngpu.cpp). */
 #ifndef ALNGPU_H
 #define ALNGPU_H
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -31,6 +32,8 @@ int alngpu_handle_fault(void *context, void *address);
 void alngpu_dump_guest_writes(void *context);
 /* What a GPU assertion ends the process through, after its own report; it does not return. */
 void alngpu_set_fatal_stop(void (*stop)(const char *what, int status));
+/* Writes a VK_EXT_device_fault vendor binary beside the crash log; 1 when the file was written. */
+void alngpu_set_vendor_fault_saver(int (*saver)(const void *data, size_t size, char *path, size_t path_size));
 /* Number of symbols registered by the video core (diagnostics). */
 unsigned alngpu_symbol_count(void);
 /* Queues the shutdown a closed window performs (clean-exit mark, log finalize, process exit). Callable from any thread;
@@ -41,11 +44,18 @@ int alngpu_request_close(void);
 int alngpu_text_input_begin(const char *initial_utf8, const char *prompt_utf8);
 int alngpu_text_input_poll(char *out_utf8, uint64_t size);
 int alngpu_choice_begin(const char *title, const char *const *items, const char *const *images, int count, int focus);
+/* A short notice (message and OK) drawn small, polled with alngpu_choice_poll: -1 open, -2 dismissed, 0 confirmed; begin
+ * returns 0 without a window. */
+int alngpu_notice_begin(const char *message);
 int alngpu_choice_poll(void);
 /* The choice list reads PS4 pad button bits from this callback every frame while it is open. */
 void alngpu_choice_set_input(uint32_t (*buttons)(void));
 /* 1 while the settings menu is open: the game's pad input should be held neutral. */
 int alngpu_overlay_captures_input(void);
+/* 1 while the game window does not have the keyboard focus. */
+int alngpu_window_unfocused(void);
+/* 1 where the session shows only this game, whose input is then never held back for focus. */
+int alngpu_session_always_focused(void);
 /* The SDL gamepad buttons (bit N: button N) of the Options menu's controller shortcut; 0 when it is Off. */
 uint32_t alngpu_options_shortcut_buttons(void);
 /* The SDL scancode of the Visual Diagnostics shortcut; 0 when it is Off. */

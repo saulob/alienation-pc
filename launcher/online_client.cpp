@@ -44,6 +44,7 @@ void Erase(std::vector<OnlinePlayer>& players, const std::string& account) {
 
 void OnlineClient::Update(bool on, const net::OnlineConfig& config, const std::string& game, const std::string& build,
                           double now) {
+    TrackStatistics(config.unx_statistics);
     if (!on) {
         if (link_ || state_.link != Link::kOff) {
             Stop();
@@ -80,13 +81,61 @@ void OnlineClient::Update(bool on, const net::OnlineConfig& config, const std::s
     }
     SyncLobby(config.lobby_visible, now);
     SyncRooms(now);
+    SyncStatistics(now);
+    if (find_ != Find::kIdle && now >= find_deadline_) FinishFind(false);
+}
+
+void OnlineClient::FindInvasion(double now) {
+    if (find_ != Find::kIdle || state_.invasion_filter) {
+        find_ = Find::kIdle;
+        state_.invasion_filter = false;
+        state_.find_status.clear();
+        std::printf("Online: Find Invasion off, the Lobby lists every squad\n");
+        return;
+    }
+    if (state_.link != Link::kUp || build_.empty()) return;
+    find_ = Find::kWaiting;
+    find_deadline_ = now + kFindSeconds;
+    state_.find_status = "Searching for an invasion...";
+}
+
+// The lobby judges the squad again when the player's Invade joins it, so a list a few seconds old is only a stale row,
+// never a wrong admission. A read refused (the lobby's rate limit) or unanswered falls back to the list already read.
+void OnlineClient::FinishFind(bool read) {
+    find_ = Find::kIdle;
+    if (!read && !state_.rooms_fetched) {
+        state_.find_status = "Could not read the public rooms.";
+        return;
+    }
+    state_.invasion_filter = true;
+    const size_t eligible = InvadableRooms(state_.rooms, state_.invasion_version, build_).size();
+    state_.find_status = eligible ? "Squads you can invade. Choose one and press Invade." : "No eligible missions found.";
+    std::printf("Online: Find Invasion lists %zu of %zu public squads\n", eligible, state_.rooms.size());
+}
+
+void OnlineClient::TrackStatistics(bool wanted) {
+    if (statistics_seen_ && *statistics_seen_ != wanted) {
+        statistics_dirty_ = true;
+        statistics_failed_ = false;
+    }
+    statistics_seen_ = wanted;
+}
+
+void OnlineClient::SyncStatistics(double now) {
+    if (!statistics_dirty_ || statistics_busy_ || statistics_failed_ || state_.link != Link::kUp || now < statistics_retry_at_) return;
+    statistics_sent_ = *statistics_seen_;
+    net::Json body = net::Json::Object();
+    body.set("statistics", statistics_sent_);
+    statistics_busy_ = Send("profile.set", std::move(body), Purpose::kStatistics) != 0;
 }
 
 void OnlineClient::SyncRooms(double now) {
     const bool watched = now - lobby_watched_at_ < kLobbyWatchSeconds;
-    if (state_.link != Link::kUp || build_.empty() || !watched || rooms_busy_ || now < rooms_at_) return;
+    const bool finding = find_ == Find::kWaiting;
+    if (state_.link != Link::kUp || build_.empty() || rooms_busy_ || (!finding && (!watched || now < rooms_at_))) return;
     rooms_busy_ = true;
     rooms_at_ = now + kRoomsSeconds;
+    if (finding) find_ = Find::kSent;
     net::Json body = net::Json::Object();
     if (!rooms_rev_.empty()) body.set("rev", rooms_rev_);
     Send("rooms.list", std::move(body), Purpose::kRooms);
@@ -113,16 +162,35 @@ void OnlineClient::Start(const net::OnlineConfig& config, const std::string& gam
     state_.link = Link::kConnecting;
 }
 
+void OnlineClient::SetCountry(const std::string& country) {
+    net::Json body = net::Json::Object();
+    body.set("country", country);
+    state_.profile_saving = Send("profile.set", std::move(body), Purpose::kProfile) != 0;
+    state_.profile_failed = !state_.profile_saving;
+}
+
 void OnlineClient::Stop() {
     // A link still connecting finishes its connect timeout before it stops: not on the UI thread.
     if (link_) std::thread([link = std::shared_ptr<net::LobbyLink>(std::move(link_))] { link->stop(); }).detach();
     pending_.clear();
+    std::map<uint32_t, Reply> calls;
+    calls.swap(calls_);
+    for (auto& [seq, reply] : calls) {
+        net::LobbyMessage lost;
+        lost.kind = net::LobbyMessage::Kind::kResponse;
+        lost.seq = seq;
+        lost.code = net::kLinkLost;
+        reply(lost);
+    }
+    state_.profile_known = state_.profile_saving = state_.profile_failed = false;
+    state_.profile_country.clear();
     accepting_.clear();
     fetching_ = fetch_again_ = false;
     lobby_told_ = lobby_listed_ = false;
     lobby_refresh_.Reset();
     lobby_rev_.clear();
     rooms_busy_ = false;
+    statistics_busy_ = false;
     rooms_at_ = 0;
     rooms_rev_.clear();
     state_.rooms.clear();
@@ -188,6 +256,18 @@ void OnlineClient::Handle(const net::LobbyMessage& message, double now) {
         if (message.kind == Kind::kBack) link_->release_held();
         state_.link = Link::kUp;
         state_.friend_code = message.body["friend_code"].as_string();
+        state_.unx_version = int(message.body["capabilities"]["unx"]["version"].as_int());
+        state_.invasion_version = int(message.body["capabilities"]["invasion"]["version"].as_int());
+        state_.name = message.body["name"].as_string();
+        state_.server_time_ms = message.body["time"].as_int();
+        state_.server_time_local = now;
+        if (message.body["profile"].is_object()) {
+            state_.profile_country = message.body["profile"]["country"].as_string();
+            state_.profile_chosen = message.body["profile"]["chosen"].as_bool();
+            state_.profile_known = true;
+            state_.profile_saving = state_.profile_failed = false;
+            state_.profile_epoch = ++profile_epochs_;
+        }
         fetching_ = false;
         lobby_told_ = lobby_listed_ = false;
         lobby_refresh_.Reset();
@@ -214,6 +294,12 @@ void OnlineClient::Handle(const net::LobbyMessage& message, double now) {
         }
         break;
     case Kind::kResponse:
+        if (const auto call = calls_.find(message.seq); call != calls_.end()) {
+            const Reply reply = std::move(call->second);
+            calls_.erase(call);
+            reply(message);
+            break;
+        }
         if (const auto it = pending_.find(message.seq); it != pending_.end()) {
             const Purpose purpose = it->second;
             pending_.erase(it);
@@ -226,6 +312,28 @@ void OnlineClient::Handle(const net::LobbyMessage& message, double now) {
 void OnlineClient::Answer(Purpose purpose, const net::LobbyMessage& message, double now) {
     const bool ok = message.code == "ok";
     switch (purpose) {
+    case Purpose::kProfile:
+        state_.profile_saving = false;
+        state_.profile_failed = !ok;
+        if (ok) {
+            state_.profile_country = message.body["country"].as_string();
+            state_.profile_chosen = true;
+        } else {
+            std::printf("Online: the country could not be saved to the profile (%s)\n", message.code.c_str());
+        }
+        break;
+    case Purpose::kStatistics:
+        statistics_busy_ = false;
+        if (ok) {
+            if (statistics_seen_ == statistics_sent_) statistics_dirty_ = false;
+        } else if (message.code == "limit") {
+            statistics_retry_at_ = now + kRetrySeconds;
+        } else if (message.code != net::kLinkLost) {
+            statistics_failed_ = true;
+            std::printf("Online: Share statistics could not be sent to the service (%s); the game sends it at its next sign-in\n",
+                        message.code.c_str());
+        }
+        break;
     case Purpose::kFriends:
         if (ok) {
             state_.friends = ReadOnlinePlayers(message.body["friends"]);
@@ -300,6 +408,7 @@ void OnlineClient::Answer(Purpose purpose, const net::LobbyMessage& message, dou
         } else if (message.code != net::kLinkLost) {
             state_.rooms_problem = "Could not read the public rooms.";
         }
+        if (find_ == Find::kSent) FinishFind(ok);
         break;
     }
 }
@@ -356,6 +465,12 @@ void OnlineClient::LobbyAnswer(Purpose purpose, const net::LobbyMessage& message
         break;
     default: break;
     }
+}
+
+bool OnlineClient::Call(const std::string& op, net::Json body, Reply reply) {
+    if (!link_ || state_.link != Link::kUp) return false;
+    calls_[link_->request(op, std::move(body))] = std::move(reply);
+    return true;
 }
 
 void OnlineClient::AddFriend(const std::string& code) {
@@ -415,6 +530,10 @@ void OnlineClient::DeclineInvitation(const std::string& invitation) {
 
 void OnlineClient::Join(const std::string& session, const std::string& who) {
     if (!session.empty()) join_ = PendingJoin{session, "", who};
+}
+
+void OnlineClient::Invade(const std::string& session, const std::string& who) {
+    if (!session.empty()) join_ = PendingJoin{session, "", who, true};
 }
 
 void OnlineClient::RefreshLobby(double now) {

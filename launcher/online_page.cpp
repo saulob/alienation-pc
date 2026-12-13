@@ -1,6 +1,7 @@
 #include "online_page.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -10,10 +11,13 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "localization/ui_text.h"
+#include "net/hosting.h"
 #include "net/online_version.h"
 #include "online_settings.h"
+#include "net/countries.h"
 #include "page_margin.h"
 #include "settings.h"
+#include "status_icons.h"
 
 namespace aln {
 namespace {
@@ -23,7 +27,19 @@ const char* kOnlineHelp =
     "online service; the game itself runs directly between your PCs, or through the service's relay when they cannot "
     "reach each other.";
 const char* kOfflineHelp = "The game runs offline: the launcher and the game make no online connections.";
-const char* kRoomsHelp = "Public squads of your game version. Join starts the game and enters the squad.";
+const char* kJoinHelp = "Starts the game and enters the squad.";
+const char* kLobbyAddHelp = "Sends a friend request.";
+const char* kLobbyHelp = "Players in the Lobby and the public squads of your game version, one entry per player.";
+const char* kHostingIntro = "Starting choices for the missions you host. They are only initial: you can still change them in the game, and the game then keeps its own choice until you restart it.";
+const char* kHostingVisibilityHelp = "Who can join the missions you start. Use Game Setting keeps what the game's mission screen holds.";
+const char* kHostingInvasionHelp = "Whether other players can invade the missions you start. Use Game Setting keeps what the game's mission screen holds.";
+const char* kHostingRules = "Hardcore missions always allow invasion. Invite Only missions never do.";
+const char* kHostingApplied = "Applied when the game starts with Online play on. Your saved game options are not changed.";
+const char* kLobbyHiddenListHelp = "Public squads of your game version. Turn on Show me in Lobby to see the other players too.";
+const char* kInvadeHelp = "Starts the game and enters the squad as its invader (player versus player). Only a verified "
+                          "Normal character without cheats may invade; the host's game decides at the door.";
+const char* kFindInvasionHelp = "Lists only the public squads of your game version you can invade. Choose one and press "
+                                "Invade; nothing starts by itself. Press again to list every squad.";
 const char* kNameHelp = "What other players see: up to 16 letters, digits, - or _.";
 const char* kFriendCodeHelp = "Share this code so another player can add you.";
 const char* kTestHelp = "Checks that you can reach the online service and that other players can reach you. Takes a few "
@@ -32,10 +48,48 @@ const char* kUnreachable = "Cannot reach the online service right now. Run the C
 const char* kLobbyHiddenHelp =
     "Enable this option to let other Alienation players see your Online name and send you a friend request.";
 const char* kLobbyShownHelp = "Other Alienation players can see your Online name and send you a friend request.";
-const char* kLobbyEmpty = "No players are currently visible in the Lobby.";
+const char* kLobbyEmpty = "No players or public squads are visible right now.";
 constexpr float kLobbyListMinHeight = 180.0f;
 
 bool OnWindows() { return net::host_platform() == "Windows"; }
+
+float ButtonWidth(const char* label) {
+    return ImGui::CalcTextSize(Tr(label)).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+}
+
+LobbyLayout MeasureLobby(float scale) {
+    LobbyLayout layout;
+    const float gap = ImGui::GetStyle().ItemSpacing.x;
+    layout.gap = gap;
+    layout.pad = std::round(5.0f * scale);
+    layout.flag_width = std::round(ImGui::GetTextLineHeight() * 0.9f * 4.0f / 3.0f) + gap;
+    layout.join_width = ButtonWidth("Join");
+    layout.invade_width = ButtonWidth("Invade");
+    float single = 0.0f;
+    for (const char* label : {"Add Friend", "Pending", "Friend"}) single = std::max(single, ButtonWidth(label));
+    layout.friend_width = std::max(single, ButtonWidth("Accept") + gap + ButtonWidth("Decline"));
+    layout.actions_width = layout.join_width + layout.invade_width + layout.friend_width + gap * 2.0f;
+    return layout;
+}
+
+// A disabled button's tooltip is its reason; an enabled one shows `help`. Invade is the one red accent of the list.
+bool CompactButton(const char* label, float width, const std::string& blocker, const char* help, bool red) {
+    const bool usable = blocker.empty();
+    if (red && usable) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.60f, 0.14f, 0.14f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.74f, 0.18f, 0.18f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.48f, 0.10f, 0.10f, 1.0f));
+    }
+    ImGui::BeginDisabled(!usable);
+    const bool pressed = ImGui::Button(Tr(label), ImVec2(width, 0));
+    ImGui::EndDisabled();
+    if (red && usable) ImGui::PopStyleColor(3);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        const std::string text = usable ? std::string(help ? help : "") : blocker;
+        if (!text.empty()) ImGui::SetTooltip("%s", TrValue(text).c_str());
+    }
+    return pressed;
+}
 
 ImVec4 StateColor(const trg::Theme& t, ConnectionState state) {
     switch (state) {
@@ -147,14 +201,14 @@ void OnlinePage::StartJoin(const OnlineClient::PendingJoin& join) {
     std::error_code ec;
     std::filesystem::create_directories(user_dir_, ec);
     std::ofstream out(user_dir_ / net::kPendingJoinFile, std::ios::binary | std::ios::trunc);
-    out << PendingJoinText(join.session, join.invitation, int64_t(std::time(nullptr)));
+    out << PendingJoinText(join.session, join.invitation, int64_t(std::time(nullptr)), join.invade);
     out.close();
     if (!out) {
         std::printf("Online: could not save the Join for the game\n");
         return;
     }
-    std::printf("Online: %s %s's squad; starting the game\n", join.invitation.empty() ? "Join" : "invitation accepted, joining",
-                join.who.c_str());
+    std::printf("Online: %s %s's squad; starting the game\n",
+                join.invade ? "Invade" : join.invitation.empty() ? "Join" : "invitation accepted, joining", join.who.c_str());
     play_request_ = join.who;
 }
 
@@ -212,13 +266,29 @@ void OnlinePage::ClearTest() {
     test_ = {};
 }
 
+namespace {
+
+constexpr char kCountryHelp[] =
+    "The country your finished missions count for on the original Country ranking. It is only what you choose here, never "
+    "taken from your connection. Not shared: your missions count for no country.";
+constexpr char kStatisticsHelp[] =
+    "Lets other players see your name, country, armor and level in the original UNX screens, and counts your results in the "
+    "Rankings. Off keeps them private and out of every ranking; nothing is deleted.";
+
+std::vector<trg::Option> CountryOptions() {
+    std::vector<trg::Option> options{{"", "Not shared"}};
+    for (const net::Country& country : net::map_countries()) options.push_back({country.code, country.name});
+    return options;
+}
+
+} // namespace
+
 void OnlinePage::Draw(trg::Ui& ui) {
     const OnlinePlaySwitch online = ResolveOnlinePlay(ui.settings().GetBool(kOnlineEnabledKey, false));
     const OnlineClient::State& state = client_.state();
-    const bool lobby_visible = ui.settings().GetBool(kLobbyVisibleKey, false);
     KeepClearOfScrollbar(std::floor(trg::layout::kContentPadding * ui.scale()));
     for (const OnlineSection section :
-         OnlinePageSections(online.on, tab_, state.incoming.size(), lobby_visible, state.invitations.size())) {
+         OnlinePageSections(online.on, tab_, state.incoming.size(), state.invitations.size())) {
         switch (section) {
         case OnlineSection::kOnlinePlay: DrawOnlinePlay(ui, online); break;
         case OnlineSection::kTabs: DrawTabs(ui, state.incoming.size() + state.invitations.size()); break;
@@ -226,15 +296,59 @@ void OnlinePage::Draw(trg::Ui& ui) {
         case OnlineSection::kStatusLine: DrawStatusLine(ui); break;
         case OnlineSection::kFriendRequests: DrawFriendRequests(ui); break;
         case OnlineSection::kOnlineName: ui.InputText("Online name", kNameHelp, kOnlineNameKey, net::kDefaultOnlineName); break;
+        case OnlineSection::kUnxCountry: DrawCountry(ui); break;
+        case OnlineSection::kUnxStatistics: ui.Toggle("Share statistics", kStatisticsHelp, kUnxStatisticsKey, true); break;
+        case OnlineSection::kHostingPreferences: DrawHostingPreferences(ui); break;
         case OnlineSection::kFriendCode: DrawFriendCode(ui); break;
         case OnlineSection::kConnectionTest: DrawConnectionTest(ui); break;
         case OnlineSection::kFriends: DrawFriends(ui); break;
-        case OnlineSection::kPublicRooms: DrawPublicRooms(ui); break;
         case OnlineSection::kLobbyVisibility: DrawLobbyVisibility(ui); break;
-        case OnlineSection::kLobbyPlayers: DrawLobbyPlayers(ui); break;
+        case OnlineSection::kLobbyList: DrawLobby(ui); break;
         }
     }
     ui.EndRows();
+}
+
+// The Worker's account profile is the authority: a sign-in brings its country into the launcher's copy, an account that
+// never chose one takes the launcher's, and only a change made here afterwards is sent.
+void OnlinePage::DrawCountry(trg::Ui& ui) {
+    const OnlineClient::State& state = client_.state();
+    trg::SettingsStore& settings = ui.settings();
+    const auto local = [&] { return net::normalize_country(settings.Get(kUnxCountryKey, "")); };
+    if (state.profile_known && !state.profile_saving) {
+        if (state.profile_epoch != country_epoch_) {
+            country_epoch_ = state.profile_epoch;
+            if (!state.profile_country.empty() && local() != state.profile_country) {
+                settings.Set(kUnxCountryKey, state.profile_country);
+                settings.Save();
+            } else if (state.profile_country.empty() && !state.profile_chosen && !local().empty()) {
+                client_.SetCountry(local());
+            } else if (state.profile_country.empty() && state.profile_chosen && !local().empty()) {
+                settings.Set(kUnxCountryKey, "");
+                settings.Save();
+            }
+            country_seen_ = local();
+        } else if (local() != country_seen_) {
+            country_seen_ = local();
+            client_.SetCountry(country_seen_);
+        }
+    }
+    ui.Combo("Country", kCountryHelp, kUnxCountryKey, "", CountryOptions());
+    std::string text;
+    if (state.profile_failed) text = Tr("Could not save the country to your online profile. Choose it again to retry.");
+    else if (state.profile_saving) text = Tr("Saving the country to your online profile...");
+    else if (!state.profile_known) text = Tr("Connect to the online service to save the country to your profile.");
+    else if (state.profile_country.empty()) text = Tr("No country is saved in your online profile.");
+    else {
+        std::string name = state.profile_country;
+        for (const net::Country& country : net::map_countries())
+            if (state.profile_country == country.code) name = country.name;
+        text = std::string(Tr("Saved in your online profile: ")) + name;
+    }
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextColored(state.profile_failed ? ui.theme().warn : ui.theme().dim, "%s", text.c_str());
+    ImGui::PopTextWrapPos();
+    ui.Spacer(4);
 }
 
 void OnlinePage::DrawOnlinePlay(trg::Ui& ui, const OnlinePlaySwitch& online) {
@@ -471,47 +585,6 @@ void OnlinePage::DrawStatusRows(trg::Ui& ui, const ConnectionStatus& status) {
     }
 }
 
-void OnlinePage::DrawPublicRooms(trg::Ui& ui) {
-    client_.WatchLobby(ImGui::GetTime());
-    const OnlineClient::State& state = client_.state();
-    std::string title = std::string(Tr("Public rooms"));
-    if (state.rooms_fetched) title += " (" + std::to_string(state.rooms_total) + ")";
-    ui.Heading(title.c_str());
-    ui.Help(kRoomsHelp);
-    if (build_.empty()) {
-        ui.Help("Install the game to see its public rooms.");
-    } else if (state.link == OnlineClient::Link::kUnreachable) {
-        ui.Help(kUnreachable);
-    } else if (!state.rooms_problem.empty()) {
-        ui.Help(TrValue(state.rooms_problem).c_str());
-    } else if (!state.rooms_fetched) {
-        ui.Help("Connecting...");
-    } else if (state.rooms.empty()) {
-        ui.Help("No public rooms are open right now.");
-    }
-    for (const PublicRoom& room : state.rooms) {
-        ui.RowLeft(room.host.c_str());
-        ImGui::PushFont(nullptr, trg::layout::kTextHelp);
-        ImGui::TextColored(room.joinable ? ui.theme().good_dot : ui.theme().dim, "%s", TrValue(PublicRoomStatus(room)).c_str());
-        ImGui::PopFont();
-        ui.RowControl();
-        ImGui::PushID(("room" + room.session + room.host).c_str());
-        ImGui::BeginDisabled(!room.joinable || room.session.empty());
-        if (ImGui::Button(Tr("Join"), ImVec2(-FLT_MIN, 0))) client_.Join(room.session, room.host);
-        ImGui::EndDisabled();
-        ImGui::PopID();
-    }
-    ui.EndRows();
-    if (state.rooms_fetched && state.rooms_total > state.rooms.size()) {
-        ui.Help(TrValue(std::to_string(state.rooms_total - state.rooms.size()) + " more rooms are not shown.").c_str());
-    }
-    if (state.rooms_fetched && state.rooms_incompatible) {
-        ui.Help(TrValue(std::to_string(state.rooms_incompatible) +
-                        " rooms of another game version or region are hidden: players only meet on the same game build.")
-                    .c_str());
-    }
-}
-
 void OnlinePage::DrawFriends(trg::Ui& ui) {
     const OnlineClient::State state = client_.state();
     if (state.link == OnlineClient::Link::kUnreachable) {
@@ -563,38 +636,139 @@ void OnlinePage::DrawFriends(trg::Ui& ui) {
     ui.EndRows();
 }
 
+void OnlinePage::DrawHostingPreferences(trg::Ui& ui) {
+    ui.Heading(Tr("Hosting Preferences"));
+    ui.Help(kHostingIntro);
+    ui.Combo("Default Visibility", kHostingVisibilityHelp, kHostingVisibilityKey, net::kHostingGame,
+             {{net::kHostingGame, "Use Game Setting"}, {net::kHostingPublic, "Public"}, {net::kHostingFriends, "Friends Only"},
+              {net::kHostingInvite, "Invite Only"}});
+    ui.Combo("Allow Invasion", kHostingInvasionHelp, kHostingInvasionKey, net::kHostingGame,
+             {{net::kHostingGame, "Use Game Setting"}, {net::kHostingOn, "On"}, {net::kHostingOff, "Off"}});
+    ui.EndRows();
+    ui.Help(kHostingRules);
+    ui.Help(kHostingApplied);
+}
+
 void OnlinePage::DrawLobbyVisibility(trg::Ui& ui) {
     const bool visible = ui.settings().GetBool(kLobbyVisibleKey, false);
     ui.Toggle("Show me in Lobby", visible ? kLobbyShownHelp : kLobbyHiddenHelp, kLobbyVisibleKey, false, "Off", "On");
     ui.EndRows();
 }
 
-void OnlinePage::DrawLobbyPlayer(trg::Ui& ui, const LobbyPlayer& player) {
-    const LobbyAction action = LobbyActionOf(player.relation);
-    ui.RowLeft(player.name.c_str());
-    ImGui::PushFont(nullptr, trg::layout::kTextHelp);
-    ImGui::TextColored(ui.theme().dim, "%s", Tr(LobbyVersionLabel(player)).c_str());
-    ImGui::PopFont();
-    ui.RowControl();
-    ImGui::PushID(player.player.c_str());
-    if (!action.enabled) {
-        ImGui::BeginDisabled();
-        ImGui::Button(Tr(action.text), ImVec2(-FLT_MIN, 0));
-        ImGui::EndDisabled();
-    } else if (action.decline) {
-        const float gap = ImGui::GetStyle().ItemSpacing.x;
-        const float half = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
-        if (ui.AccentButton(action.text, ImVec2(half, 0))) client_.RequestFromLobby(player.player);
-        ImGui::SameLine(0.0f, gap);
-        if (ImGui::Button(Tr("Decline"), ImVec2(half, 0))) client_.DeclineFromLobby(player.player);
-    } else if (ImGui::Button(Tr(action.text), ImVec2(-FLT_MIN, 0))) {
-        client_.RequestFromLobby(player.player);
+void OnlinePage::DrawLobbyFlag(trg::Ui& ui, const std::string& country, float line) {
+    const float height = std::round(line * 0.9f);
+    const ImVec2 size(std::round(height * 4.0f / 3.0f), height);
+    ImTextureID texture{};
+    if (flag_ && !country.empty()) texture = flag_(country, int(size.y + 0.5f));
+    if (texture != ImTextureID{}) {
+        ImGui::Image(ImTextureRef(texture), size);
+    } else if (!country.empty()) {
+        std::string code = country;
+        for (char& c : code) c = char(std::toupper(static_cast<unsigned char>(c)));
+        ImGui::TextColored(ui.theme().dim, "%s", code.c_str());
+    } else {
+        ImGui::Dummy(size);
     }
+}
+
+// The entry's two status lines: the plain primary line, then one coloured indicator after another, each with its small
+// mark; an indicator that does not fit moves to the next line.
+void OnlinePage::DrawLobbyStatus(trg::Ui& ui, const LobbyEntryLines& lines, float left, float right) {
+    const trg::Theme& t = ui.theme();
+    ImGui::PushFont(nullptr, trg::layout::kTextHelp);
+    ImGui::PushTextWrapPos(right);
+    ImGui::TextColored(t.dim, "%s", TrValue(lines.primary).c_str());
+    ImGui::PopTextWrapPos();
+    const float line = ImGui::GetTextLineHeight();
+    const float mark = std::round(line * 0.82f);
+    const float gap = std::round(4.0f * ui.scale());
+    const char* separator = " \xC2\xB7 ";
+    const float separator_width = ImGui::CalcTextSize(separator).x;
+    float x = left;
+    bool line_start = true;
+    for (const LobbyIndicator& indicator : lines.indicators) {
+        const std::string text = TrValue(indicator.text);
+        const float width = ImGui::CalcTextSize(text.c_str()).x + (indicator.mark == LobbyMark::kNone ? 0.0f : mark + gap);
+        if (!line_start && x + separator_width + width > right) {
+            ImGui::NewLine();
+            line_start = true;
+            x = left;
+        }
+        if (line_start) {
+            ImGui::SetCursorPosX(left);
+        } else {
+            ImGui::SameLine(0.0f, 0.0f);
+            ImGui::TextColored(t.dim, "%s", separator);
+            ImGui::SameLine(0.0f, 0.0f);
+            x += separator_width;
+        }
+        const ImVec4 color = indicator.tone == LobbyTone::kGood     ? t.good_dot
+                             : indicator.tone == LobbyTone::kWarn   ? t.warn_dot
+                             : indicator.tone == LobbyTone::kDanger ? ImVec4(0.93f, 0.33f, 0.31f, 1.0f)
+                                                                    : t.dim;
+        if (indicator.mark != LobbyMark::kNone) {
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            const Icon icon = indicator.mark == LobbyMark::kSwords   ? Icon::kSwords
+                              : indicator.mark == LobbyMark::kShield ? Icon::kShield
+                                                                     : Icon::kClock;
+            DrawIcon(ImGui::GetWindowDrawList(), ImVec2(at.x, at.y + (line - mark) * 0.5f), mark, icon, trg::Col(color));
+            ImGui::Dummy(ImVec2(mark, line));
+            ImGui::SameLine(0.0f, gap);
+        }
+        ImGui::TextColored(color, "%s", text.c_str());
+        x += width;
+        line_start = false;
+    }
+    ImGui::PopFont();
+}
+
+void OnlinePage::DrawLobbyEntry(trg::Ui& ui, const LobbyEntry& entry, const OnlineClient::State& state, const LobbyLayout& layout) {
+    const LobbyEntryActions actions = LobbyEntryActionsOf(entry, state.invasion_version, build_);
+    ImGui::PushID((entry.player + "|" + entry.room.session + "|" + entry.name).c_str());
+    const float x0 = ImGui::GetCursorPosX();
+    const float y0 = ImGui::GetCursorPosY() + layout.pad;
+    const float avail = ImGui::GetContentRegionAvail().x;
+    const float text_right = x0 + std::max(avail - layout.actions_width - layout.gap * 2.0f, 140.0f * ui.scale());
+
+    ImGui::SetCursorPos(ImVec2(x0, y0));
+    DrawLobbyFlag(ui, entry.country, ImGui::GetTextLineHeight());
+    ImGui::SameLine(x0 + layout.flag_width);
+    ImGui::PushFont(ui.fonts().semibold, 0.0f);
+    ImGui::TextUnformatted(entry.name.c_str());
+    ImGui::PopFont();
+    ImGui::SetCursorPosX(x0 + layout.flag_width);
+    DrawLobbyStatus(ui, LobbyEntryLinesOf(entry), x0 + layout.flag_width, text_right);
+    const float text_height = ImGui::GetCursorPosY() - y0 - ImGui::GetStyle().ItemSpacing.y;
+    const float frame = ImGui::GetFrameHeight();
+
+    ImGui::SetCursorPos(ImVec2(x0 + avail - layout.actions_width, y0 + std::max(0.0f, (text_height - frame) * 0.5f)));
+    if (CompactButton("Join", layout.join_width, actions.join_blocker, kJoinHelp, false)) client_.Join(entry.room.session, entry.name);
+    ImGui::SameLine(0.0f, layout.gap);
+    if (CompactButton("Invade", layout.invade_width, actions.invade_blocker, kInvadeHelp, true)) {
+        client_.Invade(entry.room.session, entry.name);
+    }
+    ImGui::SameLine(0.0f, layout.gap);
+    const LobbyAction& action = actions.friend_action;
+    if (action.decline && action.enabled) {
+        const float half = (layout.friend_width - layout.gap) * 0.5f;
+        if (CompactButton(action.text, half, {}, nullptr, false)) client_.RequestFromLobby(entry.player);
+        ImGui::SameLine(0.0f, layout.gap);
+        if (CompactButton("Decline", half, {}, nullptr, false)) client_.DeclineFromLobby(entry.player);
+    } else {
+        std::string blocker = actions.friend_blocker;
+        if (blocker.empty() && !action.enabled) {
+            blocker = entry.relation == LobbyRelation::kFriend ? "Already your friend." : "Your friend request is waiting for an answer.";
+        }
+        if (CompactButton(action.text, layout.friend_width, blocker, kLobbyAddHelp, false)) client_.RequestFromLobby(entry.player);
+    }
+
+    ImGui::SetCursorPos(ImVec2(x0, y0 + std::max(text_height, frame) + layout.pad));
+    ImGui::Dummy(ImVec2(0.0f, 0.0f));
     ImGui::PopID();
 }
 
-void OnlinePage::DrawLobbyHeader(trg::Ui& ui, const OnlineClient::State& state) {
-    const std::string title = std::string(Tr("Players in Lobby")) + " (" + std::to_string(state.lobby.size()) + ")";
+void OnlinePage::DrawLobbyHeader(trg::Ui& ui, const OnlineClient::State& state, size_t count) {
+    const std::string title = std::string(Tr("Lobby")) + " (" + std::to_string(count) + ")";
     ui.Heading(title.c_str());
     const float title_height = ImGui::GetItemRectSize().y;
     const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
@@ -602,7 +776,8 @@ void OnlinePage::DrawLobbyHeader(trg::Ui& ui, const OnlineClient::State& state) 
     const char* idle = Tr("Refresh lobby");
     const char* busy = Tr("Refreshing...");
     const float button_width = std::max(ImGui::CalcTextSize(idle).x, ImGui::CalcTextSize(busy).x) + style.FramePadding.x * 2.0f;
-    float left = right - button_width;
+    const float find_width = std::max({ButtonWidth("Find Invasion"), ButtonWidth("Stop search"), ButtonWidth("Show all squads")});
+    float left = right - button_width - style.ItemSpacing.x - find_width;
     ImGui::SameLine();
     const float line = ImGui::GetCursorPosY();
     if (state.lobby_fetched) {
@@ -620,6 +795,21 @@ void OnlinePage::DrawLobbyHeader(trg::Ui& ui, const OnlineClient::State& state) 
         ImGui::TextColored(ui.theme().dim, "%s", updated_text_.c_str());
         ImGui::PopFont();
     }
+    const bool finding = client_.FindingInvasion();
+    const bool filtering = state.invasion_filter;
+    std::string find_blocker;
+    if (state.link != OnlineClient::Link::kUp) find_blocker = "The lobby is not connected.";
+    else if (build_.empty()) find_blocker = "Install the game to see its public squads.";
+    else if (state.invasion_version < 1) find_blocker = "The lobby does not offer Invasion yet.";
+    ImGui::SameLine(right - button_width - style.ItemSpacing.x - find_width);
+    ImGui::SetCursorPosY(line + (title_height - ImGui::GetFrameHeight()) * 0.5f);
+    ImGui::PushID("find_invasion");
+    const char* find_label = finding ? "Stop search" : filtering ? "Show all squads" : "Find Invasion";
+    if (CompactButton(find_label, find_width, finding || filtering ? std::string() : find_blocker, kFindInvasionHelp,
+                      !finding && !filtering)) {
+        client_.FindInvasion(ImGui::GetTime());
+    }
+    ImGui::PopID();
     const bool refreshing = client_.LobbyRefreshing();
     ImGui::SameLine(right - button_width);
     ImGui::SetCursorPosY(line + (title_height - ImGui::GetFrameHeight()) * 0.5f);
@@ -631,40 +821,61 @@ void OnlinePage::DrawLobbyHeader(trg::Ui& ui, const OnlineClient::State& state) 
     ImGui::EndDisabled();
 }
 
-void OnlinePage::DrawLobbyList(trg::Ui& ui, const OnlineClient::State& state) {
+void OnlinePage::DrawLobbyList(trg::Ui& ui, const OnlineClient::State& state, const std::vector<LobbyEntry>& entries, bool visible) {
     const trg::Theme& t = ui.theme();
     const float s = ui.scale();
     ui.Spacer(4);
     const float height = std::max(ImGui::GetContentRegionAvail().y - 2.0f * s, kLobbyListMinHeight * s);
     ImGui::PushID("lobby-list");
     BeginCard(ImVec4(t.panel.x, t.panel.y, t.panel.z, 0.96f), t.border_panel, 1.0f, ImGuiChildFlags_NavFlattened, height);
-    if (!state.lobby_fetched) {
-        if (state.link != OnlineClient::Link::kUnreachable && state.lobby_problem.empty()) ui.Help("Connecting...");
-    } else if (state.lobby.empty()) {
-        ui.Help(kLobbyEmpty);
-    } else {
-        for (const LobbyPlayer& player : state.lobby) DrawLobbyPlayer(ui, player);
+    const bool waiting = (visible && !state.lobby_fetched && state.lobby_problem.empty()) ||
+                         (!state.rooms_fetched && state.rooms_problem.empty());
+    if (!entries.empty()) {
+        const LobbyLayout layout = MeasureLobby(s);
+        for (const LobbyEntry& entry : entries) DrawLobbyEntry(ui, entry, state, layout);
         ui.EndRows();
-        if (state.lobby_total > state.lobby.size()) {
-            ui.Help(TrValue(std::to_string(state.lobby_total - state.lobby.size()) + " more players are not shown.").c_str());
-        }
+    } else if (state.link != OnlineClient::Link::kUnreachable) {
+        ui.Help(waiting ? "Connecting..." : kLobbyEmpty);
+    }
+    if (state.lobby_fetched && state.lobby_total > state.lobby.size()) {
+        ui.Help(TrValue(std::to_string(state.lobby_total - state.lobby.size()) + " more players are not shown.").c_str());
+    }
+    if (state.rooms_fetched && state.rooms_total > state.rooms.size()) {
+        ui.Help(TrValue(std::to_string(state.rooms_total - state.rooms.size()) + " more rooms are not shown.").c_str());
+    }
+    if (state.rooms_fetched && state.rooms_incompatible) {
+        ui.Help(TrValue(std::to_string(state.rooms_incompatible) +
+                        " rooms of another game version or region are hidden: players only meet on the same game build.")
+                    .c_str());
     }
     EndCard();
     ImGui::PopID();
 }
 
-void OnlinePage::DrawLobbyPlayers(trg::Ui& ui) {
+void OnlinePage::DrawLobby(trg::Ui& ui) {
     client_.WatchLobby(ImGui::GetTime());
     const OnlineClient::State state = client_.state();
-    DrawLobbyHeader(ui, state);
+    const bool visible = ui.settings().GetBool(kLobbyVisibleKey, false);
+    const std::vector<LobbyEntry> entries = state.invasion_filter
+                                                ? InvasionLobby(state.lobby, state.rooms, state.invasion_version, build_)
+                                                : MergeLobby(state.lobby, state.rooms);
+    DrawLobbyHeader(ui, state, entries.size());
     if (state.link == OnlineClient::Link::kUnreachable) {
         ui.Help(kUnreachable);
+    } else if (build_.empty()) {
+        ui.Help("Install the game to see its public squads.");
     } else if (!state.lobby_problem.empty()) {
-        ui.Help(state.lobby_problem.c_str());
+        ui.Help(TrValue(state.lobby_problem).c_str());
+    } else if (!state.rooms_problem.empty()) {
+        ui.Help(TrValue(state.rooms_problem).c_str());
+    } else if (!state.find_status.empty()) {
+        ui.Help(TrValue(state.find_status).c_str());
     } else if (!state.notice.empty()) {
         ui.Help(TrValue(state.notice).c_str());
+    } else {
+        ui.Help(visible ? kLobbyHelp : kLobbyHiddenListHelp);
     }
-    DrawLobbyList(ui, state);
+    DrawLobbyList(ui, state, entries, visible);
 }
 
 } // namespace aln

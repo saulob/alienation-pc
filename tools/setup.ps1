@@ -29,7 +29,7 @@ $python = Get-Python
 if (-not $python) {
     Write-Warn 'Python 3 not found (only needed for tools\prepare-game.ps1)'
 } else {
-    $version = ((& $python.Exe @($python.Args) '-I' '-c' 'import platform;print(platform.python_version())') | Select-Object -First 1).Trim()
+    $version = ((& $python.Exe @($python.Args) '-I' '-B' '-c' 'import platform;print(platform.python_version())') | Select-Object -First 1).Trim()
     if ([version]$version -lt [version]'3.10') { Write-Warn "Python $version is too old for the scripts (need 3.10+)" }
     else { Write-Ok "Python $version ($($python.Exe))" }
     foreach ($module in $script:PythonPackages.Keys) {

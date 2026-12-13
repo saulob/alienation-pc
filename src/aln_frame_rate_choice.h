@@ -20,19 +20,18 @@ struct Choice {
 };
 
 inline constexpr Choice kChoices[] = {
-    {"30", 30, 60, "30 FPS (Original, Recommended)"},
-    {"60", 60, 60, "60 FPS (Enhanced)"},
-    {"90", 60, 90, "90 FPS (60 FPS gameplay + repeats)"},
-    {"120", 60, 120, "120 FPS (60 FPS gameplay + repeats)"},
-    {"144", 60, 144, "144 FPS (60 FPS gameplay + repeats)"},
-    {"165", 60, 165, "165 FPS (60 FPS gameplay + repeats)"},
-    {"240", 60, 240, "240 FPS (60 FPS gameplay + repeats)"},
-    {"0", 60, 0, "Unlimited (60 FPS gameplay + repeats)"},
+    {"30", 30, 60, "30 FPS (Original)"},
+    {"60", 60, 60, "60 FPS"},
+    {"90", 60, 90, "90 FPS"},
+    {"120", 60, 120, "120 FPS"},
+    {"144", 60, 144, "144 FPS"},
+    {"165", 60, 165, "165 FPS"},
+    {"240", 60, 240, "240 FPS"},
+    {"0", 60, 0, "Unlimited"},
 };
 
 inline constexpr char kHelp[] =
-    "30 FPS is the original game speed and is recommended for better stability and fewer slowdowns, higher frame "
-    "rates require more performance";
+    "30 FPS is the original game frame rate.";
 
 struct Config {
     int gameplay;

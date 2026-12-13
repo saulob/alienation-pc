@@ -12,8 +12,8 @@ dashboard) as a separate service: its own Worker, namespaces, token, database an
 contacted.
 
 Status: implemented and tested headlessly (backend protocol tests, the game's entry points against a loopback lobby for
-rooms of two to four players, NP sessions, invitations and the relay fallback). Real game instances entering one native
-squad have not been verified yet; see "Testing".
+rooms of two to four players, NP sessions, invitations and the relay fallback). What has been played by hand is listed
+below.
 
 ## What has been played
 
@@ -24,6 +24,14 @@ Confirmed in the real game (manual tests, 2026-11-12):
   P2P over LAN (thousands of datagrams, no resend), mission gameplay together, leaving and joining again.
 - Local co-op on CUSA00062 1.06, 2 players with two physical controllers: user 2 logs in and its pad opens, both play a
   mission, and each player's save is mounted and written at once (`/savedata0` for user 1, `/savedata1` for user 2).
+
+- Invasion on CUSA00062 1.06 (manual tests, 2026-12-07, Windows, two independent game instances on one PC): the squad
+  listed on the Battles world and regional maps from live `onlineMissionCreated` events, Invade Mission from JOIN OR
+  START A NEW MISSION, the lobby's invader admission, a direct P2P link, the PvP match, the Invasion score (board 12) and
+  the Defense score (board 13) each stored (`score.record ... ok, stored`), the invader's seat released on leaving, the
+  UNX connection opened again afterwards, each controller driving only its own instance, and a cooperative join.
+- Not validated by hand: Linux, CUSA00062 1.00, CUSA04430 1.00, DLC content, and an invasion between two PCs over the
+  Internet. The other builds and Linux are covered by automated tests only.
 
 Headless only (`tools\test.ps1`: 3 and 4 player rooms and invitations on modelled peers, local co-op with 1 to 4 virtual
 gamepads), not yet played: online squads of 3 and 4 and local co-op with 3 or 4 controllers; local co-op on CUSA00062
@@ -56,10 +64,15 @@ gamepads), not yet played: online squads of 3 and 4 and local co-op with 3 or 4 
 
    Every row comes from a measurement of this test (sign-in, two STUN servers from the game's UDP port, a UPnP probe,
    the service's relay capability); nothing is assumed from settings. Each real peer path is verified when joining.
-5. The **Lobby** tab lists the **Public rooms** of your game build (host, players and seats, Normal or Hardcore, world
-   level, host version, age) with **Join**. **Show me in Lobby** additionally lists your Online name so others can send a
-   friend request. Friends and rooms refresh by themselves (friend events at once, the lists every 15 to 30 s while
-   shown).
+5. The **Lobby** tab is one list. Each entry is a player: a player who hosts a public squad of your game build appears
+   once, with the room (players and seats, Normal or Hardcore, world level, invasion state, host version, age) and
+   **Join**, **Invade** and **Add Friend** beside it, each disabled with its reason on hover when it cannot be used. Public
+   squads are listed for everyone; **Show me in Lobby** (above the list) additionally lists your Online name, so you see
+   the other listed players and they can send you a friend request. A listed host and the room they host are joined by
+   the host's listing handle, never by the shown name; a host who is not listed stays visible through the room alone
+   (no Add Friend, since they chose not to be listed). A country flag shows only for a player who shares statistics. The
+   each entry has a primary status line and a compact second line (room age as "Room just opened" or "Room opened 28 min ago", invasion, game mode) with the same icons as Rankings; the header carries **Refresh lobby** and when the list was last updated; the lists also refresh by themselves (friend
+   events at once, every 15 to 30 s while shown).
 6. Press **Play**, then use the game's own squad menus: Create Squad, Join Squad, Friends only, Invite only, and
    **Invite friends** (the game's Invitation dialog shows your online friends of the same game build in a list).
 7. **Invitations**: a friend's invitation appears in game as a prompt (**Join squad** / **Decline**; closing it keeps it
@@ -151,6 +164,11 @@ the Worker alone decides.
 | `online_connection_test_port` | - | 0 | UDP port of the last finished Connection test |
 | `online_connection_test_result` | - | - | what that test measured and when, for the Connection status (no addresses) |
 | `show_in_lobby` | - | 0 | list the Online name in the public Lobby |
+| `hosting_visibility` | - | `game` | Hosting Preferences > Default Visibility: `game`, `public`, `friends` or `invite` (saved only, see below) |
+| `hosting_invasion` | - | `game` | Hosting Preferences > Allow Invasion: `game`, `on` or `off` (saved only, see below) |
+| `unx_enabled` | `ALN_UNX` | 1 | the original UNX services of docs/UNX.md, effective with Online play on |
+| `unx_statistics` | - | 1 | other players may see this player's name, country, armor and levels |
+| `unx_country` | `ALN_UNX_COUNTRY` | empty | two letters the player chose; never taken from the game or the address |
 | - | `ALN_LOBBY` | `wss://alienation-lobby.saulobenigno.workers.dev` | developer override of the production lobby |
 | - | `ALN_UPNP` | 1 | `0` leaves the router alone |
 | - | `ALN_JOIN_CODE` | - | the game's room search returns only the room with this code (diagnostics) |
@@ -158,6 +176,42 @@ the Worker alone decides.
 
 Environment variables are debug and test overrides only. The lobby address is `aln::net::kDefaultLobbyUrl`
 (`src/net/online_config.h`), the only place it is written.
+
+### Hosting Preferences
+
+**Online > Settings > Hosting Preferences**: **Default Visibility** (Use Game Setting, Public, Friends Only, Invite Only) and
+**Allow Invasion** (Use Game Setting, On, Off) are the player's starting choice for the missions they start. Use Game Setting
+is the default: with both choices on it no hosting site is trapped and the game runs exactly as without the feature. A saved
+value that is not one of the choices counts as Use Game Setting. The preferences apply only with Online play on.
+
+How the game holds them (Stated bytecode, all three builds; `tests/hosting_static_tests.py` checks every site):
+
+- The mission screen keeps three fields on the selected mission: `friends_only`, `is_private` and `invasion_allowed`.
+  Public is friends off and private off, Friends Only is friends on, Invite Only is private on with friends off and invasion
+  off (the screen's own transition). `03` is false and `04` is true in the bytecode.
+- The player's last choice is the screen's saved options (`menu_mission_select`, `savedata`: `is_private`, `friends_only`,
+  `invasion_allowed`, written by the game when the player changes an option). Each time the screen opens it copies them into the
+  selected mission, with invasion off when there is no saved value, and then clears invasion for a private mission itself.
+- The squad the screen creates through `stop_scan` (1.06 and KR; 1.00 has no such path and creates the room from the selected
+  mission) builds its message from the saved options, the room's attributes then come from that message.
+- The invasion switch row is built only when `Data.game_mode == 'normal'`, so Hardcore has no switch.
+
+What is trapped (`kHostingSites` in `src/script_hook.cpp`, group `SCRIPT_HOSTING_BIT`, same trap mechanism and loader walk
+neutrality as the other script hooks): the three stores of the restore, the three stores of the squad message and the stores of
+the player's own change (four visibility stores, one invasion store). Counts per build: 1.00 has 8 sites, 1.06 and the Asian
+build 11. The group is installed only when a preference is not Use Game Setting, and only when every site verifies exactly.
+
+When the preferences are applied: at the mission screen's restore and at the squad message, until the player changes that
+option in the game. The first change of visibility (or of invasion) in the game marks it as the player's own for the rest of the
+session; from then on the game's value stays, however often the screen opens. A saved choice never overwrites the game's saved
+options: the game writes them itself when the player changes an option. The next game start applies the preferences again. A
+private squad never starts with invasion on outside Hardcore; Hardcore invasion cannot be turned off, so an explicit choice
+there starts it allowed, and a game mode the screen does not name never starts invasion off.
+
+Nothing here changes what the Worker admits: the room attributes come from the game's own `is_private`, `friends_only` and
+`invasion_allowed`, so the room the Worker receives carries the starting choice. Hidden rooms are not listed and not joinable
+from the Lobby, invite-only and friends-only squads cannot be invaded. No Worker deployment is needed for this feature.
+Validation is static and with synthetic VM tests; the mission screen in a running game has not been observed.
 
 ## Profiles and saves
 
@@ -198,9 +252,10 @@ among the members with `sceNpCmpOnlineId`.
    assignments, online and global missions, bounties, leagues and global statistics. That server is gone and squads
    never needed it: the first real Alpha/Bravo test formed a squad, joined it over P2P and reached a mission while that
    login never got past "connecting". The box belongs to the status machine `AN.Menu.Network`; the `server_*` natives
-   are called only there, and only after its NP authorization code. That code is never issued now (`sceNpAuthPollAsync`
-   stays "running"), so the machine waits in WAITING_PSN for good: no server connection, no Server_Connection threads,
-   no traffic. The machine paints its text only from some of its states (the LB state's login checks, the CONNECTED
+   are called only there, and only after its NP authorization code. That code is issued only when the lobby offers the UNX service (`sceNpAuthPollAsync`
+   stays "running" until then), so with Online play off, an old lobby or no lobby the machine waits in WAITING_PSN: no
+   server connection, no Server_Connection threads, no traffic. With the service the connection is served inside the
+   game process and never leaves the PC (docs/UNX.md). The machine paints its text only from some of its states (the LB state's login checks, the CONNECTED
    entry) and clears or hides it on several paths (the LB entry, the CONNECTED fade, the helper when the menu hud is
    missing, `layout_box_set_visible(false)` on a server error or disconnect), while its dot is updated on every tick in
    every state. The script patch (`launcher/online_status_script.c`, sites found by their code in every build) makes
@@ -229,7 +284,7 @@ among the members with `sceNpCmpOnlineId`.
    `login_wait_prompt`, `connected`, `error_general`, `platform_offline`, `user_offline`), answered by a hook on the two
    lookups of the game's localize helper in all 18 languages (`src/online_status_text.inc`; every character occurs in
    that language's own texts, so its font has it). No localization block is rewritten: the CJK and Russian blocks do
-   not fit their units once recompressed. The UNX features themselves stay unavailable. Log lines:
+   not fit their units once recompressed. Only the UNX features docs/UNX.md lists are served. Log lines:
    `Online status: connecting|connected|unavailable|off (why)` on each change. The Matching2 context: `ContextStart` opens the lobby link and 0x6f02 follows the lobby's hello answer;
    `GetWorldInfoList` answers world 1; with the lobby unreachable the context starts over (0x6f01, 0x80550d02).
 3. **Rooms** (classic Matching2 over the lobby, `src/runtime_matching2.cpp`): `CreateJoinRoom` (hidden at first, flags
@@ -237,6 +292,11 @@ among the members with `sceNpCmpOnlineId`.
    for the 0x70-byte room description (attr 0x55), `SearchRoom` with the game's flag filter and int filters on attrs
    0x4d..0x53, `JoinRoom` checking the compatibility byte (internal attr 0x57), `LeaveRoom`,
    `GetRoomDataExternalList`, `GetRoomMemberDataExternalList`, `SignalingGetPingInfo`.
+   The room's `world` field is the character's **World Level**, not a fixed matching world: 0 is World Level 1 and 1 is
+   World Level 2. Searchable attribute 0x4f carries the same value, and the lobby stores it as the room world even when
+   a launcher before 0.3.0 sent 1 while carrying 0x4f 0. `SetRoomDataExternal` updates the room world with the attribute;
+   leaving and creating a new room publishes the current level from its first answer. `Join_Invite` still refuses a
+   room of another World Level with the game's own `GAME JOIN FAILED: WORLD LEVEL %d GAME REQUIRED.`
 4. **Peers**: the game polls `SignalingGetConnectionStatus` for each member until it is active, then sends to the address
    and port it got; it attributes every received datagram by an exact match of that address and port.
 
@@ -259,7 +319,7 @@ read there while no pump runs; game callbacks still run only from `sceNpCheckCal
 |---|---|---|
 | `POST /v1/sessions` (sessionInvitation), multipart: JSON request, image, 16 bytes of session data | `session.create` {private, max, data} | 200 `{"sessionId"}` (36 characters) |
 | `POST /v1/sessions/{id}/members` | `session.join` | 204, or 403 / 404 (other build, full, private and not invited or a friend, gone) |
-| `GET /v1/sessions/{id}/sessionData` | `session.data` | 200, the 16 bytes: room id u64, world u32, server u16, seats u8, one byte |
+| `GET /v1/sessions/{id}/sessionData` | `session.data` | 200, the 16 bytes: room id u64, world level u32, server u16, seats u8, one byte |
 | `PUT /v1/sessions/{id}` `{"sessionPrivacy"}` | `session.update` | 204 (a name or status update: 204, kept locally) |
 | `DELETE /v1/sessions/{id}`, `.../members/{onlineId}` | `session.leave` | 204 (the owner's ends the session) |
 | `PUT /v1/users/{id}/invitations/{id}` `{"usedFlag":true}` | `invite.used` | 204 |
@@ -298,7 +358,7 @@ Offsets in bytes, EU addresses of the guest code that writes or reads them.
 | ContextStart (0x2dff3a) | (ctx, timeout) | context callback 0x6f02 / 0x6f01 / 0x6f03 |
 | GetServerId (0x1510684) | (ctx, u16*) synchronous | server 1 |
 | GetWorldInfoList (0x1510a1b, 0x0002) | {server u16} | {World* @0, u64 count @8}; World 0x28: id @8, rooms @0x18, members @0x1c |
-| CreateJoinRoom (0x150b34b, 0x0101) | max slots u16 @0, flags @8, world @0xc, internal bin attrs @0x60/@0x68, searchable ints @0x70/@0x78, external bin attrs @0x90/@0x98, member bin attrs @0xa0/@0xa8 | {RoomDataInternal* @0, members @8, count @0x10, me @0x18, owner @0x20} |
+| CreateJoinRoom (0x150b34b, 0x0101) | max slots u16 @0, flags @8, world level @0xc, internal bin attrs @0x60/@0x68, searchable ints @0x70/@0x78, external bin attrs @0x90/@0x98, member bin attrs @0xa0/@0xa8 | {RoomDataInternal* @0, members @8, count @0x10, me @0x18, owner @0x20} |
 | JoinRoom (0x150da16, 0x0102) | room @0, member bin attrs @0x18/@0x20 | as CreateJoinRoom |
 | LeaveRoom (0x150e26b, 0x0103) | room @0 | {room @0} |
 | SearchRoom (0x150f334, 0x0106) | option u8 @0 (0x10 random, 0x08 NAT filter), world @4, start @0x10, max @0x14, flag filter @0x18, flag attr @0x1c, int filters @0x20/@0x28 (op u8 @0, attr u16 @8, value u32 @0xc) | {start @0, total @4, count @8, RoomDataExternal* @0x10} |
@@ -306,14 +366,14 @@ Offsets in bytes, EU addresses of the guest code that writes or reads them.
 | SetRoomDataExternal (0x150c295, 0x0004) | room @0, ints @8/@0x10, bin attrs @0x28/@0x30 | - (unchanged repeats answered locally) |
 | GetRoomDataExternalList (0x150c614, 0x0005) | room ids @0/@8 | {RoomDataExternal* @0, count @8} |
 | GetRoomMemberDataExternalList (0x150cae6, 0x0003) | room @0 | {list @0, count @8}; entry: next @0, SceNpId @0x10, role u8 @0x34 (2 owner) |
-| SignalingGetPingInfo (0x150c9c3, 0x0e01) | room @0 | {server @0, world @4, room @8, rtt us @0x10} (worst peer link) |
+| SignalingGetPingInfo (0x150c9c3, 0x0e01) | room @0 | {server @0, world level @4, room @8, rtt us @0x10} (worst peer link) |
 | SignalingGetConnectionStatus (0x1501b62) | (ctx, room, member, status*, addr*, port*) | status 1 pending / 2 active; address and port in network order |
 
-- RoomDataInternal (0x80): max slots u16 @8, server u16 @0xa, world @0xc, room @0x18, flags @0x40, bin attrs @0x48/@0x50
+- RoomDataInternal (0x80): max slots u16 @8, server u16 @0xa, world level @0xc, room @0x18, flags @0x40, bin attrs @0x48/@0x50
   (element 0x28: update date @0, member @8, id @0x10, data @0x18, size @0x20).
 - RoomMemberDataInternal (0x58): next @0, join date @8, SceNpId @0x10, member id u16 @0x38, bin attrs @0x48/@0x50 (element
   0x20: update date @0, id @8, data @0x10, size @0x18).
-- RoomDataExternal (0xa0): next @0, max slots @8, members u16 @0xa, server @0x10, world @0x14, room @0x20, owner SceNpId*
+- RoomDataExternal (0xa0): next @0, max slots @8, members u16 @0xa, server @0x10, world level @0x14, room @0x20, owner SceNpId*
   @0x40, ints @0x58/@0x60 (attrs 0x4d..0x53 in order), bin attrs @0x78/@0x80.
 - Room events: 0x1101 member joined and 0x1102 member left {RoomMemberDataInternal* @0}; 0x1103 kicked and 0x1104
   destroyed {cause u8 @0}. Signaling: 0x5102 established when the member's P2P link connects, 0x5101 dead when it leaves.
@@ -369,7 +429,7 @@ Every value is read from the code (`server/lobby/src/lobby.js` `LIMITS`, `src/ne
 
 | What | Behaviour |
 |---|---|
-| Clean exit (Exit Game, window closed, guest exit) | `runtime_online_leave` sends `room.leave` and closes the lobby link, waiting at most 1 s for the answer: the member is removed at once (`room.member_left`, why `leave`, and `peer.gone`), its seat is free and friends see it offline. Without it a closing process only closes its socket and the seat waits out the grace period. |
+| Clean exit (Exit Game, window closed, guest exit) | `runtime_online_leave` sends `room.leave` and closes the lobby link, waiting at most 1 s for the answer: the member is removed at once (`room.member_left`, why `leave`, and `peer.gone`), its seat is free and friends see it offline. A leave of the held seat never counts against the socket's room operation limit, so it is not refused after many room operations. Without it a closing process only closes its socket and the seat waits out the grace period. |
 | Friend presence | Ends when the account's last present socket closes: `friend.offline` at once, for a clean close or a killed process (the OS closes the socket). There is no presence TTL. The lobby has no idle timer of its own: a socket that goes silent without closing is ended by the player's own link (a keepalive `ping` every 20 s, dead after 45 s without any frame, then 25 s of reconnects) or by the hosting platform. |
 | Room seat after a closed socket | Held for `LIMITS.graceMs` = 30 s (the player may `room.resume`); then removed with why `disconnect`, with `peer.gone`, `room.member_left` and owner migration. A held seat still counts: the room stays full for 30 s. A room whose members all dropped is deleted 30 s later. |
 | NP session | One per room, no member list of its own; it is deleted when the room's last member goes, or when its owner ends it. |
@@ -391,12 +451,253 @@ with these differences:
 | `room.create` / `room.search` / `room.join` | need a build; other builds are left out (`incompatible` count) or refused (`incompatible` with `build`); a duplicate online id is refused (`name_taken`) |
 | `room.external` | `rooms` (1-20 ids): RoomDataExternal of the own room or findable rooms |
 | `room.members` | `room`: `members [{id, name, owner}]` |
-| `rooms.list` | the launcher's public rooms of its build: `rooms [{host, players, slots, joinable, version, minutes}]`, `total`, `incompatible`, `rev` |
+| `rooms.list` | the launcher's public rooms of its build: `rooms [{host, players, slots, joinable, version, minutes}]`, `total`, `incompatible`, `rev`; a listed reader also gets `host_player` (the host's current listing handle) on the rooms of other listed hosts, which is how the launcher shows one entry per host |
 | `friends.list` | rows add `build`, `joinable`, and `session` when the viewer may join that squad from the friend list |
 | `session.create` / `.join` / `.data` / `.update` / `.leave` | NP sessions (table above); one per room, gone with its room |
 | `invite.send` / `.list` / `.answer` / `.used` | invitations to a session, to friends only, 30 minutes; events `invite.received`, `invite.answered` |
-| `rooms.list` | a joinable public room adds its `session` (what the game's own room list joins through) |
+| `rooms.list` | a joinable public room adds its `session` (what the game's own room list joins through); a room whose description (attr 0x55) the game wrote adds `invasion` (`allowed`, `disabled`, `active`) and `invadable` |
+| `room.join` | optional `role`: absent or `cooperative`, or `invader` (Invasion, below); any other value is `bad_request` |
 | `party.report` | not supported |
+
+## Invasion
+
+Invasion is the game's own player versus player join; nothing of it is reimplemented. State: played by hand on CUSA00062
+1.06 with two instances on one PC (What has been played); the other builds and Linux are verified headlessly only.
+
+- The game: the host's room description (attr 0x55, packed by the game's `network_room_compress_binary_attribute`) holds
+  version 2, then bit 0 friends only, bit 1 invasion allowed and bits 2-3 the invader count. In game, Square (X with Xbox
+  prompts) on a squad of JOIN OR START A NEW MISSION, the mission details screen, is Invade Mission; the Network_Manager
+  stores the message's `join_invader` in `join_game_invader`, and the join permission request to the host carries it as
+  `is_invader`. The host refuses a second invader in every build, and an invader while invasion is not allowed only from
+  1.06 (and KR); 1.00 has no such check.
+- Invade Mission's own conditions (INV-M4C872, the Square handler and the guide line of Missions.Mission_Details in all
+  three builds): no confirm dialog open, a mission selected, not a squad member, `Data.game_mode == 'normal'` (the
+  character's mode), the squad's room-list entry allows invasion and has no invader among its members, and a world level
+  equal to the player's own when the entry has one (otherwise an error sound and the world level flashes). 1.00 and KR
+  also need fewer than 3 members; 1.06 instead needs the host's player info and the invader's armour upgrade level at most
+  the host's plus one. The squads listed are the game's own room search: same game mode, same world level, matchmaking
+  value at least 0, attr 0x4c 10, and no flag of mask 0x60000000 (the lobby's `room.search` applies these and never lists
+  closed or hidden rooms). The store is `selected_online_mission = copy(entry); selected_online_mission.invade = true`;
+  the menu manager then sends `stop_scan` with `join_game` set to the entry's room metadata (a table, not a session) and
+  `join_invader` true, and the Network_Manager joins it with `network_manager_join_room`, which opens the squad's NP
+  session itself (`members`, `sessionData`, then the room). Neither the launcher intent nor `online_join.ini` is involved.
+- The traps: online only, `src/script_hook.cpp`. The role is read where the game chooses it, the `setf join_invader` of
+  the three `stop_scan` builders of the mission screens (the same instructions in all three builds, and the only stores
+  of that field; `tests/invasion_static_tests.py`), before any session or room request. The Network_Manager's later copy
+  of the field into `join_game_invader` is not trapped: read from the message's own machine, the value carries the VM's
+  foreign-read bit (bit 56), and the trap once there could never match it. This is not a cheat site. An invitation passes
+  no mission screen, so the launcher's Invade is decided at the `room.join`. The game's own Invade is admitted by the
+  lobby under the same rules as the launcher's; the admission was confirmed by hand for a squad listed by UNX.
+  Log: `Invasion: ...`. Invade Mission names no session, so its decision binds the next Matching2 `room.join`
+  (`Invasion: the game's Invade Mission joins room N`), which carries `role: "invader"`. A failure of that join is bound
+  to its room (or, when it failed before any join, to the room joined next): the game's retries of it are refused, other
+  rooms and sessions are untouched, Square again is a new attempt, and Enter Mission (`join_invader` false) or an
+  accepted invitation to that squad is the player's own cooperative choice and ends it.
+- The invitation path: accepting an invitation (or the launcher's Invade) reaches the game by two routes. The game's own
+  invitation handling starts an NpWebApi `/v1/sessions/{id}/members` join by itself, before any script and before the
+  character is logged in; the script-driven join (Join_Invite, `stop_scan`, then a second `members` join) follows. That
+  `stop_scan` message carries no `join_invader`. The first real two-instance test showed the consequence of the earlier design: the early join was refused, that refusal
+  cleared the Invade, and the second join then found nothing to judge and was admitted as a cooperative member.
+- The decision point: the invitation route passes no mission screen, and the request that reaches the host is built with
+  `is_invader` false. The decision therefore happens at the Matching2 `room.join` (`take_role`), from the launcher's
+  intent and the session's room, and a trap on the game's `client_join_game_request` (`SCRIPT_ACTION_INVADER_REQUEST`,
+  per-build window verified in all three builds, all-or-nothing with the other sites) sets the request's `is_invader` for
+  the decided room only. An explicit Invade that cannot be carried out ends as a refusal with a short notice, never as a
+  cooperative join; an explicit Join is untouched.
+- The session id and its lifecycle (`runtime_invasion.cpp`): the Invade from the launcher is an *intent* tied to the
+  36-character session id (kept for 10 minutes before the game starts the join, 60 seconds after). The early native join
+  passes (logged once) and changes nothing. The `room.join` of the room that session names is then the invader join. A
+  refusal (character not eligible, mismatch, expiry) becomes a *failed squad* for two minutes instead of clearing the
+  intent: the squad's `members` joins answer 403 and `take_role` refuses its room, so the automatic retry that follows a
+  refusal (session join, then the Matching2 `room.join`) can never be admitted cooperatively. A new Invade, a mission
+  screen's Enter Mission (`join_invader` false), the player's cooperative request of that squad (next item) or the two
+  minutes end the failure. Another squad's joins are never touched. For a decision already made, a room that is not
+  the decided one is refused. `Invasion: admitted ...` and `Invasion: the invader slot is released` close an invasion in the log; the first
+  `Invasion:` lines name the intent, the early join, the decision and the refusal reason.
+- The player's cooperative request (`runtime_invasion_cooperative_request`): every session invitation event is a join the
+  player asked for (accepting the in-game prompt or the invitation list, or the launcher's Join, which starts a new game
+  process), while the game's retries create none. It is reported before the event is queued. For that squad it ends a
+  failed or unfinished invasion, and for 60 seconds, renewed when the session names its room, that room is never refused
+  for an earlier invasion. An unfinished Invade of another squad is dropped without a notice and its retries stay refused.
+- An unanswered invader join that is no longer wanted: the lobby may have seated it before the game hears of it. The
+  runtime sends `room.leave` with `cancel` set to that `room.join`'s request number, on the same socket, so it is handled
+  right after the join and before anything sent later (a cooperative join of the same or another squad is admitted at
+  once). It does so before any other room join or create, when the game leaves that room, stops its Matching2 context or
+  exits, and when the invasion stops waiting (another request of the player, or its 60 s limit). The late answer is not
+  applied: the game gets the refused-join error for that request, no room is adopted and no peer is dialled. When the
+  game gives up itself (leave, context stop, creating a squad) its retries stay refused. The host may see the invader
+  arrive and leave. When the connection drops with the join (or its cancel) unanswered, the next socket sends
+  `room.leave` with `abandoned` set to the join's request number before anything else; without a reconnect the seat ends
+  with the usual 30 s grace.
+- Eligibility and the character: the character the game plays is the one of its last UNX login, which happens before the
+  script-driven join; the launcher's Invade never picks or alters it (the game's own character selection runs as usual).
+  Cheat in this session, an unknown character (this PC did not see it created) or a character marked modified is refused
+  on the client with a notice in the game (the game's own choice list: the reason and "use a verified character"), never as
+  a silent cooperative join; the Worker repeats the check from the stored character (`integrity` 0 required). No login seen
+  yet is not blocked on the client: the Worker decides. Integrity protection is untouched and saves are never changed.
+- The guest invader flag, the session, the Matching2 member role and the Worker admission role must agree: the room join
+  carries `role: "invader"` only when the intent, the native decision and the session's room match; the Worker seats an
+  invader only through that role, and a cooperative `room.join` of a room that has an Invade intent is refused client-side
+  (`Invasion: ... refused here`) and, for a member already seated, never created.
+- Hardcore (settled in INV-M4C872): the PlayStation manual states that in Hardcore mode invasion cannot be set to "not
+  allowed" (https://playstation-doc.net/j/alienation/mission.html: ハードコアモードでは、侵略を「許可しない」設定にすることは
+  できません), and the INVADE_OPTION row of the mission screen is built only when `Data.game_mode == 'normal'`, so a
+  Hardcore host's description always reads allowed. The invader side decides it: Invade Mission and its Square prompt
+  exist only when `Data.game_mode == 'normal'`, and the room search lists only squads of the player's own mode. A Hardcore
+  character therefore never invades, and a Hardcore squad is never invaded. The Worker refuses a Hardcore invader
+  (`not_normal`) and a Normal invader of a Hardcore room (`mode_mismatch`), and marks Hardcore rooms not invadable in
+  `rooms.list`; the launcher disables Invade on them ("Hardcore squads cannot be invaded."). Cooperative Hardcore play is
+  unchanged.
+- The invader request (INV-F6A283, static review of the three builds): `is_invader` of the Join_Invite request is the one flag
+  the join sends. Its readers are the host's admission (`is_invader` of the request, then the refusal when `help_call.
+  invasion_allowed` is not true, 1.06 and KR), the member list the host keeps for every member (`is_invader` copied when the
+  member is added) and the `join_game_invader` variable that feeds the `joinOnlineMission` request and the `game_server_id`
+  message. The trap writes the request's flag, so the request, the host's member entry and the Worker's role agree; an
+  invitation leaves the `join_game_invader` variable as the game made it (the Worker only acknowledges `joinOnlineMission`). The mission screen's own flag `selected_mission.invade` is read by the mission list's join request, the
+  summary/XP code and the level start (which turns it into `extra_params.invade`, and the spawn of a Player_Character copies
+  `extra_params.invade == true` into its `is_invader`). The Join_Invite screen never assigns it; see the next item for why
+  the invitation path needs it after all.
+- The fourth real test (INV-P8D641): Worker admission and the P2P join succeeded, but the guest then played the host's
+  mission cooperatively. Joining a host that is already in a mission, Join_Invite builds a mission from the room's filters
+  (`is_invited` true, no `invade`) and sends `run_game` to the menu manager, which copies it into `selected_mission`. Its
+  join request (`is_invader = selected_mission.invade`), the level start (`extra_params.invade`, so every level's
+  Add_Players spawns the local Player_Character with `is_invader`), the encounter handling (kills, deaths, `invader_points`)
+  and the summary all read that flag, so all of them stayed cooperative. The Join_Invite request trap of INV-C9F274 sits on
+  the other builder, the one that runs only after the host's game is over, which is why it never ran. Natively an invader
+  of a host whose game is over is aborted by the game itself, so that trap is kept but cannot start an invasion. A trap on
+  run_game's copy (`SCRIPT_ACTION_INVADER_MISSION`, the same window in all three builds) now runs the game's own Invade
+  Mission store (`selected_mission.invade = true`, the instructions of Missions.Mission_Details) for an invitation's
+  mission without `invade`, and only while this process holds a room it was admitted to as the invader; every other
+  mission, and every mission of a process that is not the admitted invader, is untouched. Prerequisites stay native:
+  Join_Invite still refuses an invitation of the other game mode or world level before run_game, and the host still
+  refuses a second invader and (1.06, KR) an invader while invasion is not allowed.
+- Native diagnostics (online only, all-or-nothing with the other Invasion sites, bounded to 8 lines per step):
+  `Invasion: room N: the invitation's mission becomes the game's Invade ...` (or `... is left as it is`), and
+  `Invasion: native: ...` for the menu manager's join request (`is_invader`), the level start (`selected_mission.invade`,
+  the local character's role), the host's admission test and refusals, the `host_permission` result, the kill counters
+  (`inc_killed_invaders`, `inc_killed_defenders`) and the deaths. Values of ordinary cooperative joins are logged only
+  while this process is an admitted invader. The loader's `Invasion:` line counts the verified sites.
+- The lobby: the game's next `room.join` sends `role: "invader"`. `server/lobby/src/invasion.js` seats the invader only in a
+  public Normal room whose whole description (at least the 0x3c bytes of the structure, version 2) allows invasion, has no
+  invader (described or seated), is of the invader's game mode and has a free seat, and only for an account whose UNX
+  character is verified (`integrity` 0) and Normal; a short or malformed description is never admitted
+  (`invasion_unknown`). Whether invasion is allowed is the description's bit, never the UNX online mission's copy
+  (INV-C7A946): the host's admission checks its Network_Manager's `help_call.invasion_allowed`, and the Network_Manager
+  rewrites the description from that same value after every option change, while `createOnlineMission` carried one copy
+  of it when the room was created and `updateOnlineMission` never carries it again. Refusals: `not_public`, `invasion_unknown`, `invasion_disabled`, `invader_present`, `not_normal`,
+  `mode_mismatch`, `not_eligible` (and `full`); the game sees a refused join, the log names the reason. Invade Mission's
+  per-build rules are applied by the lobby too (INV-R6E819), so the launcher's Invade and Find Invasion follow them:
+  `squad_size` refuses an invader of a 1.00 or KR room that already has three or more members; in a 1.06 room the host's
+  stored UNX character must be known (`host_unknown`) and the invader's level at most the host's plus one (`level_gap`).
+  The lobby compares the levels stored from each side's UNX login, which is the value the game compares (the armour's
+  upgrade level); the game's own Invade Mission still applies its rule before it joins. A Durable Object runs one
+  message to the end, so two invaders asking at once are judged one after the other. The seat is freed like any other
+  (leave, or the 30 s reconnect grace).
+- The squad's description after a member leaves (INV-N8F247): the host's Network_Manager republishes its room
+  description (invasion allowed, invader count, members) only when it gets its own `update_room_filters` message, which
+  the game sends when a member's info arrives but not when a member leaves. A departed invader therefore stayed in the
+  description and the squad was refused as `invader_present` until something else republished it. The port's script
+  patch (`launcher/room_leave_script.c`, online only, all three builds) makes the host's Leave branch send that same
+  message through the join path's own helper, so the game recomputes the description from its member list once the
+  Leave is processed. A dropped connection is not a Leave: the lobby keeps the seat for its grace period and the
+  squad stays invaded until then. Log line: `Squad description: ...`.
+- Admission is one storage transaction (INV-H8D462): the seat, the invader and defender encounters and the room's counters
+  are written together or not at all, and the host hears `room.member_joined` (and the peers their endpoints) only after
+  the answer went out. A failure leaves no seat, no encounter and no peer event; the joiner gets `internal` and can try
+  again. A `room.join` from a socket that already holds a seat is refused (`in_room`) and changes nothing. The Worker log
+  names the operation, the stage, the schema step and whether anything was stored; the dashboard counts `internal_errors`.
+- An admission stays revocable until the squad's own game counts the invader: the host publishes a room description
+  with one invader after it processed the invader's join request (seen in the 1.06 two-instance logs), and republishes
+  zero when the invader leaves. The lobby takes that count only from the owner's `room.set_external`, never from the
+  invader, and counts it even when the write budget refuses the update. From then on no cancel, release or disconnect
+  takes anything back. The record is kept with the seat (`members.admission`, schema step 19), so it survives a dropped
+  connection and a restart.
+- Giving up a revocable admission takes back the encounters it wrote (earlier ones return to their own time), including
+  the Defense encounter of a player seated beside that invader meanwhile. That happens on `room.leave` with `cancel` or
+  `abandoned` naming that join, or when the seat ends by disconnect, in each case within 20 s of the admission (for a
+  held seat, counted to when its connection was lost). `abandoned` releases only the invader seat of the same account
+  and request number. A plain leave or a kick takes nothing back, as before, so released clients are unaffected. A
+  cancel that arrives before the host's announcement counts as unannounced, even if the host's game had just let the
+  invader in.
+- Schema step 16 rebuilds `invasion_encounters` when a database still has the first version of step 15 (one row per
+  account, no side): every encounter write failed there, which was the `internal` refusal of the third real attempt. Step
+  16 copied each old row to both sides; step 17 (INV-K7E392) turns those copies, and any row whose side is not known, into
+  side `unknown`, which keeps its time and opens neither the Invasion nor the Defense board. Encounters recorded with a
+  side keep it. Each step runs in one transaction, so a step that fails leaves the database and its schema number as they
+  were.
+- After a failed invader join the game log follows what the game does next for two minutes (`Invasion: the game stops its
+  Matching2 context, 9.1 s after the invader join failed`): its Matching2 context, room joins, NP session joins and
+  leaves.
+- Leaving the joining screen (INV-M4C872): a `room.join` refused on the client is answered through the request callback
+  with the same error as a lobby refusal (it used to fail synchronously), so the Network_Manager's own room error handling
+  runs: three retries 3 s apart (each refused again), then `too many join_room retries, giving up`. The Join_Invite screen
+  (invitation and launcher Invade) never reads that error; it leaves only through its own `invitation join timeout`
+  (`45 < join_wait`: FAILED TO JOIN GAME, then a Network_Manager `reset` with `scan_games`). A trap on that comparison
+  (`SCRIPT_ACTION_INVITE_TIMEOUT`, one window in all three builds) makes it true at once while the screen's `session_id`
+  is the session whose invader join failed, so the game takes its own failure branch: back to the menu, online kept, a new
+  Invade or a cooperative Join possible. No input is simulated. Log: `Invasion: the invitation screen ends its wait ...`.
+  Whether the mission details screen recovers by itself after Invade Mission's give-up has not been seen in game.
+- The launcher: the Lobby list shows each public room's invasion state (Invasion Allowed, Disabled or In Progress) and
+  offers **Invade** (compact, red) beside **Join** when the lobby has the `invasion` capability and the room is invadable;
+  the button's tooltip names what blocks it (also "Hardcore squads cannot be invaded."). Invade writes `mode=invade` into
+  `online_join.ini`. If the game cannot trap
+  the invader join (Online off, an unknown build, a changed block), the join is cancelled with `Invasion: Invade
+  cancelled ...`, never turned into a cooperative join.
+- The notice: a refused invasion shows a small window in the game (text wrapped to its content, **OK**; Enter or the
+  confirm button accepts, Escape or the back button dismisses; one at a time) with a player-facing sentence, never the
+  internal reason. It does not hold the loading screen: the join has already been refused when it opens. Since INV-R6E819
+  it is shown only for what the game cannot say itself: the character's eligibility (`not_eligible`, `not_normal`), the
+  build's rules (`squad_size`, `host_unknown`, `level_gap`), an expiry, or a service error. A squad that stopped being
+  invadable since it was listed (`invasion_unknown`, `invasion_disabled`, `invader_present`, `mode_mismatch`,
+  `not_public`, `full`, `closed`, `not_found`) gets only the game's own FAILED TO JOIN GAME, so the player never sees two
+  messages for one failure; the log line ends with `(the game's own failed-join screen tells the player)`.
+- Scores: the game submits Invasion (board 12) and Defense (board 13) itself through NpScore (docs/UNX.md); the Worker
+  keeps the best, so a repeated cumulative total changes nothing. A score is recorded only from an account that took
+  part in an invasion on the matching side within the last 24 hours: board 12 (Invasion) needs an encounter as the
+  invader, board 13 (Defense) one as a defender (the host or a member of the squad that had the invader). Being in some
+  invasion on the other side proves nothing for the board (`invasion_encounters`, side column, schema step 15), and the
+  character must not be marked modified. The client's checks are safeguards; the Worker's (role admission, integrity,
+  mode, encounter side) are the validation. The encounter is still recorded at admission (one given up before the host
+  announced the invader is taken back, above); the game's own proof that the
+  invader really fought (its kill counters and deaths above) is logged on the clients only and is not sent to the Worker.
+  A submission without an eligible encounter is still answered `ok`, with `recorded: false`; the client log says which
+  (`NpScore: score.record board 12 -> ok, stored` or `ok, not stored: ...`). Both boards stored a score in the
+  2026-12-07 manual test.
+- Finding a squad to invade is the game's own: no build has a global or quick search (the manual lists only the Battles
+  map's games of other players, Invade Mission on a listed game and the visibility filter). The squads come from the
+  map's own discovery (below); the player chooses one on the mission's squad list and confirms Invade Mission. The port
+  adds no in-game prompt, walk, cursor movement, confirm override, search request or dialog (the earlier Find Invasion
+  experiment, INV-R6E819 to INV-S4B782, was removed in INV-R9F624).
+  - Repeated invasions: `launcher/room_leave_script.c` makes the host's room description rebuild when the invader
+    leaves, so the squad lists as invadable again.
+  - The launcher (INV-N8F247): **Find Invasion** beside **Refresh lobby** in the Lobby header (**Stop search** while it
+    waits) asks for the public rooms once, then the Lobby lists only the squads Invade can be chosen for, until **Show
+    all squads** is pressed; the periodic room reads keep that list current. Nothing is chosen, joined or started by
+    itself: the player presses the row's own **Invade**. The launcher does not know the character, its game mode or
+    world level, so the game's Join_Invite and the lobby's admission check those. Status lines under the list:
+    "Searching for an invasion...", "Squads you can invade. Choose one and press Invade.", "No eligible missions
+    found.", "Could not read the public rooms.".
+
+## Squads on the Battles map
+
+While UNX is online the map lists other players' public squads from the original UNX online-mission service, which
+this port serves from the lobby Worker (docs/UNX.md, Online missions): the host's game registers its squad with
+`createOnlineMission` once its room exists, the map asks with `startViewingOnlineMissions` and the Worker pushes
+`onlineMissionAvailable/Created/Updated/Deleted`. Each record is one public lobby room of the same game build and online
+version, game mode and world level (Friends Only rooms only to friends, private rooms never), with its host, members,
+invader read from the room, and Invasion Allowed from the room description (the host's live `help_call`; the
+registration's copy only while a room has no description); player ids are sent as strings, the only key the game's player cache takes. The game's own event code and Data list it on the mission's JOIN OR START
+A NEW MISSION screen, and joining is the game's own room join with the host's room description. When UNX is offline the
+game's own Matching2 room search lists the squads instead; the port does not change the game's choice between the two.
+The log names each online-mission event and its connection (`UNX: onlineMissionCreated 7 (host Alice) sent over connection
+1 (612 bytes)`), each mission the game lists or refuses, and a summary when the map stops viewing. The game's own
+handling of an event is observed, never changed: `Invasion: UNX online mission <id>: <stage>, <what the game read>` follows
+it from the script's receive through the dispatcher, the platform and test_mode checks, Data and the map screen, names
+every silent drop, and `Invasion: UNX online mission path so far: ...` counts the stages reached. Squads appeared on both
+maps in the 2026-12-07 manual test. The host is the record's `host_id` and `members` are the other players only, as the
+game's squad screens count them (Join needs fewer than three members): the host is never listed twice (INV-C7A946). UNX
+connections the game ends and opens again around a squad's room changes are the game's own (docs/UNX.md, Connection
+lifetime); each new login empties the game's list and its next view gets the whole current list again.
 
 ## Local co-op
 
@@ -438,6 +739,7 @@ Headless (no game, no window):
 ```
 cd server\lobby; node --test "test/*.test.js"     # protocol, builds, rooms, friends, relay, limits, dashboard
 tools\test.ps1                                     # everything headless, with a loopback lobby for aln-online-hle-tests
+tools\test.ps1 -Filter ALN-8SBSF3                  # the World Level rejection, room metadata and Worker regressions
 ```
 
 `aln-online-hle-tests` calls the classic Matching2, NpWebApi, Invitation dialog and libSceNet entry points as the game
@@ -496,7 +798,8 @@ tab, enter the other instance's friend code, Send request, and Accept on the oth
 
 What to look for in each instance's log: `Online: on as ...`, `Matching2: signed in to the lobby`, `Online status:
 connected`, `Friend: Bravo is now your friend`, `Friend: Invite dialog: ...`, `Matching2: created
-room N` / `joined room N`, `Session: created ...` (host) or `Session: joining ...` and `Session: ... leads to room N`
+room N` / `joined room N` with the room's world and the game's World Level, `Session: created ...` (host) or
+`Session: joining ...` and `Session: ... leads to room N`
 (joiner), `Net: P2P socket ... bound`, `Matching2: endpoint reported`, `Matching2: member 0x20 linking`, `P2P: link N ...
 connected via LAN / public / the relay`, `Matching2: member 0x20 established`, `Friend: invite sent to ...`, `Friend: ...
 invited you`, `Friend: invite accepted`, `Runtime: system event 0x10000002 delivered`, and at the end the `P2P: member
@@ -510,14 +813,17 @@ connections (see the manual A/B test in the delivery notes).
 See [server/lobby/README.md](../server/lobby/README.md): `wrangler secret put ALN_DASHBOARD_TOKEN`, then
 `.\tools\worker.ps1 -DryRun` and `.\tools\worker.ps1` from the repository root. Deploy the Worker before releasing a
 launcher that relies on a Worker change; Lote 11 needs no order (an older launcher keeps working with the new Worker).
+ALN-8SBSF3 needs the 0.3.0 Worker first: it accepts room world 0 and corrects rooms created by 0.2.2 launchers from
+attribute 0x4f, so their World Level 1 squads stop requiring World Level 2.
 
 ## Known limits
 
 - Friends-only and invite-only squads are private: Join from the friend list is offered for a friend's private squad,
   and the game's host refuses a player who was not invited to an invite-only one (the lobby cannot tell the two apart).
-- The block list is always empty; leaderboards, weekly missions and leagues (NpScore, TSS) still fail cleanly, and the
-  UNX Global Matrix features (UNX assignments, online and global missions, bounties, leagues, global stats) are
-  unavailable: their server is never contacted.
+- The block list is always empty; the weekly missions (TSS) still fail cleanly. Of the UNX Global Matrix features the
+  Worker serves login, player data, country statistics, leagues, mission statistics, the Ark Ship and Invasion boards
+  (NpScore), the assignment rotation and the online missions the Battles map lists (docs/UNX.md), and the launcher's
+  Rankings page reads the same data; UNX global missions are refused as a bad request. The original server is never contacted.
 - The in-game prompt for an invitation pauses the game's input like any overlay list while it is open.
 - The searchable int attributes and the room description (attr 0x55) are passed through unchanged. The launcher shows
   only what the game's own filter names prove: 0x4d game_mode (bit 0 Hardcore) and 0x4f world_level; mission and

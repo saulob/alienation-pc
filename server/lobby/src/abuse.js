@@ -27,6 +27,11 @@ export const PROTECTION = {
   stateWriteAddress: { burst: 160, perSecond: 4 },
   friendWriteAccount: { burst: 20, perSecond: 1 / 3 },
   friendWriteAddress: { burst: 60, perSecond: 1 },
+  // The original UNX requests of a game: a login per connection, a data update per level change, reads on demand.
+  unxAccount: { burst: 30, perSecond: 1 / 2 },
+  unxAddress: { burst: 120, perSecond: 2 },
+  // Reads and writes of the score boards: a page of a board is a few requests, a scroll is one more per row.
+  scoreAccount: { burst: 40, perSecond: 1 },
   refusedRequests: { burst: 30, perSecond: 1 / 2 },
   // The client sends one request before sign-in (hello, or a bug report lookup); "ping" never reaches the lobby.
   preHelloFrames: 4,
