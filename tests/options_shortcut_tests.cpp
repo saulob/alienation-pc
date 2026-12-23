@@ -191,6 +191,28 @@ void TestPersistence() {
     CHECK(Contains(summary, "Options menu shortcut off"));
 }
 
+// The mouse has no launcher row yet, and is off by default: the video core reads its keys, and a launcher save keeps the lines.
+void TestMouseAimSettings() {
+    AlnSettings::Values defaults;
+    CHECK(!defaults.mouse_enabled && defaults.mouse_aim_origin_x == 50 && defaults.mouse_aim_origin_y == 50 &&
+          defaults.mouse_aim_vertical_scale == 100);
+
+    const std::string text = "mouse_enabled = 1\nmouse_aim_origin_x = 48\nmouse_aim_origin_y = 55\nmouse_aim_vertical_scale = 120\n";
+    const std::string path = WriteSettings("mouse_aim.ini", text);
+    aln::LauncherSettings settings(aln::PathFromUtf8(path));
+    settings.Set(aln::kControllerOptionsMenuKey, "off");
+    CHECK(settings.Save());
+    AlnSettings::Values values;
+    CHECK(AlnSettings::Read(path, values));
+    CHECK(values.mouse_enabled && values.mouse_aim_origin_x == 48 && values.mouse_aim_origin_y == 55 &&
+          values.mouse_aim_vertical_scale == 120);
+
+    AlnSettings::Values bad;
+    CHECK(AlnSettings::Read(WriteSettings("mouse_aim_bad.ini", "mouse_enabled = maybe\nmouse_aim_origin_x = 900\n"
+                                                               "mouse_aim_origin_y = left\nmouse_aim_vertical_scale = 1\n"), bad));
+    CHECK(!bad.mouse_enabled && bad.mouse_aim_origin_x == 100 && bad.mouse_aim_origin_y == 50 && bad.mouse_aim_vertical_scale == 50);
+}
+
 // ALN-GNXP8B: the Visual Diagnostics Shortcut, chosen on the launcher's Graphics page.
 int VideoCoreKey(const std::string& path) {
     AlnSettings::Values values;
@@ -913,6 +935,7 @@ int main(int argc, char** argv) {
     if (!g_failures) {
         TestPersistence();
         TestVisualDiagKey();
+        TestMouseAimSettings();
     }
     CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
     if (g_failures) {

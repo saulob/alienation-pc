@@ -15,6 +15,7 @@
 #include "aln_overlay.h"
 #include "aln_graphics.h"
 #include "aln_latency_trace.h"
+#include "aln_mouse_aim.h"
 #include "aln_options_menu.h"
 #include "aln_present.h"
 #include "aln_settings.h"
@@ -40,7 +41,8 @@ namespace {
 }
 
 void TracePress(const SDL_Event& event) {
-    if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat)) {
+    if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) ||
+        (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && AlnSettings::Get().mouse_enabled)) {
         AlnLatencyTrace::press_ns.store(event.common.timestamp, std::memory_order_relaxed);
     }
 }
@@ -153,6 +155,9 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title, GraphicsApi api
                 settings.show_resolution_title ? "on" : "off");
     const SDL_DisplayMode* current = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
     std::printf("Display: refresh %.2f Hz\n", current ? current->refresh_rate : 0.0f);
+    std::printf("Mouse: %s, aim origin %d%% x %d%% of the image, vertical scale %d%%\n",
+                settings.mouse_enabled ? "on" : "off", settings.mouse_aim_origin_x.load(), settings.mouse_aim_origin_y.load(),
+                settings.mouse_aim_vertical_scale.load());
 #ifndef _WIN32
     std::printf("Session: %s\n", AlnPresent::DescribeSession(AlnPresent::GamescopeSession(), std::getenv).c_str());
 #endif
@@ -260,6 +265,9 @@ void WindowSDL::ToggleBorderless() {
 // Window thread. Visible while an overlay needs the mouse or focus is away; otherwise the last
 // gameplay input device decides, in Windowed and Borderless alike.
 void WindowSDL::UpdateCursor() {
+    if (AlnSettings::Get().mouse_enabled) {
+        return; // the cursor is the crosshair: never hidden
+    }
     const bool focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
     if (const auto visible = cursor.Update(true, focused, AlnOverlay::CapturesInput())) {
         if (*visible) {
@@ -268,6 +276,33 @@ void WindowSDL::UpdateCursor() {
             SDL_HideCursor();
         }
     }
+}
+
+// Window thread. The direction is worked out on every pass, so a resize or a new image size needs no mouse event.
+void WindowSDL::UpdateMouse() {
+    const auto& settings = AlnSettings::Get();
+    if (!settings.mouse_enabled) {
+        return;
+    }
+    AlnMouseAim::View view{.image_width = settings.image_width,
+                           .image_height = settings.image_height,
+                           .stretch = settings.presentation == AlnGraphics::Stretch};
+    mouse_buttons.store(SDL_GetMouseState(&view.cursor_x, &view.cursor_y), std::memory_order_relaxed);
+    SDL_GetWindowSize(window, &view.window_width, &view.window_height);
+    const auto stick = AlnMouseAim::StickTowards(view, {.origin_x = settings.mouse_aim_origin_x,
+                                                        .origin_y = settings.mouse_aim_origin_y,
+                                                        .vertical_scale = settings.mouse_aim_vertical_scale});
+    mouse_aim_stick.store(stick ? stick->y << 8 | stick->x : -1, std::memory_order_relaxed);
+}
+
+bool WindowSDL::MouseAimStick(u8& x, u8& y) const {
+    const int stick = mouse_aim_stick.load(std::memory_order_relaxed);
+    if (stick < 0) {
+        return false;
+    }
+    x = static_cast<u8>(stick & 0xff);
+    y = static_cast<u8>(stick >> 8);
+    return true;
 }
 
 // Window thread. Only the gamepads runtime_pad.c opened produce these events.
@@ -423,6 +458,7 @@ bool WindowSDL::PollEvents() {
         }
     }
     UpdateCursor();
+    UpdateMouse();
     return is_open;
 }
 
