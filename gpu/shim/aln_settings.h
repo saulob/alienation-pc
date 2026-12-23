@@ -61,6 +61,10 @@ struct Values {
     std::atomic<int> visual_diag_key{SDL_SCANCODE_F3};
     // Read once at start: the Options menu's controller shortcut (aln_options_shortcut.h).
     std::atomic<int> options_shortcut{ALN_OPTIONS_SHORTCUT_DEFAULT};
+    // Read once at start: the mouse aims (aln_mouse_aim.h) and its buttons act, whatever else is in use; the aim's tuning
+    // in percent.
+    std::atomic<bool> mouse_enabled{false};
+    std::atomic<int> mouse_aim_origin_x{50}, mouse_aim_origin_y{50}, mouse_aim_vertical_scale{100};
     // Read once at start: GPU Write-Through (guest_write_through.h), only through the developer switch below.
     std::atomic<bool> gpu_write_through{false};
 };

@@ -48,6 +48,14 @@ int alngpu_session_always_focused(void) { return session_always_focused; }
 uint32_t alngpu_options_shortcut_buttons(void) { return aln_options_shortcut(options_shortcut)->buttons; }
 static int visual_diag_key=SDL_SCANCODE_F3;
 int alngpu_visual_diag_key(void) { return visual_diag_key; }
+static int mouse_aims;
+static uint8_t mouse_stick_x, mouse_stick_y;
+int alngpu_mouse_aim_stick(uint8_t *x, uint8_t *y) {
+    if (mouse_aims) { *x=mouse_stick_x; *y=mouse_stick_y; }
+    return mouse_aims;
+}
+static uint32_t mouse_held;
+uint32_t alngpu_mouse_buttons(void) { return mouse_held; }
 static int reset_requests, reset_accept=1;
 int script_noclip_request_ground_reset(void) { ++reset_requests; return reset_accept; }
 void alngpu_choice_set_input(uint32_t (*buttons)(void)) { (void)buttons; }
@@ -294,6 +302,88 @@ static void key_stick_tests(void) {
     uint8_t held=71;
     aln_key_axis(&held,false,false);
     CHECK(held==71);
+}
+
+/* Mouse aiming fills player 1's right stick only while the gamepad and the arrow keys leave it centred, and never while
+ * a menu is open or the window is away. */
+static void mouse_aim_tests(Virtual v, int32_t handle, int32_t other) {
+    const Sticks centre={128,128,128,128}, aimed={128,128,218,37};
+    if (!SDL_WasInit(SDL_INIT_VIDEO)) return; /* no keyboard, so the runtime reads the gamepad alone */
+    CHECK(same_sticks(sticks(handle),centre));
+    mouse_aims=1; mouse_stick_x=218; mouse_stick_y=37;
+    CHECK(same_sticks(sticks(handle),aimed) && same_sticks(sticks(other),centre));
+
+    CHECK(SDL_SetJoystickVirtualAxis(v.joystick,SDL_GAMEPAD_AXIS_RIGHTX,-32768));
+    SDL_UpdateJoysticks();
+    CHECK(same_sticks(sticks(handle),(Sticks){128,128,0,128}));
+    CHECK(SDL_SetJoystickVirtualAxis(v.joystick,SDL_GAMEPAD_AXIS_RIGHTX,0));
+    SDL_UpdateJoysticks();
+    CHECK(same_sticks(sticks(handle),aimed));
+
+    bool *keyboard=(bool*)SDL_GetKeyboardState(NULL);
+    keyboard[SDL_SCANCODE_UP]=true;
+    CHECK(same_sticks(sticks(handle),(Sticks){128,128,128,0}));
+    keyboard[SDL_SCANCODE_UP]=false;
+    CHECK(same_sticks(sticks(handle),aimed));
+
+    overlay_captures=1;
+    CHECK(same_sticks(sticks(handle),centre));
+    overlay_captures=0;
+    CHECK(same_sticks(sticks(handle),aimed));
+    SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","0");
+    window_unfocused=1;
+    CHECK(same_sticks(sticks(handle),centre));
+    window_unfocused=0;
+    SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","1");
+    CHECK(same_sticks(sticks(handle),aimed));
+    mouse_aims=0;
+    CHECK(same_sticks(sticks(handle),centre));
+}
+
+static uint8_t r2_of(int32_t handle) {
+    uint8_t state[120];
+    memset(state,0xcc,sizeof(state));
+    CHECK(((Read)pad("scePadReadState"))(handle,state)==0);
+    return state[9];
+}
+
+/* The left button shoots (R2, trigger fully down) and the right one hits (R1), for player 1 only; a button held through a
+ * menu or another window is no new press. */
+static void mouse_button_tests(Virtual v, int32_t handle, int32_t other) {
+    const uint32_t r1=0x800u, r2=0x200u;
+    if (!SDL_WasInit(SDL_INIT_VIDEO)) return;
+    CHECK(buttons(handle,NULL)==0 && r2_of(handle)==0);
+    mouse_held=SDL_BUTTON_LMASK;
+    CHECK(buttons(handle,NULL)==r2 && r2_of(handle)==255 && buttons(other,NULL)==0);
+    mouse_held=SDL_BUTTON_LMASK|SDL_BUTTON_RMASK;
+    CHECK(buttons(handle,NULL)==(r1|r2) && r2_of(handle)==255);
+    mouse_held=SDL_BUTTON_RMASK;
+    CHECK(buttons(handle,NULL)==r1 && r2_of(handle)==0);
+    mouse_held=SDL_BUTTON_MMASK;
+    CHECK(buttons(handle,NULL)==0);
+
+    mouse_held=SDL_BUTTON_LMASK;
+    press(v,SDL_GAMEPAD_BUTTON_SOUTH,true);
+    CHECK(buttons(handle,NULL)==(r2|BTN_CROSS));
+    press(v,SDL_GAMEPAD_BUTTON_SOUTH,false);
+
+    overlay_captures=1;
+    CHECK(buttons(handle,NULL)==0);
+    overlay_captures=0;
+    CHECK(buttons(handle,NULL)==0);
+    mouse_held=0;
+    CHECK(buttons(handle,NULL)==0);
+    mouse_held=SDL_BUTTON_LMASK;
+    CHECK(buttons(handle,NULL)==r2);
+
+    SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","0");
+    window_unfocused=1;
+    CHECK(buttons(handle,NULL)==0);
+    window_unfocused=0;
+    CHECK(buttons(handle,NULL)==0);
+    SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","1");
+    mouse_held=0;
+    CHECK(buttons(handle,NULL)==0);
 }
 
 /* Issue #2 diagnostics: the lines the runtime logs, and the real classifier fed synthetic pad reads. */
@@ -1168,6 +1258,8 @@ int main(int argc, char **argv) {
     left_stick(b,0,0);
     left_stick_tests(b,p2);
     key_stick_tests();
+    mouse_aim_tests(a,p1,p2);
+    mouse_button_tests(a,p1,p2);
     diag_tests();
     pad_trace_batch_tests();
     pad_trace_throttle_tests();

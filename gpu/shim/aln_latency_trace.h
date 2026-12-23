@@ -9,6 +9,6 @@ inline bool Requested(const char* env) {
     return env && env[0] == '1';
 }
 inline const bool enabled = Requested(std::getenv("ALN_INPUT_LATENCY_TRACE"));
-/// SDL_GetTicksNS time of the newest gamepad button or key press the window thread saw.
+/// SDL_GetTicksNS time of the newest gamepad button, key or mouse button press the window thread saw.
 inline std::atomic<std::uint64_t> press_ns{0};
 } // namespace AlnLatencyTrace

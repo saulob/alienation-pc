@@ -1,5 +1,7 @@
 // Cursor visibility tests: the last-device state machine, the controller activity edges against the runtime's own
-// stick and trigger thresholds, and how window.cpp drives them. No window, no SDL.
+// stick and trigger thresholds, and how window.cpp drives them. Mouse aiming: the stick a cursor position gives. No
+// window, no SDL.
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -7,6 +9,7 @@
 #include <string>
 
 #include "aln_cursor.h"
+#include "aln_mouse_aim.h"
 #include "aln_pad_axes.h"
 
 namespace {
@@ -555,6 +558,77 @@ void TestWindowIntegration() {
     CHECK(Count(window, "UpdateCursor();") == 1);
 }
 
+bool Aims(const AlnMouseAim::View& view, int x, int y, const AlnMouseAim::Tuning& tuning = {}) {
+    const auto stick = AlnMouseAim::StickTowards(view, tuning);
+    return stick && stick->x == x && stick->y == y;
+}
+
+AlnMouseAim::View FullHd(float cursor_x, float cursor_y) {
+    return {cursor_x, cursor_y, 1920, 1080, 1920, 1080, false};
+}
+
+// The cursor's direction from the centre of the image, always at full deflection.
+void TestMouseAimDirection() {
+    CHECK(Aims(FullHd(1920, 540), 255, 128) && Aims(FullHd(0, 540), 0, 128));
+    CHECK(Aims(FullHd(960, 0), 128, 0) && Aims(FullHd(960, 1080), 128, 255));
+    CHECK(Aims(FullHd(1260, 240), 218, 37) && Aims(FullHd(660, 840), 37, 218));
+
+    int off = 0;
+    for (int degrees = 0; degrees < 360; ++degrees) {
+        const double angle = degrees * 3.14159265358979323846 / 180.0;
+        const auto stick = AlnMouseAim::StickTowards(
+            FullHd(static_cast<float>(960 + 400 * std::cos(angle)), static_cast<float>(540 + 400 * std::sin(angle))), {});
+        if (!stick) {
+            ++off;
+            continue;
+        }
+        const double x = stick->x - 127.5, y = stick->y - 127.5;
+        const double cross = x * std::sin(angle) - y * std::cos(angle), dot = x * std::cos(angle) + y * std::sin(angle);
+        off += std::fabs(std::atan2(cross, dot)) > 0.01 || std::fabs(std::hypot(x, y) - 127.5) > 1.0;
+    }
+    CHECK(off == 0);
+}
+
+// On the character there is no direction; just outside the radius there is.
+void TestMouseAimDeadRadius() {
+    CHECK(!AlnMouseAim::StickTowards(FullHd(960, 540), {}));
+    CHECK(!AlnMouseAim::StickTowards(FullHd(981, 540), {}) && Aims(FullHd(983, 540), 255, 128));
+    CHECK(!AlnMouseAim::StickTowards({10.0f, 10.0f, 0, 0, 1920, 1080, false}, {}));
+    CHECK(!AlnMouseAim::StickTowards(FullHd(std::nanf(""), 540), {}));
+}
+
+// The image, not the window, holds the character: bars around it move nothing, and a stretched image aims in its own shape.
+void TestMouseAimFollowsTheImage() {
+    CHECK(!AlnMouseAim::StickTowards({960, 600, 1920, 1200, 1920, 1080, false}, {}));
+    CHECK(Aims({1260, 300, 1920, 1200, 1920, 1080, false}, 218, 37));
+    CHECK(Aims({750, 250, 1000, 1000, 1920, 1080, false}, 218, 37));
+    CHECK(Aims({750, 250, 1000, 1000, 1920, 1080, true}, 239, 65));
+    CHECK(Aims({500, 200, 800, 600, 0, 0, false}, 218, 37));
+}
+
+void TestMouseAimTuning() {
+    CHECK(!AlnMouseAim::StickTowards(FullHd(960, 648), {.origin_y = 60}));
+    CHECK(Aims(FullHd(960, 540), 128, 0, {.origin_y = 60}) && Aims(FullHd(960, 540), 255, 128, {.origin_x = 40}));
+    CHECK(Aims(FullHd(1260, 240), 185, 13, {.vertical_scale = 200}));
+}
+
+void TestMouseAimWiring() {
+    const std::string window = ReadSource("gpu/shim/window.cpp");
+    CHECK(Contains(window, "void WindowSDL::UpdateCursor() {\n    if (AlnSettings::Get().mouse_enabled) {\n        return;"));
+    CHECK(Contains(window, "    if (!settings.mouse_enabled) {\n        return;"));
+    CHECK(Contains(window, "    UpdateCursor();\n    UpdateMouse();\n    return is_open;"));
+    // After the gamepad's right stick and the keys, and below the returns for a menu or an unfocused window.
+    const std::string pad = ReadSource("src/runtime_pad.c");
+    const std::size_t aim = pad.find("if (d->right_x==128 && d->right_y==128) alngpu_mouse_aim_stick(&d->right_x,&d->right_y);");
+    CHECK(aim != std::string::npos && Count(pad, "alngpu_mouse_aim_stick") == 1);
+    for (const char* earlier : {"if (alngpu_overlay_captures_input()) return; /* settings menu open", "    if (away) return;",
+                                "SDL_GAMEPAD_AXIS_RIGHTY", "ALN_KEY_RIGHT_STICK_DOWN"}) {
+        CHECK(pad.find(earlier) < aim);
+    }
+    // The game shoots with R2 and hits with R1.
+    CHECK(Contains(pad, "(held & SDL_BUTTON_LMASK ? BTN_R2 : 0u)|(held & SDL_BUTTON_RMASK ? BTN_R1 : 0u)"));
+}
+
 void TestNoSecondGamepadPath() {
     const std::string header = ReadSource("gpu/shim/aln_cursor.h");
     CHECK(!header.empty());
@@ -596,6 +670,11 @@ int main() {
     TestLauncherUnaffected();
     TestControllersIndependent();
     TestNoTimeout();
+    TestMouseAimDirection();
+    TestMouseAimDeadRadius();
+    TestMouseAimFollowsTheImage();
+    TestMouseAimTuning();
+    TestMouseAimWiring();
     TestNoSecondGamepadPath();
     std::printf("%d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

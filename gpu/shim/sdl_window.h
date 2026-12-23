@@ -55,6 +55,11 @@ public:
     void BeginTextInput(const std::string& initial, const std::string& prompt);
     /// 0 while typing, 1 confirmed (Enter), 2 cancelled (Escape); text is UTF-8.
     int PollTextInput(std::string& text);
+    /// Player 1's right stick towards the cursor; false (no mouse_enabled, or no direction) leaves both bytes alone.
+    /// Callable from any thread.
+    bool MouseAimStick(u8& x, u8& y) const;
+    /// The mouse buttons held (SDL button mask); none without mouse_enabled. Callable from any thread.
+    u32 MouseButtons() const { return mouse_buttons.load(std::memory_order_relaxed); }
 
 private:
     std::atomic<s32> width, height;
@@ -72,9 +77,12 @@ private:
     void UpdateFpsTitle();
     void UpdateDisplayRefresh();
     void UpdateCursor();
+    void UpdateMouse();
     bool TrackControllerEvent(const SDL_Event& event);
     std::unordered_map<u32, PadActivity> pad_activity; ///< window thread
     AlnCursor::State cursor; ///< window thread
+    std::atomic<int> mouse_aim_stick{-1}; ///< y << 8 | x in stick bytes; negative: no direction
+    std::atomic<u32> mouse_buttons{0};    ///< SDL button mask
     void RefreshTitle();
     std::chrono::steady_clock::time_point fps_started{};
     AlnFrameReport::Counters fps_counters{};

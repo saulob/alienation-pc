@@ -33,7 +33,7 @@ static inline bool aln_pad_trace_due(const AlnPadTrace *t, uint64_t now_ms, bool
     return t->count==ALN_PAD_TRACE_ENTRIES && now_ms-t->written_ms>=ALN_PAD_TRACE_GAP_MS;
 }
 
-/* keys: the buttons of this read that the keyboard holds. */
+/* keys: the buttons of this read that the keyboard or the mouse holds. */
 static inline void aln_pad_trace_add(AlnPadTrace *t, uint64_t now_ms, uint32_t buttons, uint32_t keys,
                                      bool unfocused, const char *device) {
     if (buttons==t->last) return;
