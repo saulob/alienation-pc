@@ -140,6 +140,7 @@ set(ALN_RUNTIME_SOURCES
     src/skip_intro.c
     src/ultrawide_camera.c
     src/aim_camera.cpp
+    src/effect_counts.c
     src/stepper_diag.c
     src/video_side_fill.c)
 # The built-in system fonts are assembled into runtime_font.c (.incbin): rebuild it when a font changes.
@@ -611,6 +612,12 @@ set_target_properties(aln-aim-camera-tests PROPERTIES CXX_STANDARD 20 CXX_STANDA
 target_include_directories(aln-aim-camera-tests PRIVATE src)
 target_compile_definitions(aln-aim-camera-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_options(aln-aim-camera-tests PRIVATE -Wall -Wextra -Werror)
+
+# Focused tests of the particle counts the game's effects get (tools/test.ps1); not part of the default build.
+add_executable(aln-effect-counts-tests EXCLUDE_FROM_ALL tests/effect_counts_tests.cpp src/effect_counts.c src/guest_hook.c)
+set_target_properties(aln-effect-counts-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-effect-counts-tests PRIVATE src gpu/shim)
+target_compile_options(aln-effect-counts-tests PRIVATE -Wall -Wextra -Werror)
 
 # Focused tests of the windowed-mode size and centring arithmetic; not part of the default build.
 add_executable(aln-window-tests EXCLUDE_FROM_ALL tests/window_fit_tests.cpp)

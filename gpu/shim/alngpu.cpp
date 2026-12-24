@@ -17,6 +17,7 @@
 #include "common/device_lost.h"
 #include "common/polyfill_thread.h"
 #include "aln_copy_pool.h"
+#include "aln_effect_counts.h"
 #include "aln_frame_report.h"
 #include "aln_present.h"
 #include "aln_latency_trace.h"
@@ -25,6 +26,7 @@
 #include "aln_png.h"
 #include "aln_settings.h"
 #include "aln_toggles.h"
+#include "aln_write_fault_sites.h"
 #include "aln_write_log.h"
 #include "alngpu.h"
 #include "common/elf_info.h"
@@ -373,6 +375,29 @@ extern "C" uint32_t alngpu_options_shortcut_buttons(void) {
 
 extern "C" int alngpu_visual_diag_key(void) {
     return AlnSettings::Get().visual_diag_key;
+}
+
+extern "C" int alngpu_effect_count(uint64_t address, int32_t* countdown, uint32_t guest_value, uint32_t* count) {
+    const bool fix = AlnSettings::Get().effect_counts && AlnEffectCounts::mirror.Copied();
+    const auto answer = AlnEffectCounts::mirror.Read(address, *countdown, guest_value,
+                                                     AlnEffectCounts::frames_submitted.load(std::memory_order_acquire), fix);
+    if (!fix) {
+        return 0;
+    }
+    *count = answer.count;
+    if (answer.countdown != 0) {
+        *countdown = answer.countdown;
+    }
+    return 1;
+}
+
+extern "C" int alngpu_effect_counter_pages(void) {
+    return AlnSettings::Get().effect_counts && AlnRenderer::Active() == AlnRenderer::Backend::Vulkan ? 1 : 0;
+}
+
+extern "C" void alngpu_set_guest_image(const void* image, uint64_t size) {
+    AlnWriteFaultSites::image_size.store(size, std::memory_order_relaxed);
+    AlnWriteFaultSites::image.store(reinterpret_cast<std::uintptr_t>(image), std::memory_order_relaxed);
 }
 
 extern "C" int alngpu_mouse_enabled(void) {

@@ -287,6 +287,51 @@ BufferCache::DiagnosticReadbackCompletion BufferCache::DiagnosticReadback(
     };
 }
 
+void BufferCache::CopyCounts(std::span<const u64> addresses, CountsDone done) {
+    std::vector<AlnEffectCounts::Sample> samples;
+    struct Source {
+        const Buffer* buffer;
+        u64 offset;
+        std::size_t sample;
+    };
+    std::vector<Source> sources;
+    for (const VAddr address : addresses) {
+        const std::size_t sample = samples.size();
+        samples.push_back({.address = address});
+        if (!IsRegionGpuModified(address, sizeof(u32))) {
+            continue;
+        }
+        if (const auto [buffer, offset] = ObtainBufferForDiagnostics(address, sizeof(u32)); buffer) {
+            sources.push_back({buffer, offset, sample});
+        }
+    }
+    if (sources.empty()) {
+        done(std::move(samples));
+        return;
+    }
+    std::ranges::stable_sort(sources, {}, &Source::buffer);
+    const auto staging = staging_pool.Request(sources.size() * sizeof(u32), VideoCore::MemoryType::HostCached, 16, true);
+    std::vector<vk::BufferCopy> copies;
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        copies.push_back({sources[i].offset, staging.offset + i * sizeof(u32), sizeof(u32)});
+        if (i + 1 == sources.size() || sources[i + 1].buffer != sources[i].buffer) {
+            runtime.CopyBuffer(sources[i].buffer, staging.buffer, copies);
+            copies.clear();
+        }
+    }
+    scheduler.DeferPriorityOperation(
+        [this, staging, sources = std::move(sources), samples = std::move(samples), done = std::move(done)]() mutable {
+            staging.Invalidate();
+            for (std::size_t i = 0; i < sources.size(); ++i) {
+                auto& sample = samples[sources[i].sample];
+                std::memcpy(&sample.count, staging.mapped + i * sizeof(u32), sizeof(u32));
+                sample.from_gpu = true;
+            }
+            staging_pool.FreeDeferred(staging);
+            done(std::move(samples));
+        });
+}
+
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForDiagnostics(VAddr device_addr, u32 size) {
     if (size == 0 || !memory->IsValidGpuMapping(device_addr, size) ||
         (!IsRegionGpuModified(device_addr, size) && !IsRegionCpuModified(device_addr, size))) {

@@ -61,6 +61,13 @@ int alngpu_session_always_focused(void);
 uint32_t alngpu_options_shortcut_buttons(void);
 /* The SDL scancode of the Visual Diagnostics shortcut; 0 when it is Off. */
 int alngpu_visual_diag_key(void);
+/* What src/effect_counts.c asks for an effect's particle count: 1 with *count and the effect's *countdown for the game,
+ * 0 when it keeps its own (effect_counts off). */
+int alngpu_effect_count(uint64_t address, int32_t *countdown, uint32_t guest_value, uint32_t *count);
+/* 1 when effect_counts is on and the renderer copies the counts. Known once alngpu_init returned. */
+int alngpu_effect_counter_pages(void);
+/* The loaded game code, so the log can name what writes to pages the GPU wrote. */
+void alngpu_set_guest_image(const void *image, uint64_t size);
 /* The mouse_enabled setting; known once alngpu_init returned. */
 int alngpu_mouse_enabled(void);
 /* With mouse_enabled: 1, and player 1's right stick towards the cursor as PS4 stick bytes, aimed from the character's place

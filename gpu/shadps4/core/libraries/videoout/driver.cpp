@@ -33,6 +33,8 @@
 #include "aln_stall_probe.h"
 #include "aln_toggles.h"
 #include "aln_visual_diag.h"
+#include "aln_effect_counts.h"
+#include "aln_write_fault_sites.h"
 #include "aln_write_through_stats.h"
 #include "boot_diagnostic.h"
 #include "log_line.h"
@@ -908,7 +910,37 @@ public:
                 AlnStats::present_frame_wait_ns.load(std::memory_order_relaxed)};
     }
 
+    static AlnEffectCounts::Work EffectWork() {
+        const AlnPerf::Metrics m = PerfMetrics();
+        return {AlnStats::guest_flip_requests.load(std::memory_order_relaxed), m[AlnPerf::Dispatches],
+                AlnVisualDiag::counters[std::size_t(AlnVisualDiag::Count::GdsDispatches)].load(std::memory_order_relaxed),
+                m[AlnPerf::ReadbackWaits], m[AlnPerf::ReadbackWaitNs], m[AlnPerf::GpuBusyNs]};
+    }
+
+    // Every 10 seconds.
+    void ReportEffects(std::chrono::steady_clock::time_point now) {
+        const bool fix = AlnSettings::Get().effect_counts;
+        const double seconds = std::chrono::duration<double>(now - effects_from_).count();
+        if (seconds < 10.0) {
+            return;
+        }
+        const auto totals = AlnEffectCounts::mirror.Take();
+        const auto work = EffectWork();
+        const auto window = AlnEffectCounts::Since(totals, effects_totals_);
+        const auto done = AlnEffectCounts::Since(work, effects_work_);
+        if (window.reads != 0 && seconds > 0.5) {
+            aln_log_line(stdout, AlnEffectCounts::Line(fix, seconds, window, done).c_str());
+        }
+        if (const auto line = AlnWriteFaultSites::Line(done.frames); !line.empty() && window.reads != 0) {
+            aln_log_line(stdout, line.c_str());
+        }
+        effects_from_ = now;
+        effects_totals_ = totals;
+        effects_work_ = work;
+    }
+
     void Tick(std::chrono::steady_clock::time_point now) {
+        ReportEffects(now);
         const bool write_through = AlnSettings::Get().gpu_write_through.load();
         for (const auto& line : write_through_report_.Poll(now, write_through)) {
             aln_log_line(stdout, line.c_str());
@@ -996,6 +1028,9 @@ private:
     }
 
     AlnFrameReport::SummaryClock clock_;
+    std::chrono::steady_clock::time_point effects_from_{};
+    AlnEffectCounts::Totals effects_totals_{};
+    AlnEffectCounts::Work effects_work_{};
     AlnWriteThroughStats::Reporter write_through_report_;
     AlnVisualDiag::Reporter visual_report_;
     AlnFrameReport::Counters counters_{};

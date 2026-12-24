@@ -109,6 +109,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         if (const int shortcut = aln_options_shortcut_from_key(value.c_str()); shortcut >= 0) {
             v.options_shortcut = shortcut;
         }
+    } else if (key == "effect_counts") {
+        v.effect_counts = ParseBool(value, v.effect_counts);
     } else if (key == "mouse_enabled") {
         v.mouse_enabled = ParseBool(value, v.mouse_enabled);
     } else if (key == "mouse_aim_origin_x") {

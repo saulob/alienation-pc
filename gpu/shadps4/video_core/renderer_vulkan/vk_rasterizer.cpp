@@ -1442,6 +1442,18 @@ void Rasterizer::EndRecordedCommand() {
     }
 }
 
+// The frame's effects are recorded: what their counts hold after it goes to the game as soon as the GPU is there.
+void Rasterizer::CopyEffectCounts() {
+    const u64 frame = AlnEffectCounts::frames_submitted.load(std::memory_order_acquire);
+    const auto addresses = AlnEffectCounts::mirror.Watched(frame);
+    if (addresses.empty()) {
+        return;
+    }
+    buffer_cache.CopyCounts(addresses, [frame](std::vector<AlnEffectCounts::Sample> samples) {
+        AlnEffectCounts::mirror.Publish(frame, samples, AlnEffectCounts::frames_submitted.load(std::memory_order_relaxed));
+    });
+}
+
 void Rasterizer::OnSubmit() {
     DrainDrawPipe();
     early_submit.EndGuestSubmission(
@@ -1458,6 +1470,7 @@ void Rasterizer::OnSubmit() {
         buffer_cache.ProcessFaultBuffer();
     }
     texture_cache.ProcessDownloadImages();
+    CopyEffectCounts();
     texture_cache.RunGarbageCollector();
     runtime.TickFrame();
     buffer_cache.RetireMigratedArenas();

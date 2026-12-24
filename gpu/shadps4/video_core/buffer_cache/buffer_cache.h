@@ -4,6 +4,7 @@
 #pragma once
 
 #include "aln_copy_pool.h"
+#include "aln_effect_counts.h"
 
 #include <atomic>
 #include <array>
@@ -126,6 +127,11 @@ public:
     DiagnosticReadbackCompletion DiagnosticReadback(std::vector<DiagnosticReadbackRequest>& requests,
                                                      std::shared_ptr<DiagnosticResults> results);
     std::pair<const Buffer*, u64> ObtainBufferForDiagnostics(VAddr device_addr, u32 size);
+
+    /// aln: copies the 32-bit value at each address the GPU wrote to, without waiting. `done` gets them once the GPU is
+    /// there, on the scheduler's pending-operations thread; an address the GPU holds no newer data of comes back as such.
+    using CountsDone = std::function<void(std::vector<AlnEffectCounts::Sample>)>;
+    void CopyCounts(std::span<const u64> addresses, CountsDone done);
 
     /// aln: from a guest thread, writes `bytes` when GuestWriteThrough::IsFullOverwrite holds on the GPU thread,
     /// dropping the GPU data they replace instead of downloading it; false when nothing was written.
