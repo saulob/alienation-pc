@@ -612,6 +612,146 @@ void TestMouseAimTuning() {
     CHECK(Aims(FullHd(1260, 240), 185, 13, {.vertical_scale = 200}));
 }
 
+constexpr float kPi = 3.14159265f;
+constexpr float kWeapon = 1.1f;
+
+// A mission camera: looking down at `pitch`, turned by `yaw`, `distance` from the point it looks at. `mirrored` is the other
+// handedness of the world.
+struct TestCamera {
+    float pitch = 48.0f, yaw = 0.0f, fov = 47.0f, distance = 14.0f, aspect = 16.0f / 9.0f;
+    bool mirrored = false;
+    float right[3], forward[2]; ///< on the ground
+    AlnAimWorld world{};
+
+    TestCamera& Look(float at_x, float at_z) {
+        const float p = pitch * kPi / 180.0f, a = yaw * kPi / 180.0f, hand = mirrored ? -1.0f : 1.0f;
+        const float view[3] = {std::sin(a) * std::cos(p), -std::sin(p), std::cos(a) * std::cos(p)};
+        const float up[3] = {std::sin(a) * std::sin(p), std::cos(p), std::cos(a) * std::sin(p)};
+        right[0] = std::cos(a) * hand, right[1] = 0.0f, right[2] = -std::sin(a) * hand;
+        forward[0] = std::sin(a), forward[1] = std::cos(a);
+        const float eye[3] = {at_x - view[0] * distance, -view[1] * distance, at_z - view[2] * distance};
+        const float scale_y = 1.0f / std::tan(fov * kPi / 360.0f), scale_x = scale_y / aspect;
+        float* m = world.clip;
+        m[12] = m[13] = m[15] = 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            m[4 * i] = right[i] * scale_x, m[4 * i + 1] = up[i] * scale_y, m[4 * i + 2] = view[i], m[4 * i + 3] = view[i];
+            m[12] -= eye[i] * m[4 * i], m[13] -= eye[i] * m[4 * i + 1], m[15] -= eye[i] * m[4 * i + 3];
+        }
+        m[14] = m[15] - 0.1f;
+        return *this;
+    }
+    TestCamera& Player(float x, float y, float z) {
+        world.player[0] = x, world.player[1] = y, world.player[2] = z;
+        return *this;
+    }
+};
+
+float DegreesOff(const AlnMouseAim::Stick& stick, float x, float y) {
+    const float sx = static_cast<float>(stick.x) - 127.5f, sy = static_cast<float>(stick.y) - 127.5f;
+    return std::fabs(std::atan2(sx * y - sy * x, sx * x + sy * y)) * 180.0f / kPi;
+}
+
+// The cursor over the spot a weapon pointing in each direction hits: the stick is that direction, wherever the character
+// stands on screen and whichever way the camera looks. From a fixed origin it is far off as soon as the camera stays behind.
+void TestMouseAimInTheWorld() {
+    float worst = 0.0f, worst_fixed = 0.0f;
+    int missing = 0;
+    for (const bool mirrored : {false, true}) {
+        for (const float yaw : {0.0f, 45.0f, 135.0f, -100.0f}) {
+            for (const float pitch : {35.0f, 48.0f, 70.0f}) {
+                for (const auto& [side, ahead] : {std::pair{0.0f, 0.0f}, {8.0f, 0.0f}, {-9.0f, 3.0f}, {2.0f, -4.0f}, {5.0f, 5.0f}}) {
+                    TestCamera camera{.pitch = pitch, .yaw = yaw, .mirrored = mirrored, .right = {}, .forward = {}};
+                    camera.Look(120.0f, -340.0f);
+                    camera.Player(120.0f + side * camera.right[0] + ahead * camera.forward[0], 0.0f,
+                                  -340.0f + side * camera.right[2] + ahead * camera.forward[1]);
+                    for (int degrees = 0; degrees < 360; degrees += 10) {
+                        const float x = std::sin(static_cast<float>(degrees) * kPi / 180.0f);
+                        const float y = -std::cos(static_cast<float>(degrees) * kPi / 180.0f);
+                        AlnAimWorld target = camera.world;
+                        target.player[0] += 3.5f * (x * camera.right[0] - y * camera.forward[0]);
+                        target.player[2] += 3.5f * (x * camera.right[2] - y * camera.forward[1]);
+                        auto cursor = AlnMouseAim::OnScreen(target, kWeapon);
+                        if (!cursor) {
+                            ++missing;
+                            continue;
+                        }
+                        cursor->aspect = camera.aspect;
+                        const auto aim = AlnMouseAim::StickInWorld(*cursor, camera.world, kWeapon);
+                        if (!aim.usable || !aim.stick) {
+                            ++missing;
+                            continue;
+                        }
+                        worst = std::max(worst, DegreesOff(*aim.stick, x, y));
+                        if (const auto fixed = AlnMouseAim::StickFrom(*cursor, {50, 41, 145}); fixed && side == 8.0f) {
+                            worst_fixed = std::max(worst_fixed, DegreesOff(*fixed, x, y));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("mouse aiming in the world: at most %.2f degrees off, from the fixed origin %.0f\n", worst, worst_fixed);
+    CHECK(missing == 0);
+    CHECK(worst < 0.6f && worst_fixed > 60.0f);
+}
+
+// Uneven ground, a weapon height that is off, the character under the cursor, and a cursor over no ground.
+void TestMouseAimWorldLimits() {
+    TestCamera camera{.right = {}, .forward = {}};
+    camera.Look(0.0f, 0.0f).Player(0.0f, 0.0f, 0.0f);
+    const auto origin = AlnMouseAim::OnScreen(camera.world, kWeapon);
+    const auto feet = AlnMouseAim::OnScreen(camera.world, 0.0f);
+    CHECK(origin && feet && std::fabs(feet->across - 0.5f) < 1e-4f && std::fabs(feet->down - 0.5f) < 1e-4f);
+    CHECK(origin->down < feet->down && std::fabs(origin->across - 0.5f) < 1e-4f);
+    AlnMouseAim::Spot cursor = *origin;
+    cursor.aspect = camera.aspect;
+    auto aim = AlnMouseAim::StickInWorld(cursor, camera.world, kWeapon);
+    CHECK(aim.usable && !aim.stick && std::fabs(aim.origin.down - origin->down) < 1e-6f);
+    cursor.across += 0.02f;
+    aim = AlnMouseAim::StickInWorld(cursor, camera.world, kWeapon);
+    CHECK(aim.usable && aim.stick && aim.stick->x == 255 && std::abs(aim.stick->y - 128) <= 1);
+
+    // The camera follows a character on higher ground: the same picture, the same answer.
+    TestCamera high = camera;
+    high.world.clip[12] -= 20.0f * high.world.clip[4];
+    high.world.clip[13] -= 20.0f * high.world.clip[5];
+    high.world.clip[15] -= 20.0f * high.world.clip[7];
+    high.Player(0.0f, 20.0f, 0.0f);
+    const auto same = AlnMouseAim::StickInWorld({0.8f, 0.3f, camera.aspect}, high.world, kWeapon);
+    const auto level = AlnMouseAim::StickInWorld({0.8f, 0.3f, camera.aspect}, camera.world, kWeapon);
+    CHECK(same.usable && level.usable && same.stick && level.stick && same.stick->x == level.stick->x && same.stick->y == level.stick->y);
+
+    // Off by 30 cm in the weapon's height costs little.
+    float worst = 0.0f;
+    for (int degrees = 0; degrees < 360; degrees += 5) {
+        const float a = static_cast<float>(degrees) * kPi / 180.0f;
+        const AlnMouseAim::Spot at{0.5f + 0.35f * std::cos(a) / camera.aspect, origin->down + 0.35f * std::sin(a), camera.aspect};
+        const auto right_height = AlnMouseAim::StickInWorld(at, camera.world, kWeapon);
+        const auto wrong_height = AlnMouseAim::StickInWorld(at, camera.world, kWeapon + 0.3f);
+        CHECK(right_height.stick && wrong_height.stick);
+        if (right_height.stick && wrong_height.stick) {
+            worst = std::max(worst, DegreesOff(*wrong_height.stick, static_cast<float>(right_height.stick->x) - 127.5f,
+                                               static_cast<float>(right_height.stick->y) - 127.5f));
+        }
+    }
+    std::printf("weapon height off by 30 cm: at most %.1f degrees\n", worst);
+    CHECK(worst < 6.0f);
+
+    // A flat camera sees the horizon: above it, behind the camera and straight down there is no answer, never a wrong one.
+    TestCamera flat{.pitch = 10.0f, .right = {}, .forward = {}};
+    flat.Look(0.0f, 0.0f).Player(0.0f, 0.0f, 0.0f);
+    CHECK(!AlnMouseAim::StickInWorld({0.5f, 0.05f, flat.aspect}, flat.world, kWeapon).usable);
+    CHECK(AlnMouseAim::StickInWorld({0.5f, 0.9f, flat.aspect}, flat.world, 0.0f).usable);
+    flat.Player(0.0f, 0.0f, -40.0f);
+    CHECK(!AlnMouseAim::StickInWorld({0.5f, 0.9f, flat.aspect}, flat.world, kWeapon).usable);
+    TestCamera down{.pitch = 90.0f, .right = {}, .forward = {}};
+    down.Look(0.0f, 0.0f).Player(0.0f, 0.0f, 0.0f);
+    down.world.clip[3] = down.world.clip[11] = 0.0f;
+    CHECK(!AlnMouseAim::StickInWorld({0.7f, 0.7f, down.aspect}, down.world, kWeapon).usable);
+    CHECK(!AlnMouseAim::StickInWorld({std::nanf(""), 0.5f, camera.aspect}, camera.world, kWeapon).stick);
+    CHECK(!AlnMouseAim::StickInWorld({0.7f, 0.7f, camera.aspect}, AlnAimWorld{}, kWeapon).usable);
+}
+
 void TestMouseAimWiring() {
     const std::string window = ReadSource("gpu/shim/window.cpp");
     CHECK(Contains(window, "void WindowSDL::UpdateCursor() {\n    if (AlnSettings::Get().mouse_enabled) {\n        return;"));
@@ -619,12 +759,15 @@ void TestMouseAimWiring() {
     CHECK(Contains(window, "    UpdateCursor();\n    UpdateMouse();\n    return is_open;"));
     // After the gamepad's right stick and the keys, and below the returns for a menu or an unfocused window.
     const std::string pad = ReadSource("src/runtime_pad.c");
-    const std::size_t aim = pad.find("if (d->right_x==128 && d->right_y==128) alngpu_mouse_aim_stick(&d->right_x,&d->right_y);");
+    const std::size_t aim = pad.find("if (d->right_x==128 && d->right_y==128) {\n        AlnAimWorld world;\n"
+                                     "        alngpu_mouse_aim_stick(aim_world_read(&world) ? &world : NULL,&d->right_x,&d->right_y);");
     CHECK(aim != std::string::npos && Count(pad, "alngpu_mouse_aim_stick") == 1);
     for (const char* earlier : {"if (alngpu_overlay_captures_input()) return; /* settings menu open", "    if (away) return;",
                                 "SDL_GAMEPAD_AXIS_RIGHTY", "ALN_KEY_RIGHT_STICK_DOWN"}) {
         CHECK(pad.find(earlier) < aim);
     }
+    // Without the setting the game's camera code stays as it is.
+    CHECK(Contains(ReadSource("src/loader.c"), "if (aim_camera_bytes && alngpu_mouse_enabled())\n        aim_camera_install("));
     // The game shoots with R2 and hits with R1.
     CHECK(Contains(pad, "(held & SDL_BUTTON_LMASK ? BTN_R2 : 0u)|(held & SDL_BUTTON_RMASK ? BTN_R1 : 0u)"));
 }
@@ -674,6 +817,8 @@ int main() {
     TestMouseAimDeadRadius();
     TestMouseAimFollowsTheImage();
     TestMouseAimTuning();
+    TestMouseAimInTheWorld();
+    TestMouseAimWorldLimits();
     TestMouseAimWiring();
     TestNoSecondGamepadPath();
     std::printf("%d checks, %d failed\n", g_checks, g_failures);

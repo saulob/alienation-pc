@@ -117,6 +117,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.mouse_aim_origin_y = std::clamp(ParseInt(value, 50), 0, 100);
     } else if (key == "mouse_aim_vertical_scale") {
         v.mouse_aim_vertical_scale = std::clamp(ParseInt(value, 100), 50, 200);
+    } else if (key == "mouse_aim_height") {
+        v.mouse_aim_height = std::clamp(ParseInt(value, 110), 0, 300);
     }
 }
 
