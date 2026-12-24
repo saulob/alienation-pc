@@ -2,6 +2,7 @@
  * port's libScePad and libSceUserService, the way the game's user manager and pad binder use them (docs/ONLINE.md
  * "Local co-op"): user 1 from the start, a LOGIN event when a controller first takes a slot, scePadOpen per logged-in
  * user, OPTIONS on another controller to join, up to four players. */
+#include "aln_aim_world.h"
 #include "runtime.h"
 #include "aln_noclip_input.h"
 #include "aln_pad_axes.h"
@@ -50,7 +51,13 @@ static int visual_diag_key=SDL_SCANCODE_F3;
 int alngpu_visual_diag_key(void) { return visual_diag_key; }
 static int mouse_aims;
 static uint8_t mouse_stick_x, mouse_stick_y;
-int alngpu_mouse_aim_stick(uint8_t *x, uint8_t *y) {
+static int world_known, world_given;
+int aim_world_read(AlnAimWorld *out) {
+    if (world_known) { memset(out,0,sizeof(*out)); out->player[0]=42.f; }
+    return world_known;
+}
+int alngpu_mouse_aim_stick(const AlnAimWorld *world, uint8_t *x, uint8_t *y) {
+    world_given=world ? (world->player[0]==42.f ? 1 : -1) : 0;
     if (mouse_aims) { *x=mouse_stick_x; *y=mouse_stick_y; }
     return mouse_aims;
 }
@@ -312,6 +319,11 @@ static void mouse_aim_tests(Virtual v, int32_t handle, int32_t other) {
     CHECK(same_sticks(sticks(handle),centre));
     mouse_aims=1; mouse_stick_x=218; mouse_stick_y=37;
     CHECK(same_sticks(sticks(handle),aimed) && same_sticks(sticks(other),centre));
+    CHECK(world_given==0); /* no mission: the fixed origin */
+    world_known=1;
+    CHECK(same_sticks(sticks(handle),aimed) && world_given==1);
+    world_known=0;
+    CHECK(same_sticks(sticks(handle),aimed) && world_given==0);
 
     CHECK(SDL_SetJoystickVirtualAxis(v.joystick,SDL_GAMEPAD_AXIS_RIGHTX,-32768));
     SDL_UpdateJoysticks();

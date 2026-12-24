@@ -375,8 +375,12 @@ extern "C" int alngpu_visual_diag_key(void) {
     return AlnSettings::Get().visual_diag_key;
 }
 
-extern "C" int alngpu_mouse_aim_stick(uint8_t* x, uint8_t* y) {
-    return g_window && g_window->MouseAimStick(*x, *y) ? 1 : 0;
+extern "C" int alngpu_mouse_enabled(void) {
+    return AlnSettings::Get().mouse_enabled ? 1 : 0;
+}
+
+extern "C" int alngpu_mouse_aim_stick(const AlnAimWorld* world, uint8_t* x, uint8_t* y) {
+    return g_window && g_window->MouseAimStick(world, *x, *y) ? 1 : 0;
 }
 
 extern "C" uint32_t alngpu_mouse_buttons(void) {

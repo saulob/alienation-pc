@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "alngpu.h"
+#include "aim_camera.h"
 #include "aln_keys.h"
 #include "aln_noclip_input.h"
 #include "aln_options_shortcut.h"
@@ -407,7 +408,10 @@ static void sample_host(int slot, PadData *d, bool away) {
     aln_key_axis(&d->right_x,k[keys.scancode[ALN_KEY_RIGHT_STICK_LEFT]],k[keys.scancode[ALN_KEY_RIGHT_STICK_RIGHT]]);
     aln_key_axis(&d->right_y,k[keys.scancode[ALN_KEY_RIGHT_STICK_UP]],k[keys.scancode[ALN_KEY_RIGHT_STICK_DOWN]]);
     /* The mouse aims only while the gamepad and the keys leave the right stick centred. */
-    if (d->right_x==128 && d->right_y==128) alngpu_mouse_aim_stick(&d->right_x,&d->right_y);
+    if (d->right_x==128 && d->right_y==128) {
+        AlnAimWorld world;
+        alngpu_mouse_aim_stick(aim_world_read(&world) ? &world : NULL,&d->right_x,&d->right_y);
+    }
 }
 
 /* ALN_PAD_FILE=<file>: scripted input for automated runs. The file holds whitespace-separated
