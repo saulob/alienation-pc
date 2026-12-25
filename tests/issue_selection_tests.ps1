@@ -56,6 +56,17 @@ try {
     }
     Check ([regex]::Matches($mutants, '(?m)^    mutant\(').Count -eq 38) 'as many counter-proofs as the generator writes'
 
+    $issue = Get-RegisteredIssue $registry 5
+    $names = Get-SuiteNames $issue.Suites
+    $targets = 'aln-issue5-frame-pacing-tests', 'aln-frame-pacing-tests --issue5', 'aln-present-tests --issue5', 'aln-stepper-diag-tests'
+    Check (($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "issue 5 has exactly its suites, on both platforms: $($names -join '|')"
+    $written = [regex]::Matches((Read-Text (Join-Path $root 'tests\issue5_mutants.cmake')), '(?m)^mutant\(').Count
+    $proofs = [regex]::Matches((Read-Text (Join-Path $root 'tests\issue5_frame_pacing_tests.cpp')), '(?ms)^const CounterProof Proofs\[\] = \{\n(.*?)^\};')[0].Groups[1].Value
+    Check ($issue.Suites[0].Mutations -eq $written -and [regex]::Matches($proofs, '(?m)^    \{"').Count -eq $written) "with as many counter-proofs as the generator writes: $written"
+    foreach ($suite in 'frame_pacing_tests.cpp', 'present_tests.cpp') { Check ((Read-Text (Join-Path $root "tests\$suite")).Contains('"--issue5"')) "$suite takes the selector" }
+    $names = Get-SuiteNames (Get-RegisteredIssues $registry 5, 13).Suites
+    Check ($names.Count -eq 14 -and @($names | Select-Object -Unique).Count -eq 14) "with issue 13, the suites of both: $($names -join '|')"
+
     $issue = Get-RegisteredIssue $registry 13
     $names = Get-SuiteNames $issue.Suites
     $targets = 'aln-issue13-memory-coherence-tests', 'aln-issue13-readback-tests', 'aln-issue13-performance-tests'

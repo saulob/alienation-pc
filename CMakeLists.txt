@@ -643,6 +643,26 @@ foreach(target aln-issue13-memory-coherence-tests aln-issue13-readback-tests aln
     target_link_libraries(${target} PRIVATE Threads::Threads)
 endforeach()
 
+# Issue #5 (tools/test.ps1 -Issue 5): a frame's way from the game to the screen in simulated time, through the production
+# pacing classes, and generated copies of them with one change each that have to be noticed. No engine and no Vulkan; not
+# part of the default build.
+set(ISSUE5_MUTANTS ${CMAKE_BINARY_DIR}/generated/issue5/pacing_mutants.cpp)
+set(ISSUE5_SOURCES tests/issue5_mutants.cmake tests/mutants.cmake gpu/shim/aln_flip_slots.h gpu/shim/aln_present.h
+    gpu/shim/aln_frame_pacing.h gpu/shim/aln_pacing_stats.h)
+list(TRANSFORM ISSUE5_SOURCES PREPEND ${CMAKE_SOURCE_DIR}/)
+add_custom_command(OUTPUT ${ISSUE5_MUTANTS}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT=${ISSUE5_MUTANTS}
+            -P ${CMAKE_SOURCE_DIR}/tests/issue5_mutants.cmake
+    DEPENDS ${ISSUE5_SOURCES}
+    COMMENT "Generating the issue #5 counter-proofs"
+    VERBATIM)
+add_executable(aln-issue5-frame-pacing-tests EXCLUDE_FROM_ALL tests/issue5_frame_pacing_tests.cpp ${ISSUE5_MUTANTS})
+set_target_properties(aln-issue5-frame-pacing-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-issue5-frame-pacing-tests PRIVATE gpu/shim gpu/shadps4 tests src)
+target_compile_definitions(aln-issue5-frame-pacing-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(aln-issue5-frame-pacing-tests PRIVATE -Wall -Wextra)
+target_link_libraries(aln-issue5-frame-pacing-tests PRIVATE Threads::Threads)
+
 # Focused tests of the local VK_EXT_device_fault vendor binary artifact (tools/test.ps1); no Vulkan device.
 add_executable(aln-gpu-fault-artifact-tests EXCLUDE_FROM_ALL tests/gpu_fault_artifact_tests.cpp
     src/gpu_fault_artifact.c)

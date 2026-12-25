@@ -1,6 +1,36 @@
 {
   "issues": [
     {
+      "number": 5,
+      "title": "Slow motion and lost frames, mainly on Linux with Intel graphics",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue5-frame-pacing-tests",
+          "description": "frames, presents and game speed before and after for 8 to 40 ms of work in every mode, the reported rates, late frames, stalls, an outside limit and two simulated hours; submissions and flips on real threads",
+          "mutations": 17,
+          "minChecks": 1600
+        },
+        {
+          "target": "aln-frame-pacing-tests",
+          "arguments": ["--issue5"],
+          "description": "the earlier fixes: 30 never halves a slow game, repeats follow the display, game frames and presents counted apart, the pacing calls in the video-out driver",
+          "minChecks": 160
+        },
+        {
+          "target": "aln-present-tests",
+          "arguments": ["--issue5"],
+          "description": "present mode, flips held back only under Gamescope and only by queued new frames",
+          "minChecks": 28
+        },
+        {
+          "target": "aln-stepper-diag-tests",
+          "description": "game steps, skipped steps and game speed as the log reports them, at the stepper of each build",
+          "minChecks": 30
+        }
+      ]
+    },
+    {
       "number": 11,
       "title": "Remnant artifacting upon picking up items",
       "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],

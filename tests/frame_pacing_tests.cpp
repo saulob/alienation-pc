@@ -30,10 +30,12 @@
 
 namespace {
 
+int g_checks = 0;
 int g_failures = 0;
 
 #define CHECK(cond)                                             \
     do {                                                        \
+        ++g_checks;                                             \
         if (!(cond)) {                                          \
             std::printf("FAIL line %d: %s\n", __LINE__, #cond); \
             ++g_failures;                                       \
@@ -725,10 +727,13 @@ void TestVblankLeadIsTheSameAtEveryRate() {
 
 void TestWiring() {
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
-    CHECK(InOrder(driver, "flip_filter.Presents(AlnSettings::Get().frame_rate.load(), req.port->vblank_status.count);",
+    CHECK(InOrder(driver, "flip_filter.Presents(AlnSettings::Get().frame_rate.load(), slot.vblank);",
                   "presenter->RetireFrame(frame);"));
-    CHECK(InOrder(driver, "new_frame = true;", "Flip(request);"));
-    CHECK(Contains(driver, "if (vblank_status.count % (main_port.flip_rate + 1) == 0 && !FlipWaitsForPresenter()) {"));
+    CHECK(InOrder(driver, "new_frame = true;", "Flip(request, flip_slot);"));
+    CHECK(Contains(driver, "flips.AtVblank(\n            vblank_status.count, main_port.flip_rate, tick_start, "
+                           "[this] { return FlipWaitsForPresenter(); },"));
+    CHECK(Contains(ReadSource("gpu/shim/aln_flip_slots.h"),
+                   "const bool due = vblank % (static_cast<std::uint64_t>(flip_rate) + 1) == 0;"));
     CHECK(Contains(driver, "repeats = AlnFramePacing::RepeatPlan{cadence, EmulatorSettings.GetVblankFrequency()};"));
     CHECK(InOrder(driver, "main_port.vblank_cv.notify_all();",
                   "repeats.BeginInterval(tick_start, vblank_period, new_frame);"));
@@ -1708,14 +1713,16 @@ void Test8ewf87Wiring() {
     CHECK(InOrder(driver, "VideoOutDriver::~VideoOutDriver() {", "aln_boot_diag_set_videoout_probe(nullptr);"));
     CHECK(InOrder(driver, "bool VideoOutDriver::DescribeFlipStall(",
                   "std::unique_lock lock{main_port.port_mutex, std::try_to_lock}"));
-    CHECK(InOrder(driver, "std::unique_lock lock{mutex, std::try_to_lock}",
+    // The count of queued flips is read without the lock that is held while one of them completes.
+    CHECK(InOrder(driver, "state.requests = AlnFlipSlots::pace.ready.load(std::memory_order_relaxed);",
                   "std::unique_lock lock{swap_mutex, std::try_to_lock}"));
     CHECK(InOrder(driver, "AlnFlipStall::NoteDeferral(false);\n            return false;",
-                  "AlnFlipStall::NoteDeferral(true);\n    std::scoped_lock lock{mutex};"));
-    CHECK(InOrder(driver, "swap_busy = true;",
+                  "AlnFlipStall::NoteDeferral(true);\n    if (AlnFlipSlots::pace.ready.load("));
+    CHECK(InOrder(driver, "work = swap_queue.Take();",
                   "const AlnFlipStall::Waiting busy{AlnFlipStall::swap_busy_since_ns};\n        work();"));
-    CHECK(InOrder(driver, "void VideoOutDriver::Flip(const Request& req) {", "AlnFlipStall::flip_taken_ns.store("));
-    CHECK(InOrder(driver, "requests.push({", "AlnFlipStall::request_pushed_ns.store("));
+    CHECK(InOrder(driver, "bool VideoOutDriver::Flip(const Request& req, const AlnFlipSlots::Slot& slot) {",
+                  "AlnFlipStall::flip_taken_ns.store("));
+    CHECK(InOrder(driver, "flips.Push({", "AlnFlipStall::request_pushed_ns.store("));
     CHECK(InOrder(driver, "repeats = AlnFramePacing::RepeatPlan{cadence,", "repeat_cadence.store(cadence"));
     const std::string liverpool = ReadSource("gpu/shadps4/video_core/amdgpu/liverpool.cpp");
     CHECK(InOrder(liverpool, "const AlnFlipStall::Waiting label_wait{AlnFlipStall::label_wait_since_ns};",
@@ -1968,18 +1975,47 @@ void TestIssue5WindowCloseSummary() {
 
 void TestIssue5FlipFilterWiring() {
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
-    CHECK(InOrder(driver, "void VideoOutDriver::Flip(const Request& req) {",
-                  "flip_filter.Presents(AlnSettings::Get().frame_rate.load(), req.port->vblank_status.count);"));
-    // The count is that of the vblank taking the flip: it advances only after the flip.
-    CHECK(InOrder(driver, "Flip(request);", "vblank_status.count++;"));
+    CHECK(InOrder(driver, "bool VideoOutDriver::Flip(const Request& req, const AlnFlipSlots::Slot& slot) {",
+                  "flip_filter.Presents(AlnSettings::Get().frame_rate.load(), slot.vblank);"));
+    // The count is that of the vblank whose slot the flip takes, also when the flip completes after it.
+    CHECK(InOrder(driver, "flips.AtVblank(\n            vblank_status.count,", "vblank_status.count++;"));
+    CHECK(InOrder(ReadSource("gpu/shim/aln_flip_slots.h"), "vblank_ = vblank;", "const Slot slot{vblank_,"));
     CHECK(!Contains(driver, "flips_consumed") && !Contains(ReadSource("gpu/shim/aln_frame_pacing.h"), "PresentsFlip"));
     CHECK(Contains(ReadSource("gpu/shadps4/core/libraries/videoout/driver.h"),
-                   "AlnFramePacing::FlipFilter flip_filter; ///< present thread only"));
+                   "AlnFramePacing::FlipFilter flip_filter; ///< inside flips only: one flip at a time"));
 }
 
 } // namespace
 
-int main() {
+int Report() {
+    if (g_failures) {
+        std::printf("%d check(s) failed\n", g_failures);
+        return 1;
+    }
+    std::printf("frame pacing tests passed, %d checks\n", g_checks);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    TestIssue5PlayerNumbers();
+    TestIssue5ThirtyKeepsSixtyFlips();
+    TestIssue5CounterSemantics();
+    TestIssue5DisplayCap();
+    TestIssue5UnlimitedLoad();
+    TestIssue5SlowMotionFollowsTheFrameRate();
+    TestIssue5SummaryLine();
+    TestIssue5CounterWiring();
+    TestIssue5StepperGameSpeed();
+    TestIssue5StepperReportRate();
+    TestIssue5ThirtyNeverHalvesASlowGame();
+    TestIssue5PacingMatrix();
+    TestIssue5ThreeRates();
+    TestIssue5WindowCloseSummary();
+    TestIssue5FlipFilterWiring();
+    TestWiring();
+    if (argc == 2 && std::string(argv[1]) == "--issue5") {
+        return Report();
+    }
     TestModeTable();
     TestParseFrameRate();
     TestOriginalRateAddsNothing();
@@ -2004,19 +2040,8 @@ int main() {
     TestRateChangesWhilePlaying();
     TestFasterGuestFlipsWouldSpeedUpTheGame();
     TestVblankLeadIsTheSameAtEveryRate();
-    TestWiring();
     TestGamescopePresentsFollowTheDisplay();
-    TestIssue5PlayerNumbers();
-    TestIssue5ThirtyKeepsSixtyFlips();
-    TestIssue5CounterSemantics();
-    TestIssue5DisplayCap();
-    TestIssue5UnlimitedLoad();
-    TestIssue5SlowMotionFollowsTheFrameRate();
-    TestIssue5SummaryLine();
-    TestIssue5CounterWiring();
     TestCountersAtNinety();
-    TestIssue5StepperGameSpeed();
-    TestIssue5StepperReportRate();
     TestBctmsrPresentationKeepsGameSpeed();
     TestBctmsrWaitSummaryLine();
     TestBctmsrWaitSiteOverflow();
@@ -2036,15 +2061,5 @@ int main() {
     Test8ewf87FlipStallLine();
     Test8ewf87Wiring();
     TestExmwmnFaultMark();
-    TestIssue5ThirtyNeverHalvesASlowGame();
-    TestIssue5PacingMatrix();
-    TestIssue5ThreeRates();
-    TestIssue5WindowCloseSummary();
-    TestIssue5FlipFilterWiring();
-    if (g_failures) {
-        std::printf("%d check(s) failed\n", g_failures);
-        return 1;
-    }
-    std::printf("frame pacing tests passed\n");
-    return 0;
+    return Report();
 }

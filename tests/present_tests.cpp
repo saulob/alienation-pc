@@ -15,10 +15,12 @@
 
 namespace {
 
+int g_checks = 0;
 int g_failures = 0;
 
 #define CHECK(cond)                                                      \
     do {                                                                 \
+        ++g_checks;                                                      \
         if (!(cond)) {                                                   \
             std::printf("FAIL line %d: %s\n", __LINE__, #cond);          \
             ++g_failures;                                                \
@@ -208,7 +210,9 @@ void TestFlipPacingIsGamescopeOnly() {
                            "    if (!AlnPresent::GamescopeSession()) {\n"
                            "        return false;\n"
                            "    }\n"));
-    CHECK(Contains(driver, "&& !FlipWaitsForPresenter()) {"));
+    // Both ways a flip can complete ask it: at the vblank and right after a late frame.
+    CHECK(InOrder(driver, "flips.AtReady(", "return FlipWaitsForPresenter();"));
+    CHECK(InOrder(driver, "flips.AtVblank(", "return FlipWaitsForPresenter();"));
     // One Gamescope detection: nothing else reads its variable.
     const char* users[] = {"gpu/shadps4/core/libraries/videoout/driver.cpp",
                            "gpu/shadps4/video_core/renderer_vulkan/vk_swapchain.cpp", "gpu/shim/window.cpp",
@@ -218,6 +222,38 @@ void TestFlipPacingIsGamescopeOnly() {
     }
     CHECK(Contains(ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_swapchain.cpp"),
                    "gamescope{AlnPresent::GamescopeSession()}"));
+}
+
+void TestSwapQueueBacklog() {
+    AlnPresent::SwapQueue<int> queue;
+    CHECK(queue.Empty() && !queue.FlipQueued());
+
+    // A queued redraw is work for the swap thread but no backlog for the flip gate.
+    CHECK(queue.PushRedraw(1));
+    CHECK(!queue.Empty() && !queue.FlipQueued());
+    CHECK(!queue.PushRedraw(2) && queue.Size() == 1);
+
+    queue.PushFlip(3);
+    CHECK(queue.FlipQueued() && queue.Size() == 2);
+    CHECK(queue.Take() == 1 && queue.FlipQueued());
+    queue.Finished();
+    CHECK(queue.Take() == 3 && !queue.FlipQueued() && queue.Empty());
+
+    // A running flip keeps redraws out; the next flip queues behind it and is the backlog.
+    CHECK(!queue.PushRedraw(4));
+    queue.PushFlip(5);
+    CHECK(queue.FlipQueued());
+    queue.Finished();
+    CHECK(!queue.PushRedraw(6));
+    CHECK(queue.Take() == 5);
+    queue.Finished();
+    CHECK(queue.PushRedraw(7) && !queue.FlipQueued());
+}
+
+void TestFlipGateCountsOnlyFlips() {
+    const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
+    CHECK(InOrder(driver, "bool VideoOutDriver::FlipWaitsForPresenter() {", "if (!swap_queue.FlipQueued()) {"));
+    CHECK(InOrder(driver, "swap_queue.Finished();", "work = swap_queue.Take();"));
 }
 
 void TestSwapchainRecreation() {
@@ -708,15 +744,29 @@ void TestBctmsrPresenterWiring() {
     CHECK(Contains(presenter, "AlnPresentBlit::FrameSize(width, height, expected_ratio.load("));
 }
 
-int main() {
+int Report() {
+    if (g_failures) {
+        std::printf("%d present test(s) failed\n", g_failures);
+        return 1;
+    }
+    std::printf("present tests passed, %d checks\n", g_checks);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    TestPresentMode();
+    TestFlipPacingModel();
+    TestFlipPacingIsGamescopeOnly();
+    TestSwapQueueBacklog();
+    TestFlipGateCountsOnlyFlips();
+    if (argc == 2 && std::strcmp(argv[1], "--issue5") == 0) {
+        return Report();
+    }
     TestDefaultImageCount();
     TestGamescopeImageCount();
-    TestPresentMode();
     TestGamescopeDetection();
     TestLatencyTraceSwitch();
     TestSessionDescription();
-    TestFlipPacingModel();
-    TestFlipPacingIsGamescopeOnly();
     TestSwapchainRecreation();
     TestResultClassification();
     TestAcquireSteps();
@@ -737,10 +787,5 @@ int main() {
     TestBctmsrWindowModeSwitches();
     TestBctmsrCoverageProperty();
     TestBctmsrPresenterWiring();
-    if (g_failures) {
-        std::printf("%d present test(s) failed\n", g_failures);
-        return 1;
-    }
-    std::puts("present tests passed");
-    return 0;
+    return Report();
 }

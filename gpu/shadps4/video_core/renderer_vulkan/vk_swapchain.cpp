@@ -11,6 +11,7 @@
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
 #include "aln_present.h"
+#include "aln_pacing_stats.h"
 #include "aln_perf_counters.h"
 #include "aln_settings.h"
 #include "imgui/renderer/imgui_core.h"
@@ -118,6 +119,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
                vk::to_string(format.format), vk::to_string(format.colorSpace), vk::to_string(present_mode),
                vk::to_string(transform), vk::to_string(composite_alpha));
     swapchain = chain;
+    AlnPacingStats::present_mode.store(int(present_mode), std::memory_order_relaxed);
 
     SetupImages();
     RefreshSemaphores();
@@ -162,6 +164,7 @@ bool AcquireHandsOutImage(vk::Result result) {
 
 bool Swapchain::AcquireNextImage() {
     const AlnPerfCounters::Scoped timing{AlnPerfCounters::acquire};
+    const AlnPacingStats::Scoped pacing{AlnPacingStats::Acquire};
     vk::Device device = instance.GetDevice();
     const s32 result = Common::DeviceLost::CallWhileHealthy(
         Common::DeviceLost::Global(), Common::DeviceLost::Operation::AcquireNextImage, "acquire", 0,
@@ -183,6 +186,7 @@ bool Swapchain::AcquireNextImage() {
 
 bool Swapchain::Present() {
     const AlnPerfCounters::Scoped timing{AlnPerfCounters::present};
+    const AlnPacingStats::Scoped pacing{AlnPacingStats::Present};
     const vk::PresentInfoKHR present_info = {
         .waitSemaphoreCount = 1,
         .pWaitSemaphores = &present_ready[image_index],

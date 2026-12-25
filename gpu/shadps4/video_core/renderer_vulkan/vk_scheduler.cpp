@@ -14,6 +14,7 @@
 #include "aln_copy_pool.h"
 #include "aln_draw_load.h"
 #include "aln_flip_stall.h"
+#include "aln_pacing_stats.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "aln_toggles.h"
 #include "startup_phase.h"
@@ -542,7 +543,11 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     if (Common::DeviceLost::IsLost()) {
         Common::DeviceLost::Global().Observe("vkQueueSubmit");
     }
-    std::scoped_lock lk{submit_mutex};
+    std::unique_lock lk{submit_mutex, std::try_to_lock};
+    if (!lk) {
+        const AlnPacingStats::Scoped contended{AlnPacingStats::QueueLock};
+        lk.lock();
+    }
     const u64 signal_value = work_semaphore.NextTick();
 
 #if TRACY_GPU_ENABLED
