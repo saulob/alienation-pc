@@ -1450,7 +1450,7 @@ void Rasterizer::CopyEffectCounts() {
         return;
     }
     buffer_cache.CopyCounts(addresses, [frame](std::vector<AlnEffectCounts::Sample> samples) {
-        AlnEffectCounts::mirror.Publish(frame, samples, AlnEffectCounts::frames_submitted.load(std::memory_order_relaxed));
+        AlnEffectCounts::mirror.Publish(frame, samples);
     });
 }
 

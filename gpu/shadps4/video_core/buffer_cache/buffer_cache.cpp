@@ -17,7 +17,6 @@
 #include "aln_diag_copy.h"
 #include "aln_log_repeat.h"
 #include "aln_toggles.h"
-#include "aln_write_fault_sites.h"
 #include "aln_write_through_stats.h"
 #include "common/alignment.h"
 #include "common/device_lost.h"
@@ -205,14 +204,6 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, BufferReadback cause, 
             stats.invalidate_downloads.fetch_add(1, std::memory_order_relaxed);
         }
         const AlnWriteThroughStats::ScopedNs timer{stats.download_ns};
-        if (cause == BufferReadback::WriteFault) {
-            bool first = true;
-            gpu_modified_ranges.ForEachInRange(Common::AlignDown(device_addr, TRACKER_BYTES_PER_PAGE), TRACKER_BYTES_PER_PAGE,
-                                               [&](VAddr start, VAddr end) {
-                                                   AlnWriteFaultSites::NoteGpuData(device_addr, start, end, first);
-                                                   first = false;
-                                               });
-        }
         // GPU-modified ranges come as many small scattered islands,
         // so the download is widened to a window around the request
         constexpr u64 WindowSize = 512_KB;
@@ -305,14 +296,14 @@ void BufferCache::CopyCounts(std::span<const u64> addresses, CountsDone done) {
     };
     std::vector<Source> sources;
     for (const VAddr address : addresses) {
-        const std::size_t sample = samples.size();
+        if (IsRegionGpuModified(address, sizeof(u32))) {
+            const auto [buffer, offset] = ObtainBufferForDiagnostics(address, sizeof(u32));
+            if (!buffer) {
+                continue; // no answer: the guest's value is not the GPU's
+            }
+            sources.push_back({buffer, offset, samples.size()});
+        }
         samples.push_back({.address = address});
-        if (!IsRegionGpuModified(address, sizeof(u32))) {
-            continue;
-        }
-        if (const auto [buffer, offset] = ObtainBufferForDiagnostics(address, sizeof(u32)); buffer) {
-            sources.push_back({buffer, offset, sample});
-        }
     }
     if (sources.empty()) {
         done(std::move(samples));

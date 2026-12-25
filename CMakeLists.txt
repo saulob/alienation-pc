@@ -617,6 +617,7 @@ target_compile_options(aln-aim-camera-tests PRIVATE -Wall -Wextra -Werror)
 add_executable(aln-effect-counts-tests EXCLUDE_FROM_ALL tests/effect_counts_tests.cpp src/effect_counts.c src/guest_hook.c)
 set_target_properties(aln-effect-counts-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(aln-effect-counts-tests PRIVATE src gpu/shim)
+target_compile_definitions(aln-effect-counts-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_options(aln-effect-counts-tests PRIVATE -Wall -Wextra -Werror)
 
 # Focused tests of the windowed-mode size and centring arithmetic; not part of the default build.

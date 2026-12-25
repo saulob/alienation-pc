@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Guest memcpy, memmove and memset into pages that hold GPU-modified data. Always: a write replacing every GPU-modified
-// page its fault would download skips that download. Developer experiment (ALN_DEV_GPU_WRITE_THROUGH=1): other
-// writes put their bytes in guest memory and upload exactly those bytes to the arena. Free of Vulkan, tested headless.
+// page its fault would download skips that download. What the game first fills its new buffers with (src/effect_counts.h),
+// and as a developer experiment (ALN_DEV_GPU_WRITE_THROUGH=1) every other write: the bytes go into guest memory and
+// exactly those bytes are uploaded to the arena. Free of Vulkan, tested headless.
 #pragma once
 
 #include <algorithm>

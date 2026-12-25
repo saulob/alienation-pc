@@ -30,19 +30,19 @@ typedef struct {
     uint32_t zero; /* `mov qword ptr [rax], 0` of a new counter */
 } EffectCountSites;
 
-/* 1 with *count set when the game should get it; 0 leaves the game's own copy and read alone. *countdown: the frames the
- * effect has left, which may be changed; `guest_value`: the count in guest memory. */
-typedef int (*EffectCountSource)(uint64_t address, int32_t *countdown, uint32_t guest_value, uint32_t *count);
+/* The count the game gets for the effect whose count is at `address`. *countdown: the frames the effect has left, which may
+ * be changed; `guest_value`: the count in guest memory. */
+typedef uint32_t (*EffectCountSource)(uint64_t address, int32_t *countdown, uint32_t guest_value);
+
+/* Writes `size` bytes (zeros without `src`) to a new buffer without waiting for the GPU; 0 leaves it to the game. */
+typedef int (*NewBufferWrite)(void *dst, const void *src, uint64_t size);
 
 /* 0 with *why when the build's code is not the known one or not the only match. Reads only. */
 int effect_counts_locate(const uint8_t *image, uint64_t size, EffectCountSites *sites, const char **why);
 
 size_t effect_counts_stub_bytes(void);
 
-/* Writes `size` bytes (zeros without `src`) to a new buffer without waiting for the GPU; 0 leaves it to the game. */
-typedef int (*NewBufferWrite)(void *dst, const void *src, uint64_t size);
-
-/* Installs the hooks for the counts, and with `write` the ones for the buffers' memory; all of them or none. */
+/* Installs all of it or nothing. `size`: the game's code at the start of the image, where the sites are looked for. */
 int effect_counts_install(uint8_t *image, uint64_t size, uint8_t *stubs, size_t stubs_size, EffectCountSource source,
                           NewBufferWrite write);
 

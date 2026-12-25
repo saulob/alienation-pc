@@ -26,7 +26,6 @@
 #include "aln_png.h"
 #include "aln_settings.h"
 #include "aln_toggles.h"
-#include "aln_write_fault_sites.h"
 #include "aln_write_log.h"
 #include "alngpu.h"
 #include "common/elf_info.h"
@@ -377,34 +376,23 @@ extern "C" int alngpu_visual_diag_key(void) {
     return AlnSettings::Get().visual_diag_key;
 }
 
-extern "C" int alngpu_effect_count(uint64_t address, int32_t* countdown, uint32_t guest_value, uint32_t* count) {
-    const bool fix = AlnSettings::Get().effect_counts && AlnEffectCounts::mirror.Copied();
+extern "C" int alngpu_effect_counts_enabled(void) {
+    return AlnSettings::Get().effect_counts && AlnRenderer::Active() == AlnRenderer::Backend::Vulkan ? 1 : 0;
+}
+
+extern "C" uint32_t alngpu_effect_count(uint64_t address, int32_t* countdown, uint32_t guest_value) {
     const auto answer = AlnEffectCounts::mirror.Read(address, *countdown, guest_value,
-                                                     AlnEffectCounts::frames_submitted.load(std::memory_order_acquire), fix);
-    if (!fix) {
-        return 0;
-    }
-    *count = answer.count;
+                                                     AlnEffectCounts::frames_submitted.load(std::memory_order_acquire));
     if (answer.countdown != 0) {
         *countdown = answer.countdown;
     }
-    return 1;
+    return answer.count;
 }
 
 // The bytes go into guest memory and the GPU's copy of it, in order with the GPU's work and without waiting for it.
-static int WriteNewBuffer(void* dst, const void* src, uint64_t size) {
+extern "C" int alngpu_write_new_buffer(void* dst, const void* src, uint64_t size) {
     auto* r = Core::Memory::Instance()->GetRasterizer();
     return r && r->GuestBulkWrite(reinterpret_cast<VAddr>(dst), src, 0, size, true) ? 1 : 0;
-}
-
-extern "C" AlngpuNewBufferWrite alngpu_new_buffer_write(void) {
-    const bool on = AlnSettings::Get().effect_counts && AlnRenderer::Active() == AlnRenderer::Backend::Vulkan;
-    return on ? WriteNewBuffer : nullptr;
-}
-
-extern "C" void alngpu_set_guest_image(const void* image, uint64_t size) {
-    AlnWriteFaultSites::image_size.store(size, std::memory_order_relaxed);
-    AlnWriteFaultSites::image.store(reinterpret_cast<std::uintptr_t>(image), std::memory_order_relaxed);
 }
 
 extern "C" int alngpu_mouse_enabled(void) {

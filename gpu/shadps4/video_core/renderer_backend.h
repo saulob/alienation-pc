@@ -60,7 +60,8 @@ public:
     virtual u32 ReadDataFromGds(u32 gsd_offset) = 0;
     virtual bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false) = 0;
     /// True when the backend itself wrote a guest memcpy/memmove (source) or memset (value) to
-    /// [dst, dst + size); `write_through` enables the Issue #13 experiment.
+    /// [dst, dst + size); `write_through`: also when it replaces only part
+    /// of the GPU's data (guest_write_through.h).
     virtual bool GuestBulkWrite(VAddr /*dst*/, const void* /*src*/, int /*value*/, u64 /*size*/,
                                 bool /*write_through*/) {
         return false;

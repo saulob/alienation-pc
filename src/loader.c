@@ -1069,12 +1069,10 @@ int main(int argc, char **argv) {
         aim_camera_install(image,size,build_key,
             image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes+ultrawide_camera_bytes+
             custom_value_bytes,aim_camera_bytes);
-    if (effect_count_bytes)
-        effect_counts_install(image,size,
+    if (effect_count_bytes && alngpu_effect_counts_enabled())
+        effect_counts_install(image,!segments[0].address && (segments[0].flags & 1) ? segments[0].size : size,
             image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes+ultrawide_camera_bytes+
-            custom_value_bytes+aim_camera_bytes,effect_count_bytes,alngpu_effect_count,
-            alngpu_new_buffer_write());
-    alngpu_set_guest_image(image,size);
+            custom_value_bytes+aim_camera_bytes,effect_count_bytes,alngpu_effect_count,alngpu_write_new_buffer);
     runtime_cheats_log_state();
     if (known_build)
         stepper_diag_install(image,size,build_key,game_build.label,

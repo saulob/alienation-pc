@@ -67,10 +67,10 @@ struct Values {
     std::atomic<int> mouse_aim_origin_x{50}, mouse_aim_origin_y{50}, mouse_aim_vertical_scale{100};
     // Read once at start: how far above the character's feet the weapon is, in centimetres, where the camera is known.
     std::atomic<int> mouse_aim_height{110};
-    // The game gets the GPU's own particle counts (aln_effect_counts.h), and what the GPU counts with gets
-    // memory pages of its own (src/effect_counts.h). Known at start: the pages are given out as the game loads.
+    // Read once at start: the game gets the GPU's own particle counts (aln_effect_counts.h) and what the GPU writes lies
+    // on pages of its own (src/effect_counts.h). Off leaves the game's code as it is.
     std::atomic<bool> effect_counts{true};
-    // Read once at start: GPU Write-Through (guest_write_through.h), only through the developer switch below.
+    // Read once at start: GPU Write-Through of every write (guest_write_through.h), only through the developer switch below.
     std::atomic<bool> gpu_write_through{false};
 };
 
