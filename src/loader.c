@@ -1073,7 +1073,7 @@ int main(int argc, char **argv) {
         effect_counts_install(image,size,
             image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes+ultrawide_camera_bytes+
             custom_value_bytes+aim_camera_bytes,effect_count_bytes,alngpu_effect_count,
-            alngpu_effect_counter_pages());
+            alngpu_new_buffer_write());
     alngpu_set_guest_image(image,size);
     runtime_cheats_log_state();
     if (known_build)

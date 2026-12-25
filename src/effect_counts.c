@@ -14,20 +14,38 @@ static const char kUse[] = /* the effect in r14: with a countdown left, copy and
     "488b0731f64c89c3ff5028410faf460c4989d8eb";
 static const char kCounter[] = /* append buffer: the CPU heap's allocate(8, 4) for its counter */
     "4989ff488b38488b07ff5020488b184c8d7588ba08000000b9040000004889c64c89f7ff5310";
+static const char kAllocate8[] = /* a buffer's memory: heap->allocate(result, size, 8), then cmp r12, r15 */
+    "488b41107563488b9578ffffffb9080000004c89ffffd04d39fc";
+static const char kAllocate16[] = "488b9578ffffffb9100000004889dfffd04939dc74";
+static const char kFill[] = /* memcpy(the buffer's memory, the contents given, size) */
+    "488d04404989ff488b9578ffffff498b7cc510e8????????eb??90";
+static const char kZero[] = /* the counter's address goes into the buffer's description, then *counter = 0 */
+    "48894120498b8788000000488b402048c70000000000498b8788000000c6402801";
 
 enum {
     COPY_CALL = 0x33,     /* kCopy: the call */
     COUNTER_SIZE = 0x13,  /* kCounter: mov edx, size; mov ecx, alignment */
+    ALLOCATE8 = 0x12,     /* kAllocate8, kAllocate16: mov rdi, result; call rax; cmp */
+    ALLOCATE16 = 0x0c,
+    ALLOCATE_LENGTH = 8,
+    FILL_CALL = 0x13,     /* kFill: the call */
+    ZERO = 0x0f,          /* kZero: mov qword ptr [rax], 0 */
+    ZERO_LENGTH = 7,
+    BUFFER_FLAGS = 0x9c,  /* the buffer object: bit 3 takes its memory from the heap the game writes to */
+    CPU_HEAP = 8,
     PAGE = 4096,          /* what the GPU's writes are tracked by */
     USE_COPIED = 0x26,    /* kUse: after the copy's call */
     EFFECT_COUNTDOWN = 0x130,
     CALL_LENGTH = 5,
     READ_LENGTH = 7,      /* push rbp; mov rbp, rsp; push r14; push rbx */
-    HOOKS = 2,
+    COUNT_HOOKS = 2,
+    HOOKS = 6,
 };
 
 static uintptr_t copied_return;
 static EffectCountSource count_source;
+static NewBufferWrite new_buffer_write;
+static uint64_t zero_sink;
 
 /* The read follows its copy at once on the same thread. */
 static __thread uint64_t read_buffer;
@@ -60,12 +78,19 @@ static uint32_t find_only(const uint8_t *image, uint64_t size, const char *hex) 
 
 int effect_counts_locate(const uint8_t *image, uint64_t size, EffectCountSites *sites, const char **why) {
     const uint32_t copy = find_only(image, size, kCopy), read = find_only(image, size, kRead),
-                   use = find_only(image, size, kUse), counter = find_only(image, size, kCounter);
-    if (!copy || !read || !use || !counter) return *why = "the game's effect code differs", 0;
+                   use = find_only(image, size, kUse), counter = find_only(image, size, kCounter),
+                   allocate8 = find_only(image, size, kAllocate8), allocate16 = find_only(image, size, kAllocate16),
+                   fill = find_only(image, size, kFill), zero = find_only(image, size, kZero);
+    if (!copy || !read || !use || !counter || !allocate8 || !allocate16 || !fill || !zero)
+        return *why = "the game's effect code differs", 0;
     sites->copy = copy + COPY_CALL;
     sites->read = read;
     sites->copied = use + USE_COPIED;
     sites->counter = counter + COUNTER_SIZE;
+    sites->allocate[0] = allocate8 + ALLOCATE8;
+    sites->allocate[1] = allocate16 + ALLOCATE16;
+    sites->fill = fill + FILL_CALL;
+    sites->zero = zero + ZERO;
     return 1;
 }
 
@@ -95,8 +120,30 @@ void GUEST_HOOK_ABI effect_counts_read_hook(GuestRegs *regs) {
     regs->skip = 1;
 }
 
+/* At heap->allocate(result, rsi: heap, rdx: size, rcx: alignment): rdi is still the buffer. */
+void GUEST_HOOK_ABI effect_counts_allocate_hook(GuestRegs *regs) {
+    uint32_t flags;
+    memcpy(&flags, (const void *)(uintptr_t)(regs->rdi + BUFFER_FLAGS), sizeof(flags));
+    if ((flags & CPU_HEAP) || !regs->rdx) return;
+    regs->rdx = (regs->rdx + PAGE - 1) & ~(uint64_t)(PAGE - 1);
+    regs->rcx = PAGE;
+}
+
+void GUEST_HOOK_ABI effect_counts_fill_hook(GuestRegs *regs) {
+    void *const dst = (void *)(uintptr_t)regs->rdi;
+    if (!new_buffer_write || !new_buffer_write(dst, (const void *)(uintptr_t)regs->rsi, regs->rdx)) return;
+    regs->rax = regs->rdi;
+    regs->skip = 1;
+}
+
+/* The game's own store follows and goes nowhere when the counter is written; it loads rax anew after it. */
+void GUEST_HOOK_ABI effect_counts_zero_hook(GuestRegs *regs) {
+    if (new_buffer_write && new_buffer_write((void *)(uintptr_t)regs->rax, NULL, sizeof(uint64_t)))
+        regs->rax = (uintptr_t)&zero_sink;
+}
+
 int effect_counts_install(uint8_t *image, uint64_t size, uint8_t *stubs, size_t stubs_size, EffectCountSource source,
-                          int counter_pages) {
+                          NewBufferWrite write) {
     EffectCountSites sites;
     const char *why = "";
     if (!effect_counts_locate(image, size, &sites, &why)) {
@@ -106,21 +153,28 @@ int effect_counts_install(uint8_t *image, uint64_t size, uint8_t *stubs, size_t 
     GuestHook hooks[HOOKS] = {
         {"effect count: copy", sites.copy, CALL_LENGTH, {0}, effect_counts_copy_hook},
         {"effect count: read", sites.read, READ_LENGTH, {0}, effect_counts_read_hook},
+        {"buffer: allocate, 8", sites.allocate[0], ALLOCATE_LENGTH, {0}, effect_counts_allocate_hook},
+        {"buffer: allocate, 16", sites.allocate[1], ALLOCATE_LENGTH, {0}, effect_counts_allocate_hook},
+        {"buffer: fill", sites.fill, CALL_LENGTH, {0}, effect_counts_fill_hook},
+        {"buffer: zero the counter", sites.zero, ZERO_LENGTH, {0}, effect_counts_zero_hook},
     };
-    for (int i = 0; i < HOOKS; ++i) memcpy(hooks[i].original, image + hooks[i].offset, hooks[i].length);
+    const int count = write ? HOOKS : COUNT_HOOKS;
+    for (int i = 0; i < count; ++i) memcpy(hooks[i].original, image + hooks[i].offset, hooks[i].length);
     size_t bad;
-    const GuestHookStatus status = guest_hooks_install(image, size, 0, NULL, hooks, HOOKS, stubs, stubs_size, &bad);
+    const GuestHookStatus status = guest_hooks_install(image, size, 0, NULL, hooks, (size_t)count, stubs, stubs_size, &bad);
     if (status != GUEST_HOOK_OK) {
         printf("Effects: the particle counts stay as the game reads them: %s\n", guest_hook_status_text(status));
         return 0;
     }
     copied_return = (uintptr_t)(image + sites.copied);
     count_source = source;
-    if (counter_pages) {
+    new_buffer_write = write;
+    if (write) {
         const uint32_t page = PAGE;
         memcpy(image + sites.counter + 1, &page, sizeof(page));
         memcpy(image + sites.counter + 6, &page, sizeof(page));
     }
-    printf("Effects: particle count hooks installed, counters %s\n", counter_pages ? "on pages of their own" : "as the game places them");
+    printf("Effects: particle count hooks installed, buffers and counters %s\n",
+           write ? "on pages of their own" : "as the game places them");
     return 1;
 }

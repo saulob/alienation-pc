@@ -391,8 +391,15 @@ extern "C" int alngpu_effect_count(uint64_t address, int32_t* countdown, uint32_
     return 1;
 }
 
-extern "C" int alngpu_effect_counter_pages(void) {
-    return AlnSettings::Get().effect_counts && AlnRenderer::Active() == AlnRenderer::Backend::Vulkan ? 1 : 0;
+// The bytes go into guest memory and the GPU's copy of it, in order with the GPU's work and without waiting for it.
+static int WriteNewBuffer(void* dst, const void* src, uint64_t size) {
+    auto* r = Core::Memory::Instance()->GetRasterizer();
+    return r && r->GuestBulkWrite(reinterpret_cast<VAddr>(dst), src, 0, size, true) ? 1 : 0;
+}
+
+extern "C" AlngpuNewBufferWrite alngpu_new_buffer_write(void) {
+    const bool on = AlnSettings::Get().effect_counts && AlnRenderer::Active() == AlnRenderer::Backend::Vulkan;
+    return on ? WriteNewBuffer : nullptr;
 }
 
 extern "C" void alngpu_set_guest_image(const void* image, uint64_t size) {

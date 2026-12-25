@@ -17,9 +17,33 @@ namespace AlnWriteFaultSites {
 inline std::atomic<std::uintptr_t> image{0};
 inline std::atomic<std::uint64_t> image_size{0};
 
+/// A write that waited and the closest data of the GPU in its page.
+struct Example {
+    std::atomic<std::uint64_t> address{0}, gpu_start{0}, gpu_end{0};
+
+    void Set(std::uint64_t at, std::uint64_t start, std::uint64_t end) {
+        address.store(at, std::memory_order_relaxed);
+        gpu_start.store(start, std::memory_order_relaxed);
+        gpu_end.store(end, std::memory_order_relaxed);
+    }
+};
+inline Example latest; ///< set by the download a write fault asks for, before the faulting thread goes on
+
+/// Every range of the GPU in the page of `address`, one after the other from `first` on.
+inline void NoteGpuData(std::uint64_t address, std::uint64_t start, std::uint64_t end, bool first) {
+    const auto distance = [address](std::uint64_t from, std::uint64_t to) {
+        return address < from ? from - address : address >= to ? address - to + 1 : 0;
+    };
+    if (first || distance(start, end) < distance(latest.gpu_start.load(std::memory_order_relaxed),
+                                                 latest.gpu_end.load(std::memory_order_relaxed))) {
+        latest.Set(address, start, end);
+    }
+}
+
 struct Site {
     std::atomic<std::uint32_t> offset{0};
     std::atomic<std::uint64_t> faults{0}, waits{0};
+    Example example;
 };
 inline std::array<Site, 512> sites;
 inline std::atomic<std::uint64_t> unplaced{0};
@@ -61,6 +85,10 @@ inline void Add(std::uint32_t offset, std::uint64_t waits) {
             if (held == offset) {
                 site.faults.fetch_add(1, std::memory_order_relaxed);
                 site.waits.fetch_add(waits, std::memory_order_relaxed);
+                if (waits != 0) {
+                    site.example.Set(latest.address.load(std::memory_order_relaxed), latest.gpu_start.load(std::memory_order_relaxed),
+                                     latest.gpu_end.load(std::memory_order_relaxed));
+                }
                 return;
             }
         }
@@ -75,13 +103,15 @@ inline std::string Line(std::uint64_t frames) {
     struct Row {
         std::uint32_t offset;
         std::uint64_t faults, waits;
+        const Example* example;
     };
     std::vector<Row> rows;
     for (std::size_t i = 0; i < sites.size(); ++i) {
         const std::uint64_t faults = sites[i].faults.load(std::memory_order_relaxed),
                             waits = sites[i].waits.load(std::memory_order_relaxed);
         if (faults != last[i].first) {
-            rows.push_back({sites[i].offset.load(std::memory_order_relaxed), faults - last[i].first, waits - last[i].second});
+            rows.push_back({sites[i].offset.load(std::memory_order_relaxed), faults - last[i].first, waits - last[i].second,
+                            &sites[i].example});
         }
         last[i] = {faults, waits};
     }
@@ -96,10 +126,19 @@ inline std::string Line(std::uint64_t frames) {
     });
     const double per = 1.0 / double(std::max<std::uint64_t>(frames, 1));
     std::string line = "Writes to pages the GPU wrote, GPU waits/faults a frame by game code:";
-    char text[80];
+    char text[160];
     for (std::size_t i = 0; i < rows.size() && i < 12; ++i) {
         std::snprintf(text, sizeof(text), " %#x %.2f/%.2f", rows[i].offset, double(rows[i].waits) * per, double(rows[i].faults) * per);
         line += text;
+        if (rows[i].waits != 0 && i < 4) {
+            const Example& e = *rows[i].example;
+            const auto start = e.gpu_start.load(std::memory_order_relaxed), end = e.gpu_end.load(std::memory_order_relaxed);
+            std::snprintf(text, sizeof(text), " (%llu waits, e.g. at %llx, the GPU's %llx+%llx)",
+                          static_cast<unsigned long long>(rows[i].waits),
+                          static_cast<unsigned long long>(e.address.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(start), static_cast<unsigned long long>(end - start));
+            line += text;
+        }
     }
     std::snprintf(text, sizeof(text), "; %zu places, %.2f not placed", rows.size(), double(unknown) * per);
     return line + text;
