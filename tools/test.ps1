@@ -1,23 +1,29 @@
 <#
 .SYNOPSIS
-The one pre-commit validation command: runs every headless suite and ends with one PASS, FAIL and NOT RUN summary. No
-game, launcher window, controller, audio device, network or production service is used.
+The one pre-commit validation command: runs every headless suite, shows compact progress and ends with one result and the
+path of the complete log. No game, launcher window, controller, audio device, network or production service is used.
 
 .DESCRIPTION
-The suites are grouped in sections, each prints PASS, FAIL or NOT RUN, and a failing suite shows its real stdout and
-stderr. Every suite runs even after one fails; the exit code is non-zero when any suite failed or a script or dependency
-(the project .venv Python, Node.js with npm, the prepared game builds) is missing. Parts a suite skips are listed in the
-summary.
+Every suite runs even after one fails; the exit code is non-zero when any suite failed or a script or dependency (the
+project .venv Python, Node.js with npm, the prepared game builds) is missing.
+
+Each run writes build\logs\validation\run_NNN (never versioned, never deleted): validation.log is the whole run in one
+file to share (system, commit, every suite with its full output, failures, skipped parts, timing), summary.txt the short
+version, summary.json the same for tools, and suites\ one log for each suite. build\logs\validation\latest is a copy of the
+last run that ended. Passwords, tokens, keys, personal folders and names are removed before anything is written.
 
 The C++ suites run test binaries that ninja has just confirmed current. Before the first suite, ninja plans the selected
 test targets (and the libraries they link, never the game executable), builds the missing or out-of-date ones
 incrementally, and plans again: a target that still is not current fails its suite and its old binary is not run. A
-failed build is a FAIL with ninja's output. A C++ suite is never NOT RUN: NOT RUN is only for optional parts (PowerShell 7,
-the release artifacts without -Release), does not fail the gate, and the last line says when anything did not run.
+failed build is one failure with ninja's output in the log. A C++ suite is never NOT RUN: NOT RUN is only for optional
+parts (an absent Windows PowerShell or PowerShell 7, the release artifacts without -Release), does not fail the run, and the last lines count them.
 
-A progress line shows the suites done, the running suite, its time, the total time, the ETA from the local timing
-history (build\test-history\timings.json, never versioned) and the finishing time; ninja's own step count is shown while
-the test targets build. Redirected output gets a plain line every 30 seconds instead of a redrawn one.
+A terminal gets one area that is redrawn in place: the stage, the running suite, the suites done, the time and the ETA from
+the local timing history (build\test-history\timings.json, never versioned; --:-- without history). Redirected output and
+CI get a plain line every 30 seconds instead. ALN_TEST_ANIMATE=1 or 0 forces the choice.
+
+The suites of the build and test scripts run once in Windows PowerShell 5.1 and once in PowerShell 7, whichever one starts
+this script; the other script suites run in the interpreter that started it. Names and reports say which one ran each.
 
 Local co-op (one to four controllers) runs on virtual SDL gamepads, online rooms of two to four players on a loopback
 development lobby with modelled peers, the launcher's Accept and play on the launcher's own online client. Real
@@ -48,10 +54,10 @@ installer runs synthetic tests only and reports the real-package portion as skip
 Runs without the prepared game builds in game\prepared (the suites that read them skip those parts; the summary says so).
 
 .PARAMETER Detail
-Shows the output of passing suites too.
+Shows the output of every suite while it runs, and the timing report, in the terminal too; -Verbose does the same.
 
 .PARAMETER List
-Lists the suites by section and exits; nothing is built or run.
+Lists the suites by section and exits; nothing is built, run or logged.
 
 .PARAMETER Filter
 Runs only the suites whose section, name or description contains this text. The run is marked as partial.
@@ -84,12 +90,17 @@ param(
 . (Join-Path $PSScriptRoot '_progress.ps1')
 . (Join-Path $PSScriptRoot '_test_history.ps1')
 . (Join-Path $PSScriptRoot '_git_paths.ps1')
+. (Join-Path $PSScriptRoot '_validation.ps1')
+. (Join-Path $PSScriptRoot '_powershell.ps1')
+$clock = [System.Diagnostics.Stopwatch]::StartNew()
+$showDetail = $Detail -or $VerbosePreference -eq 'Continue'
+$VerbosePreference = 'SilentlyContinue'
 if ($Build -and $NoBuild) { Stop-Tool '-Build and -NoBuild cannot be used together.' }
 $root = $script:RepoRoot
 $buildDir = if (-not $BuildDir) { Join-Path $root 'build\cmake\clang64' } elseif ([IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $root $BuildDir }
 $binDir = Join-Path $buildDir 'bin'
-$hostExe = (Get-Process -Id $PID).Path
-$pwsh = Get-Command pwsh -ErrorAction SilentlyContinue
+$shells = Find-PowerShells
+$hostShell = $shells.Current
 $gameBuilds = 'CUSA00062-1.00', 'CUSA00062-1.06', 'CUSA04430-1.00'
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -97,11 +108,30 @@ $gameBuilds = 'CUSA00062-1.00', 'CUSA00062-1.06', 'CUSA04430-1.00'
 # ---------------------------------------------------------------------------------------------------------------------
 $suites = New-Object System.Collections.Generic.List[object]
 function Add-Suite([string]$Section, [string]$Kind, [string]$Name, [string]$Description, [hashtable]$Options = @{}) {
+    $label = $Options['Label']
+    $Options['HistoryName'] = "$Name$label"
+    if ($Kind -eq 'script') {
+        $Options['HistoryName'] += $Options['Host'].HistoryLabel
+        $Options['Label'] = "$label ($($Options['Host'].Label))"
+    }
     $suites.Add([pscustomobject]@{ Section = $Section; Kind = $Kind; Name = $Name; Description = $Description; Options = $Options })
 }
 $notRunSuites = New-Object System.Collections.Generic.List[object]
 function Add-NotRun([string]$Section, [string]$Name, [string]$Reason) {
-    $notRunSuites.Add([pscustomobject]@{ Section = $Section; Name = $Name; Status = 'NOT RUN'; Seconds = 0; Checks = 0; Summary = $Reason })
+    $notRunSuites.Add([pscustomobject]@{ Section = $Section; Name = $Name; Reason = $Reason })
+}
+function Add-ShellSuites([string]$Section, [string]$Name, [string]$Description, [string]$Tag = '') {
+    $text = "$Tag$Description"
+    foreach ($shell in $shells.All) {
+        Add-Suite $Section 'script' $Name $text @{ Host = $shell }
+        $text = "${Tag}the same under PowerShell 7"
+    }
+}
+function Add-MissingShells([string]$Section, [string]$What) {
+    foreach ($missing in $shells.Missing) {
+        $hint = if ($shells.Rejected -contains $missing) { ' was found but does not work: it did not start, answer in time or report that version' } elseif ($missing -eq 'PowerShell 7') { ' (pwsh) is not installed: winget install Microsoft.PowerShell' } else { ' (powershell.exe) was not found' }
+        Add-NotRun $Section "$What under $missing" "$missing$hint"
+    }
 }
 function Add-Exes([string]$Section, [object[]]$Rows) { foreach ($row in $Rows) { Add-Suite $Section 'exe' $row[0] $row[1] @{ MinChecks = $(if ($row.Count -gt 2) { $row[2] } else { 0 }) } } }
 
@@ -116,15 +146,14 @@ $patchSiteArgs = if ($SkipGameData) { @('--allow-missing-data') } else { @('--re
 Add-Suite $s 'python' 'tests\patch_site_tests.py' 'patch sites, byte fingerprints and overlap against the real executables and stream.dat (a missing prepared build is UNAVAILABLE GAME DATA and fails unless -SkipGameData); ALN-NOCLIP: free movement''s fall_through branch and its 10 unit teleport in 1.06 and KR only (K7M3V); No Clip''s two toggle branches, the five instructions from right after the toggle branch to the free-movement block''s own wallhack test (reserve, getv wallhack, true, eq, jt into the block), marker store and ground probe branch sit in each build''s player wallhack handler (the branch after its one layer-20 raycast_instant, whose hit path places the character and whose no-ground path places nothing) and rigidbody_set_transform, whose placement request the snapshot reads, is the registered native with the request layout in each build; the game''s script loader pass (its 64 instruction lengths and in-place rewrite of intrinsic native calls) is the one the trap installation walks with; DLC: the 1.06 executable imports sceAppContentGetAddcontInfo, its add-on label table is exactly the catalog''s 18 add-ons and its scripts hold the entitlement natives and add-on content, while 1.00 and ASIA/KR have none of them; Add 10 Ability Points: the unused point count reads the talent point resources and returns max(0, total) on every path; Issue #5: the Issue5Diag stepper, hook, state object and its upd/skip debug text in every build; ALN-AWMHBY: the frame update''s timing object (default max frame skip 4, its getter and setter, SetFps storing 1 / fps and setting the display rate, the startup rate and engine_set_max_frame_skip on the same object) and the scripts'' rate changes in stream.dat (29.97 at mission start and an accepted invitation, 59.94 at startup, front end and loading, each with max frame skip 0 except the invitation path) in every build' @{ Args = $patchSiteArgs }
 Add-Exes $s @(, @('aln-image-format-tests', 'boot image and content profile contract'))
 $scriptTests = 'build_script_tests.ps1', 'build_log_tests.ps1', 'angle_dependency_tests.ps1', 'worker_script_tests.ps1'
-foreach ($name in $scriptTests) { Add-Suite $s 'script' "tests\$name" 'build script, log, ANGLE dependency and tools\worker.ps1 contracts (stand-in commands: worker.ps1 DryRun, folder, arguments, exit codes, missing configuration, entry point or Wrangler; no network, no deploy)' @{ Host = $hostExe } }
-if ($pwsh -and $pwsh.Source -ne $hostExe) {
-    foreach ($name in $scriptTests) { Add-Suite $s 'script' "tests\$name" 'the same under PowerShell 7' @{ Host = $pwsh.Source; Label = ' (PowerShell 7)' } }
-} elseif (-not $pwsh) {
-    Add-NotRun $s 'build script tests under PowerShell 7' 'PowerShell 7 (pwsh) is not installed: winget install Microsoft.PowerShell'
+foreach ($name in $scriptTests) { Add-ShellSuites $s "tests\$name" 'build script, log, ANGLE dependency and tools\worker.ps1 contracts (stand-in commands: worker.ps1 DryRun, folder, arguments, exit codes, missing configuration, entry point or Wrangler; no network, no deploy)' }
+Add-MissingShells $s 'build script tests'
+$runnerTests = [ordered]@{
+    'tests\progress_tests.ps1' = 'progress area at every width, terminal selection, ETA, ninja steps, timing history and regressions, on simulated time'
+    'tests\validation_tests.ps1' = 'reports and sanitising, and this script on a copied tree with synthetic suites: pass, failure, timeout, interruption, failed build'
 }
-$progressDescription = 'test progress and timing history on simulated time: progress line at every width, ETA with and without history, low confidence, finish time, build line from ninja steps, missing, invalid and newer history files, failed suites never timed, comparable runs only, slowest suites and regressions'
-Add-Suite $s 'script' 'tests\progress_tests.ps1' $progressDescription @{ Host = $hostExe }
-if ($pwsh -and $pwsh.Source -ne $hostExe) { Add-Suite $s 'script' 'tests\progress_tests.ps1' 'the same under PowerShell 7' @{ Host = $pwsh.Source; Label = ' (PowerShell 7)' } }
+foreach ($name in $runnerTests.Keys) { Add-ShellSuites $s $name $runnerTests[$name] 'ValidationRunner: ' }
+Add-MissingShells $s 'runner tests'
 
 $s = 'Core runtime'
 Add-Exes $s @(
@@ -263,12 +292,8 @@ Add-Suite $s 'python' 'tests\ranking_resource_tests.py' 'RNK-A9D672: the Ark Shi
 Add-Suite $s 'python' 'tests\country_map_static_tests.py' 'FIX-D9C471: the original Country map in every prepared build: the 60-entry script list against src\net\countries.cpp and the localization keys, the pixel value as the list index, the ranking match by code, the render script''s read of the material target, the engine''s position to texel conversion at every render size, and the port''s texel readback wiring'
 Add-Suite $s 'python' 'tests\hosting_static_tests.py' 'INV-F6A283: every Hosting Preferences site of src/script_hook.cpp (the restore of the saved options into the selected mission, the squad message built from them in 1.06 and KR, the stores of the player''s own changes) once, on a setf, named by invasion_allowed, is_private or friends_only and surrounded by the instructions the handlers rely on in every prepared build''s Stated block; the Invite Only transition that clears invasion, the Data.game_mode test and the host''s refusal strings; the runtime, stream and loader wiring'
 Add-Suite $s 'python' 'tests\invasion_static_tests.py' 'INV-D8C742: the invader-join site (setvar join_game_invader) of src/script_hook.cpp once, on an instruction and named by the same hashes in every prepared build''s Stated block, the host''s own admission strings (the invasion-not-allowed refusal only in 1.06 and KR), the [INVASION/DEFENSE] score submission, and the Worker and runtime refusal codes in agreement; INV-P8D641: the run_game copy of the mission that receives the game''s own Invade flag and the observed native steps (menu join requests, Game_Init invade test, host admission and refusals, host_permission result, kill counters and deaths) exact, unique and on their instruction in every prepared build; INV-J8E563: Network_Manager''s add_online_mission observer is the one push after the print of a listed room in each build, with the mission and the room owner read next; INV-K9D472: add_online_mission''s mission is read by Type, id, LEVEL_NAME and invasion_allowed after the site and base_type and base_id are only stored on the listing it derives'
-Add-Suite $s 'script' 'tests\online_instance_tests.ps1' 'online instance script (static)' @{ Host = $hostExe }
-if ($pwsh -and $pwsh.Source -ne $hostExe) {
-    Add-Suite $s 'script' 'tests\online_instance_tests.ps1' 'the same under PowerShell 7 (long path scenario)' @{ Host = $pwsh.Source; Label = ' (PowerShell 7)' }
-} elseif (-not $pwsh) {
-    Add-NotRun $s 'online instance script under PowerShell 7' 'PowerShell 7 (pwsh) is not installed: winget install Microsoft.PowerShell'
-}
+Add-ShellSuites $s 'tests\online_instance_tests.ps1' 'online instance script (static)'
+Add-MissingShells $s 'online instance script'
 Add-Suite $s 'hle' 'aln-incident-upload-tests' 'ALN-YB9NZA: the launcher uploads a report and its crash dump under one Report ID on a loopback lobby; log-only, unsendable dump, resumed retry and receipt guard; a dump changed before filing or before a retry is not sent; Lote 11: a test request asked through the lobby''s /admin API and answered by the launcher code (no request yet, wrong receipt, first answer final, safe retry, already answered, new revision, lost reply recovered by the next check, dashboard shows the same answer, deleted report); R11H8M: downgrade and upgrade through the old My reports code with the lobby asking, answering, asking again and fixing, receipt still valid'
 Add-Suite $s 'hle' 'aln-online-hle-tests' 'Matching2 rooms of 2, 3 and 4 players with a full mesh of peers, four-player invitations, launcher Accept and play, sessions, relay and DGRAM_P2P on a loopback lobby; ALN-YB9NZA: the game joining a squad already in a mission'
 Add-Suite $s 'hle' 'aln-online-hle-tests' 'ALN-8SBSF3: the game''s World Level in the Matching2 room world: World Level 1 stays 0 through create, response, external list and session data, World Level 2 stays separate in search, a level change updates the room and leaving/recreating publishes the new level' @{ Args = @('--world-level'); Label = ' (--world-level)' }
@@ -299,10 +324,10 @@ Add-Suite $s 'exe' 'aln-update-network-tests' 'Q8M4Z launcher responsiveness: th
 Add-Suite $s 'exe' 'aln-update-helper-tests' 'update helper'
 Add-Suite $s 'python' 'tests\release_contract_tests.py' 'one version source, updater address and asset names, desktop entry, AppStream metadata, packager lists and compiled-in licence texts, LGPL FFmpeg pin, release notes (ALN-ISSUE15: packagers changed); the packager that runs in UbuntuBuild'
 Add-Suite $s 'python' 'tests\release_config_tests.py' 'official packagers (Windows, and Linux in UbuntuBuild) build Release and keep the RelWithDebInfo development default; CMakeLists.txt sets Release to the tested -O2 -g -DNDEBUG with fixed debug paths and never -O3; the Release gate rejects the wrong configuration, another optimization level, no -g, unfixed debug paths and pending work (the shell gate is exercised on Linux)'
-Add-Suite $s 'script' 'tests\release_config_tests.ps1' 'the Release packaging gate: the CMake cache, compiler/linker commands and pending work decide; RelWithDebInfo, stale builds, -O3 or another optimization level, a build without -g or without fixed debug paths, and Windows compile commands without -fstack-protector-strong are refused; the release check''s PE protections (ASLR, DEP, high-entropy ASLR where required, GUI subsystem, asInvoker in the game''s manifest, no writable and executable section) and the game staged without a debug link, debug sections, COFF string table or data after its sections' @{ Host = $hostExe }
-Add-Suite $s 'script' 'tools\test-release-check.ps1' 'release checker: a clean folder and ZIP pass; game data, player data, logs, updater leftovers, missing licence files, debug markers and local paths are refused; ALN-ISSUE15: recomplauncher.json required at the root (folder and ZIP), the repository copy byte for byte, format 1, no other JSON' @{ Host = $hostExe }
-Add-Suite $s 'script' 'tests\release_inputs_tests.ps1' 'reviewed AppImage runtime: the pinned runtime from the cache or an import (UbuntuBuild store), never another file; same pins and patch as the sibling ports' @{ Host = $hostExe }
-Add-Suite $s 'script' 'tests\ubuntubuild_tests.ps1' 'UbuntuBuild integration on copied trees with a fake wsl.exe, ub-run and network: detection, chosen distribution without fallback, arguments, exit codes, spaces and Unicode, shared cache (valid, missing, damaged, empty, interrupted, simultaneous), runtime SHA-256 and manifest contract, release mirror, protected shared environment, glibc baseline, Bash and PowerShell syntax, LF endings; runs tests\ubuntubuild_tests.sh in MSYS2 or Git bash' @{ Host = $hostExe }
+Add-Suite $s 'script' 'tests\release_config_tests.ps1' 'the Release packaging gate: the CMake cache, compiler/linker commands and pending work decide; RelWithDebInfo, stale builds, -O3 or another optimization level, a build without -g or without fixed debug paths, and Windows compile commands without -fstack-protector-strong are refused; the release check''s PE protections (ASLR, DEP, high-entropy ASLR where required, GUI subsystem, asInvoker in the game''s manifest, no writable and executable section) and the game staged without a debug link, debug sections, COFF string table or data after its sections' @{ Host = $hostShell }
+Add-Suite $s 'script' 'tools\test-release-check.ps1' 'release checker: a clean folder and ZIP pass; game data, player data, logs, updater leftovers, missing licence files, debug markers and local paths are refused; ALN-ISSUE15: recomplauncher.json required at the root (folder and ZIP), the repository copy byte for byte, format 1, no other JSON' @{ Host = $hostShell }
+Add-Suite $s 'script' 'tests\release_inputs_tests.ps1' 'reviewed AppImage runtime: the pinned runtime from the cache or an import (UbuntuBuild store), never another file; same pins and patch as the sibling ports' @{ Host = $hostShell }
+Add-Suite $s 'script' 'tests\ubuntubuild_tests.ps1' 'UbuntuBuild integration on copied trees with a fake wsl.exe, ub-run and network: detection, chosen distribution without fallback, arguments, exit codes, spaces and Unicode, shared cache (valid, missing, damaged, empty, interrupted, simultaneous), runtime SHA-256 and manifest contract, release mirror, protected shared environment, glibc baseline, Bash and PowerShell syntax, LF endings; runs tests\ubuntubuild_tests.sh in MSYS2 or Git bash' @{ Host = $hostShell; Title = 'UbuntuBuild integration' }
 
 $s = 'RecompLauncher'
 Add-Suite $s 'exe' 'aln-recomplauncher-tests' 'ALN-ISSUE15: data folder from RECOMPLAUNCHER_DATA (validated, refused when unusable, native folders unchanged without it), headless setup through the production installer (base, complete package, optional update, extracted folder, ALN-R8P4L: an inactive complete package activated by the update step, refusals, failure and cancellation keep the installed game, nothing in the release folder), settings round trip, built-in updater off under RecompLauncher; ALN-FPS-UI: the manifest''s Frame rate choices store both keys exactly as the launcher does, and RecompLauncher''s reading of older files (a missing key from the manifest defaults) picks the choice the launcher shows, or Custom in both'
@@ -317,7 +342,7 @@ if ($Release) {
 }
 
 $s = 'Final static checks'
-Add-Suite $s 'script' 'tests\gate_tests.ps1' 'this script: parses, derives every path from the repository, runs from any folder, propagates a failing npm test, reports a missing build folder and a filter that matches no suite' @{ Host = $hostExe }
+Add-Suite $s 'script' 'tests\gate_tests.ps1' 'ValidationRunner: this script: parses, derives every path from the repository, runs from any folder, propagates a failing npm test, reports a missing build folder and a filter that matches no suite' @{ Host = $hostShell }
 Add-Suite $s 'check' 'repository hygiene' 'no markers, local paths, secrets, logs, saves, game data or build output in tracked or new files' @{ Run = 'Test-Hygiene' }
 Add-Suite $s 'check' 'every test is wired in' 'each CMake test target, test script and test source is run by this script or excluded with a reason' @{ Run = 'Test-Coverage' }
 Add-Suite $s 'check' 'git diff --check' 'no whitespace errors or conflict markers in the changes, staged or not, nor in new files' @{ Run = 'Test-GitWhitespace' }
@@ -353,6 +378,13 @@ if ($suites.Count -eq 0) {
 . (Join-Path $root 'tests\support\test_temp_dir.ps1')
 $fixture = New-TestTempDirectory 'aln-test' $root
 $tempDir = $fixture.Path
+$oemCodePage = [cultureinfo]::CurrentCulture.TextInfo.OEMCodePage
+$ansiCodePage = [cultureinfo]::CurrentCulture.TextInfo.ANSICodePage
+$runOwner = [guid]::NewGuid().ToString('N')
+
+# From here on a problem of a shared helper ends the run through its report.
+function Stop-Tool([string]$Text) { throw $Text }
+function Write-Step([string]$Text) { Write-Validation "==> $Text" }
 
 function ConvertTo-CmdArg([string]$Text) {
     if ($Text -eq '' -or $Text -match '[\s"&|<>^()]') { return '"' + ($Text -replace '"', '""') + '"' }
@@ -362,16 +394,35 @@ function ConvertTo-CmdArg([string]$Text) {
 $script:WaitHook = $null
 $script:LiveProcess = $null
 
+function Step-Progress { if ($script:WaitHook) { & $script:WaitHook $null } }
+
+# MSYS programs outlive the parents that started them, so taskkill /T misses some. Only what carries this run's mark is ended.
+function Stop-MsysOwned {
+    $script = 'for s in TERM TERM KILL KILL; do found=$(/usr/bin/grep -lsz -e ^ALN_RUN_OWNER=.*$1 /proc/[0-9]*/environ); [[ -z $found ]] && exit 0; ' +
+        'for f in $found; do f=${f#/proc/}; kill -$s ${f%/environ} 2>/dev/null; done; /usr/bin/sleep 0.2; done; exit 0'
+    $git = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $folders = @(Get-Msys2Root; if ($git) { $up = Split-Path (Split-Path $git.Source); $up; Split-Path $up })
+    foreach ($folder in @($folders | Where-Object { $_ })) {
+        $bash = Join-Path $folder 'usr\bin\bash.exe'
+        if (Test-Path -LiteralPath $bash) { & $bash --norc --noprofile -c $script 'aln-stop' $runOwner 2>&1 | Out-Null }
+    }
+}
+
 function Stop-LiveProcess {
     $process = $script:LiveProcess
     $script:LiveProcess = $null
     if (-not $process) { return }
-    try { if (-not $process.HasExited) { & taskkill.exe /PID $process.Id /T /F 2>&1 | Out-Null; $process.WaitForExit(5000) | Out-Null } } catch { $null = $_ }
+    try {
+        if ($process.HasExited) { return }
+        & taskkill.exe /PID $process.Id /T /F 2>&1 | Out-Null
+        $process.WaitForExit(5000) | Out-Null
+        Stop-MsysOwned
+    } catch { $null = $_ }
 }
 
 # Runs a program with stdout and stderr merged in order into a file, a timeout and no window; returns the exit code and lines.
-# While it runs, $script:WaitHook gets the output file every 250 ms.
-function Invoke-Process([string]$File, [string[]]$Arguments = @(), [string]$WorkDir = $root, [int]$TimeoutSec = 900) {
+# While it runs, $script:WaitHook gets the output file every 250 ms, and with -Live the logs get what it wrote.
+function Invoke-Process([string]$File, [string[]]$Arguments = @(), [string]$WorkDir = $root, [int]$TimeoutSec = 900, [switch]$Live, [int]$CodePage = $oemCodePage) {
     $out = Join-Path $tempDir ('out-{0}.txt' -f [guid]::NewGuid().ToString('N'))
     $command = (@($File) + $Arguments | ForEach-Object { ConvertTo-CmdArg $_ }) -join ' '
     $info = New-Object System.Diagnostics.ProcessStartInfo
@@ -380,34 +431,44 @@ function Invoke-Process([string]$File, [string[]]$Arguments = @(), [string]$Work
     $info.WorkingDirectory = $WorkDir
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
-    $process = [System.Diagnostics.Process]::Start($info)
+    if ($Live) { Write-Validation "> $command" }
+    $reader = New-OutputReader $out $CodePage
+    # Only the child carries the mark: Stop-MsysOwned must never find this process.
+    $outer = $env:ALN_RUN_OWNER
+    $modulePath = $env:PSModulePath
+    try {
+        # Windows PowerShell loses its own modules with the module path of PowerShell 7.
+        if ($PSVersionTable.PSEdition -eq 'Core' -and [IO.Path]::GetFileNameWithoutExtension($File) -eq 'powershell') { $env:PSModulePath = $null }
+        $env:ALN_RUN_OWNER = (@($outer, $runOwner) | Where-Object { $_ }) -join ','
+        $process = [System.Diagnostics.Process]::Start($info)
+    } finally { $env:ALN_RUN_OWNER = $outer; $env:PSModulePath = $modulePath }
     $script:LiveProcess = $process
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $timedOut = $false
-    while (-not $process.WaitForExit(250)) {
-        if ($watch.Elapsed.TotalSeconds -ge $TimeoutSec) {
-            $timedOut = $true
-            & taskkill.exe /PID $process.Id /T /F 2>&1 | Out-Null
-            $process.WaitForExit()
-            break
+    try {
+        while (-not $process.WaitForExit(250)) {
+            if ($watch.Elapsed.TotalSeconds -ge $TimeoutSec) { $timedOut = $true; break }
+            if ($Live) { Write-Validation (Read-OutputLines $reader) }
+            if ($script:WaitHook) { & $script:WaitHook $out }
         }
-        if ($script:WaitHook) { & $script:WaitHook $out }
+    } finally {
+        Stop-LiveProcess
+        $rest = Read-OutputLines $reader -End
+        if ($Live) { Write-Validation $rest }
     }
-    $script:LiveProcess = $null
-    $code = $process.ExitCode
+    $code = if ($timedOut) { 124 } else { $process.ExitCode }
     $process.Dispose()
-    $lines = @()
-    if (Test-Path -LiteralPath $out) {
-        $text = [IO.File]::ReadAllText($out, [Text.Encoding]::UTF8)
-        if ($text.Length -gt 0) { $lines = @($text -split "\r?\n") }
-        if ($lines.Count -gt 0 -and $lines[-1] -eq '') { $lines = @($lines[0..($lines.Count - 2)]) }
-        Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+    if ($timedOut) {
+        $reader.Lines.Add("TIMEOUT: stopped after $TimeoutSec s")
+        if ($Live) { Write-Validation $reader.Lines[$reader.Lines.Count - 1] }
     }
-    if ($timedOut) { $lines += "TIMEOUT: stopped after $TimeoutSec s"; $code = 124 }
-    return [pscustomobject]@{ Code = $code; Lines = $lines }
+    return [pscustomobject]@{ Code = $code; Lines = $reader.Lines.ToArray(); Cause = ''; Live = [bool]$Live; TimedOut = $timedOut }
 }
 
-function New-Result([int]$Code, [string[]]$Lines) { return [pscustomobject]@{ Code = $Code; Lines = @($Lines) } }
+function New-Result([int]$Code, [string[]]$Lines, [string]$Cause = '') {
+    return [pscustomobject]@{ Code = $Code; Lines = @($Lines); Cause = $Cause; Live = $false; TimedOut = $false }
+}
 
 $script:VenvPython = $false
 function Get-VenvPythonOrNull {
@@ -478,8 +539,8 @@ function Test-Coverage {
 
 function Test-WorkerDurableObject {
     $problem = Get-NodeProblem
-    if ($problem) { return New-Result 1 @($problem) }
-    return Invoke-Process 'node' @('--no-warnings', (Join-Path $root 'tests\worker_do_migration_tests.mjs'), (Get-WranglerScript)) $root 600
+    if ($problem) { return New-Result 1 @($problem) 'missing dependency' }
+    return Invoke-Process 'node' @('--no-warnings', (Join-Path $root 'tests\worker_do_migration_tests.mjs'), (Get-WranglerScript)) $root 600 -Live
 }
 
 function Test-WorkerWiring {
@@ -527,6 +588,7 @@ function Test-Hygiene {
         $path = Join-Path $root $relative
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
         $checked++
+        Step-Progress
         $named = $hygieneNamedBy -contains $relative
         $number = 0
         foreach ($line in [IO.File]::ReadAllLines($path)) {
@@ -569,7 +631,7 @@ function Test-WindowsRelease {
     $problem = Test-ChecksumFile $zip
     if ($problem) { return New-Result 1 @($problem, 'run tools\package-release.ps1 (or tools\package.ps1) first') }
     if (-not (Test-Path -LiteralPath $folder -PathType Container)) { return New-Result 1 @("missing $folder") }
-    $verify = Invoke-Process $hostExe @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $root 'tools\package.ps1'), '-VerifyOnly', $folder) $root 600
+    $verify = Invoke-Process $hostShell.Path @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $root 'tools\package.ps1'), '-VerifyOnly', $folder) $root 600
     $verify.Lines | ForEach-Object { $lines.Add($_) }
     if ($verify.Code -ne 0) { return New-Result 1 @($lines) }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -614,6 +676,7 @@ function Test-GitWhitespace {
         $path = Join-Path $root $relative
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
         $checked++
+        Step-Progress
         $number = 0
         foreach ($line in [IO.File]::ReadAllLines($path)) {
             $number++
@@ -648,12 +711,14 @@ function Start-DevLobby {
     $server = Join-Path $root 'server\lobby\local\server.js'
     # A token of this run only, for the lobby's loopback /admin API (the developer's side of Bug Report tests).
     $env:ALN_TEST_ADMIN_TOKEN = [guid]::NewGuid().ToString('N')
+    $script:Validation.Protector.Secrets += $env:ALN_TEST_ADMIN_TOKEN
     $lobby.Process = Start-Process -FilePath $node.Source -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput (Join-Path $lobby.Dir 'out.log') -RedirectStandardError (Join-Path $lobby.Dir 'err.log') `
         -ArgumentList @('--no-warnings', "`"$server`"", '--host', '127.0.0.1', '--port', $lobby.Port, '--test-admin')
     $ready = $false
     for ($i = 0; $i -lt 80 -and -not $ready -and -not $lobby.Process.HasExited; $i++) {
         Start-Sleep -Milliseconds 250
+        Step-Progress
         try { $ready = "$((Invoke-RestMethod -Uri "http://127.0.0.1:$($lobby.Port)/" -TimeoutSec 2).service)" -like 'alienation-lobby*' } catch { }
     }
     if (-not $ready) { $lobby.Error = "the development lobby did not start: $(Get-Content -Raw -LiteralPath (Join-Path $lobby.Dir 'err.log') -ErrorAction SilentlyContinue)" }
@@ -700,7 +765,7 @@ function Get-StaleTargets([string[]]$Targets) {
 function Get-BinaryProblem([string]$Name) {
     $exe = Join-Path $binDir "$Name.exe"
     if (-not $configured) { return "the build folder $buildDir is not configured (no build.ninja): run tools\build.ps1 once, then .\tools\test.ps1 -Build" }
-    if ($script:BuildFailed -contains $Name) { return 'the test target did not build, so its old binary was not run (see the build failure above)' }
+    if ($script:BuildFailed -contains $Name) { return 'the test target did not build, so its old binary was not run' }
     $how = if ($NoBuild) { 'build it with: .\tools\test.ps1 -Build, or run without -NoBuild' } else { 'the toolchain or ninja is missing, so it could not be built: .\tools\test.ps1 -Build' }
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return "no test binary $exe ($how)" }
     if ($script:Trusted) { return $null }
@@ -713,17 +778,19 @@ function Invoke-NativeSuite([string]$Exe, [string[]]$Arguments = @(), [int]$Time
     $directory = Join-Path $tempDir ('suite-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $directory -ErrorAction Stop | Out-Null
     $env:TEMP = $env:TMP = $env:TMPDIR = $directory
-    try { return Invoke-Process $Exe $Arguments $directory $TimeoutSec }
+    try { return Invoke-Process $Exe $Arguments $directory $TimeoutSec -Live }
     finally { $env:TEMP = $env:TMP = $env:TMPDIR = $tempDir }
 }
 
 function Invoke-SuiteRun($Suite) {
+    $extra = @($Suite.Options['Args'] | Where-Object { $_ })
+    $limit = if ($Suite.Options['Timeout']) { $Suite.Options['Timeout'] } else { 900 }
     switch ($Suite.Kind) {
         'check' { return & $Suite.Options['Run'] }
         'exe' {
             $exe = Join-Path $binDir "$($Suite.Name).exe"
             $unavailable = Get-BinaryProblem $Suite.Name
-            if ($unavailable) { return New-Result 127 @($unavailable) }
+            if ($unavailable) { return New-Result 127 @($unavailable) 'test binary' }
             if ($Suite.Options['Packages']) {
                 $folder = $Packages
                 if (-not $folder -and (Test-Path -LiteralPath (Join-Path $root 'game') -PathType Container) -and
@@ -748,29 +815,29 @@ function Invoke-SuiteRun($Suite) {
         'python' {
             $python = Get-VenvPythonOrNull
             if (-not $python) {
-                return New-Result 1 @("the project Python environment is missing or incomplete (.venv with $((@($script:PythonPackages.Values)) -join ', ')); run tools\setup.ps1 -InstallPython")
+                return New-Result 1 @("the project Python environment is missing or incomplete (.venv with $((@($script:PythonPackages.Values)) -join ', ')); run tools\setup.ps1 -InstallPython") 'missing dependency'
             }
             $script = Join-Path $root $Suite.Name
             if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { return New-Result 127 @("missing script: $script") }
-            return Invoke-Process $python (@('-I', '-B', $script) + @($Suite.Options['Args'] | Where-Object { $_ })) $root
+            return Invoke-Process $python (@('-I', '-B', $script) + $extra) $root $limit -Live -CodePage $ansiCodePage
         }
         'script' {
             $script = Join-Path $root $Suite.Name
             if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { return New-Result 127 @("missing script: $script") }
-            return Invoke-Process $Suite.Options['Host'] @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script) $root
+            return Invoke-Process $Suite.Options['Host'].Path (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script) + $extra) $root $limit -Live
         }
         'node' {
             $problem = Get-NodeProblem -NeedNpm
-            if ($problem) { return New-Result 1 @($problem) }
-            if ($Suite.Options['Files']) { return Invoke-Process 'node' (@('--test') + $Suite.Options['Files']) (Join-Path $root 'server\lobby') 600 }
-            return Invoke-Process 'npm' @('test') (Join-Path $root 'server\lobby') 600
+            if ($problem) { return New-Result 1 @($problem) 'missing dependency' }
+            if ($Suite.Options['Files']) { return Invoke-Process 'node' (@('--test') + $Suite.Options['Files']) (Join-Path $root 'server\lobby') 600 -Live }
+            return Invoke-Process 'npm' @('test') (Join-Path $root 'server\lobby') 600 -Live
         }
         'hle' {
             $exe = Join-Path $binDir "$($Suite.Name).exe"
             $unavailable = Get-BinaryProblem $Suite.Name
-            if ($unavailable) { return New-Result 127 @($unavailable) }
+            if ($unavailable) { return New-Result 127 @($unavailable) 'test binary' }
             $problem = Get-NodeProblem
-            if ($problem) { return New-Result 1 @($problem) }
+            if ($problem) { return New-Result 1 @($problem) 'missing dependency' }
             $lobby = Start-DevLobby
             try {
                 if ($lobby.Error) { return New-Result 1 @($lobby.Error) }
@@ -788,38 +855,32 @@ function Invoke-SuiteRun($Suite) {
     }
 }
 
-# Incremental build of the test targets only; one failed target does not stop the others, and its suite then fails by name.
+# Incremental build of the test targets only; one failed target does not stop the others, and its suite is then NOT BUILT.
 # Returns ninja's exit code.
 function Build-TestTargets([string[]]$Targets) {
     if (-not $Targets.Count) { return 0 }
-    Write-Host ("==> Building {0} test target(s) incrementally: {1}" -f $Targets.Count, ($Targets -join ', ')) -ForegroundColor Cyan
-    $line = [pscustomobject]@{ Interactive = (Test-InteractiveConsole); LineDirty = $false; Width = 0; Write = (New-ProgressWriter); Last = 0.0; Targets = $Targets.Count }
+    Set-RunStage 'Building' (Format-BuildActivity $Targets.Count $null)
+    Write-Validation ('Building {0} test target(s) incrementally: {1}' -f $Targets.Count, ($Targets -join ', '))
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
-    $script:BuildLine = $line
-    $script:BuildWatch = $watch
+    $progressHook = $script:WaitHook
     $script:WaitHook = {
         param($OutFile)
-        $state = $script:BuildLine
-        $now = $script:BuildWatch.Elapsed.TotalSeconds
-        if ($now - $state.Last -lt $(if ($state.Interactive) { 0.5 } else { 30 })) { return }
-        $state.Last = $now
-        $text = Format-BuildLine $state.Targets (Get-NinjaStatus (Read-TextTail $OutFile)) $now $(if ($state.Interactive) { Get-ConsoleWidth } else { 0 })
-        Write-ProgressText $state $(if ($state.Interactive) { $text } else { 'BUILDING ' + $text })
+        $script:Progress.Activity = Format-BuildActivity $Targets.Count (Get-NinjaStatus (Read-TextTail $OutFile))
+        & $progressHook $OutFile
     }
     $workerArgs = if ($Jobs -gt 0) { @('-j', [string]$Jobs) } else { @() }
-    try { $build = Invoke-Process 'ninja' (@('-C', $buildDir, '-k', '0') + $workerArgs + $Targets) $root 3600 }
-    finally { $script:WaitHook = $null; Clear-ProgressLine $line }
-    $watch.Stop()
+    try { $build = Invoke-Process 'ninja' (@('-C', $buildDir, '-k', '0') + $workerArgs + $Targets) $root 3600 -Live }
+    finally { $script:WaitHook = $progressHook }
     $script:BuildSeconds += $watch.Elapsed.TotalSeconds
-    $steps = @($build.Lines | Where-Object { $_ -match '^\[\d+/\d+\]' }).Count
+    Add-ValidationWarnings $build.Lines
+    Set-RunStage 'Preparing' 'test binaries'
     if ($build.Code -ne 0) {
-        Write-Host ('  FAIL  build of the test targets after {0}, ninja exit code {1}' -f (Format-Elapsed $watch.Elapsed.TotalSeconds), $build.Code) -ForegroundColor Red
-        $build.Lines | ForEach-Object { Write-Host $_ }
-        $results.Add([pscustomobject]@{ Section = 'Build'; Name = 'ninja test targets'; Status = 'FAIL'; Seconds = $watch.Elapsed.TotalSeconds; Checks = 0
-                                        Summary = "ninja exit code $($build.Code)"; Problem = "the build failed (ninja exit code $($build.Code))" })
+        $script:BuildProblem = $true
+        Add-ValidationProblem 'build of the test targets' "ninja exit code $($build.Code)" $build.Lines
         return $build.Code
     }
-    Write-Host ('  built {0} target(s), {1} ninja step(s) in {2}' -f $Targets.Count, $steps, (Format-Elapsed $watch.Elapsed.TotalSeconds)) -ForegroundColor Green
+    $steps = @($build.Lines | Where-Object { $_ -match '^\[\d+/\d+\]' }).Count
+    Write-Validation ('Built {0} target(s), {1} ninja step(s) in {2}' -f $Targets.Count, $steps, (Format-Elapsed $watch.Elapsed.TotalSeconds))
     return 0
 }
 
@@ -827,15 +888,15 @@ function Build-TestTargets([string[]]$Targets) {
 function Update-TestBinaries([string[]]$Targets) {
     if (-not $Targets.Count -or -not $configured) { return }
     if (-not $script:NinjaReady) { return }
+    Set-RunStage 'Preparing' 'test binaries'
     if ($NoBuild) { $script:StaleTargets = @(Get-StaleTargets $Targets); return }
     if ($Build) {
-        Sync-GpuDependencies
+        Sync-GpuDependencies *>&1 | ForEach-Object { Write-Validation "$_"; Step-Progress }
         $wanted = $Targets
     } else {
-        Write-Host '==> Checking which test binaries are current (ninja plan)' -ForegroundColor Cyan
         $stale = @(Get-StaleTargets $Targets)
         $wanted = @(if ($script:StaleKnown) { $stale } else { $Targets })
-        if ($script:StaleKnown -and -not $stale.Count) { Write-Host ('  all {0} selected test binaries are current' -f $Targets.Count) }
+        if ($script:StaleKnown -and -not $stale.Count) { Write-Validation ('All {0} selected test binaries are current' -f $Targets.Count) }
     }
     $code = Build-TestTargets $wanted
     if ($wanted.Count) {
@@ -848,42 +909,118 @@ function Update-TestBinaries([string[]]$Targets) {
 # ---------------------------------------------------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------------------------------------------------
-$configured = Test-Path -LiteralPath (Join-Path $buildDir 'build.ninja')
-if ($Build -and -not $configured) { Stop-Tool "Run tools\build.ps1 first: it configures the build ($buildDir has no build.ninja)." }
-$script:NinjaReady = $false
-if ($configured) {
-    $tc = $script:Toolchains.Keys | ForEach-Object { Get-ToolchainStatus $_ } | Where-Object { $_.Ready } | Select-Object -First 1
-    if ($tc) { $env:PATH = "$($tc.Bin);$env:PATH"; $script:NinjaReady = [bool](Get-Command ninja -ErrorAction SilentlyContinue) }
+function Get-SuiteTitle($Suite) {
+    if ($Suite.Options['Title']) { return $Suite.Options['Title'] + $Suite.Options['Label'] }
+    $name = if ($Suite.Kind -in 'python', 'script') { (($Suite.Name -split '[\\/]')[-1] -replace '(_tests)?\.(ps1|py)$', '') -replace '_', ' ' } else { $Suite.Name }
+    return $name + $Suite.Options['Label']
 }
+
+function Get-CommandLine($Bound) {
+    $text = '.\tools\test.ps1'
+    foreach ($name in $Bound.Keys) {
+        $value = $Bound[$name]
+        if ($value -is [switch]) { if ($value) { $text += " -$name" }; continue }
+        if ($name -in 'Packages', 'DlcPackages') { $value = '<folder>' }
+        $text += " -$name " + $(if ("$value" -match '\s') { "'$value'" } else { "$value" })
+    }
+    return $text
+}
+
+function Get-RunFacts([string]$Command, $Terminal) {
+    $git = Get-ValidationGitFacts $root
+    $release = Get-ReleaseName
+    $place = if ($env:CI) { 'CI' } elseif ($env:TERM_PROGRAM -eq 'vscode' -or $Host.Name -eq 'Visual Studio Code Host') { 'VS Code' } elseif ($env:WT_SESSION) { 'Windows Terminal' } else { 'console' }
+    return [ordered]@{
+        Project = 'Alienation PC'
+        Version = $(if ($release) { ($release -split '-v')[-1] } else { '' })
+        Branch = $git.Branch
+        Commit = $git.Commit
+        Changes = $(if ($null -eq $git.Modified) { 'unknown' } elseif ($git.Modified) { 'uncommitted changes' } else { 'none' })
+        Command = $Command
+        System = [Environment]::OSVersion.VersionString
+        PowerShell = '{0} ({1})' -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition
+        'Shells found' = @($shells.All | ForEach-Object { $_.Label }) -join ', '
+        Environment = $place
+        Terminal = '{0}, {1}; host {2}, redirected {3}, VT {4}, width {5}' -f $Terminal.Mode, $Terminal.Reason, $Terminal.Host, $Terminal.Redirected, $Terminal.VirtualTerminal, $Terminal.Width
+        WSL = "$env:WSL_DISTRO_NAME"
+    }
+}
+
+# A part that needs PowerShell 7 was covered only when the same suite passed there in this run.
+function Add-CoreOnlySkips {
+    foreach ($skip in $coreOnlySkips) {
+        $covered = $false
+        for ($i = 0; $i -lt $entries.Count; $i++) {
+            $shell = $entries[$i].Interpreter
+            if ($shell -and $shell.Edition -eq 'Core' -and $shell.Major -ge 7 -and $suites[$i].Name -eq $skip.Name -and $entries[$i].Status -eq 'PASS') { $covered = $true }
+        }
+        if (-not $covered) { Add-ValidationSkippedPart $skip.Entry $skip.Line }
+    }
+    $coreOnlySkips.Clear()
+}
+
+function Set-RunStage([string]$Stage, [string]$Activity) {
+    if ($script:Progress.Stage -ne $Stage -or -not $script:Validation.Stages.Count) { Set-ValidationStage $Stage }
+    Set-ProgressStage $script:Progress $Stage $Activity $clock.Elapsed.TotalSeconds
+}
+
+$configured = Test-Path -LiteralPath (Join-Path $buildDir 'build.ninja')
+$script:NinjaReady = $false
 $script:StaleTargets = @()
 $script:StaleKnown = $false
 $script:BuildFailed = @()
+$script:BuildProblem = $false
 $script:Trusted = $false
 $script:BuildSeconds = 0.0
-$script:Progress = $null
-$script:History = $null
-$script:SuiteClock = New-Object System.Diagnostics.Stopwatch
+$script:TreeStopped = $false
 $script:Finished = $false
+$aborted = $false
+$exitCode = 1
+$coreOnlySkips = New-Object System.Collections.Generic.List[object]
 
-# Nothing may open a window or an audio device, and nothing may reach a real lobby by environment.
+$historyPath = if ($env:ALN_TEST_HISTORY) { $env:ALN_TEST_HISTORY } else { Join-Path $root 'build\test-history\timings.json' }
+$validationRoot = if ($env:ALN_VALIDATION_ROOT) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:ALN_VALIDATION_ROOT) } else { Join-Path $root 'build\logs\validation' }
+$selection = New-ValidationSelection $Filter 0 $suites.Count $allSuites.Count
+$variant = Get-RunVariant ([bool]$SkipGameData) ([bool]$Packages) ([bool]$DlcPackages)
+$runKey = Get-RunKey $Filter $suites.Count ($variant + (Get-ShellVariant @($suites | Where-Object { $_.Kind -eq 'script' } | ForEach-Object { $_.Options['Host'].HistoryLabel })))
+$script:History = New-TestHistory $historyPath
+$previousRun = Get-PreviousRun $script:History $runKey
+$terminal = Get-TerminalMode
+$number = 0
+$entries = @(foreach ($suite in $suites) { $number++; New-ValidationSuite $number $suite.Section ($suite.Name + $suite.Options['Label']) (Get-SuiteTitle $suite) $suite.Options['HistoryName'] $suite.Options['Host'] })
+$progressSuites = @($entries | ForEach-Object {
+        $estimate = Get-DurationEstimate $script:History ($suites[$_.Number - 1].Options['HistoryName'] + $variant)
+        New-ProgressSuite $_.Title $estimate.Seconds $estimate.Known $estimate.Previous
+    })
+$script:Progress = New-ProgressReporter $progressSuites 0 $(if ($showDetail) { 'plain' } else { $terminal.Mode }) (New-ProgressWriter)
+$script:WaitHook = { param($OutFile) $null = Update-Progress $script:Progress $clock.Elapsed.TotalSeconds }
+
+# Nothing may open a window or an audio device, nothing may reach a real lobby by environment, and a run started by a suite
+# keeps its reports in this run's temporary folder.
 $environment = [ordered]@{ TEMP = $tempDir; TMP = $tempDir; TMPDIR = $tempDir;
     SDL_VIDEODRIVER = 'dummy'; SDL_AUDIODRIVER = 'dummy'; PYTHONDONTWRITEBYTECODE = '1'; ALN_LOBBY = $null; ALN_ONLINE = $null; ALN_ONLINE_NAME = $null;
-    ALN_UPNP = $null; ALN_UDP_PORT = $null; ALN_STUN = $null; ALN_TEST_LOBBY = $null; ALN_TEST_ADMIN_TOKEN = $null;
+    ALN_UPNP = $null; ALN_UDP_PORT = $null; ALN_STUN = $null; ALN_TEST_LOBBY = $null; ALN_TEST_ADMIN_TOKEN = $null; ALN_VALIDATION_ROOT = (Join-Path $tempDir 'validation');
     NPM_CONFIG_UPDATE_NOTIFIER = 'false'; NPM_CONFIG_FUND = 'false'; NPM_CONFIG_AUDIT = 'false'; GIT_OPTIONAL_LOCKS = '0' }
 $savedEnvironment = @{}
 foreach ($name in $environment.Keys) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name) }
-
-$results = New-Object System.Collections.Generic.List[object]
-$notes = New-Object System.Collections.Generic.List[string]
-$clock = [System.Diagnostics.Stopwatch]::StartNew()
-$diagnostics = New-TestTempDirectory 'aln-tree-snapshots' $root
-$script:TreeBefore = Join-Path $diagnostics.Path '000-before.json'
-$script:TreeCurrent = $script:TreeBefore
-$script:TreeStopped = $false
-Write-Host "Working tree snapshots: $($diagnostics.Path)"
+$diagnostics = $null
 
 try {
+    Start-Validation $root $validationRoot (Get-RunFacts (Get-CommandLine $PSBoundParameters) $terminal) $selection $entries $showDetail $clock
+    if (-not $Filter) { foreach ($entry in $notRunSuites) { $script:Validation.NotRun.Add($entry) } }
+    if ($script:History.Problem) { Write-Validation "Timing history: the file was $($script:History.Problem), so this run started without it" }
+    $diagnostics = New-TestTempDirectory 'aln-tree-snapshots' $root
     foreach ($name in $environment.Keys) { [Environment]::SetEnvironmentVariable($name, $environment[$name]) }
+    Set-RunStage 'Preparing' 'toolchain'
+    if ($Build -and -not $configured) { Stop-Tool "Run tools\build.ps1 first: it configures the build ($buildDir has no build.ninja)." }
+    if ($configured) {
+        $tc = $script:Toolchains.Keys | ForEach-Object { Get-ToolchainStatus $_ } | Where-Object { $_.Ready } | Select-Object -First 1
+        if ($tc) { $env:PATH = "$($tc.Bin);$env:PATH"; $script:NinjaReady = [bool](Get-Command ninja -ErrorAction SilentlyContinue) }
+    }
+
+    Set-RunStage 'Preparing' 'working tree snapshot'
+    $script:TreeBefore = Join-Path $diagnostics.Path '000-before.json'
+    $script:TreeCurrent = $script:TreeBefore
     $residue = Invoke-TreeSnapshot @('check', $root)
     if ($residue.Code -ne 0) {
         $script:TreeStopped = $true
@@ -891,62 +1028,61 @@ try {
     }
     $snapshot = Invoke-TreeSnapshot @('snapshot', $root, $script:TreeBefore)
     if ($snapshot.Code -ne 0) { $script:TreeStopped = $true; throw "Cannot capture initial working tree: $($snapshot.Lines -join ' ')" }
-    $snapshot.Lines | ForEach-Object { Write-Host $_ }
+    Write-Validation $snapshot.Lines
 
     $cppSuites = @($suites | Where-Object { $_.Kind -in 'exe', 'hle' } | ForEach-Object { $_.Name } | Sort-Object -Unique)
     Update-TestBinaries $cppSuites
+    Set-RunStage 'Preparing' 'working tree snapshot'
     $afterBuild = Join-Path $diagnostics.Path '001-after-build.json'
     $snapshot = Invoke-TreeSnapshot @('snapshot', $root, $afterBuild)
     if ($snapshot.Code -ne 0) { $script:TreeStopped = $true; throw "Cannot capture working tree after test build: $($snapshot.Lines -join ' ')" }
-    $snapshot.Lines | ForEach-Object { Write-Host $_ }
+    Write-Validation $snapshot.Lines
     $comparison = Invoke-TreeSnapshot @('compare', $script:TreeCurrent, $afterBuild)
     if ($comparison.Code -ne 0) { $script:TreeStopped = $true; throw "Test build changed the working tree: $($comparison.Lines -join '; ')" }
     $script:TreeCurrent = $afterBuild
 
-    $historyPath = if ($env:ALN_TEST_HISTORY) { $env:ALN_TEST_HISTORY } else { Join-Path $root 'build\test-history\timings.json' }
-    $script:History = New-TestHistory $historyPath
-    $progressSuites = @($suites | ForEach-Object {
-            $name = $_.Name + $_.Options['Label']
-            $estimate = Get-DurationEstimate $script:History $name
-            New-ProgressSuite $name $estimate.Seconds $estimate.Known $estimate.Previous
-        })
-    $script:SuiteClock.Start()
-    $script:Progress = New-ProgressReporter $progressSuites 0 (Test-InteractiveConsole) (New-ProgressWriter) -StartClock (Get-Date)
-    $script:WaitHook = { param($OutFile) $null = Update-Progress $script:Progress $script:SuiteClock.Elapsed.TotalSeconds }
-
-    $section = ''
-    $index = 0
-    foreach ($suite in $suites) {
-        if ($suite.Section -ne $section) { $section = $suite.Section; Clear-ProgressLine $script:Progress; Write-Host "==> $section" -ForegroundColor Cyan }
-        $label = $suite.Name + $suite.Options['Label']
-        Start-ProgressSuite $script:Progress $index $script:SuiteClock.Elapsed.TotalSeconds
-        $index++
+    Set-RunStage 'Running' ''
+    for ($index = 0; $index -lt $entries.Count; $index++) {
+        $suite = $suites[$index]
+        $entry = $entries[$index]
+        $label = $entry.Name
+        Start-ProgressSuite $script:Progress $index $clock.Elapsed.TotalSeconds
+        Start-ValidationSuite $entry
+        if ($showDetail) { Write-Host "==> $label" -ForegroundColor Cyan }
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
         try { $run = Invoke-SuiteRun $suite }
         catch { $run = New-Result 1 @("the suite could not run: $($_.Exception.Message)") }
         $watch.Stop()
+        $ended = $clock.Elapsed.TotalSeconds
+        if (-not $run.Live) { Write-Validation $run.Lines }
 
-        $afterSuite = Join-Path $diagnostics.Path ('{0:D3}-after-suite.json' -f ($index + 1))
+        $afterSuite = Join-Path $diagnostics.Path ('{0:D3}-after-suite.json' -f ($index + 2))
+        $treeProblem = @()
         $snapshot = Invoke-TreeSnapshot @('snapshot', $root, $afterSuite)
         if ($snapshot.Code -ne 0) {
-            $script:TreeStopped = $true
-            $run = New-Result 1 (@("working tree snapshot failed after ${label}:") + $snapshot.Lines)
+            $treeProblem = @("working tree snapshot failed after ${label}:") + $snapshot.Lines
         } else {
-            $snapshot.Lines | ForEach-Object { Write-Host $_ }
+            Write-Validation $snapshot.Lines
             $comparison = Invoke-TreeSnapshot @('compare', $script:TreeCurrent, $afterSuite, $label)
-            if ($comparison.Code -ne 0) {
-                $script:TreeStopped = $true
-                $run = New-Result 1 ($comparison.Lines + @("before: $script:TreeCurrent", "after: $afterSuite"))
-            }
+            if ($comparison.Code -ne 0) { $treeProblem = @($comparison.Lines) }
             $script:TreeCurrent = $afterSuite
+        }
+        if ($treeProblem.Count) {
+            $script:TreeStopped = $true
+            Write-Validation $treeProblem
+            $run = New-Result 1 $treeProblem 'working tree'
         }
 
         $lines = @($run.Lines)
         $status = if ($run.Code -eq 0) { 'PASS' } else { 'FAIL' }
-        $problem = $null
+        $problem = ''
+        $cause = $run.Cause
         $checks = 0
         foreach ($line in $lines) { if ($line -match '(\d+) checks') { $checks = [int]$Matches[1] } }
-        if ($status -eq 'PASS' -and @($lines | Where-Object { $_ -match '^\s*(FAIL|FAILED)\b' }).Count) { $status = 'FAIL'; $problem = 'exit code 0, but the output reports FAIL' }
+        if ($run.TimedOut) { $status = 'TIMEOUT'; $problem = $lines[-1] -replace '^TIMEOUT: ', 'no result, ' }
+        elseif ($treeProblem.Count) { $problem = $treeProblem -join ' ' }
+        elseif ($cause -eq 'test binary' -and $script:BuildProblem -and $script:BuildFailed -contains $suite.Name) { $status = 'NOT BUILT' }
+        if ($status -eq 'PASS' -and @($lines | Where-Object { $_ -match '^\s*(FAIL|FAILED)\b' }).Count) { $status = 'FAIL'; Write-Validation 'exit code 0, but the output reports FAIL' }
         if ($status -eq 'PASS' -and $suite.Options['MinChecks'] -gt 0 -and $checks -lt $suite.Options['MinChecks']) {
             $status = 'FAIL'
             $problem = "only $checks checks ran; this suite has at least $($suite.Options['MinChecks']) (coverage shrank)"
@@ -969,93 +1105,68 @@ try {
             }
         }
         if ($summary.Length -gt 90) { $summary = $summary.Substring(0, 87) + '...' }
-        $ranUnderPwsh = $pwsh -and $pwsh.Source -ne $hostExe
         foreach ($line in $lines) {
-            if ($line -match '^\s*skipped\b' -and -not ($ranUnderPwsh -and $line -match 'PowerShell 7 required')) { $notes.Add("${label}: $($line.Trim())") }
+            if ($line -notmatch '^\s*skipped\b') { continue }
+            if ($line -match 'PowerShell 7 required') { $coreOnlySkips.Add([pscustomobject]@{ Entry = $entry; Name = $suite.Name; Line = $line }) } else { Add-ValidationSkippedPart $entry $line }
         }
 
-        $results.Add([pscustomobject]@{ Section = $section; Name = $label; Status = $status; Seconds = $watch.Elapsed.TotalSeconds; Checks = $checks; Summary = $summary
-                                        Problem = $(if ($problem) { $problem } elseif ($status -eq 'FAIL') { "exit code $($run.Code)" } else { '' }) })
+        $entry.Checks = $checks
+        $entry.Summary = $summary
+        Complete-ValidationSuite $entry $status $watch.Elapsed.TotalSeconds $run.Code $lines $problem $cause
         $checkCount = if ($checks -gt 0) { $checks } else { $null }
-        Complete-ProgressSuite $script:Progress $status $script:SuiteClock.Elapsed.TotalSeconds $checkCount
-        $null = Add-SuiteSample $script:History $label $status $watch.Elapsed.TotalSeconds $checkCount
-        Clear-ProgressLine $script:Progress
-        if ($status -eq 'PASS') {
-            Write-Host ('  PASS  {0,-46} {1,6:N1} s  {2}' -f $label, $watch.Elapsed.TotalSeconds, $summary) -ForegroundColor Green
-            if ($Detail) { $lines | ForEach-Object { Write-Host "        $_" } }
-        } else {
-            Write-Host ('  FAIL  {0,-46} {1,6:N1} s  exit code {2}' -f $label, $watch.Elapsed.TotalSeconds, $run.Code) -ForegroundColor Red
-            if ($problem) { Write-Host "        $problem" -ForegroundColor Red }
-            Write-Host "  ----- output of $label -----" -ForegroundColor Red
-            $lines | ForEach-Object { Write-Host $_ }
-            Write-Host '  ----- end of output -----' -ForegroundColor Red
+        Complete-ProgressSuite $script:Progress $status $ended $checkCount
+        $script:Progress.Between += $clock.Elapsed.TotalSeconds - $ended
+        $null = Add-SuiteSample $script:History ($suite.Options['HistoryName'] + $variant) $status $watch.Elapsed.TotalSeconds $checkCount
+        if ($showDetail) {
+            $text = '  {0}  {1,-46} {2,6:N1} s  {3}' -f $status, $label, $watch.Elapsed.TotalSeconds, $(if ($status -eq 'PASS') { $entry.Summary } else { $entry.Reason })
+            Write-Host $text -ForegroundColor $(if ($status -eq 'PASS') { 'Green' } else { 'Red' })
         }
         if ($script:TreeStopped) { break }
     }
+    if ($script:TreeStopped) { foreach ($entry in $entries) { if ($entry.Status -eq 'NOT RUN') { $entry.Reason = 'the run stopped because the working tree changed' } } }
     $script:Finished = $true
+    Set-RunStage 'Reporting' 'summary and logs'
+} catch {
+    $aborted = $true
+    $stage = @{ Preparing = 'preparation'; Building = 'build of the test targets' }[$script:Progress.Stage]
+    Add-ValidationProblem $(if ($stage) { $stage } else { 'test run' }) $_.Exception.Message
+    Write-ValidationText $_.ScriptStackTrace $false
 } finally {
     $script:WaitHook = $null
     Stop-LiveProcess
-    Clear-ProgressLine $script:Progress
-    $script:SuiteClock.Stop()
-    if ($script:History -and -not $script:TreeStopped) {
-        $complete = $script:Finished -and -not @($results | Where-Object { $_.Status -eq 'FAIL' }).Count
-        $null = Add-RunSample $script:History (Get-RunKey $Filter $suites.Count) $complete $script:SuiteClock.Elapsed.TotalSeconds $suites.Count
+    if (-not $script:TreeStopped) {
+        $complete = $script:Finished -and -not @($entries | Where-Object { $_.Status -ne 'PASS' }).Count
+        if ($null -ne $script:Progress.SuitesStart) { $null = Add-RunSample $script:History $runKey $complete ($clock.Elapsed.TotalSeconds - $script:Progress.SuitesStart) $suites.Count }
         $null = Save-TestHistory $script:History
     }
-    if (-not $script:Finished) { Write-Host 'Run stopped before the last suite finished; its process was ended and no summary is written.' -ForegroundColor Yellow }
     foreach ($name in $environment.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name]) }
-    if (-not $script:TreeStopped) { Remove-TestTempDirectory $fixture }
-    Remove-TestTempDirectory $diagnostics
-}
+    try {
+        if (-not $script:TreeStopped) { Remove-TestTempDirectory $fixture }
+        if ($diagnostics) { Remove-TestTempDirectory $diagnostics }
+    } catch { Add-ValidationProblem 'cleanup' $_.Exception.Message }
 
-# ---------------------------------------------------------------------------------------------------------------------
-# Summary
-# ---------------------------------------------------------------------------------------------------------------------
-$clock.Stop()
-if (-not $Filter) { foreach ($entry in $notRunSuites) { $results.Add($entry) } }
-$failed = @($results | Where-Object { $_.Status -eq 'FAIL' })
-$passed = @($results | Where-Object { $_.Status -eq 'PASS' })
-$notRun = @($results | Where-Object { $_.Status -eq 'NOT RUN' })
-$checkTotal = ($results | Measure-Object -Property Checks -Sum).Sum
-
-Write-Host '==> Timing' -ForegroundColor Cyan
-$previousRun = Get-PreviousRun $script:History (Get-RunKey $Filter $suites.Count)
-foreach ($line in (Format-TimingReport $script:Progress $script:SuiteClock.Elapsed.TotalSeconds $previousRun)) {
-    Write-Host $line -ForegroundColor $(if ($line -like 'WARNING:*') { 'Yellow' } else { 'Gray' })
+    $timing = Format-TimingReport $script:Progress $clock.Elapsed.TotalSeconds $previousRun
+    $buildText = if ($script:BuildSeconds -gt 0) { Format-Elapsed $script:BuildSeconds } elseif ($NoBuild) { 'nothing built (-NoBuild)' } elseif ($script:Trusted) { 'nothing to build, every selected binary was current' } else { 'nothing built' }
+    $timing += 'Building test targets: {0}; whole run: {1}' -f $buildText, (Format-Elapsed $clock.Elapsed.TotalSeconds)
+    if ($script:History.SaveProblem) { $timing += "Timing history: not saved ($($script:History.SaveProblem))" }
+    $interrupted = -not $script:Finished -and -not $aborted
+    Add-CoreOnlySkips
+    $exitCode = Complete-Validation -Interrupted:$interrupted -Timing $timing
+    $latestProblem = ''
+    if ($script:Validation.Directory) {
+        try { Publish-ValidationLatest $validationRoot $script:Validation.Directory } catch { $latestProblem = $_.Exception.Message }
+    }
+    Clear-Progress $script:Progress
+    if ($showDetail) { Get-ValidationReport -Full | ForEach-Object { Write-Host $_ }; Write-Host '' }
+    $width = if ($terminal.Mode -eq 'plain') { 0 } else { Get-ConsoleWidth }
+    foreach ($line in Get-ValidationFinalLines $width $latestProblem) {
+        if ($line.Color) { Write-Host $line.Text -ForegroundColor $line.Color } else { Write-Host $line.Text }
+    }
+    # Ctrl+C never reaches the exit below: a process started only for this script would end with 0.
+    if ($interrupted) {
+        $global:LASTEXITCODE = $exitCode
+        $words = [Environment]::GetCommandLineArgs()
+        if ($Host.Name -eq 'ConsoleHost' -and ($words -match '(^|[\\/])test\.ps1$') -and -not ($words -match '^[-/]noe')) { $Host.SetShouldExit($exitCode) }
+    }
 }
-$buildText = if ($script:BuildSeconds -gt 0) { Format-Elapsed $script:BuildSeconds } elseif ($NoBuild) { 'nothing built (-NoBuild)' } elseif ($script:Trusted) { 'nothing to build, every selected binary was current' } else { 'nothing built' }
-Write-Host ('Building test targets: {0}; whole run: {1}' -f $buildText, (Format-Elapsed $clock.Elapsed.TotalSeconds))
-if ($script:History.Problem) { Write-Host "Timing history: the file was $($script:History.Problem), so this run started without it ($($script:History.Path))" -ForegroundColor Yellow }
-if ($script:History.SaveProblem) { Write-Host "Timing history: not saved ($($script:History.SaveProblem))" -ForegroundColor Yellow }
-
-Write-Host '==> Summary' -ForegroundColor Cyan
-foreach ($group in ($results | Group-Object Section)) {
-    $bad = @($group.Group | Where-Object { $_.Status -eq 'FAIL' }).Count
-    $skipped = @($group.Group | Where-Object { $_.Status -eq 'NOT RUN' }).Count
-    $text = if ($bad) { "$bad FAILED" } elseif ($skipped) { "$skipped NOT RUN" } else { 'all passed' }
-    Write-Host ('  {0,-24} {1,3} suites  {2}' -f $group.Name, $group.Count, $text) -ForegroundColor $(if ($bad) { 'Red' } elseif ($skipped) { 'Yellow' } else { 'Gray' })
-}
-Write-Host ('  PASS: {0}   FAIL: {1}   NOT RUN: {2}   checks counted: {3:N0}   time: {4:N0} s' -f $passed.Count, $failed.Count, $notRun.Count, $checkTotal, $clock.Elapsed.TotalSeconds)
-if ($notRun.Count) {
-    Write-Host '  NOT RUN (not failures; each says what it needs):' -ForegroundColor Yellow
-    foreach ($entry in $notRun) { Write-Host "    $($entry.Name): $($entry.Summary)" -ForegroundColor Yellow }
-}
-if ($notes.Count) {
-    Write-Host '  parts the suites skipped (not failures):' -ForegroundColor Yellow
-    $notes | Select-Object -Unique | ForEach-Object { Write-Host "    $_" -ForegroundColor Yellow }
-}
-if ($Filter) { Write-Host "  PARTIAL RUN: only suites matching '$Filter' ran." -ForegroundColor Yellow }
-if ($failed.Count) {
-    Write-Host '  failures (their output is above):' -ForegroundColor Red
-    foreach ($entry in $failed) { Write-Host "    $($entry.Name): $($entry.Problem)" -ForegroundColor Red }
-    Write-Host ("FAILED: {0}" -f (($failed | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Red
-    exit 1
-}
-if ($passed.Count -eq 0) { Write-Host 'FAILED: no suite ran.' -ForegroundColor Red; exit 1 }
-if ($notRun.Count) {
-    Write-Host ("PASSED, but {0} suite(s) did not run (see NOT RUN above). Real gameplay, controllers and visuals are still tested by hand." -f $notRun.Count) -ForegroundColor Yellow
-    exit 0
-}
-Write-Host 'All suites passed. Real gameplay (online with 3 or 4 players, controllers, visuals) is still tested by hand.' -ForegroundColor Green
-exit 0
+exit $exitCode

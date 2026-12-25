@@ -22,66 +22,77 @@ function Check([bool]$Passed, [string]$Name) {
 $script:writes = New-Object System.Collections.Generic.List[object]
 $capture = { param([string]$Text, [bool]$NoNewline) $script:writes.Add([pscustomobject]@{ Text = $Text; NoNewline = $NoNewline }) }
 
-function New-Run([object[]]$Estimates, [bool]$Interactive = $false, [datetime]$Clock = [datetime]'2026-11-25T10:00:00') {
+function New-Run([object[]]$Estimates, [string]$Mode = 'plain', [int]$Width = 0) {
     $suites = @()
     for ($i = 0; $i -lt $Estimates.Count; $i++) {
         $known = $null -ne $Estimates[$i]
         $suites += New-ProgressSuite ("suite-$i") $Estimates[$i] $known $(if ($known) { $Estimates[$i] } else { $null })
     }
     $script:writes.Clear()
-    return New-ProgressReporter $suites 0 $Interactive $capture -StartClock $Clock
+    $run = New-ProgressReporter $suites 0 $Mode $capture
+    $run.Width = $Width
+    return $run
 }
 
 # --- durations
 Check ((Format-Elapsed 0) -eq '0s' -and (Format-Elapsed 59.9) -eq '59s' -and (Format-Elapsed 61) -eq '1m 01s' -and (Format-Elapsed 3725) -eq '1h 02m 05s') 'elapsed time format'
 Check ((Format-Elapsed -5) -eq '0s' -and (Format-Elapsed ([double]::NaN)) -eq '0s' -and (Format-Elapsed 1e9) -eq '99h 00m 00s') 'negative, NaN and absurd durations are clamped'
-Check ((Format-Rounded 0.4) -eq '2s' -and (Format-Rounded 95) -eq '1m 30s' -and (Format-Rounded 700) -eq '12m') 'ETA rounding steps'
-Check ((Format-Finish ([datetime]'2026-11-25T23:50:00') ([pscustomobject]@{ Seconds = 1200; Confident = $true })) -eq '00:10 (+1d)') 'finish time past midnight names the day'
-Check ((Format-Finish ([datetime]'2026-11-25T10:00:00') ([pscustomobject]@{ Seconds = 60; Confident = $false })) -eq '~10:01') 'an unsure finish time is marked'
+Check ((Format-Clock 42.9) -eq '00:42' -and (Format-Clock 700) -eq '11:40' -and (Format-Clock 3725) -eq '1:02:05' -and (Format-Clock -1) -eq '00:00') 'clock format'
+Check ((Format-Eta $null) -eq '--:--' -and (Format-Eta ([pscustomobject]@{ Seconds = [double]::PositiveInfinity; Confident = $true })) -eq '--:--' -and
+       (Format-Eta ([pscustomobject]@{ Seconds = 15; Confident = $true })) -eq '00:15' -and (Format-Eta ([pscustomobject]@{ Seconds = 90; Confident = $false })) -eq '~01:30') 'ETA format: unknown, sure and unsure'
 
-# --- ETA without history: every suite unknown, low confidence, never negative
+# --- ETA without history: none is shown until suites of this run are known
 $run = New-Run @($null, $null, $null, $null)
 Start-ProgressSuite $run 0 0
-$eta = Get-ProgressEta $run 1
-Check ($eta.Seconds -eq 4 * $script:ProgressUnknown - 1 -and -not $eta.Confident) 'no history: unknown suites, low confidence'
-Check ((Format-Eta $eta) -like '~* (low confidence)') 'low confidence is shown'
-$eta = Get-ProgressEta $run 500
-Check ($eta.Seconds -gt 0) 'a suite far past its estimate keeps a positive ETA'
+Check ((Format-Eta (Get-ProgressEta $run 1)) -eq '--:--' -and (Format-Eta (Get-ProgressEta $run 500)) -eq '--:--') 'no history, no invented ETA'
 
-# --- ETA with history: only the selected suites, confident
+# --- ETA with history: only the selected suites, counted down while one runs, never negative
 $run = New-Run @(10, 20, 30, 40)
 Start-ProgressSuite $run 0 0
 $eta = Get-ProgressEta $run 4
 Check ([Math]::Abs($eta.Seconds - 96) -lt 0.001 -and $eta.Confident) 'remaining time from history: 6 + 20 + 30 + 40'
-$line = Format-ProgressLine $run 4 0
-Check ($line.Contains('0% | 0/4 suites | suite-0 | Suite 4s of 10s | Total 4s | ETA 1m 30s')) "progress line with history: $line"
-Check ($line.Contains('Finish 10:01')) 'finish time from the run start clock and the ETA'
+Check ((Get-ProgressEta $run 8).Seconds -lt $eta.Seconds) 'the ETA goes down while a suite runs'
 $eta = Get-ProgressEta $run 50
 Check ([Math]::Abs($eta.Seconds - (0.15 * 50 + 90)) -lt 0.001) 'an overrunning suite expects 15% of its time again'
+Set-ProgressStage $run 'Building' '3 test targets' 50
+Check ((Format-Eta (Get-ProgressEta $run 50)) -eq '--:--') 'the history of suites says nothing about a build'
 
-# --- counts, bar and checks as suites finish
+$run = New-Run @(10, 10, 10)
+Start-ProgressSuite $run 0 0
+Complete-ProgressSuite $run 'PASS' 10
+$run.Between = 2.0
+Check ([Math]::Abs((Get-ProgressEta $run 12).Seconds - 24) -lt 0.001) 'the time between suites is part of the ETA'
+foreach ($i in 1, 2) { Start-ProgressSuite $run $i 12; Complete-ProgressSuite $run 'PASS' 20 }
+Check ((Get-ProgressEta $run 20).Seconds -eq 0) 'nothing remains after the last suite'
+
+# --- counts and percent as suites finish
+$run = New-Run @(10, 20, 30, 40)
+Start-ProgressSuite $run 0 0
 Complete-ProgressSuite $run 'PASS' 9 360
 Start-ProgressSuite $run 1 9
-Complete-ProgressSuite $run 'FAIL' 10 $null
+Complete-ProgressSuite $run 'TIMEOUT' 10 $null
 Start-ProgressSuite $run 2 10
-$line = Format-ProgressLine $run 12 0
-Check ($line.StartsWith('[##########----------] 50% | 2/4 suites | suite-2')) "bar and counts after two suites: $line"
-Check ($line.Contains('Checks 360') -and $run.Checks -eq 360) 'checks of finished suites are counted'
-Check ((Get-FinishedSuites $run).Count -eq 2 -and (Get-RunningSuite $run).Name -eq 'suite-2') 'finished and running suites'
+$block = Get-ProgressBlock $run 12 100
+Check ($block.Count -eq 4 -and $block[0] -eq '[===============---------------] 50% |') "bar, percent and activity: $($block[0])"
+Check ($block[1] -eq 'Running    suite-2 (00:02)' -and $block[2] -eq 'Completed  2/4 | PASS 1 | FAIL 1' -and $block[3] -eq 'Elapsed    00:12 | ETA 01:08') "stage, suite, counts and time: $($block -join ' / ')"
+Check ($run.Checks -eq 360 -and (Get-FinishedSuites $run).Count -eq 2 -and (Get-RunningSuite $run).Name -eq 'suite-2') 'checks, finished and running suites'
+$full = New-Run @(1, 1)
+foreach ($i in 0, 1) { Start-ProgressSuite $full $i $i; Complete-ProgressSuite $full 'PASS' ($i + 1) }
+Set-ProgressStage $full 'Reporting' 'summary and logs' 2
+Check ((Get-RunPercent $full) -eq 99 -and (Get-ProgressBlock $full 2 100)[1] -eq 'Reporting  summary and logs') 'no 100% before the run has a result'
+Check ((Get-RunPercent (New-Run @())) -eq 0) 'no suites, no division'
 
-# --- every width: the line fits, the essentials stay, extras drop out first
-foreach ($width in 60, 80, 100, 140, 220) {
+# --- every width: nothing is wider than the terminal, the essentials stay, extras drop out first
+$run.Suites[2].Name = 'aln-a-very-long-suite-name-that-cannot-fit-in-a-narrow-terminal-tests (PowerShell 7)'
+foreach ($width in 10, 16, 24, 40, 60, 80, 200) {
+    $block = @(Get-ProgressBlock $run 12 $width)
     $line = Format-ProgressLine $run 12 $width
-    Check ($line.Length -le $width) "line fits $width columns ($($line.Length))"
-    Check ($line.Contains('2/4 suites') -and $line.Contains('Suite 2s') -and $line.Contains('Total 12s') -and $line.Contains('ETA ')) "essentials at $width columns"
+    Check (@(@($block) + $line | Where-Object { $_.Length -gt $width }).Count -eq 0 -and $block.Count -eq 4) "everything fits $width columns"
+    Check ($block[0].Contains('50%') -and $block[2].Contains('2/4') -and $block[3].Contains('00:12')) "percent, count and time at $width columns: $($block -join ' / ')"
+    if ($width -ge 40) { Check ($line.StartsWith('50% | 2/4') -and $line.Contains('00:12 | ETA 01:08')) "the single line keeps them too: $line" }
 }
-Check (-not (Format-ProgressLine $run 12 60).Contains('[#')) 'no bar in a narrow terminal'
-Check ((Format-ProgressLine $run 12 220).Contains('[#') -and (Format-ProgressLine $run 12 220).Contains('Finish')) 'bar and finish time in a wide terminal'
-$long = New-Run @(5)
-$long.Suites[0].Name = 'aln-a-very-long-suite-name-that-cannot-fit-in-a-narrow-terminal-tests (PowerShell 7)'
-Start-ProgressSuite $long 0 0
-$line = Format-ProgressLine $long 1 70
-Check ($line.Length -le 70 -and $line.Contains('...')) "a long suite name is shortened: $line"
+Check (-not (Get-ProgressBlock $run 12 12)[0].Contains('[') -and (Get-ProgressBlock $run 12 24)[0].Contains('[')) 'the bar gives way in a very narrow terminal'
+Check ((Get-ProgressBlock $run 12 40)[1].EndsWith('...')) 'a long suite name is shortened'
 
 # --- an unknown suite is estimated from what passed, never from a failure that ended at once
 $run = New-Run @($null, $null, $null)
@@ -92,48 +103,71 @@ Start-ProgressSuite $run 1 1
 Complete-ProgressSuite $run 'PASS' 9
 Check ((Get-SuiteEstimate $run $run.Suites[2]) -eq 8) 'an unknown suite takes a passed suite''s time'
 
-# --- writing: a redrawn line in a terminal, plain throttled lines otherwise
-$run = New-Run @(10, 10) $true
-$run.Width = 50
+# --- a terminal that moves the cursor: one area, redrawn in place, then removed
+$escape = [string][char]27
+$run = New-Run @(10, 10) 'block' 60
 Start-ProgressSuite $run 0 0
-$first = $script:writes[$script:writes.Count - 1]
-Check ($first.NoNewline -and $first.Text.StartsWith("`r") -and $first.Text.Length -eq 51 -and $run.LineDirty) 'a terminal gets one redrawn line of its width'
-Check (-not (Update-Progress $run 0.2)) 'redraws are throttled to two a second'
-Check ((Update-Progress $run 0.6)) 'the line is redrawn while a suite runs'
-$frames = @($script:writes | ForEach-Object { $_.Text.Substring(1, 1) })
-Check ($frames.Count -ge 2 -and $frames[0] -ne $frames[1]) 'the activity indicator turns'
-Clear-ProgressLine $run
-$last = $script:writes[$script:writes.Count - 1]
-Check ($last.NoNewline -and $last.Text.Trim() -eq '' -and -not $run.LineDirty) 'the line is cleared before other output'
-Clear-ProgressLine $run
-Check ($script:writes[$script:writes.Count - 1] -eq $last) 'a clean line is not cleared again'
+$first = $script:writes[0]
+Check ($first.NoNewline -and -not $first.Text.Contains("$escape[4A") -and $first.Text.EndsWith("$escape[0J") -and ([regex]::Matches($first.Text, "`n")).Count -eq 4) 'the first drawing takes four lines'
+Check (-not (Update-Progress $run 0.2) -and (Update-Progress $run 0.6)) 'redraws are throttled to two a second'
+$second = $script:writes[1]
+Check ($second.Text.StartsWith("`r$escape[4A") -and $second.Text -match '0% /' -and $first.Text -match '0% \|') 'the next one goes over it, and the activity indicator turns'
+Check (([regex]::Matches($second.Text, '\x1b\[\d+m')).Count % 2 -eq 0 -and $second.Text -match '\x1b\[0m\r\n\x1b\[0J$') 'every line ends with the colours reset'
+$run.Width = 20
+Check ((Get-DrawnRows $run 20) -gt 4) 'a window made narrower is cleared with the rows its old lines take now'
+Clear-Progress $run
+Check ($script:writes[2].Text -match '^\r\x1b\[\d+A\x1b\[0J$') 'the area is removed before other output'
+Clear-Progress $run
+Check ($script:writes.Count -eq 3) 'a removed area is not removed again'
 
-$run = New-Run @(100) $false
+# --- a terminal without cursor movement: one line of its width
+$run = New-Run @(10, 10) 'line' 50
 Start-ProgressSuite $run 0 0
-Check ($script:writes.Count -eq 0) 'redirected output: nothing at the start of a suite'
-Check (-not (Update-Progress $run 29)) 'redirected output: nothing before 30 s'
-Check ((Update-Progress $run 30)) 'redirected output: a line every 30 s'
+Check ($script:writes[0].NoNewline -and $script:writes[0].Text.StartsWith("`r") -and $script:writes[0].Text.Length -eq 51 -and $script:writes[0].Text -notmatch '\x1b') 'one redrawn line without escape codes'
+Clear-Progress $run
+Check ($script:writes[1].Text.Trim() -eq '' -and -not $run.Drawn.Count) 'the line is cleared before other output'
+
+# --- redirected output: plain lines, seldom
+$run = New-Run @(100, 100)
+Start-ProgressSuite $run 0 0
+Set-ProgressStage $run 'Running' '' 1
+Check ($script:writes.Count -eq 0) 'nothing at the start of a suite or a stage'
+Check (-not (Update-Progress $run 29) -and (Update-Progress $run 30)) 'a line every 30 s'
 $plain = $script:writes[0]
-Check (-not $plain.NoNewline -and $plain.Text.StartsWith('RUNNING ') -and -not $plain.Text.Contains("`r") -and $plain.Text -notmatch '\x1b') 'redirected output has no control characters'
-Complete-ProgressSuite $run 'PASS' 31
-Check (-not (Update-Progress $run 90)) 'nothing is written once no suite runs'
+Check (-not $plain.NoNewline -and $plain.Text -eq '0% | 0/2 | Running suite-0 (00:30) | PASS 0 | FAIL 0 | 00:30 | ETA 02:50') "a plain line: $($plain.Text)"
 
+# --- which terminals are redrawn: animate, host, redirected, cursor movement, width, height, CI
+foreach ($case in @(
+        @('', 'ConsoleHost', $false, $true, 120, 30, $false, 'block', 'Windows Terminal, VS Code terminal and console'),
+        @('', 'ConsoleHost', $false, $false, 120, 30, $false, 'line', 'a console without escape codes'),
+        @('', 'ConsoleHost', $false, $true, 120, 4, $false, 'line', 'a window lower than the area'),
+        @('', 'ConsoleHost', $true, $true, 120, 30, $false, 'plain', 'redirected output'),
+        @('', 'Visual Studio Code Host', $false, $true, 120, 30, $false, 'block', 'VS Code PowerShell extension'),
+        @('', 'Visual Studio Code Host', $true, $false, 0, 0, $false, 'plain', 'an editor host without a terminal'),
+        @('', 'Windows PowerShell ISE Host', $false, $false, 120, 0, $false, 'plain', 'PowerShell ISE'),
+        @('', 'ServerRemoteHost', $false, $true, 120, 30, $false, 'plain', 'a remote session'),
+        @('', 'ConsoleHost', $false, $true, 120, 30, $true, 'plain', 'CI'),
+        @('0', 'ConsoleHost', $false, $true, 120, 30, $false, 'plain', 'ALN_TEST_ANIMATE=0'),
+        @('1', 'ConsoleHost', $true, $true, 0, 0, $true, 'block', 'ALN_TEST_ANIMATE=1'))) {
+    $got = Select-TerminalMode $case[0] $case[1] $case[2] $case[3] $case[4] $case[5] $case[6]
+    Check ($got.Mode -eq $case[7] -and $got.Reason) "$($case[8]): $($got.Mode), $($got.Reason)"
+}
 $saved = $env:ALN_TEST_ANIMATE
 try {
-    $env:ALN_TEST_ANIMATE = '1'; $on = Test-InteractiveConsole
-    $env:ALN_TEST_ANIMATE = '0'; $off = Test-InteractiveConsole
-    Check ($on -and -not $off) 'ALN_TEST_ANIMATE forces the mode'
+    $env:ALN_TEST_ANIMATE = '1'; $on = Get-TerminalMode
+    $env:ALN_TEST_ANIMATE = '0'; $off = Get-TerminalMode
+    Check ($on.Mode -ne 'plain' -and $off.Mode -eq 'plain') 'ALN_TEST_ANIMATE forces the mode of this terminal'
 } finally { $env:ALN_TEST_ANIMATE = $saved }
 
-# --- the build line: ninja's own counts only
+# --- the build: ninja's own counts only
 $status = Get-NinjaStatus @('ninja: Entering directory', '[3/49] Building C object a.obj', '[12/49] Linking CXX executable bin\aln-rtc-tests.exe', 'warning: something')
 Check ($status.Done -eq 12 -and $status.Total -eq 49 -and $status.Text -like 'Linking*') 'the last ninja step is read'
 Check ($null -eq (Get-NinjaStatus @('ninja: no work to do.'))) 'no step, no status'
-$line = Format-BuildLine 22 $status 65 0
-Check ($line.StartsWith('Building 22 test targets | ninja [12/49] 24% | 1m 05s | Linking')) "build line: $line"
-$line = Format-BuildLine 1 $null 3 0
-Check ($line -eq 'Building 1 test target | 3s | waiting for ninja' -and -not $line.Contains('%')) 'no percentage before ninja reports a step'
-Check ((Format-BuildLine 22 $status 65 40).Length -le 40) 'the build line fits the terminal'
+Check ((Format-BuildActivity 22 $status) -eq '12/49 (24%) aln-rtc-tests.exe') "build activity: $(Format-BuildActivity 22 $status)"
+Check ((Format-BuildActivity 1 $null) -eq '1 test target' -and (Format-BuildActivity 22 $null) -eq '22 test targets') 'no percentage before ninja reports a step'
+$run = New-Run @(10, 10) 'block' 60
+Set-ProgressStage $run 'Building' (Format-BuildActivity 22 $status) 5
+Check ((Get-ProgressBlock $run 5 60)[1] -eq 'Building   12/49 (24%) aln-rtc-tests.exe' -and (Get-RunPercent $run) -eq 0) 'the build has its own stage and does not count as finished suites'
 
 . (Join-Path $PSScriptRoot 'support\test_temp_dir.ps1')
 $fixture = New-TestTempDirectory 'aln-progress-tests' $root
@@ -173,6 +207,11 @@ try {
     Check ($null -eq (Get-PreviousRun $again (Get-RunKey 'aln-a' 2)) -and $null -eq (Get-PreviousRun $again (Get-RunKey '' 3))) 'a filtered run or another selection is not comparable'
     Check ([long]$again.Suites['aln-a-tests'][0].checks -eq 360) 'checks are kept with the duration'
 
+    $variants = @((Get-RunKey '' 2), (Get-RunKey '' 2 (Get-RunVariant $true $false $false)), (Get-RunKey '' 2 (Get-RunVariant $false $true $false)), (Get-RunKey '' 2 (Get-RunVariant $false $false $true)))
+    Check (@($variants | Select-Object -Unique).Count -eq 4 -and (Get-RunKey '' 2 (Get-RunVariant $false $false $false)) -eq $variants[0]) 'runs with other inputs have their own history, and the usual one keeps its key'
+
+    Check ((Get-ShellVariant @()) -eq '' -and (Get-ShellVariant @(' (PowerShell 7)', ' (Windows PowerShell 5.1)', ' (PowerShell 7)')) -eq ' [PowerShell 7 x2, Windows PowerShell 5.1 x1]') 'a run by other interpreters is not comparable'
+
     $first = New-TestHistory $path
     $second = New-TestHistory $path
     $null = Add-SuiteSample $first 'aln-c-tests' 'PASS' 1
@@ -205,7 +244,7 @@ try {
     $selected = 'aln-a-tests', 'aln-new-tests'
     $known = New-TestHistory $path
     $suites = @($selected | ForEach-Object { $e = Get-DurationEstimate $known $_; New-ProgressSuite $_ $e.Seconds $e.Known $e.Previous })
-    $run = New-ProgressReporter $suites 0 $false $capture
+    $run = New-ProgressReporter $suites 0 'plain' $capture
     $eta = Get-ProgressEta $run 0
     Check ([Math]::Abs($eta.Seconds - 12) -lt 0.001 -and -not $eta.Confident) 'ETA of the selection only; the unknown suite is taken for a known one, with low confidence'
 } finally {

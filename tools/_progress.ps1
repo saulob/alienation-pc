@@ -1,5 +1,5 @@
-# Progress line, build line and timing report of tools\test.ps1. Formatting and accounting only: callers pass the current
-# time in seconds, so the same code runs against a stopwatch or synthetic time. Works in Windows PowerShell 5.1 and 7.
+# Progress area, ETA and timing report of tools\test.ps1. Formatting and accounting only: callers pass the current time in
+# seconds, so the same code runs against a stopwatch or synthetic time. Works in Windows PowerShell 5.1 and 7.
 
 $script:ProgressMaxSeconds = 99 * 3600
 $script:ProgressOverrun = 0.15      # a suite past its estimate is expected to need this share of its time again
@@ -7,6 +7,7 @@ $script:ProgressConfidence = 0.75   # share of the remaining time that must come
 $script:ProgressUnknown = 5         # seconds for a suite nothing is known about
 $script:RegressionFactor = 1.5
 $script:RegressionSeconds = 10
+$script:ProgressEscape = [string][char]27
 
 function Format-Count([double]$Value) { ([long][Math]::Max(0, [Math]::Floor($Value))).ToString('N0', [cultureinfo]::InvariantCulture) }
 
@@ -33,36 +34,18 @@ function Format-ShortDuration($Seconds) {
     return Format-Elapsed $value
 }
 
-# Rounded so the estimate does not flicker: 2 s steps under a minute, 30 s under ten minutes, whole minutes above.
-function Format-Rounded($Seconds) {
-    $value = ConvertTo-SafeSeconds $Seconds
-    if ($value -lt 60) { return '{0}s' -f [Math]::Max(2, 2 * [Math]::Round($value / 2, [MidpointRounding]::AwayFromZero)) }
-    $step = if ($value -lt 600) { 30 } else { 60 }
-    $rounded = $step * [Math]::Round($value / $step, [MidpointRounding]::AwayFromZero)
-    $hours = [Math]::Floor($rounded / 3600)
-    $minutes = [Math]::Floor(($rounded % 3600) / 60)
-    $secs = $rounded % 60
-    if ($hours -gt 0) { return '{0}h {1:00}m' -f $hours, $minutes }
-    if ($secs -gt 0) { return '{0}m {1:00}s' -f $minutes, $secs }
-    return '{0}m' -f $minutes
+function Format-Clock($Seconds) {
+    $span = [TimeSpan]::FromSeconds([Math]::Floor((ConvertTo-SafeSeconds $Seconds)))
+    if ($span.TotalHours -ge 1) { return '{0}:{1:00}:{2:00}' -f [int][Math]::Floor($span.TotalHours), $span.Minutes, $span.Seconds }
+    return '{0:00}:{1:00}' -f $span.Minutes, $span.Seconds
 }
 
+# --:-- without history, ~ when most of the remaining time is a guess.
 function Format-Eta($Eta) {
-    if ($null -eq $Eta -or $null -eq $Eta.Seconds) { return 'calculating' }
+    if ($null -eq $Eta -or $null -eq $Eta.Seconds) { return '--:--' }
     $value = [double]$Eta.Seconds
-    if ([double]::IsNaN($value) -or [double]::IsInfinity($value)) { return 'calculating' }
-    if ($Eta.Confident) { return Format-Rounded $value }
-    return '~{0} (low confidence)' -f (Format-Rounded $value)
-}
-
-function Format-Finish([datetime]$Now, $Eta) {
-    if ($null -eq $Eta -or $null -eq $Eta.Seconds) { return '' }
-    $end = $Now.AddSeconds((ConvertTo-SafeSeconds $Eta.Seconds))
-    $days = ($end.Date - $Now.Date).Days
-    $text = $end.ToString('HH:mm', [cultureinfo]::InvariantCulture)
-    if ($days -gt 0) { $text += ' (+{0}d)' -f $days }
-    if (-not $Eta.Confident) { $text = '~' + $text }
-    return $text
+    if ([double]::IsNaN($value) -or [double]::IsInfinity($value)) { return '--:--' }
+    return $(if ($Eta.Confident) { '' } else { '~' }) + (Format-Clock $value)
 }
 
 function Get-ProgressPercent([int]$Done, [int]$Total) {
@@ -73,26 +56,46 @@ function Get-ProgressPercent([int]$Done, [int]$Total) {
 function Format-ProgressBar([int]$Percent, [int]$Width) {
     $inner = [Math]::Max(1, $Width - 2)
     $filled = [int][Math]::Floor($inner * [Math]::Max(0, [Math]::Min(100, $Percent)) / 100.0)
-    return '[' + ('#' * $filled) + ('-' * ($inner - $filled)) + ']'
+    return '[' + ('=' * $filled) + ('-' * ($inner - $filled)) + ']'
 }
 
-# A terminal that redraws a line: output not redirected and a console window size available. ALN_TEST_ANIMATE=1 or 0 forces it.
-function Test-InteractiveConsole {
-    switch ($env:ALN_TEST_ANIMATE) { '1' { return $true } '0' { return $false } }
-    if ($Host.Name -in 'Windows PowerShell ISE Host', 'ServerRemoteHost') { return $false }
-    try { if ([Console]::IsOutputRedirected) { return $false } } catch { return $false }
-    try { return $Host.UI.RawUI.WindowSize.Width -gt 0 } catch { return $false }
+# How the terminal can be drawn: block (cursor movement), line (carriage return only) or plain.
+function Select-TerminalMode([string]$Animate, [string]$HostName, [bool]$Redirected, [bool]$VirtualTerminal, [int]$Width, [int]$Height, [bool]$Ci) {
+    $drawn = if ($VirtualTerminal -and ($Height -le 0 -or $Height -ge 6)) { 'block' } else { 'line' }
+    $mode, $reason = switch ($true) {
+        ($Animate -eq '0') { 'plain', 'ALN_TEST_ANIMATE=0'; break }
+        ($Animate -eq '1') { $drawn, 'ALN_TEST_ANIMATE=1'; break }
+        $Ci { 'plain', 'CI'; break }
+        ($HostName -in 'Windows PowerShell ISE Host', 'ServerRemoteHost', 'Default Host') { 'plain', 'the host cannot redraw'; break }
+        ($Width -le 0) { 'plain', 'no window size'; break }
+        $Redirected { 'plain', 'redirected output'; break }
+        default { $drawn, 'terminal' }
+    }
+    return [pscustomobject]@{ Mode = $mode; Reason = $reason; Host = $HostName; Redirected = $Redirected; VirtualTerminal = $VirtualTerminal; Width = $Width }
+}
+
+function Get-TerminalMode {
+    $redirected = $true
+    $virtual = $false
+    $width = 0
+    $height = 0
+    try { $redirected = [Console]::IsOutputRedirected } catch { $null = $_ }
+    try { $virtual = [bool]$Host.UI.SupportsVirtualTerminal } catch { $null = $_ }
+    try { $size = $Host.UI.RawUI.WindowSize; $width = $size.Width; $height = $size.Height } catch { $null = $_ }
+    $ci = [bool]($env:CI -or $env:TF_BUILD -or $env:GITHUB_ACTIONS)
+    return Select-TerminalMode "$env:ALN_TEST_ANIMATE" $Host.Name $redirected $virtual $width $height $ci
 }
 
 function Get-ConsoleWidth {
-    try { $width = $Host.UI.RawUI.WindowSize.Width; if ($width -gt 20) { return $width - 1 } } catch { $null = $_ }
-    return 160
+    try { $width = $Host.UI.RawUI.WindowSize.Width; if ($width -gt 0) { return [Math]::Max(10, $width - 1) } } catch { $null = $_ }
+    return 100
 }
 
+# Redraws go to the host itself, so "test.ps1 *> file" never writes them to the file.
 function New-ProgressWriter {
     return {
         param([string]$Text, [bool]$NoNewline)
-        if ($NoNewline) { Write-Host $Text -NoNewline -ForegroundColor Cyan } else { Write-Host $Text -ForegroundColor Cyan }
+        if ($NoNewline) { $Host.UI.Write($Text) } else { Write-Host $Text -ForegroundColor Cyan }
     }
 }
 
@@ -101,8 +104,8 @@ function New-ProgressSuite([string]$Name, $Estimate = $null, [bool]$Known = $fal
                        State = 'WAITING'; Start = 0.0; Seconds = 0.0; Checks = $null }
 }
 
-function New-ProgressReporter($Suites, [double]$Now, [bool]$Interactive, [scriptblock]$Write, [double]$Interval = 0, [datetime]$StartClock = [datetime]::Now) {
-    if ($Interval -le 0) { $Interval = if ($Interactive) { 0.5 } else { 30 } }
+function New-ProgressReporter($Suites, [double]$Now, [string]$Mode, [scriptblock]$Write, [double]$Interval = 0) {
+    if ($Interval -le 0) { $Interval = if ($Mode -eq 'plain') { 30 } else { 0.5 } }
     $list = @($Suites | ForEach-Object { if ($_ -is [string]) { New-ProgressSuite $_ } else { $_ } })
     [pscustomobject]@{
         Suites = $list
@@ -110,15 +113,24 @@ function New-ProgressReporter($Suites, [double]$Now, [bool]$Interactive, [script
         Current = -1
         Checks = [long]0
         RunStart = $Now
-        StartClock = $StartClock
-        Interactive = $Interactive
+        SuitesStart = $null
+        Between = 0.0
+        Stage = 'Preparing'
+        Activity = ''
+        Mode = $Mode
         Interval = $Interval
         LastEmit = $Now
-        LineDirty = $false
+        Drawn = @()
         Tick = 0
         Width = 0
         Write = $Write
     }
+}
+
+function Set-ProgressStage($R, [string]$Stage, [string]$Activity, [double]$Now) {
+    $R.Stage = $Stage
+    $R.Activity = $Activity
+    $null = Update-Progress $R $Now -Force:($R.Mode -ne 'plain')
 }
 
 function Get-FinishedSuites($R) { return , @($R.Suites | Where-Object { $_.State -ne 'WAITING' -and $_.State -ne 'RUNNING' }) }
@@ -145,95 +157,139 @@ function Get-SuiteRemaining($R, $Suite, [double]$Now) {
     return [Math]::Max($estimate - $elapsed, $script:ProgressOverrun * $elapsed)
 }
 
+# Nothing is estimated while the test targets build, nor when history knows none of the remaining suites.
 function Get-ProgressEta($R, [double]$Now) {
     $total = 0.0
     $known = 0.0
+    $open = 0
     foreach ($suite in $R.Suites) {
+        if ($suite.State -ne 'WAITING' -and $suite.State -ne 'RUNNING') { continue }
         $left = Get-SuiteRemaining $R $suite $Now
+        $open++
         $total += $left
         if ($suite.Known) { $known += $left }
     }
-    return [pscustomobject]@{ Seconds = (ConvertTo-SafeSeconds $total); Confident = ($total -le 0 -or $known / $total -ge $script:ProgressConfidence) }
+    if ($R.Stage -eq 'Building' -or ($open -and $known -le 0)) { return [pscustomobject]@{ Seconds = $null; Confident = $false } }
+    $confident = $total -le 0 -or $known / $total -ge $script:ProgressConfidence
+    $finished = (Get-FinishedSuites $R).Count
+    if ($finished) { $total += $open * $R.Between / $finished }
+    return [pscustomobject]@{ Seconds = (ConvertTo-SafeSeconds $total); Confident = $confident }
 }
 
 function Get-ProgressSpinnerFrame([long]$Tick) { '|/-\'[[int](((($Tick % 4) + 4) % 4))] }
 
-# [######----] 60% | 57/95 suites | aln-local-pad-tests | Suite 25s of 30s | Total 3m 12s | ETA 2m 30s | Finish 17:45 | Checks 174,161
-# The counts, Suite, Total and ETA always stay; the name is shortened, then the bar, Finish and Checks are left out to fit.
-function Format-ProgressLine($R, [double]$Now, [int]$Width = 0) {
-    if ($Width -le 0) { $Width = [int]::MaxValue }
-    $done = (Get-FinishedSuites $R).Count
+# 99 at most: the area is gone before the run has a result.
+function Get-RunPercent($R) { return [Math]::Min(99, (Get-ProgressPercent (Get-FinishedSuites $R).Count $R.Total)) }
+
+function Get-StateCount($R, [string]$State) {
+    $passed = @($R.Suites | Where-Object { $_.State -eq 'PASS' }).Count
+    if ($State -eq 'PASS') { return $passed }
+    return (Get-FinishedSuites $R).Count - $passed
+}
+
+function Get-ProgressSubject($R, [double]$Now) {
     $suite = Get-RunningSuite $R
-    $percent = Get-ProgressPercent $done $R.Total
-    $count = '{0}% | {1}/{2} suites' -f $percent, $done, $R.Total
-    $elapsed = if ($suite) { ConvertTo-SafeSeconds ($Now - $suite.Start) } else { 0.0 }
-    $suiteText = 'Suite {0}' -f (Format-Elapsed $elapsed)
-    $expected = if ($suite -and $suite.Known) { ' of {0}' -f (Format-Rounded $suite.Estimate) } else { '' }
-    $eta = Get-ProgressEta $R $Now
-    $total = 'Total {0} | ETA {1}' -f (Format-Elapsed ($Now - $R.RunStart)), (Format-Eta $eta)
+    if (-not $suite) { return $R.Activity }
+    return '{0} ({1})' -f $suite.Name, (Format-Clock ($Now - $suite.Start))
+}
 
-    $name = if ($suite) { $suite.Name } elseif ($done -ge $R.Total) { 'complete' } else { 'waiting' }
-    $room = $Width - ('{0} |  | {1} | {2}' -f $count, $suiteText, $total).Length
-    if ($name.Length -gt $room) { $name = if ($room -ge 8) { $name.Substring(0, $room - 3) + '...' } else { '' } }
-    $line = if ($name) { '{0} | {1} | {2}' -f $count, $name, $suiteText } else { '{0} | {1}' -f $count, $suiteText }
-    if ($expected -and $line.Length + $expected.Length + 3 + $total.Length -le $Width) { $line += $expected }
-    $line += ' | ' + $total
+function Limit-Text([string]$Text, [int]$Width) {
+    if ($Text.Length -le $Width) { return $Text }
+    if ($Width -le 3) { return $Text.Substring(0, [Math]::Max(0, $Width)) }
+    return $Text.Substring(0, $Width - 3) + '...'
+}
 
-    $barRoom = $Width - $line.Length - 1
-    if ($barRoom -ge 8) { $line = (Format-ProgressBar $percent ([Math]::Min(22, $barRoom))) + ' ' + $line }
-    $tail = New-Object System.Collections.Generic.List[string]
-    $finish = Format-Finish $R.StartClock.AddSeconds((ConvertTo-SafeSeconds ($Now - $R.RunStart))) $eta
-    if ($finish) { $tail.Add('Finish {0}' -f $finish) }
-    if ($R.Checks -gt 0) { $tail.Add('Checks {0}' -f (Format-Count $R.Checks)) }
-    foreach ($part in $tail) {
+# The first part always stays, shortened if it must be; later ones are left out when they do not fit.
+function Join-ProgressParts([string]$Label, [string[]]$Parts, [int]$Width) {
+    $line = $Label.PadRight(11) + $Parts[0]
+    if ($line.Length -gt $Width -and $Width -lt 30) { $line = $Parts[0] }
+    $line = Limit-Text $line $Width
+    foreach ($part in @($Parts | Select-Object -Skip 1)) {
         if ($line.Length + 3 + $part.Length -gt $Width) { break }
         $line += ' | ' + $part
     }
     return $line
 }
 
-function Get-LineWidth($R) { if ($R.Width -gt 0) { $R.Width } else { Get-ConsoleWidth } }
-
-function Clear-ProgressLine($R) {
-    if ($null -eq $R -or -not $R.LineDirty) { return }
-    & $R.Write ("`r" + (' ' * (Get-LineWidth $R)) + "`r") $true
-    $R.LineDirty = $false
+function Get-ProgressBlock($R, [double]$Now, [int]$Width) {
+    $percent = Get-RunPercent $R
+    $tail = '{0}% {1}' -f $percent, (Get-ProgressSpinnerFrame $R.Tick)
+    $room = [Math]::Min(32, $Width - $tail.Length - 1)
+    $done = '{0}/{1}' -f (Get-FinishedSuites $R).Count, $R.Total
+    return @(
+        $(if ($room -ge 8) { (Format-ProgressBar $percent $room) + ' ' + $tail } else { Limit-Text $tail $Width })
+        (Join-ProgressParts $R.Stage @((Get-ProgressSubject $R $Now)) $Width)
+        (Join-ProgressParts 'Completed' @($done, "PASS $(Get-StateCount $R 'PASS')", "FAIL $(Get-StateCount $R 'FAIL')") $Width)
+        (Join-ProgressParts 'Elapsed' @((Format-Clock ($Now - $R.RunStart)), "ETA $(Format-Eta (Get-ProgressEta $R $Now))") $Width)
+    )
 }
 
-# Redraws one line in a terminal; otherwise writes a plain line, so a log or CI output gets no control characters.
-function Write-ProgressText($R, [string]$Text) {
-    if ($R.Interactive) {
-        $width = Get-LineWidth $R
-        if ($Text.Length -gt $width) { $Text = $Text.Substring(0, $width) }
-        & $R.Write ("`r" + $Text.PadRight($width)) $true
-        $R.LineDirty = $true
-        return
-    }
-    & $R.Write $Text $false
+# One line for terminals without cursor movement and for redirected output; the name gives way first, then the counts.
+function Format-ProgressLine($R, [double]$Now, [int]$Width = 0) {
+    if ($Width -le 0) { $Width = [int]::MaxValue }
+    $head = '{0}% | {1}/{2}' -f (Get-RunPercent $R), (Get-FinishedSuites $R).Count, $R.Total
+    $time = '{0} | ETA {1}' -f (Format-Clock ($Now - $R.RunStart)), (Format-Eta (Get-ProgressEta $R $Now))
+    $counts = 'PASS {0} | FAIL {1}' -f (Get-StateCount $R 'PASS'), (Get-StateCount $R 'FAIL')
+    $parts = New-Object System.Collections.Generic.List[string]
+    $parts.Add($head)
+    $room = $Width - $head.Length - $time.Length - 6
+    if ($room -ge $counts.Length + 15) { $room -= $counts.Length + 3 } else { $counts = '' }
+    if ($room -ge 8) { $parts.Add((Limit-Text ('{0} {1}' -f $R.Stage, (Get-ProgressSubject $R $Now)) $room)) }
+    if ($counts) { $parts.Add($counts) }
+    $parts.Add($time)
+    return Limit-Text ($parts -join ' | ') $Width
+}
+
+function Get-LineWidth($R) { if ($R.Width -gt 0) { $R.Width } else { Get-ConsoleWidth } }
+
+# A window made narrower since the last drawing wraps the old lines, so they take more rows than they had.
+function Get-DrawnRows($R, [int]$Width) {
+    $rows = 0
+    foreach ($length in $R.Drawn) { $rows += [Math]::Max(1, [int][Math]::Ceiling($length / [double]($Width + 1))) }
+    return $rows
+}
+
+function Clear-Progress($R) {
+    if ($null -eq $R -or -not $R.Drawn.Count) { return }
+    $width = Get-LineWidth $R
+    if ($R.Mode -eq 'block') { & $R.Write ("`r{0}[{1}A{0}[0J" -f $script:ProgressEscape, (Get-DrawnRows $R $width)) $true }
+    else { & $R.Write ("`r" + (' ' * $width) + "`r") $true }
+    $R.Drawn = @()
 }
 
 function Write-ProgressUpdate($R, [double]$Now) {
     $R.LastEmit = $Now
-    if ($R.Interactive) {
-        $text = '{0} {1}' -f (Get-ProgressSpinnerFrame $R.Tick), (Format-ProgressLine $R $Now ((Get-LineWidth $R) - 2))
-        $R.Tick++
-        Write-ProgressText $R $text
-        return
+    if ($R.Mode -eq 'plain') { & $R.Write (Format-ProgressLine $R $Now) $false; return }
+    $width = Get-LineWidth $R
+    if ($R.Mode -eq 'line') {
+        $text = '{0} {1}' -f (Get-ProgressSpinnerFrame $R.Tick), (Format-ProgressLine $R $Now ($width - 2))
+        & $R.Write ("`r" + $text.PadRight($width)) $true
+        $R.Drawn = @($width)
+    } else {
+        $escape = $script:ProgressEscape
+        $lines = @(Get-ProgressBlock $R $Now $width)
+        $colors = '36', '0', $(if (Get-StateCount $R 'FAIL') { '31' } else { '0' }), '0'
+        $text = if ($R.Drawn.Count) { "`r{0}[{1}A" -f $escape, (Get-DrawnRows $R $width) } else { '' }
+        for ($i = 0; $i -lt $lines.Count; $i++) { $text += "{0}[2K{0}[{1}m{2}{0}[0m`r`n" -f $escape, $colors[$i], $lines[$i] }
+        & $R.Write ("$text$escape[0J") $true
+        $R.Drawn = @($lines | ForEach-Object { $_.Length })
     }
-    Write-ProgressText $R ('RUNNING ' + (Format-ProgressLine $R $Now))
+    $R.Tick++
 }
 
 function Start-ProgressSuite($R, [int]$Index, [double]$Now) {
     $suite = $R.Suites[$Index]
+    if ($null -eq $R.SuitesStart) { $R.SuitesStart = $Now }
     $suite.State = 'RUNNING'
     $suite.Start = $Now
     $R.Current = $Index
-    $R.LastEmit = $Now
-    if ($R.Interactive) { Write-ProgressUpdate $R $Now }
+    $R.Stage = 'Running'
+    $R.Activity = ''
+    if ($R.Mode -ne 'plain') { Write-ProgressUpdate $R $Now }
 }
 
 function Update-Progress($R, [double]$Now, [switch]$Force) {
-    if ($null -eq $R -or -not (Get-RunningSuite $R)) { return $false }
+    if ($null -eq $R) { return $false }
     if (-not $Force -and ($Now - $R.LastEmit) -lt ($R.Interval - 0.05)) { return $false }
     Write-ProgressUpdate $R $Now
     return $true
@@ -272,7 +328,7 @@ function Format-Change([double]$Seconds, [double]$Previous) {
 
 # Every suite in run order, the slowest ones, slower than usual ones and the change since the last comparable run.
 function Format-TimingReport($R, [double]$Now, $PreviousRun = $null) {
-    $total = ConvertTo-SafeSeconds ($Now - $R.RunStart)
+    $total = ConvertTo-SafeSeconds $(if ($null -ne $R.SuitesStart) { $Now - $R.SuitesStart } else { 0 })
     $finished = Get-FinishedSuites $R
     $width = [Math]::Max(20, [int]($R.Suites | ForEach-Object { $_.Name.Length } | Measure-Object -Maximum).Maximum)
     $lines = New-Object System.Collections.Generic.List[string]
@@ -314,20 +370,11 @@ function Get-NinjaStatus([string[]]$Lines) {
     return $null
 }
 
-# Building 22 test targets | ninja [12/49] 24% | 1m 05s | Linking CXX executable bin\aln-rtc-tests.exe
-# The percentage is ninja's own step count; before its first step there is none.
-function Format-BuildLine([int]$Targets, $Status, [double]$Seconds, [int]$Width = 0) {
-    if ($Width -le 0) { $Width = [int]::MaxValue }
-    $head = 'Building {0} test target{1}' -f $Targets, $(if ($Targets -eq 1) { '' } else { 's' })
-    $time = Format-Elapsed $Seconds
-    if (-not $Status) { $line = '{0} | {1} | waiting for ninja' -f $head, $time }
-    else { $line = '{0} | ninja [{1}/{2}] {3}% | {4}' -f $head, $Status.Done, $Status.Total, (Get-ProgressPercent $Status.Done $Status.Total), $time }
-    if ($Status -and $Status.Text) {
-        $room = $Width - $line.Length - 3
-        if ($room -ge 12) { $line += ' | ' + $(if ($Status.Text.Length -gt $room) { $Status.Text.Substring(0, $room - 3) + '...' } else { $Status.Text }) }
-    }
-    if ($line.Length -gt $Width) { $line = $line.Substring(0, $Width) }
-    return $line
+# 12/49 (24%) aln-rtc-tests.exe: ninja's own step count, and none before its first step.
+function Format-BuildActivity([int]$Targets, $Status) {
+    if (-not $Status) { return '{0} test target{1}' -f $Targets, $(if ($Targets -eq 1) { '' } else { 's' }) }
+    $name = ($Status.Text -split '[\\/\s]')[-1]
+    return ('{0}/{1} ({2}%) {3}' -f $Status.Done, $Status.Total, (Get-ProgressPercent $Status.Done $Status.Total), $name).TrimEnd()
 }
 
 # The end of a file another process is still writing.
