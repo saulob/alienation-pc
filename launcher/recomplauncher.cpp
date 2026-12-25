@@ -21,6 +21,7 @@
 
 #include "aln_launcher.h"
 #include "game_install.h"
+#include "path_links.h"
 #include "paths.h"
 #include "utf8.h"
 
@@ -148,7 +149,12 @@ int ExitFor(InstallStatus status) {
     case InstallStatus::kCancelled:
         return kPrepareCancelled;
     case InstallStatus::kReadFailed:
+    case InstallStatus::kSourceDenied:
     case InstallStatus::kForeignFolder:
+    case InstallStatus::kUnsafeDestination:
+    case InstallStatus::kMountedFolder:
+    case InstallStatus::kDestinationDenied:
+    case InstallStatus::kInterruptedInstall:
     case InstallStatus::kNoSpace:
     case InstallStatus::kWriteFailed:
     case InstallStatus::kPrepareFailed:
@@ -177,6 +183,12 @@ void Report(std::FILE* out, const char* what, const InstallResult& result) {
     for (const std::string& line : result.diagnostics) {
         std::fprintf(out, "%s\n", line.c_str());
     }
+    for (const std::string& line : result.trace) {
+        std::fprintf(out, "%s\n", line.c_str());
+    }
+    for (const fs::path& folder : result.kept) {
+        std::fprintf(out, "%s: files that are not the installer's kept in %s\n", what, Utf8(folder).c_str());
+    }
     if (!result.detail.empty()) {
         std::fprintf(out, "%s: %s\n", what, result.detail.c_str());
     }
@@ -199,7 +211,7 @@ RecompLauncherData RecompLauncherDataOf(const std::string& marker, const fs::pat
     } else if (Within(exe_dir, data)) {
         result.error = "RECOMPLAUNCHER_DATA is the program's folder or holds it: " + shown;
     } else {
-        result.root = data.lexically_normal();
+        result.root = PinnedRoot(data).lexically_normal();
     }
     return result;
 }
@@ -290,7 +302,7 @@ extern "C" int aln_recomplauncher_prepare(int argc, char** argv) {
         std::printf("Cannot locate the program's folder\n");
         return kPrepareNoDataRoot;
     }
-    // The same folder the game then plays from (DataRoot), never the release folder.
+    // The same folder the game then plays from (FindDataFolder), never the release folder.
     const RecompLauncherData data = RecompLauncherDataFromEnvironment(exe_dir);
     if (!data.requested || !data.error.empty()) {
         std::printf("%s\n", data.requested ? data.error.c_str()
@@ -298,6 +310,6 @@ extern "C" int aln_recomplauncher_prepare(int argc, char** argv) {
         return kPrepareNoDataRoot;
     }
     CancelOnRequest();
-    std::printf("Data folder %s\n", Utf8(data.root).c_str());
+    std::printf("Data folder %s (%s)\n", Utf8(data.root).c_str(), DataFolderSummary().c_str());
     return RunPrepare(request, DefaultGameRoots(data.root), [] { return g_cancel_requested.load(); }, stdout);
 }

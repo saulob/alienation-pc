@@ -9,7 +9,9 @@
 #include <thread>
 
 #include "dlc_view.h"
+#include "installed_files.h"
 #include "localization/ui_text.h"
+#include "path_links.h"
 #include "pkg_extract.h"
 #include "utf8.h"
 
@@ -28,6 +30,7 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr const char* kMarker = ".aln_addon";
+constexpr const char* kFileList = ".aln_addon_files";
 constexpr uint64_t kMaxPackageBytes = 512ull << 20;
 constexpr uint64_t kMaxExtractedBytes = 256ull << 20;
 constexpr uint64_t kFreeSpaceMargin = 16ull << 20;
@@ -201,43 +204,29 @@ bool ValidateInstalledAddonDir(const fs::path& dir, std::string_view title_id, A
     return !walk_ec;
 }
 
-bool RemoveReparsePoint(const fs::path& path, std::error_code& ec) {
-#ifdef _WIN32
-    if (RemoveDirectoryW(path.c_str()) || DeleteFileW(path.c_str())) {
-        return true;
-    }
-    ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
-    return false;
-#else
-    return fs::remove(path, ec);
-#endif
-}
-
-// A reparse point is removed itself, never followed: libc++'s remove_all recurses into a Windows junction.
-bool RemoveAddonTree(const fs::path& path, std::error_code& ec) {
-    ec.clear();
-#ifdef _WIN32
-    const DWORD attr = GetFileAttributesW(path.c_str());
-    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        return RemoveReparsePoint(path, ec);
-    }
-#endif
-    if (fs::is_symlink(fs::symlink_status(path, ec))) {
-        return RemoveReparsePoint(path, ec);
-    }
-    fs::remove_all(path, ec);
-    return !ec;
-}
-
-std::string RemoveDirectoryWithRetry(const fs::path& directory) {
-    for (int attempt = 0; attempt < 10; ++attempt) {
-        std::error_code ec;
-        if (RemoveAddonTree(directory, ec)) {
-            return {};
+// Removes an add-on folder. The installer's files are those of its list; versions up to 0.3.0 wrote none, and only the
+// package's metadata is known of the add-ons they installed.
+Retired RetireAddon(const fs::path& dir, const fs::path& keep_as, std::error_code& ec) {
+    const FileList list = ReadFileList(dir / kFileList);
+    const std::optional<FileStamp> finished = StampOf(dir / kMarker);
+    const auto own = [&](const std::string& name, const fs::path& file) {
+        if (name == kFileList) {
+            return true;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (!list.empty()) {
+            return Unchanged(list, name, file);
+        }
+        const std::optional<FileStamp> now = StampOf(file);
+        return name.starts_with("sce_sys/") && IsPackageEntryName(name.substr(8)) && now && NotNewer(*now, finished);
+    };
+    Retired retired;
+    for (int attempt = 0; attempt < 10 && !retired.done; ++attempt) {
+        if (attempt > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        retired = RetireFolder(dir, kMarker, own, keep_as, ec);
     }
-    return "Could not finish removing temporary folder: " + Utf8(directory);
+    return retired;
 }
 
 } // namespace
@@ -248,7 +237,7 @@ std::string CleanupAddonStaging(const fs::path& directory) {
     }
     for (int attempt = 0; attempt < 10; ++attempt) {
         std::error_code ec;
-        if (RemoveAddonTree(directory, ec)) {
+        if (RemoveOwnedTree(directory, ec)) {
             return {};
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -487,6 +476,13 @@ InstallResult InstallAddon(const fs::path& source, const GameRoots& roots, std::
             return fail_staged(InstallStatus::kIncomplete, "Extracted DLC metadata differs from package");
         }
         {
+            const std::string files = FileListText(stage.path);
+            std::ofstream list(stage.path / kFileList, std::ios::binary);
+            list << "{\n  " << files << "\n}\n";
+            list.close();
+            if (files.empty() || !list) {
+                return fail_staged(InstallStatus::kWriteFailed, "Cannot write the list of the DLC's files");
+            }
             std::ofstream marker(stage.path / kMarker, std::ios::binary);
             marker << addon.content_id << '\n';
             marker.close();
@@ -692,6 +688,13 @@ AddonRemoveResult RemoveAddon(const GameRoots& roots, std::string_view title_id,
         return out;
     }
 
+    if (HoldsMount(target)) {
+        out.status = AddonRemoveStatus::kUnsafeOrInvalid;
+        out.detail = "Refused to remove a DLC directory with something mounted in it: " +
+                     ScrubText(Utf8(target), options.scrub_facts);
+        return out;
+    }
+
     // Rename aside inside the managed root before deleting so locked files fail atomically.
     fs::path aside;
     for (int n = 0; n < 100; ++n) {
@@ -717,11 +720,14 @@ AddonRemoveResult RemoveAddon(const GameRoots& roots, std::string_view title_id,
                                options.scrub_facts);
         return out;
     }
-    if (const std::string cleanup_error = RemoveDirectoryWithRetry(aside); !cleanup_error.empty()) {
+    const Retired retired =
+        RetireAddon(aside, root.parent_path() / (std::string(title_id) + "-" + std::string(label) + ".kept-files"), ec);
+    if (!retired.done) {
         out.status = AddonRemoveStatus::kRemoveFailed;
-        out.detail = ScrubText(cleanup_error, options.scrub_facts);
+        out.detail = ScrubText("Could not finish removing temporary folder: " + Utf8(aside), options.scrub_facts);
         return out;
     }
+    out.kept = retired.kept;
     out.status = AddonRemoveStatus::kRemoved;
     return out;
 }
@@ -771,6 +777,10 @@ AddonRemoveAllResult RemoveAllAddons(const GameRoots& roots, std::string_view ti
         if (res.status == AddonRemoveStatus::kRemoved) {
             ++batch.removed;
             batch.log_lines.push_back("DLC: removed " + res.display_name);
+            if (!res.kept.empty()) {
+                ++batch.kept;
+                batch.log_lines.push_back("DLC: files that were not the package's kept in " + Utf8(res.kept.filename()));
+            }
         } else if (res.status == AddonRemoveStatus::kNotInstalled) {
             continue;
         } else {

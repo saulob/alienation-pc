@@ -109,6 +109,19 @@ void TestAppImageDataFolder(const fs::path& temp) {
   CHECK(fs::path(out.user_dir).is_absolute());
   CHECK(Under(out.user_dir, fs::absolute("relative-portable")));
   UnsetEnv("ALN_PORTABLE_DIR");
+
+  // Issue #27: behind a linked folder, as /home is on Fedora Atomic, the port uses the physical one.
+  const fs::path linked = temp / "linked";
+  fs::create_directory_symlink("Games", linked, ec);
+  CHECK(!ec);
+  SetEnv("APPIMAGE", (linked / image.filename()).string());
+  CHECK(Resolve(out) && Under(out.user_dir, games) && Under(out.app0, games) && Under(out.image_dir, games));
+  CHECK(aln::FindDataFolder(mount).root == games && std::string(aln::FindDataFolder(mount).kind) == "AppImage folder");
+  SetEnv("ALN_PORTABLE_DIR", (linked / "not there yet").string());
+  CHECK(Resolve(out) && Under(out.app0, games / "not there yet"));
+  CHECK(std::string(aln::FindDataFolder(mount).kind) == "ALN_PORTABLE_DIR");
+  UnsetEnv("ALN_PORTABLE_DIR");
+  CHECK(fs::remove(linked));
 }
 
 // A read-only folder holding the AppImage: run as a user the folder's permissions apply to (root may write anywhere).

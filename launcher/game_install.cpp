@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <fstream>
 #include <iterator>
@@ -26,7 +27,9 @@
 #include "boot_image.h"
 #include "build_diagnostics.h"
 #include "crypto.h"
+#include "installed_files.h"
 #include "localization/ui_text.h"
+#include "path_links.h"
 #include "pkg_extract.h"
 #include "utf8.h"
 
@@ -36,7 +39,10 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr uint64_t kSpaceMargin = 256ull << 20;
+constexpr uint64_t kDiskFull = 1ull << 20;
+constexpr char kKeptSuffix[] = ".kept-files";
 constexpr int kRenameAttempts = 10;
+const FileList kImageFiles = {{"boot.bin", {}}, {"content.bin", {}}, {"image.json", {}}};
 
 InstallResult Failure(InstallStatus status, std::string detail = {}) {
     InstallResult result;
@@ -45,13 +51,37 @@ InstallResult Failure(InstallStatus status, std::string detail = {}) {
     return result;
 }
 
-fs::path WithSuffix(const fs::path& dir, const char* suffix) {
-    return dir.parent_path() / (dir.filename().native() + PathFromUtf8(suffix).native());
+InstallResult Refused(InstallStatus status, const char* reason, const fs::path& path, const std::error_code& error = {}) {
+    InstallResult result = Failure(status, std::string(reason) + ": " + Utf8(path));
+    result.reason = reason;
+    result.error = error;
+    return result;
 }
 
-bool IsWithin(const fs::path& child, const fs::path& parent) {
-    const fs::path relative = child.lexically_relative(parent);
-    return !relative.empty() && *relative.begin() != "..";
+// A failed write in `dir`, told apart by what the player can do about it.
+InstallResult WriteFailure(const fs::path& dir, std::string detail, const std::error_code& error = {}) {
+    PathProblem problem = ProblemOf(error);
+#ifdef _WIN32
+    // The standard library reports a file another program holds open as denied too.
+    const bool certain = problem == PathProblem::kFull;
+#else
+    const bool certain = problem == PathProblem::kFull || problem == PathProblem::kDenied;
+#endif
+    if (!certain) {
+        std::error_code ec;
+        const fs::space_info space = fs::space(dir, ec);
+        problem = !ec && space.available < kDiskFull ? PathProblem::kFull : ProblemOf(WriteAccess(dir));
+    }
+    InstallResult result = Failure(problem == PathProblem::kFull     ? InstallStatus::kNoSpace
+                                   : problem == PathProblem::kDenied ? InstallStatus::kDestinationDenied
+                                                                     : InstallStatus::kWriteFailed,
+                                   std::move(detail));
+    result.error = error;
+    return result;
+}
+
+fs::path WithSuffix(const fs::path& dir, const char* suffix) {
+    return dir.parent_path() / (dir.filename().native() + PathFromUtf8(suffix).native());
 }
 
 fs::path Normal(const fs::path& path) {
@@ -91,16 +121,54 @@ bool SameVolume(const fs::path& a, const fs::path& b) {
 #endif
 }
 
-// An existing folder is only replaced when it is empty or already holds what the installer writes there.
-bool IsReplaceable(const fs::path& dir, const char* own_file) {
-    std::error_code ec;
-    if (!fs::exists(dir, ec)) {
-        return true;
+// The first entry of an installed folder that keeps it from being replaced: a link, which the installer never makes, or a
+// file its list lacks. Where versions up to 0.3.0 installed the game there is no list, and the files that are not known to
+// be the game's are kept instead (RetireGame).
+std::optional<fs::path> StrangerIn(const fs::path& dir, const char* own_file, std::error_code& ec) {
+    const FileList own = std::string_view(own_file) == kPreparedMarker ? ReadFileList(dir / kPreparedMarker) : kImageFiles;
+    for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code unknown;
+        const fs::path name = it->path().filename();
+        if (IsLinkOrJunction(it->path()) ||
+            (!own.empty() && !it->is_directory(unknown) && name != kPreparedMarker && !IsDesktopFile(name) &&
+             !own.contains(NameIn(dir, it->path())))) {
+            return it->path();
+        }
     }
-    return fs::is_directory(dir, ec) && (fs::is_empty(dir, ec) || fs::exists(dir / own_file, ec));
+    return std::nullopt;
 }
 
-bool RemoveOwnedTree(const fs::path& path, std::error_code& ec);
+enum class FolderState { kMissing, kEmpty, kInstalled, kForeign, kUnreadable };
+
+// A folder the installer would replace. A file system error is never taken for somebody else's files.
+FolderState StateOf(const fs::path& dir, const char* own_file, std::error_code& ec, fs::path* foreign = nullptr) {
+    const fs::file_status status = fs::symlink_status(dir, ec);
+    if (status.type() == fs::file_type::not_found) {
+        ec.clear();
+        return FolderState::kMissing;
+    }
+    if (ec) {
+        return FolderState::kUnreadable;
+    }
+    if (!fs::is_directory(status)) {
+        return FolderState::kForeign;
+    }
+    const bool empty = fs::is_empty(dir, ec);
+    if (ec) {
+        return FolderState::kUnreadable;
+    }
+    if (empty) {
+        return FolderState::kEmpty;
+    }
+    if (!fs::exists(dir / own_file, ec)) {
+        return ec ? FolderState::kUnreadable : FolderState::kForeign;
+    }
+    const std::optional<fs::path> stranger = StrangerIn(dir, own_file, ec);
+    if (stranger && foreign) {
+        *foreign = *stranger;
+    }
+    return ec ? FolderState::kUnreadable : stranger ? FolderState::kForeign : FolderState::kInstalled;
+}
 
 class StagingGuard {
 public:
@@ -119,63 +187,10 @@ private:
 };
 
 struct SourceFile {
+    fs::path from;
     fs::path relative;
     uint64_t size;
 };
-
-bool IsLinkOrJunction(const fs::path& path) {
-    std::error_code ec;
-    if (fs::is_symlink(fs::symlink_status(path, ec))) {
-        return true;
-    }
-#ifdef _WIN32
-    const DWORD attributes = GetFileAttributesW(path.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
-#else
-    return false;
-#endif
-}
-
-bool RemoveReparsePoint(const fs::path& path, std::error_code& ec) {
-#ifdef _WIN32
-    if (RemoveDirectoryW(path.c_str()) || DeleteFileW(path.c_str())) {
-        return true;
-    }
-    ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
-    return false;
-#else
-    return fs::remove(path, ec);
-#endif
-}
-
-// A reparse point is removed itself, never followed: libc++'s remove_all recurses into a Windows junction.
-bool RemoveOwnedTree(const fs::path& path, std::error_code& ec) {
-    ec.clear();
-    if (IsLinkOrJunction(path)) {
-        return RemoveReparsePoint(path, ec);
-    }
-    fs::remove_all(path, ec);
-    return !ec;
-}
-
-bool HasLinkedComponent(const fs::path& path) {
-    std::error_code ec;
-    const fs::path absolute = fs::absolute(path, ec);
-    if (ec || !absolute.is_absolute()) {
-        return true;
-    }
-    fs::path prefix = absolute.root_path();
-    for (const auto& part : absolute.relative_path()) {
-        if (part.empty() || part == ".") {
-            continue;
-        }
-        prefix /= part;
-        if (IsLinkOrJunction(prefix)) {
-            return true;
-        }
-    }
-    return false;
-}
 
 bool HasProtectedSegment(const fs::path& path) {
     for (const fs::path& part : path) {
@@ -190,8 +205,61 @@ bool HasProtectedSegment(const fs::path& path) {
     return false;
 }
 
-bool UnsafeSourcePath(const fs::path& path) {
-    return path.empty() || HasProtectedSegment(path) || HasLinkedComponent(path);
+InstallResult ReadFailure(const char* reason, const fs::path& path, const std::error_code& error) {
+    switch (ProblemOf(error)) {
+    case PathProblem::kMissing: return Refused(InstallStatus::kSourceMissing, reason, path, error);
+    case PathProblem::kDenied: return Refused(InstallStatus::kSourceDenied, reason, path, error);
+    case PathProblem::kCycle: return Refused(InstallStatus::kSourceLink, reason, path, error);
+    default: return Refused(InstallStatus::kReadFailed, reason, path, error);
+    }
+}
+
+struct Source {
+    fs::path path;
+    bool folder = false;
+    std::optional<InstallResult> refused;
+};
+
+// The chosen file or folder as the one physical path every later check and read uses. Links above it belong to the
+// player's system; the source itself must not be one.
+Source ResolveSource(const fs::path& chosen) {
+    Source source;
+    const auto refuse = [&](InstallResult result) {
+        source.refused = std::move(result);
+        return source;
+    };
+    std::error_code ec;
+    const fs::path absolute = fs::absolute(chosen, ec);
+    if (chosen.empty() || ec) {
+        return refuse(Refused(InstallStatus::kSourceMissing, "source-invalid", chosen, ec));
+    }
+    if (HasProtectedSegment(absolute)) {
+        return refuse(Refused(InstallStatus::kOverlapping, "source-protected", absolute));
+    }
+    fs::path item = absolute.lexically_normal();
+    if (!item.has_filename()) {
+        item = item.parent_path();
+    }
+    const fs::file_status status = fs::status(absolute, ec);
+    if (RedirectsPath(item)) {
+        return refuse(Refused(InstallStatus::kSourceLink, fs::exists(status) ? "source-is-link" : "source-link-broken", item));
+    }
+    if (!fs::exists(status)) {
+        return refuse(ReadFailure("source-not-found", absolute, ec ? ec : std::make_error_code(std::errc::no_such_file_or_directory)));
+    }
+    if (const std::error_code denied = ReadAccess(absolute)) {
+        return refuse(ReadFailure("source-unreadable", absolute, denied));
+    }
+    const std::optional<fs::path> physical = HasLinkedComponent(absolute) ? PhysicalPath(absolute, ec) : std::optional(Normal(absolute));
+    if (!physical) {
+        return refuse(Refused(InstallStatus::kSourceLink, "source-unresolved", absolute, ec));
+    }
+    if (HasProtectedSegment(*physical)) {
+        return refuse(Refused(InstallStatus::kOverlapping, "source-protected", *physical));
+    }
+    source.path = *physical;
+    source.folder = fs::is_directory(status);
+    return source;
 }
 
 // Skipped as scripts/game_view.py skips them: extraction leftovers, markers and installer staging/backup folders.
@@ -202,24 +270,13 @@ bool IsSkipped(const fs::path& name) {
            text.ends_with(".removing");
 }
 
-std::string JsonQuote(const std::string& text) {
-    std::string out = "\"";
-    for (const char c : text) {
-        if (c == '"' || c == '\\') {
-            out += '\\';
-        }
-        out += c;
-    }
-    return out + "\"";
-}
-
 struct CopyContext {
     const InstallHooks* hooks;
     uint64_t done, total;
     bool cancelled;
 };
 
-enum class Transfer { kLinked, kCopied, kCancelled, kFailed };
+enum class Transfer { kLinked, kCopied, kCancelled, kReadFailed, kWriteFailed };
 
 #ifdef _WIN32
 DWORD CALLBACK CopyProgress(LARGE_INTEGER, LARGE_INTEGER transferred, LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD,
@@ -234,28 +291,39 @@ DWORD CALLBACK CopyProgress(LARGE_INTEGER, LARGE_INTEGER transferred, LARGE_INTE
 }
 
 // A hard link costs no space; another drive gets a copy.
-Transfer TransferFile(const fs::path& from, const fs::path& to, CopyContext& copy, std::string& error) {
+Transfer TransferFile(const fs::path& from, const fs::path& to, CopyContext& copy, std::error_code& error) {
     if (CreateHardLinkW(to.c_str(), from.c_str(), nullptr)) {
         return Transfer::kLinked;
     }
     if (CopyFileExW(from.c_str(), to.c_str(), CopyProgress, &copy, nullptr, COPY_FILE_FAIL_IF_EXISTS)) {
         return Transfer::kCopied;
     }
-    error = "error " + std::to_string(GetLastError());
-    return copy.cancelled ? Transfer::kCancelled : Transfer::kFailed;
+    error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+    if (copy.cancelled) {
+        return Transfer::kCancelled;
+    }
+    const std::error_code unreadable = ReadAccess(from);
+    error = unreadable ? unreadable : error;
+    return unreadable ? Transfer::kReadFailed : Transfer::kWriteFailed;
 }
 #else
-Transfer TransferFile(const fs::path& from, const fs::path& to, CopyContext& copy, std::string& error) {
-    std::error_code ec;
-    fs::create_hard_link(from, to, ec);
-    if (!ec) {
+Transfer TransferFile(const fs::path& from, const fs::path& to, CopyContext& copy, std::error_code& error) {
+    fs::create_hard_link(from, to, error);
+    if (!error) {
         return Transfer::kLinked;
     }
+    const auto failed = [&error](Transfer side) {
+        error = std::error_code(errno ? errno : EIO, std::generic_category());
+        return side;
+    };
+    errno = 0;
     std::ifstream in(from, std::ios::binary);
+    if (!in) {
+        return failed(Transfer::kReadFailed);
+    }
     std::ofstream out(to, std::ios::binary | std::ios::trunc);
-    if (!in || !out) {
-        error = "cannot open the file";
-        return Transfer::kFailed;
+    if (!out) {
+        return failed(Transfer::kWriteFailed);
     }
     std::vector<char> block(1u << 20);
     uint64_t transferred = 0;
@@ -263,19 +331,17 @@ Transfer TransferFile(const fs::path& from, const fs::path& to, CopyContext& cop
         out.write(block.data(), in.gcount());
         transferred += uint64_t(in.gcount());
         if (!out) {
-            error = "cannot write the file";
-            return Transfer::kFailed;
+            return failed(Transfer::kWriteFailed);
         }
         if (copy.hooks->progress && !copy.hooks->progress(copy.done + transferred, copy.total)) {
             copy.cancelled = true;
             return Transfer::kCancelled;
         }
     }
-    if (!in.eof() || !out.flush()) {
-        error = "cannot copy the file";
-        return Transfer::kFailed;
+    if (!in.eof()) {
+        return failed(Transfer::kReadFailed);
     }
-    return Transfer::kCopied;
+    return out.flush() ? Transfer::kCopied : failed(Transfer::kWriteFailed);
 }
 #endif
 
@@ -378,86 +444,158 @@ InstallResult UnsupportedOrFailure(const GameCheck& check, const fs::path& file,
 
 // The folders the installer writes: the prepared game and the boot image, each with a staging and a backup folder.
 struct Layout {
-    explicit Layout(const GamePaths& target)
-        : app0(Normal(target.app0)), image(Normal(target.image_dir)), app0_stage(WithSuffix(app0, ".install-temp")),
+    Layout(const GameRoots& roots, const GameBuild& target)
+        : build(&target), app0(Normal(BuildPaths(roots, target).app0)), image(Normal(BuildPaths(roots, target).image_dir)),
+          app0_stage(WithSuffix(app0, ".install-temp")),
           app0_backup(WithSuffix(app0, ".install-backup")), image_stage(WithSuffix(image, ".install-temp")),
           image_backup(WithSuffix(image, ".install-backup")) {}
 
-    bool OverlapsManaged(const fs::path& source, bool allow_exact_app0) const {
-        const fs::path app0_update = WithSuffix(app0, ".install-update");
-        const fs::path app0_removing = WithSuffix(app0, ".removing");
-        const fs::path image_removing = WithSuffix(image, ".removing");
-        for (const fs::path& own :
-             {app0_stage, app0_backup, app0_update, app0_removing, image, image_stage, image_backup, image_removing}) {
-            if (source == own || IsWithin(source, own) || IsWithin(own, source)) {
-                return true;
-            }
-        }
-        if (source == app0) {
-            return !allow_exact_app0;
-        }
-        return IsWithin(source, app0) || IsWithin(app0, source);
+    // The folders that exist only while an installation or a removal runs.
+    std::vector<fs::path> Temporary() const {
+        return {app0_stage, app0_backup, WithSuffix(app0, ".install-update"), WithSuffix(app0, ".removing"),
+                image_stage, image_backup, WithSuffix(image, ".removing")};
     }
 
+    bool HoldsTemporarily(const fs::path& source) const {
+        const std::vector<fs::path> temporary = Temporary();
+        return std::any_of(temporary.begin(), temporary.end(), [&](const fs::path& own) { return HoldsPath(own, source); });
+    }
+
+    // The exact prepared folder is a valid source for a folder installation; nothing else of the build's own is.
+    bool OverlapsGame(const fs::path& source, bool allow_exact_app0) const {
+        if (HoldsPath(image, source) || HoldsPath(source, image)) {
+            return true;
+        }
+        return !(allow_exact_app0 && source == app0) && (HoldsPath(app0, source) || HoldsPath(source, app0));
+    }
+
+    const GameBuild* build;
     fs::path app0, image, app0_stage, app0_backup, image_stage, image_backup;
 };
 
-bool OverlapsPackageSource(const fs::path& source, const GameRoots& roots, std::span<const GameBuild> builds) {
-    if (source.empty() || HasProtectedSegment(source)) {
-        return true;
+using KeptFolders = std::vector<fs::path>;
+
+// Removes a game folder set aside, together with the image it was built into. What is not the installer's, or changed
+// since, is kept beside the game unless the game at `current` holds the same file.
+bool RetireGame(const Layout& layout, const fs::path& aside, const fs::path& image, const fs::path& current, KeptFolders& kept,
+                std::error_code& ec) {
+    const GameInventory inventory(aside, *layout.build, image);
+    const auto own = [&](const std::string& name, const fs::path& file) {
+        return inventory.Wrote(name, file) || SameContent(file, current / PathFromUtf8(name));
+    };
+    Retired game = RetireFolder(aside, kPreparedMarker, own, WithSuffix(layout.app0, kKeptSuffix), ec);
+    if (!game.kept.empty()) {
+        kept.push_back(std::move(game.kept));
     }
-    const fs::path prepared_root = Normal(roots.prepared);
-    const fs::path image_root = Normal(roots.image);
-    for (const fs::path& root : {prepared_root, image_root}) {
-        if (source == root || IsWithin(source, root) || IsWithin(root, source)) {
-            return true;
-        }
+    if (!game.done) {
+        return false;
     }
-    for (const GameBuild& build : builds) {
-        if (Layout(BuildPaths(roots, build)).OverlapsManaged(source, false)) {
-            return true;
-        }
+    Retired built = RetireFolder(image, "boot.bin", [](const std::string& name, const fs::path&) { return kImageFiles.contains(name); },
+                                 WithSuffix(layout.image, kKeptSuffix), ec);
+    if (!built.kept.empty()) {
+        kept.push_back(std::move(built.kept));
     }
-    return false;
+    return built.done;
 }
 
-// Allows reading an exact prepared build folder (same or another build) while rejecting staging, backup, image,
-// ancestor, nested-subdirectory and symlink/junction sources.
-bool OverlapsFolderSource(const fs::path& source, const GameRoots& roots, std::span<const GameBuild> builds) {
-    if (source.empty() || source == source.root_path() || HasProtectedSegment(source)) {
-        return true;
-    }
-    const fs::path prepared_root = Normal(roots.prepared);
-    const fs::path image_root = Normal(roots.image);
-    if (source == prepared_root || IsWithin(prepared_root, source) || source == image_root ||
-        IsWithin(image_root, source) || IsWithin(source, image_root)) {
-        return true;
-    }
+// A source that is, holds or lies in the port's own folders. Only an exact prepared build folder may be read.
+std::optional<InstallResult> RefuseOverlap(const Source& source, const GameRoots& roots, std::span<const GameBuild> builds) {
+    std::vector<Layout> layouts;
     for (const GameBuild& build : builds) {
-        if (Layout(BuildPaths(roots, build)).OverlapsManaged(source, true)) {
-            return true;
+        layouts.emplace_back(roots, build);
+    }
+    if (std::any_of(layouts.begin(), layouts.end(), [&](const Layout& own) { return own.HoldsTemporarily(source.path); })) {
+        return Refused(InstallStatus::kTemporarySource, "source-temporary", source.path);
+    }
+    const fs::path prepared = Normal(roots.prepared), image = Normal(roots.image);
+    if (source.path == source.path.root_path() || HoldsPath(source.path, prepared) || HoldsPath(source.path, image) ||
+        HoldsPath(image, source.path) || (!source.folder && HoldsPath(prepared, source.path)) ||
+        std::any_of(layouts.begin(), layouts.end(),
+                    [&](const Layout& own) { return own.OverlapsGame(source.path, source.folder); })) {
+        return Refused(InstallStatus::kOverlapping, "source-overlaps-game", source.path);
+    }
+    return std::nullopt;
+}
+
+// The folders were checked before the copy started: a link that took the place of one since then is not followed.
+std::optional<InstallResult> RefuseRedirected(const Layout& layout) {
+    for (const fs::path& dir : {layout.app0, layout.image}) {
+        if (HasLinkedComponent(dir.parent_path()) || IsLinkOrJunction(dir)) {
+            return Refused(InstallStatus::kUnsafeDestination, "destination-became-link", dir);
         }
     }
-    return false;
+    return std::nullopt;
+}
+
+std::optional<InstallResult> RefuseInterrupted(const Layout& layout) {
+    std::error_code ec;
+    if ((!fs::exists(layout.app0, ec) && fs::exists(layout.app0_backup, ec)) ||
+        (!fs::exists(layout.image, ec) && fs::exists(layout.image_backup, ec))) {
+        return Refused(InstallStatus::kInterruptedInstall, "interrupted-install-left-backup", layout.app0);
+    }
+    return std::nullopt;
+}
+
+// The folders above the build's may be mounts of their own; its own are renamed and removed whole.
+std::optional<InstallResult> RefuseMounted(const Layout& layout) {
+    std::vector<fs::path> own = layout.Temporary();
+    own.insert(own.begin(), {layout.app0, layout.image});
+    for (const fs::path& dir : own) {
+        if (HoldsMount(dir)) {
+            return Refused(InstallStatus::kMountedFolder, "destination-holds-mount", dir);
+        }
+    }
+    return std::nullopt;
+}
+
+// An existing folder is only replaced when it is empty or holds nothing but what the installer writes there.
+std::optional<InstallResult> RefuseOccupied(const Layout& layout) {
+    if (std::optional<InstallResult> refused = RefuseMounted(layout)) {
+        return refused;
+    }
+    for (const auto& [dir, own_file] : {std::pair{layout.app0, kPreparedMarker}, std::pair{layout.image, "boot.bin"}}) {
+        std::error_code ec;
+        fs::path foreign = dir;
+        switch (StateOf(dir, own_file, ec, &foreign)) {
+        case FolderState::kForeign: return Refused(InstallStatus::kForeignFolder, "destination-foreign-files", foreign);
+        case FolderState::kUnreadable:
+            return Refused(ProblemOf(ec) == PathProblem::kDenied ? InstallStatus::kDestinationDenied : InstallStatus::kWriteFailed,
+                           "destination-unreadable", dir, ec);
+        default: break;
+        }
+    }
+    return std::nullopt;
 }
 
 // Creates the parent folders, checks the free space and clears old staging folders.
 InstallResult PrepareStaging(const Layout& layout, uint64_t needed) {
     std::error_code ec;
+    if (std::optional<InstallResult> refused = RefuseInterrupted(layout)) {
+        return *refused;
+    }
     for (const fs::path& dir : {layout.app0.parent_path(), layout.image.parent_path()}) {
         fs::create_directories(dir, ec);
         if (ec) {
-            return Failure(InstallStatus::kWriteFailed, "cannot create " + Utf8(dir) + ": " + ec.message());
+            return WriteFailure(dir.parent_path(), "cannot create " + Utf8(dir), ec);
         }
+        if (const std::error_code denied = WriteAccess(dir); ProblemOf(denied) == PathProblem::kDenied) {
+            return Refused(InstallStatus::kDestinationDenied, "destination-not-writable", dir, denied);
+        }
+    }
+    if (std::optional<InstallResult> refused = RefuseRedirected(layout)) {
+        return *refused;
     }
     const fs::space_info space = fs::space(layout.app0.parent_path(), ec);
     if (!ec && needed && space.available < needed + kSpaceMargin) {
         return Failure(InstallStatus::kNoSpace,
                        "needs " + std::to_string(needed) + " bytes, " + std::to_string(space.available) + " available");
     }
+    if (fs::exists(layout.app0_stage / kPreparedMarker, ec)) { // the start could not clear it (RecoverActivation)
+        return Refused(InstallStatus::kInterruptedInstall, "interrupted-install-left-files", layout.app0_stage);
+    }
     for (const fs::path& dir : {layout.app0_stage, layout.image_stage}) {
         if (!RemoveOwnedTree(dir, ec) || fs::exists(dir, ec)) {
-            return Failure(InstallStatus::kWriteFailed, "cannot clear " + Utf8(dir));
+            return WriteFailure(dir.parent_path(), "cannot clear " + Utf8(dir), ec);
         }
     }
     return {};
@@ -469,11 +607,14 @@ bool WriteMarker(const fs::path& app0, const fs::path& source, size_t linked, si
                  const char* scope) {
     std::error_code ec;
     fs::remove(app0 / kPreparedMarker, ec);
+    const std::string files = FileListText(app0);
     std::ofstream marker(app0 / kPreparedMarker, std::ios::binary | std::ios::trunc);
     marker << "{\n  \"layers\": [\n    " << JsonQuote(Utf8(source)) << "\n  ],\n  \"description\": \""
            << build.title_id << ' ' << build.version << "\",\n  \"link\": " << linked << ",\n  \"copy\": " << copied
-           << ",\n  \"replaced\": 0,\n  \"version\": \"" << build.version << "\",\n  \"scope\": \"" << scope << "\"\n}";
-    return bool(marker.flush());
+           << ",\n  \"replaced\": 0,\n  \"version\": \"" << build.version << "\",\n  \"scope\": \"" << scope << "\""
+           << (files.empty() ? "" : ",\n  ") << files << "\n}";
+    marker.close();
+    return bool(marker);
 }
 
 InstallResult Activate(const Layout& layout, StagingGuard& app0_guard, StagingGuard* image_guard);
@@ -490,7 +631,8 @@ InstallResult BuildAndActivate(const Layout& layout, StagingGuard& app0_guard, S
     };
     phase("Preparing the game...");
     if (const std::string error = BuildBootImage(layout.app0_stage, layout.image_stage); !error.empty()) {
-        return Failure(InstallStatus::kPrepareFailed, error);
+        const InstallResult written = WriteFailure(layout.image.parent_path(), error);
+        return written.status == InstallStatus::kNoSpace ? written : Failure(InstallStatus::kPrepareFailed, error);
     }
 
     phase("Verifying the installation...");
@@ -510,21 +652,32 @@ InstallResult BuildAndActivate(const Layout& layout, StagingGuard& app0_guard, S
 InstallResult Activate(const Layout& layout, StagingGuard& app0_guard, StagingGuard* image_guard) {
     std::error_code ec;
     const fs::path &app0 = layout.app0, &image = layout.image;
-    const bool had_app0 = fs::exists(app0, ec), had_image = fs::exists(image, ec);
-    if ((!had_app0 && fs::exists(layout.app0_backup, ec)) || (!had_image && fs::exists(layout.image_backup, ec))) {
-        return Failure(InstallStatus::kWriteFailed, "an interrupted installation left its backup next to " + Utf8(app0));
+    if (std::optional<InstallResult> refused = RefuseRedirected(layout)) {
+        return *refused;
     }
-    if (!RemoveOwnedTree(layout.app0_backup, ec) || !RemoveOwnedTree(layout.image_backup, ec)) {
-        return Failure(InstallStatus::kWriteFailed, "cannot clear the previous backup");
+    if (std::optional<InstallResult> refused = RefuseInterrupted(layout)) {
+        return *refused;
+    }
+    // The unpacked game is there only while the folder above it is still the one that was checked.
+    if (!fs::exists(layout.app0_stage, ec)) {
+        return Refused(InstallStatus::kMountedFolder, "destination-changed", app0, ec);
+    }
+    if (std::optional<InstallResult> refused = RefuseOccupied(layout)) {
+        return *refused;
+    }
+    const bool had_app0 = fs::exists(app0, ec), had_image = fs::exists(image, ec);
+    InstallResult result;
+    if (!RetireGame(layout, layout.app0_backup, layout.image_backup, app0, result.kept, ec)) {
+        return WriteFailure(app0.parent_path(), "cannot clear the previous backup", ec);
     }
     if (had_app0 && !RenameWithRetry(app0, layout.app0_backup)) {
-        return Failure(InstallStatus::kWriteFailed, "cannot move aside " + Utf8(app0));
+        return WriteFailure(app0.parent_path(), "cannot move aside " + Utf8(app0));
     }
     if (!RenameWithRetry(layout.app0_stage, app0)) {
         if (had_app0) {
             RenameWithRetry(layout.app0_backup, app0);
         }
-        return Failure(InstallStatus::kWriteFailed, "cannot activate " + Utf8(app0));
+        return WriteFailure(app0.parent_path(), "cannot activate " + Utf8(app0));
     }
     const auto restore_app0 = [&] {
         RenameWithRetry(app0, layout.app0_stage);
@@ -534,33 +687,33 @@ InstallResult Activate(const Layout& layout, StagingGuard& app0_guard, StagingGu
     };
     if (had_image && !RenameWithRetry(image, layout.image_backup)) {
         restore_app0();
-        return Failure(InstallStatus::kWriteFailed, "cannot move aside " + Utf8(image));
+        return WriteFailure(image.parent_path(), "cannot move aside " + Utf8(image));
     }
     if (image_guard && !RenameWithRetry(layout.image_stage, image)) {
         if (had_image) {
             RenameWithRetry(layout.image_backup, image);
         }
         restore_app0();
-        return Failure(InstallStatus::kWriteFailed, "cannot activate " + Utf8(image));
+        return WriteFailure(image.parent_path(), "cannot activate " + Utf8(image));
     }
     app0_guard.Release();
     if (image_guard) {
         image_guard->Release();
     }
-    RemoveOwnedTree(layout.app0_backup, ec);
-    RemoveOwnedTree(layout.image_backup, ec);
-    return {};
+    RetireGame(layout, layout.app0_backup, layout.image_backup, app0, result.kept, ec);
+    return result;
 }
 
-// Lays the files of `from` into `to` as links (copies across volumes); the installed game is not changed.
-InstallResult LinkTree(const fs::path& from, const fs::path& to) {
+// Lays the files of `from` that `wanted` names into `to` as links (copies across volumes); the installed game is not
+// changed.
+InstallResult LinkTree(const fs::path& from, const fs::path& to, const std::function<bool(const std::string&)>& wanted) {
     std::error_code ec;
     std::vector<SourceFile> files;
     uint64_t total = 0;
     for (fs::recursive_directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec)) {
-        if (it->is_regular_file(ec)) {
+        if (it->is_regular_file(ec) && (!wanted || wanted(NameIn(from, it->path())))) {
             const uint64_t size = it->file_size(ec);
-            files.push_back({it->path().lexically_relative(from), size});
+            files.push_back({it->path(), it->path().lexically_relative(from), size});
             total += size;
         }
     }
@@ -572,11 +725,12 @@ InstallResult LinkTree(const fs::path& from, const fs::path& to) {
     for (const SourceFile& file : files) {
         fs::create_directories((to / file.relative).parent_path(), ec);
         if (ec) {
-            return Failure(InstallStatus::kWriteFailed, "cannot create " + Utf8(to / file.relative.parent_path()));
+            return WriteFailure(to.parent_path(), "cannot create " + Utf8(to / file.relative.parent_path()), ec);
         }
-        std::string error;
-        if (TransferFile(from / file.relative, to / file.relative, copy, error) == Transfer::kFailed) {
-            return Failure(InstallStatus::kWriteFailed, "cannot copy " + Utf8(file.relative) + " (" + error + ")");
+        std::error_code error;
+        const Transfer moved = TransferFile(file.from, to / file.relative, copy, error);
+        if (moved == Transfer::kReadFailed || moved == Transfer::kWriteFailed) {
+            return WriteFailure(to.parent_path(), "cannot copy " + Utf8(file.relative), error);
         }
         copy.done += file.size;
     }
@@ -600,12 +754,12 @@ InstallResult OverlayUpdate(const fs::path& update, const fs::path& staged) {
         const fs::path to = staged / from.lexically_relative(update);
         fs::create_directories(to.parent_path(), ec);
         if (ec) {
-            return Failure(InstallStatus::kWriteFailed, "cannot create " + Utf8(to.parent_path()));
+            return WriteFailure(staged.parent_path(), "cannot create " + Utf8(to.parent_path()), ec);
         }
         fs::remove(to, ec);
         fs::rename(from, to, ec);
         if (ec) {
-            return Failure(InstallStatus::kWriteFailed, "cannot place " + Utf8(to));
+            return WriteFailure(staged.parent_path(), "cannot place " + Utf8(to), ec);
         }
     }
     return {};
@@ -622,6 +776,11 @@ InstallStatus FromPackage(PackageResult::Code code) {
     case PackageResult::kCancelled: return InstallStatus::kCancelled;
     }
     return InstallStatus::kReadFailed;
+}
+
+InstallResult ExtractFailure(const Layout& layout, const PackageResult& extracted) {
+    return extracted.code == PackageResult::kWriteFailed ? WriteFailure(layout.app0.parent_path(), extracted.detail)
+                                                         : Failure(FromPackage(extracted.code), extracted.detail);
 }
 
 // The build the launcher runs, when its files still pass the readiness check.
@@ -675,7 +834,7 @@ std::optional<InstallResult> ReuseInstalledBuild(const GameRoots& roots, std::sp
         return std::nullopt;
     }
     if (!ActivatePrepared(target.app0)) {
-        return Failure(InstallStatus::kWriteFailed, "cannot activate " + Utf8(target.app0));
+        return WriteFailure(target.app0, "cannot activate " + Utf8(target.app0));
     }
     InstallResult result;
     result.status = InstallStatus::kActivated;
@@ -810,8 +969,8 @@ InstallResult InstallBasePackage(const fs::path& source, Package& package, const
             hooks.phase(text);
         }
     };
-    if (!IsReplaceable(layout.app0, kPreparedMarker) || !IsReplaceable(layout.image, "boot.bin")) {
-        return Failure(InstallStatus::kForeignFolder, Utf8(layout.app0) + " or " + Utf8(layout.image));
+    if (std::optional<InstallResult> refused = RefuseOccupied(layout)) {
+        return *refused;
     }
     if (!loaded.ok()) {
         return Failure(FromPackage(loaded.code), loaded.detail);
@@ -824,22 +983,20 @@ InstallResult InstallBasePackage(const fs::path& source, Package& package, const
 
     phase("Unpacking the game files...");
     if (const PackageResult extracted = package.Extract(layout.app0_stage, hooks.progress); !extracted.ok()) {
-        return Failure(FromPackage(extracted.code), extracted.detail);
+        return ExtractFailure(layout, extracted);
     }
     if (!WriteMarker(layout.app0_stage, source, 0, package.file_count(), build, "full")) {
-        return Failure(InstallStatus::kWriteFailed, "cannot write the preparation marker");
+        return WriteFailure(layout.app0.parent_path(), "cannot write the preparation marker");
     }
     phase("Checking the game files...");
     const GameCheck unpacked = CheckGameTree(layout.app0_stage, builds);
     if (unpacked.state != GameFileState::kValid || unpacked.build != &build) {
         return UnsupportedOrFailure(unpacked, source, package, loaded, builds, hooks);
     }
-    if (InstallResult activated = BuildAndActivate(layout, app0_guard, image_guard, hooks, builds, build, total);
-        !activated.ok()) {
-        return activated;
+    InstallResult result = BuildAndActivate(layout, app0_guard, image_guard, hooks, builds, build, total);
+    if (!result.ok()) {
+        return result;
     }
-
-    InstallResult result;
     result.bytes = total;
     result.files = package.file_count();
     result.build = &build;
@@ -864,8 +1021,8 @@ InstallResult InstallUpdatePackage(const fs::path& source, Package& package, con
         base_check.state != GameFileState::kValid || base_check.build != base_build) {
         return Failure(InstallStatus::kUpdateNeedsBase, base_check.detail);
     }
-    if (!IsReplaceable(layout.app0, kPreparedMarker) || !IsReplaceable(layout.image, "boot.bin")) {
-        return Failure(InstallStatus::kForeignFolder, Utf8(layout.app0) + " or " + Utf8(layout.image));
+    if (std::optional<InstallResult> refused = RefuseOccupied(layout)) {
+        return *refused;
     }
     if (!loaded.ok()) {
         return Failure(FromPackage(loaded.code), loaded.detail);
@@ -880,21 +1037,24 @@ InstallResult InstallUpdatePackage(const fs::path& source, Package& package, con
     const fs::path update_dir = WithSuffix(layout.app0, ".install-update");
     std::error_code ec;
     if (!RemoveOwnedTree(update_dir, ec)) {
-        return Failure(InstallStatus::kWriteFailed, "cannot clear " + Utf8(update_dir));
+        return WriteFailure(layout.app0.parent_path(), "cannot clear " + Utf8(update_dir), ec);
     }
     phase("Unpacking the update...");
     if (const PackageResult extracted = package.Extract(update_dir, hooks.progress); !extracted.ok()) {
+        const InstallResult failed = ExtractFailure(layout, extracted);
         RemoveOwnedTree(update_dir, ec);
-        return Failure(FromPackage(extracted.code), extracted.detail);
+        return failed;
     }
     phase("Copying the game files...");
-    InstallResult staged = StageUpdate(base.app0, update_dir, layout.app0_stage);
+    const GameInventory base_files(base.app0, *base_build);
+    InstallResult staged = StageUpdate(base.app0, update_dir, layout.app0_stage,
+                                       [&](const std::string& name) { return base_files.Names(name); });
     RemoveOwnedTree(update_dir, ec);
     if (!staged.ok()) {
         return staged;
     }
     if (!WriteMarker(layout.app0_stage, source, 0, package.file_count(), build, "full")) {
-        return Failure(InstallStatus::kWriteFailed, "cannot write the preparation marker");
+        return WriteFailure(layout.app0.parent_path(), "cannot write the preparation marker");
     }
     phase("Checking the game files...");
     const GameCheck merged = CheckGameTree(layout.app0_stage, builds);
@@ -904,12 +1064,10 @@ InstallResult InstallUpdatePackage(const fs::path& source, Package& package, con
                                         base_build->eboot_sha256 + "), the staged game's eboot.bin hashes to " +
                                         (merged.eboot_sha256.empty() ? std::string("nothing readable") : merged.eboot_sha256));
     }
-    if (InstallResult activated = BuildAndActivate(layout, app0_guard, image_guard, hooks, builds, build, total);
-        !activated.ok()) {
-        return activated;
+    InstallResult result = BuildAndActivate(layout, app0_guard, image_guard, hooks, builds, build, total);
+    if (!result.ok()) {
+        return result;
     }
-
-    InstallResult result;
     result.bytes = total;
     result.files = package.file_count();
     result.build = &build;
@@ -918,8 +1076,9 @@ InstallResult InstallUpdatePackage(const fs::path& source, Package& package, con
 
 } // namespace
 
-InstallResult StageUpdate(const fs::path& base_app0, const fs::path& update_dir, const fs::path& staged_app0) {
-    if (InstallResult linked = LinkTree(base_app0, staged_app0); !linked.ok()) {
+InstallResult StageUpdate(const fs::path& base_app0, const fs::path& update_dir, const fs::path& staged_app0,
+                          const std::function<bool(const std::string&)>& wanted) {
+    if (InstallResult linked = LinkTree(base_app0, staged_app0, wanted); !linked.ok()) {
         return linked;
     }
     return OverlayUpdate(update_dir, staged_app0);
@@ -929,33 +1088,49 @@ namespace {
 
 constexpr char kRemovingSuffix[] = ".removing";
 
-bool SafeDestinationRoot(const fs::path& root) {
-    if (root.empty() || !root.is_absolute() || HasProtectedSegment(root) || HasLinkedComponent(root)) {
-        return false;
+// Why the installer must not write below `root`, or nullptr.
+const char* UnsafeDestinationReason(const fs::path& root) {
+    if (root.empty() || !root.is_absolute()) {
+        return "destination-invalid";
+    }
+    if (HasProtectedSegment(root)) {
+        return "destination-protected";
+    }
+    if (HasLinkedComponent(root)) {
+        return "destination-link";
     }
     const fs::path norm = Normal(root);
-    if (norm.empty() || !norm.is_absolute() || norm == norm.root_path() || HasProtectedSegment(norm)) {
-        return false;
+    if (norm.empty() || !norm.is_absolute() || norm == norm.root_path()) {
+        return "destination-invalid";
     }
     std::error_code ec;
-    if (fs::exists(norm / ".git", ec) || fs::exists(norm / ".claude", ec)) {
-        return false;
+    if (HasProtectedSegment(norm) || fs::exists(norm / ".git", ec) || fs::exists(norm / ".claude", ec)) {
+        return "destination-protected";
     }
-    return true;
+    return nullptr;
 }
 
-bool SafeDestinationRoots(const GameRoots& roots) {
-    if (!SafeDestinationRoot(roots.prepared) || !SafeDestinationRoot(roots.image)) {
-        return false;
+std::optional<InstallResult> RefuseDestination(const GameRoots& roots) {
+    for (const fs::path& root : {roots.prepared, roots.image}) {
+        if (const char* reason = UnsafeDestinationReason(root)) {
+            return Refused(InstallStatus::kUnsafeDestination, reason, root);
+        }
     }
-    const fs::path prepared = Normal(roots.prepared);
-    const fs::path image = Normal(roots.image);
-    return prepared != image && !IsWithin(prepared, image) && !IsWithin(image, prepared);
+    const fs::path prepared = Normal(roots.prepared), image = Normal(roots.image);
+    if (HoldsPath(image, prepared) || HoldsPath(prepared, image)) {
+        return Refused(InstallStatus::kUnsafeDestination, "destination-folders-overlap", prepared);
+    }
+    for (const fs::path& root : {prepared, image}) {
+        if (MountsUnknown(root)) {
+            return Refused(InstallStatus::kMountedFolder, "destination-mounts-unknown", root);
+        }
+    }
+    return std::nullopt;
 }
 
 // The build's own two folders, directly in the roots and named after the build; nothing else is ever removed.
 bool OwnedFolders(const GameRoots& roots, const GameBuild& build, const Layout& layout) {
-    if (!SafeDestinationRoots(roots)) {
+    if (RefuseDestination(roots)) {
         return false;
     }
     const auto owned = [&](const fs::path& dir, const fs::path& root) {
@@ -965,16 +1140,18 @@ bool OwnedFolders(const GameRoots& roots, const GameBuild& build, const Layout& 
     return owned(layout.app0, roots.prepared) && owned(layout.image, roots.image);
 }
 
-bool RemoveAside(const fs::path& aside, std::string& detail) {
+// Removes the update's two folders a removal set aside. True when nothing is left of them.
+bool RemoveAside(const Layout& layout, const GameRoots& roots, std::span<const GameBuild> builds, KeptFolders& kept,
+                 std::string& detail) {
+    const GameBuild* base = BaseBuildOf(*layout.build, builds);
+    const fs::path aside = WithSuffix(layout.app0, kRemovingSuffix);
     std::error_code ec;
-    if (!fs::exists(aside, ec)) {
+    if (RetireGame(layout, aside, WithSuffix(layout.image, kRemovingSuffix),
+                   base ? BuildPaths(roots, *base).app0 : layout.app0, kept, ec)) {
         return true;
     }
-    if (!RemoveOwnedTree(aside, ec)) {
-        detail += (detail.empty() ? "" : "; ") + Utf8(aside) + " left for later: " + ec.message();
-        return false;
-    }
-    return true;
+    detail += (detail.empty() ? "" : "; ") + Utf8(aside) + " left for later: " + ec.message();
+    return false;
 }
 
 } // namespace
@@ -989,7 +1166,7 @@ RemoveResult RemoveInstalledUpdate(const GameRoots& roots, const GameBuild& buil
     if (!BaseBuildOf(build, builds)) {
         return fail(RemoveStatus::kNotUpdate, std::string(build.label) + " is not an update");
     }
-    const Layout layout(BuildPaths(roots, build));
+    const Layout layout(roots, build);
     if (!OwnedFolders(roots, build, layout)) {
         return fail(RemoveStatus::kForeignFolder, Utf8(layout.app0) + " is not the update's own folder");
     }
@@ -1009,11 +1186,18 @@ RemoveResult RemoveInstalledUpdate(const GameRoots& roots, const GameBuild& buil
         return fail(RemoveStatus::kNotUpdate, std::string(build.label) + " was installed from a " + alias->name +
                                                    ", a complete game: no update to remove");
     }
+    if (const std::optional<InstallResult> mounted = RefuseMounted(layout)) {
+        return fail(RemoveStatus::kForeignFolder, mounted->detail);
+    }
+    for (const auto& [dir, own_file] : {std::pair{layout.app0, kPreparedMarker}, std::pair{layout.image, "boot.bin"}}) {
+        std::error_code unreadable;
+        if (const std::optional<fs::path> stranger = StrangerIn(dir, own_file, unreadable)) {
+            return fail(RemoveStatus::kForeignFolder, Utf8(*stranger) + " was not installed by the port");
+        }
+    }
     const fs::path app0_aside = WithSuffix(layout.app0, kRemovingSuffix);
     const fs::path image_aside = WithSuffix(layout.image, kRemovingSuffix);
-    RemoveAside(app0_aside, result.detail);
-    RemoveAside(image_aside, result.detail);
-    if (fs::exists(app0_aside, ec) || fs::exists(image_aside, ec)) {
+    if (!RemoveAside(layout, roots, builds, result.kept, result.detail)) {
         return fail(RemoveStatus::kInUse, "an earlier removal is still in use: " + result.detail);
     }
     if (fs::exists(layout.app0, ec) && !RenameWithRetry(layout.app0, app0_aside)) {
@@ -1025,8 +1209,7 @@ RemoveResult RemoveInstalledUpdate(const GameRoots& roots, const GameBuild& buil
         }
         return fail(RemoveStatus::kInUse, Utf8(layout.image) + " is in use");
     }
-    RemoveAside(app0_aside, result.detail);
-    RemoveAside(image_aside, result.detail);
+    RemoveAside(layout, roots, builds, result.kept, result.detail);
     return result;
 }
 
@@ -1067,6 +1250,7 @@ RemoveAllResult RemoveInstalledUpdatesOf(const GameRoots& roots, std::string_vie
         } else if (removed.status != RemoveStatus::kNotInstalled) {
             ++result.failed;
         }
+        result.kept.insert(result.kept.end(), removed.kept.begin(), removed.kept.end());
         if (!removed.detail.empty() && removed.status != RemoveStatus::kNotInstalled) {
             result.detail += (result.detail.empty() ? "" : "; ") + removed.detail;
         }
@@ -1084,19 +1268,22 @@ RemoveAllResult RemoveInstalledUpdatesOf(const GameRoots& roots, std::string_vie
     return result;
 }
 
-bool FinishInterruptedRemovals(const GameRoots& roots, std::span<const GameBuild> builds) {
+bool FinishInterruptedRemovals(const GameRoots& roots, std::span<const GameBuild> builds, std::vector<fs::path>* kept) {
     bool clean = true;
+    KeptFolders left;
     std::string detail;
     for (const GameBuild& build : builds) {
         if (!IsUpdateBuild(build)) {
             continue;
         }
-        const Layout layout(BuildPaths(roots, build));
+        const Layout layout(roots, build);
         if (!OwnedFolders(roots, build, layout)) {
             continue;
         }
-        clean = RemoveAside(WithSuffix(layout.app0, kRemovingSuffix), detail) && clean;
-        clean = RemoveAside(WithSuffix(layout.image, kRemovingSuffix), detail) && clean;
+        clean = RemoveAside(layout, roots, builds, left, detail) && clean;
+    }
+    if (kept) {
+        kept->insert(kept->end(), left.begin(), left.end());
     }
     return clean;
 }
@@ -1105,17 +1292,23 @@ namespace {
 
 // Activate's steps, in order: app0 aside, stage to app0, image aside, image stage to image, backups removed. The new
 // installation is kept only when its image is in place too; otherwise the previous one is put back.
-bool RecoverActivation(const Layout& layout) {
+bool RecoverActivation(const Layout& layout, KeptFolders& kept) {
     std::error_code ec;
     const auto exists = [&](const fs::path& path) { return fs::exists(path, ec); };
-    bool restored = true;
+    for (const fs::path& backup : {layout.app0_backup, layout.image_backup}) {
+        if (IsLinkOrJunction(backup)) { // no installation set aside is one
+            RemoveOwnedTree(backup, ec);
+        }
+    }
+    // A folder with a marker may have been the installed game for a while, and hold files of the player's.
+    bool restored = true, finished = exists(layout.app0_stage / kPreparedMarker);
     const bool swap_unfinished = exists(layout.image_stage) || (!exists(layout.image) && exists(layout.image_backup)) ||
                                  (!exists(layout.app0) && exists(layout.app0_backup));
     if (swap_unfinished) {
         if (exists(layout.app0_backup)) {
             if (exists(layout.app0)) {
                 RemoveOwnedTree(layout.app0_stage, ec);
-                restored = RenameWithRetry(layout.app0, layout.app0_stage);
+                restored = finished = RenameWithRetry(layout.app0, layout.app0_stage);
             }
             restored = restored && RenameWithRetry(layout.app0_backup, layout.app0);
         }
@@ -1124,12 +1317,15 @@ bool RecoverActivation(const Layout& layout) {
         }
     }
     if (restored && exists(layout.app0) && exists(layout.image)) {
-        RemoveOwnedTree(layout.app0_backup, ec);
-        RemoveOwnedTree(layout.image_backup, ec);
+        RetireGame(layout, layout.app0_backup, layout.image_backup, layout.app0, kept, ec);
     }
     if (restored) {
-        for (const fs::path& leftover :
-             {layout.app0_stage, layout.image_stage, WithSuffix(layout.app0, ".install-update")}) {
+        if (finished) {
+            RetireGame(layout, layout.app0_stage, layout.image_stage, layout.app0, kept, ec);
+        } else {
+            RemoveOwnedTree(layout.app0_stage, ec);
+        }
+        for (const fs::path& leftover : {layout.image_stage, WithSuffix(layout.app0, ".install-update")}) {
             RemoveOwnedTree(leftover, ec);
         }
     }
@@ -1141,13 +1337,17 @@ bool RecoverActivation(const Layout& layout) {
 
 } // namespace
 
-bool FinishInterruptedInstalls(const GameRoots& roots, std::span<const GameBuild> builds) {
+bool FinishInterruptedInstalls(const GameRoots& roots, std::span<const GameBuild> builds, std::vector<fs::path>* kept) {
     bool clean = true;
+    KeptFolders left;
     for (const GameBuild& build : builds) {
-        const Layout layout(BuildPaths(roots, build));
+        const Layout layout(roots, build);
         if (OwnedFolders(roots, build, layout)) {
-            clean = RecoverActivation(layout) && clean;
+            clean = RecoverActivation(layout, left) && clean;
         }
+    }
+    if (kept) {
+        kept->insert(kept->end(), left.begin(), left.end());
     }
     return clean;
 }
@@ -1168,9 +1368,9 @@ std::vector<InstalledBuild> InstalledBuilds(const GameRoots& roots, std::span<co
 }
 
 InstallResult ActivateInstalledBuild(const GameRoots& roots, const GameBuild& build, std::span<const GameBuild> builds) {
-    const Layout layout(BuildPaths(roots, build));
+    const Layout layout(roots, build);
     if (!OwnedFolders(roots, build, layout)) {
-        return Failure(InstallStatus::kForeignFolder, Utf8(layout.app0) + " is not the build's own folder");
+        return Refused(InstallStatus::kUnsafeDestination, "destination-not-own-folder", layout.app0);
     }
     if (std::optional<InstallResult> reused = ReuseInstalledBuild(roots, builds, build, InstallHooks{})) {
         reused->build = &build;
@@ -1185,24 +1385,96 @@ bool RefusedPackageKind(InstallStatus status) {
     return status == InstallStatus::kExpectedBasePackage || status == InstallStatus::kExpectedUpdatePackage;
 }
 
+namespace {
+
+InstallResult InstallResolved(const fs::path& chosen, const GameRoots& roots, const InstallHooks& hooks,
+                              std::span<const GameBuild> builds) {
+    if (std::optional<InstallResult> refused = RefuseDestination(roots)) {
+        return *refused;
+    }
+    const Source source = ResolveSource(chosen);
+    if (source.refused) {
+        return *source.refused;
+    }
+    if (std::optional<InstallResult> refused = RefuseOverlap(source, roots, builds)) {
+        return *refused;
+    }
+    KeptFolders kept;
+    FinishInterruptedInstalls(roots, builds, &kept);
+    InstallResult result = source.folder ? InstallFromFolder(source.path, roots, hooks, builds)
+                                         : InstallFromPackage(source.path, roots, hooks, builds);
+    result.kept.insert(result.kept.begin(), kept.begin(), kept.end());
+    return result;
+}
+
+const char* LinkText(const fs::path& path) {
+    return RedirectsPath(path) ? "itself" : HasLinkedComponent(path) ? "above" : "none";
+}
+
+const char* AccessText(const std::error_code& ec) {
+    return !ec ? "yes" : ProblemOf(ec) == PathProblem::kMissing ? "missing" : ProblemOf(ec) == PathProblem::kDenied ? "denied" : "error";
+}
+
+const char* StateText(const fs::path& dir, const char* own_file) {
+    std::error_code ec;
+    if (IsLinkOrJunction(dir)) {
+        return "link";
+    }
+    if (HoldsMount(dir)) {
+        return "mount";
+    }
+    switch (StateOf(dir, own_file, ec)) {
+    case FolderState::kMissing: return "missing";
+    case FolderState::kEmpty: return "empty";
+    case FolderState::kInstalled: return "installed";
+    case FolderState::kForeign: return "foreign";
+    case FolderState::kUnreadable: return "unreadable";
+    }
+    return "unknown";
+}
+
+std::vector<std::string> TraceOf(const fs::path& chosen, const GameRoots& roots, const InstallResult& result,
+                                 const std::string& stage, std::span<const GameBuild> builds) {
+    std::error_code ec;
+    const bool folder = fs::is_directory(chosen, ec);
+    const std::error_code readable = chosen.empty() ? std::make_error_code(std::errc::no_such_file_or_directory) : ReadAccess(chosen);
+    std::vector<std::string> lines;
+    lines.push_back(std::string("install check: result ") + InstallStatusName(result.status) + ", reason " +
+                    (result.reason.empty() ? "none" : result.reason) + ", stage \"" + stage + "\", system error " +
+                    std::to_string(result.error.value()) + ", identified build " +
+                    (result.source_build ? result.source_build->folder : "none"));
+    lines.push_back(std::string("install check: source ") + (folder ? "folder" : "file") + ", readable " + AccessText(readable) +
+                    ", link " + LinkText(chosen));
+    lines.push_back(std::string("install check: destination prepared writable ") + AccessText(WriteAccess(roots.prepared)) +
+                    ", link " + LinkText(roots.prepared) + "; image writable " + AccessText(WriteAccess(roots.image)) + ", link " +
+                    LinkText(roots.image));
+    std::string states = "install check: build folders";
+    for (const GameBuild& build : builds) {
+        const GamePaths paths = BuildPaths(roots, build);
+        states += std::string(&build == &builds.front() ? " " : "; ") + build.folder + " game " +
+                  StateText(paths.app0, kPreparedMarker) + ", image " + StateText(paths.image_dir, "boot.bin");
+    }
+    lines.push_back(states);
+    return lines;
+}
+
+} // namespace
+
 InstallResult InstallGame(const fs::path& source, const GameRoots& roots, const InstallHooks& hooks,
                           std::span<const GameBuild> builds) {
-    if (!SafeDestinationRoots(roots)) {
-        return Failure(InstallStatus::kForeignFolder, Utf8(roots.prepared) + " or " + Utf8(roots.image));
+    std::string stage = "start";
+    InstallHooks traced = hooks;
+    traced.phase = [&](const char* text) {
+        stage = text;
+        if (hooks.phase) {
+            hooks.phase(text);
+        }
+    };
+    InstallResult result = InstallResolved(source, roots, traced, builds);
+    if (!result.ok() && result.status != InstallStatus::kCancelled) {
+        result.trace = TraceOf(source, roots, result, stage, builds);
     }
-    if (UnsafeSourcePath(source)) {
-        return Failure(InstallStatus::kOverlapping, Utf8(source));
-    }
-    std::error_code ec;
-    const fs::path normalized = Normal(source);
-    const bool is_dir = fs::is_directory(source, ec);
-    if (is_dir ? OverlapsFolderSource(normalized, roots, builds)
-               : OverlapsPackageSource(normalized, roots, builds)) {
-        return Failure(InstallStatus::kOverlapping, Utf8(normalized));
-    }
-    FinishInterruptedInstalls(roots, builds);
-    return is_dir ? InstallFromFolder(source, roots, hooks, builds)
-                  : InstallFromPackage(source, roots, hooks, builds);
+    return result;
 }
 
 // The package as recognized from its param.sfo: its build, whether it is the base or an update, and the base an update
@@ -1231,19 +1503,20 @@ InstallResult InstallFromPackage(const fs::path& package_file, const GameRoots& 
         }
     };
     phase("Checking the package...");
-    if (!SafeDestinationRoots(roots)) {
-        return Failure(InstallStatus::kForeignFolder, Utf8(roots.prepared) + " or " + Utf8(roots.image));
+    if (std::optional<InstallResult> refused = RefuseDestination(roots)) {
+        return *refused;
     }
-    if (UnsafeSourcePath(package_file)) {
-        return Failure(InstallStatus::kOverlapping, Utf8(package_file));
+    const Source resolved = ResolveSource(package_file);
+    if (resolved.refused) {
+        return *resolved.refused;
     }
-    const fs::path source = Normal(package_file);
+    const fs::path& source = resolved.path;
     std::error_code ec;
     if (!fs::is_regular_file(source, ec)) {
         return Failure(InstallStatus::kNotPackage, Utf8(source));
     }
-    if (OverlapsPackageSource(source, roots, builds)) {
-        return Failure(InstallStatus::kOverlapping, Utf8(source));
+    if (std::optional<InstallResult> refused = RefuseOverlap(resolved, roots, builds)) {
+        return *refused;
     }
     Package package;
     if (const PackageResult opened = package.Open(source); !opened.ok()) {
@@ -1262,14 +1535,15 @@ InstallResult InstallFromPackage(const fs::path& package_file, const GameRoots& 
     const auto recognized = [&](InstallResult result) {
         result.recognition = recognition;
         result.complete_package = identity.alias != nullptr;
+        result.source_build = &build;
         return result;
     };
     if (std::optional<InstallResult> refused = RefuseForAction(roots, hooks, builds, build, identity.layer > 0)) {
         return recognized(*refused);
     }
-    const Layout layout(BuildPaths(roots, build));
+    const Layout layout(roots, build);
     if (!OwnedFolders(roots, build, layout)) {
-        return recognized(Failure(InstallStatus::kForeignFolder, Utf8(layout.app0) + " or " + Utf8(layout.image)));
+        return recognized(Refused(InstallStatus::kUnsafeDestination, "destination-link", layout.app0));
     }
     if (std::optional<InstallResult> reused = ReuseInstalledBuild(roots, builds, build, hooks)) {
         return recognized(*reused);
@@ -1286,6 +1560,47 @@ InstallResult InstallFromPackage(const fs::path& package_file, const GameRoots& 
     return recognized(InstallBasePackage(source, package, loaded, layout, hooks, builds, build));
 }
 
+// The files of a game folder. A link to a file of the same folder stands for that file; any other link would bring in
+// something from elsewhere, or leave something out, and the folder is refused before anything is written.
+static std::optional<InstallResult> ListSource(const fs::path& source, std::vector<SourceFile>& files, uint64_t& total) {
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(source, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path& entry = it->path();
+        const bool link = IsLinkOrJunction(entry);
+        if (IsSkipped(entry.filename())) {
+            if (link || it->is_directory(ec)) {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        fs::path from = entry;
+        if (link) {
+            std::error_code broken;
+            from = fs::canonical(entry, broken);
+            const char* reason = nullptr;
+            if (broken) {
+                reason = "source-holds-broken-link";
+            } else if (!HoldsPath(source, from)) {
+                reason = "source-holds-link-outside";
+            } else if (!fs::is_regular_file(from, broken)) {
+                reason = "source-holds-folder-link";
+            }
+            if (reason) {
+                return Refused(InstallStatus::kSourceLink, reason, entry, broken);
+            }
+        }
+        if (fs::is_regular_file(from, ec)) {
+            if (const std::error_code denied = ReadAccess(from)) {
+                return ReadFailure("source-file-unreadable", entry, denied);
+            }
+            const uint64_t size = fs::file_size(from, ec);
+            files.push_back({from, entry.lexically_relative(source), size});
+            total += size;
+        }
+    }
+    return ec ? std::optional(ReadFailure("source-unreadable", source, ec)) : std::nullopt;
+}
+
 InstallResult InstallFromFolder(const fs::path& source_dir, const GameRoots& roots, const InstallHooks& hooks,
                                 std::span<const GameBuild> builds) {
     const auto phase = [&](const char* text) {
@@ -1295,18 +1610,27 @@ InstallResult InstallFromFolder(const fs::path& source_dir, const GameRoots& roo
     };
     std::error_code ec;
     phase("Checking the game folder...");
-    if (!SafeDestinationRoots(roots)) {
-        return Failure(InstallStatus::kForeignFolder, Utf8(roots.prepared) + " or " + Utf8(roots.image));
+    if (std::optional<InstallResult> refused = RefuseDestination(roots)) {
+        return *refused;
     }
-    if (UnsafeSourcePath(source_dir)) {
-        return Failure(InstallStatus::kOverlapping, Utf8(source_dir));
+    const Source resolved = ResolveSource(source_dir);
+    if (resolved.refused) {
+        return *resolved.refused;
     }
-    const fs::path source = Normal(source_dir);
-    if (!fs::is_regular_file(source / "eboot.bin", ec) || !fs::is_regular_file(source / "sce_sys" / "param.sfo", ec)) {
-        return Failure(InstallStatus::kNotGameFolder, Utf8(source));
+    const fs::path& source = resolved.path;
+    for (const fs::path& needed : {source / "eboot.bin", source / "sce_sys" / "param.sfo"}) {
+        if (!fs::is_regular_file(needed, ec)) {
+            return ProblemOf(ec) == PathProblem::kDenied ? ReadFailure("source-unreadable", needed, ec)
+                                                         : Failure(InstallStatus::kNotGameFolder, Utf8(source));
+        }
     }
-    if (OverlapsFolderSource(source, roots, builds)) {
-        return Failure(InstallStatus::kOverlapping, Utf8(source));
+    if (std::optional<InstallResult> refused = RefuseOverlap(resolved, roots, builds)) {
+        return *refused;
+    }
+    std::vector<SourceFile> files;
+    uint64_t total = 0;
+    if (std::optional<InstallResult> refused = ListSource(source, files, total)) {
+        return *refused;
     }
     const GameCheck check = CheckGameTree(source, builds);
     if (check.state != GameFileState::kValid) {
@@ -1314,44 +1638,37 @@ InstallResult InstallFromFolder(const fs::path& source_dir, const GameRoots& roo
     }
     const GameBuild& build = *check.build;
     const bool update_folder = hooks.expected == PackageKind::kUpdate && IsUpdateBuild(build) && !check.alias;
+    const auto recognized = [&](InstallResult result) {
+        result.source_build = &build;
+        return result;
+    };
     if (std::optional<InstallResult> refused = RefuseForAction(roots, hooks, builds, build, update_folder)) {
         refused->complete_package = check.alias != nullptr;
-        return *refused;
+        return recognized(*refused);
     }
-    const Layout layout(BuildPaths(roots, build));
+    const Layout layout(roots, build);
     if (!OwnedFolders(roots, build, layout)) {
-        return Failure(InstallStatus::kForeignFolder, Utf8(layout.app0) + " or " + Utf8(layout.image));
+        return recognized(Refused(InstallStatus::kUnsafeDestination, "destination-link", layout.app0));
     }
     if (std::optional<InstallResult> reused = ReuseInstalledBuild(roots, builds, build, hooks)) {
-        return *reused;
+        return recognized(*reused);
     }
-    if (!IsReplaceable(layout.app0, kPreparedMarker) || !IsReplaceable(layout.image, "boot.bin")) {
-        return Failure(InstallStatus::kForeignFolder, Utf8(layout.app0) + " or " + Utf8(layout.image));
+    if (std::optional<InstallResult> refused = RefuseOccupied(layout)) {
+        return recognized(*refused);
     }
-
-    std::vector<SourceFile> files;
-    uint64_t total = 0;
-    for (fs::recursive_directory_iterator it(source, ec), end; !ec && it != end; it.increment(ec)) {
-        if (IsLinkOrJunction(it->path()) || IsSkipped(it->path().filename())) {
-            if (it->is_directory(ec)) {
-                it.disable_recursion_pending();
-            }
-            continue;
-        }
-        if (it->is_regular_file(ec)) {
-            const uint64_t size = it->file_size(ec);
-            files.push_back({it->path().lexically_relative(source), size});
-            total += size;
-        }
-    }
-    if (ec) {
-        return Failure(InstallStatus::kReadFailed, "cannot list " + Utf8(source) + ": " + ec.message());
+    if (source == layout.app0) { // the player's files there must not enter the new list
+        const GameInventory inventory(source, build);
+        std::erase_if(files, [&](const SourceFile& file) {
+            const bool strange = !inventory.Names(NameIn(source, source / file.relative));
+            total -= strange ? file.size : 0;
+            return strange;
+        });
     }
 
     // The same drive gets hard links, which need no space.
     if (InstallResult prepared = PrepareStaging(layout, SameVolume(source, layout.app0) ? 0 : total);
         !prepared.ok()) {
-        return prepared;
+        return recognized(prepared);
     }
     StagingGuard app0_guard(layout.app0_stage), image_guard(layout.image_stage);
 
@@ -1359,18 +1676,19 @@ InstallResult InstallFromFolder(const fs::path& source_dir, const GameRoots& roo
     CopyContext copy{&hooks, 0, total, false};
     size_t linked = 0;
     for (const SourceFile& file : files) {
-        const fs::path from = source / file.relative, to = layout.app0_stage / file.relative;
+        const fs::path to = layout.app0_stage / file.relative;
         fs::create_directories(to.parent_path(), ec);
         if (ec) {
-            return Failure(InstallStatus::kWriteFailed, "cannot create " + Utf8(to.parent_path()) + ": " + ec.message());
+            return recognized(WriteFailure(layout.app0.parent_path(), "cannot create " + Utf8(to.parent_path()), ec));
         }
-        std::string error;
-        switch (TransferFile(from, to, copy, error)) {
+        std::error_code error;
+        switch (TransferFile(file.from, to, copy, error)) {
         case Transfer::kLinked: ++linked; break;
         case Transfer::kCopied: break;
         case Transfer::kCancelled: return Failure(InstallStatus::kCancelled);
-        case Transfer::kFailed:
-            return Failure(InstallStatus::kWriteFailed, "cannot copy " + Utf8(file.relative) + " (" + error + ")");
+        case Transfer::kReadFailed: return recognized(ReadFailure("source-file-unreadable", file.from, error));
+        case Transfer::kWriteFailed:
+            return recognized(WriteFailure(layout.app0.parent_path(), "cannot copy " + Utf8(file.relative), error));
         }
         copy.done += file.size;
         if (hooks.progress && !hooks.progress(copy.done, total)) {
@@ -1378,19 +1696,57 @@ InstallResult InstallFromFolder(const fs::path& source_dir, const GameRoots& roo
         }
     }
     if (!WriteMarker(layout.app0_stage, source, linked, files.size() - linked, build, "full")) {
-        return Failure(InstallStatus::kWriteFailed, "cannot write the preparation marker");
+        return WriteFailure(layout.app0.parent_path(), "cannot write the preparation marker");
     }
-    if (InstallResult activated = BuildAndActivate(layout, app0_guard, image_guard, hooks, builds, build, total);
-        !activated.ok()) {
-        return activated;
+    InstallResult result = BuildAndActivate(layout, app0_guard, image_guard, hooks, builds, build, total);
+    if (!result.ok()) {
+        return recognized(result);
     }
-
-    InstallResult result;
     result.bytes = total;
     result.files = files.size();
     result.linked = linked;
     result.build = &build;
     return result;
+}
+
+const char* InstallStatusName(InstallStatus status) {
+    switch (status) {
+    case InstallStatus::kInstalled: return "installed";
+    case InstallStatus::kActivated: return "activated";
+    case InstallStatus::kCancelled: return "cancelled";
+    case InstallStatus::kNotPackage: return "not-a-package";
+    case InstallStatus::kUnsupportedPackage: return "unsupported-package";
+    case InstallStatus::kNotGameFolder: return "not-a-game-folder";
+    case InstallStatus::kWrongGame: return "wrong-game";
+    case InstallStatus::kWrongVersion: return "wrong-version";
+    case InstallStatus::kIncomplete: return "incomplete-source";
+    case InstallStatus::kReadFailed: return "read-failed";
+    case InstallStatus::kSourceMissing: return "source-missing";
+    case InstallStatus::kSourceDenied: return "source-denied";
+    case InstallStatus::kSourceLink: return "source-link";
+    case InstallStatus::kSourceNameCut: return "source-name-cut";
+    case InstallStatus::kTemporarySource: return "temporary-source";
+    case InstallStatus::kOverlapping: return "overlapping-source";
+    case InstallStatus::kForeignFolder: return "foreign-files";
+    case InstallStatus::kUnsafeDestination: return "unsafe-destination";
+    case InstallStatus::kMountedFolder: return "mounted-folder";
+    case InstallStatus::kDestinationDenied: return "destination-denied";
+    case InstallStatus::kInterruptedInstall: return "interrupted-install";
+    case InstallStatus::kNoSpace: return "no-space";
+    case InstallStatus::kWriteFailed: return "write-failed";
+    case InstallStatus::kPrepareFailed: return "prepare-failed";
+    case InstallStatus::kUpdateNeedsBase: return "update-needs-base";
+    case InstallStatus::kUpToDate: return "up-to-date";
+    case InstallStatus::kUnsupportedBuild: return "unsupported-build";
+    case InstallStatus::kUnsupportedDlc: return "unsupported-dlc";
+    case InstallStatus::kExpectedBasePackage: return "expected-base-package";
+    case InstallStatus::kExpectedUpdatePackage: return "expected-update-package";
+    case InstallStatus::kUpdateForOtherTitle: return "update-for-other-title";
+    case InstallStatus::kOlderUpdate: return "older-update";
+    case InstallStatus::kAlreadyContainsUpdate: return "already-contains-update";
+    case InstallStatus::kCompletePackageNeedsReplace: return "complete-package-needs-replace";
+    }
+    return "unknown";
 }
 
 InstallMessage DescribeInstall(InstallStatus status) {
@@ -1418,12 +1774,46 @@ InstallMessage DescribeInstall(InstallStatus status) {
     case InstallStatus::kReadFailed:
         return {Tr("Could not read the game files"),
                 Tr("The package or folder could not be read or is damaged. Check it, then try again.")};
+    case InstallStatus::kSourceMissing:
+        return {Tr("Package or folder not found"),
+                Tr("It was moved, or its drive is not connected. Select the package or extracted game folder again.")};
+    case InstallStatus::kSourceDenied:
+        return {Tr("No permission to read the game files"),
+                Tr("The port may not read the selected package or folder. Check its permissions, then try again.")};
+    case InstallStatus::kSourceLink:
+        return {Tr("The selected source is or holds a link"),
+                Tr("Select the original package or extracted game folder. A folder with links that are broken, lead out of it "
+                   "or point to folders cannot be installed.")};
+    case InstallStatus::kSourceNameCut:
+        return {Tr("The file dialog cut a name short"),
+                Tr("The name of a file or folder on the way to your selection has a line break in it, or the whole path is too "
+                   "long. Rename it, then select it again.")};
+    case InstallStatus::kTemporarySource:
+        return {Tr("This is a temporary folder of the port"),
+                Tr("Select your own game package or extracted game folder instead.")};
     case InstallStatus::kOverlapping:
         return {Tr("Choose another source"),
-                Tr("Select a game package or extracted game folder, not a temporary staging, backup, boot image or parent folder.")};
+                Tr("The selection is in the port's own game folder or contains it. Select a game package or extracted game "
+                   "folder kept elsewhere.")};
     case InstallStatus::kForeignFolder:
         return {Tr("Could not install the game"),
                 Tr("The port's game folder holds other files. Move them out and try again.")};
+    case InstallStatus::kUnsafeDestination:
+        return {Tr("The port's game folder cannot be used"),
+                Tr("The port's \"game\" folder, or a folder in it, is a link or lies in a protected place. Use a real folder "
+                   "there, then try again. To keep the game on another drive, keep the whole port there.")};
+    case InstallStatus::kMountedFolder:
+        return {Tr("The port's game folder cannot be changed safely"),
+                Tr("Another folder or drive is mounted in it, or took its place. Unmount it, then try again. Nothing was "
+                   "replaced.")};
+    case InstallStatus::kDestinationDenied:
+        return {Tr("No permission to write the game files"),
+                Tr("The port may not write in its own game folder. Check the folder's permissions and that its drive is not "
+                   "read-only, then try again.")};
+    case InstallStatus::kInterruptedInstall:
+        return {Tr("An earlier installation did not finish"),
+                Tr("The previous game files are kept in a backup folder. Restart the port to put them back, then install "
+                   "again.")};
     case InstallStatus::kNoSpace:
         return {Tr("Not enough free space"),
                 Tr("The game needs about 2.5 GB and an update up to 1.7 GB more. Free up disk space and try again.")};
@@ -1472,6 +1862,10 @@ InstallMessage DescribeInstall(InstallStatus status) {
     return {Tr("Could not install the game"), Tr("An unexpected error occurred.")};
 }
 
+std::string DescribeKeptFiles(const std::vector<fs::path>& kept) {
+    return kept.empty() ? std::string() : Tr("Files the port did not install, or that were changed, were kept in ") + Utf8(kept.front()) + ".";
+}
+
 InstallMessage DescribeInstall(const InstallResult& result) {
     InstallMessage message = DescribeInstall(result.status);
     if (result.status == InstallStatus::kUpdateForOtherTitle) {
@@ -1487,6 +1881,9 @@ InstallMessage DescribeInstall(const InstallResult& result) {
     } else if (result.status == InstallStatus::kExpectedUpdatePackage && result.complete_package) {
         message = {Tr("This is a complete game package"),
                    Tr("It holds the base game and its update together. Use Install game for it.")};
+    }
+    if (!result.kept.empty()) {
+        message.text += " " + DescribeKeptFiles(result.kept);
     }
     return message;
 }

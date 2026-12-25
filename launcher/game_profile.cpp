@@ -2,6 +2,7 @@
 
 #include <string_view>
 
+#include "known_game_files.h"
 #include "localization/ui_text.h"
 
 namespace aln {
@@ -51,6 +52,11 @@ constexpr AlnFrameRatePatch kAsia100FrameRate = {0x2513c0, {0x48, 0x8b, 0x47, 0x
 // The complete 1.06 package: base and 1.06 update in one gd package whose eboot.bin and game data are the official 1.06 ones.
 constexpr PackageAlias kEurope106Aliases[] = {{"complete package", "gd", "01.00", "01.06"}};
 
+constexpr std::span<const KnownFile> kEurope100KnownFiles[] = {kFilesOfEveryBuild, kEurope100Files};
+// The base's too: an update keeps the metadata of its base that it does not bring itself.
+constexpr std::span<const KnownFile> kEurope106KnownFiles[] = {kFilesOfEveryBuild, kEurope106Files, kEurope100Files};
+constexpr std::span<const KnownFile> kAsia100KnownFiles[] = {kFilesOfEveryBuild, kAsia100Files};
+
 constexpr GameBuild kGameBuilds[] = {
     {
         "CUSA00062",
@@ -64,6 +70,8 @@ constexpr GameBuild kGameBuilds[] = {
         kBase100Layers,
         kEurope100ResolutionSites,
         &kEurope100FrameRate,
+        {},
+        kEurope100KnownFiles,
     },
     {
         "CUSA00062",
@@ -78,6 +86,7 @@ constexpr GameBuild kGameBuilds[] = {
         kEurope106ResolutionSites,
         &kEurope106FrameRate,
         kEurope106Aliases,
+        kEurope106KnownFiles,
     },
     {
         "CUSA04430",
@@ -91,6 +100,8 @@ constexpr GameBuild kGameBuilds[] = {
         kBase100Layers,
         kAsia100ResolutionSites,
         &kAsia100FrameRate,
+        {},
+        kAsia100KnownFiles,
     },
 };
 

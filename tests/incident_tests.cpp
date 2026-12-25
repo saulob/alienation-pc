@@ -347,7 +347,12 @@ void TestLocalPaths() {
           "Launcher: game files in <install>\\game\\prepared\\v1.03: valid");
     CHECK(Scrub("package E:\\torrent_complete\\Zefas Stuff\\game.pkg") == "package <folder>\\game.pkg");
     CHECK(Scrub("Linux /home/ana/.local/share/aln/x.log") == "Linux <home>/.local/share/aln/x.log");
-    CHECK(Scrub("Linux /run/media/ana/Games/aln") == "Linux <home>/Games/aln");
+    CHECK(Scrub("Linux /run/media/ana/Games/aln") == "Linux <home>/aln");
+    CHECK(Scrub("Linux /media/ana/Games/aln") == "Linux <home>/aln");
+    CHECK(Scrub("Linux /run/media/ana") == "Linux <home>");
+    CHECK(Scrub("Linux /var/home/ana/Downloads/a.pkg") == "Linux <home>/Downloads/a.pkg");
+    CHECK(Scrub("package /var/mnt/Jane Roe/x.pkg") == "package <folder>/x.pkg");
+    CHECK(Scrub("package \"/var/srv/Jane Roe/x.pkg\"") == "package \"<folder>/x.pkg\"");
     CHECK(Scrub("share \\\\FILESERVER\\ana\\logs\\a.log") == "share <network-path>\\a.log");
     CHECK(Scrub("share \\\\NAS\\Games\\Jane Roe\\x.pkg: refused") == "share <network-path>\\x.pkg: refused");
 

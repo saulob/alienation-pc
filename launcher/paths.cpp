@@ -18,6 +18,7 @@
 
 #include "aln_launcher.h"
 #include "game_files.h"
+#include "path_links.h"
 #include "recomplauncher.h"
 #include "utf8.h"
 
@@ -121,38 +122,63 @@ bool Writable(const fs::path& dir) { return access(dir.c_str(), W_OK | X_OK) == 
 // The portable folder (game, user, logs): ALN_PORTABLE_DIR, else the folder holding the AppImage (the AppImage's own
 // mount is read-only), else next to the executable. An AppImage in a read-only folder keeps its data under
 // $XDG_DATA_HOME/AlienationPC.
-fs::path PortableRoot(const fs::path& exe_dir) {
+DataFolder PortableRoot(const fs::path& exe_dir) {
     if (const char* given = std::getenv("ALN_PORTABLE_DIR"); given && *given) {
-        return PathFromUtf8(given);
+        return {PathFromUtf8(given), {}, "ALN_PORTABLE_DIR"};
     }
     const char* image = std::getenv("APPIMAGE");
     if (!image || !*image) {
-        return exe_dir;
+        return {exe_dir, {}, "executable folder"};
     }
     const fs::path beside = fs::path(PathFromUtf8(image)).parent_path();
     if (Writable(beside)) {
-        return beside;
+        return {beside, {}, "AppImage folder"};
     }
     const char* data = std::getenv("XDG_DATA_HOME");
     const char* home = std::getenv("HOME");
-    const fs::path base = data && *data ? fs::path(data) : fs::path(home ? home : ".") / ".local" / "share";
-    return base / "AlienationPC";
+    if (data && *data) {
+        return {fs::path(data) / "AlienationPC", {}, "XDG_DATA_HOME"};
+    }
+    return {fs::path(home ? home : ".") / ".local" / "share" / "AlienationPC", {}, "HOME"};
 }
 #endif
 
 } // namespace
 
-fs::path DataRoot(const fs::path& exe_dir, std::string& error) {
+DataFolder FindDataFolder(const fs::path& exe_dir) {
     const RecompLauncherData recomp = RecompLauncherDataFromEnvironment(exe_dir);
     if (recomp.requested) {
-        error = recomp.error;
-        return recomp.root;
+        return {recomp.root, recomp.error, "RecompLauncher"};
     }
 #ifdef _WIN32
-    return exe_dir;
+    DataFolder folder{exe_dir, {}, "executable folder"};
 #else
-    return PortableRoot(exe_dir);
+    DataFolder folder = PortableRoot(exe_dir);
 #endif
+    folder.root = PinnedRoot(folder.root);
+    return folder;
+}
+
+fs::path DataRoot(const fs::path& exe_dir, std::string& error) {
+    const DataFolder folder = FindDataFolder(exe_dir);
+    error = folder.error;
+    return folder.root;
+}
+
+std::string DataFolderSummary() {
+    fs::path exe_dir;
+    if (!ExecutableDirectory(exe_dir)) {
+        return "unknown";
+    }
+    const DataFolder folder = FindDataFolder(exe_dir);
+#ifdef _WIN32
+    const bool image = false;
+#else
+    const char* appimage = std::getenv("APPIMAGE");
+    const bool image = appimage && *appimage;
+#endif
+    return std::string(folder.kind) + (image ? ", AppImage" : ", plain executable") +
+           (folder.root.empty() ? ", unusable" : HasLinkedComponent(folder.root) ? ", unresolved link" : ", physical path");
 }
 
 } // namespace aln

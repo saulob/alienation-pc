@@ -44,6 +44,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
+int checks = 0;
 int failures = 0;
 
 void RemoveFixtureTree(const fs::path& path, std::error_code& ec) {
@@ -70,6 +71,7 @@ void RenameFixture(const fs::path& source, const fs::path& target) {
 
 #define CHECK(condition) \
     do { \
+        ++checks; \
         if (!(condition)) { \
             std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #condition); \
             ++failures; \
@@ -313,7 +315,7 @@ void TestPackageGates(const fs::path& scratch) {
     CHECK(attempt(truncated, PackageKind::kUpdate).status == InstallStatus::kIncomplete);
     CHECK(attempt(bad_sfo, PackageKind::kUpdate).status == InstallStatus::kWrongGame);
     CHECK(attempt(garbage, PackageKind::kUpdate).status == InstallStatus::kNotPackage);
-    CHECK(attempt(packages / "absent.pkg", PackageKind::kUpdate).status == InstallStatus::kNotPackage);
+    CHECK(attempt(packages / "absent.pkg", PackageKind::kUpdate).status == InstallStatus::kSourceMissing);
     unchanged(&eu100);
 
     // A package inside the port's own game folders is refused before it is read.
@@ -1126,16 +1128,21 @@ void TestExtractedFolderInstallAndReinstall(const fs::path& scratch) {
     // Staging, backup, removal, image, nested-subdirectory and ancestor folders are refused before reading.
     const GamePaths target = BuildPaths(roots, base);
     const fs::path nested = target.app0 / "nested";
-    for (const fs::path& unsafe : {Suffixed(target.app0, ".install-temp"), Suffixed(target.app0, ".install-backup"),
-                                   Suffixed(target.app0, ".install-update"), Suffixed(target.app0, ".removing"),
-                                   target.image_dir, Suffixed(target.image_dir, ".install-temp"),
-                                   Suffixed(target.image_dir, ".install-backup"), roots.prepared, roots.image, root, nested}) {
+    const auto refuse = [&](const fs::path& unsafe, InstallStatus expected) {
         Write(unsafe / "eboot.bin", saved_eboot);
         Write(unsafe / "sce_sys" / "param.sfo", saved_sfo);
-        CHECK(install(unsafe, base_hooks).status == InstallStatus::kOverlapping);
+        CHECK(install(unsafe, base_hooks).status == expected);
         std::error_code rm_ec;
         RemoveFixtureFile(unsafe / "eboot.bin", rm_ec);
         RemoveFixtureTree(unsafe / "sce_sys", rm_ec);
+    };
+    for (const fs::path& temporary : {Suffixed(target.app0, ".install-temp"), Suffixed(target.app0, ".install-backup"),
+                                      Suffixed(target.app0, ".install-update"), Suffixed(target.app0, ".removing"),
+                                      Suffixed(target.image_dir, ".install-temp"), Suffixed(target.image_dir, ".install-backup")}) {
+        refuse(temporary, InstallStatus::kTemporarySource);
+    }
+    for (const fs::path& own : {target.image_dir, roots.prepared, roots.image, root, nested}) {
+        refuse(own, InstallStatus::kOverlapping);
     }
     std::error_code rm_ec;
     for (const fs::path& leftover : {Suffixed(target.app0, ".install-temp"), Suffixed(target.app0, ".install-backup"),
@@ -1149,7 +1156,7 @@ void TestExtractedFolderInstallAndReinstall(const fs::path& scratch) {
     const fs::path symlink_source = root / "symlink-source";
     fs::create_directory_symlink(source, symlink_source, rm_ec);
     if (!rm_ec) {
-        CHECK(install(symlink_source, base_hooks).status == InstallStatus::kOverlapping);
+        CHECK(install(symlink_source, base_hooks).status == InstallStatus::kSourceLink);
         RemoveFixtureFile(symlink_source, rm_ec);
     }
 
@@ -1276,9 +1283,9 @@ void TestUnsafeDestinationPaths(const fs::path& scratch) {
         {valid_prepared, fake_claude / ".claude" / "image"},
     };
     for (const GameRoots& bad : bad_roots) {
-        CHECK(InstallFromFolder(source_dir, bad, {}, builds).status == InstallStatus::kForeignFolder);
-        CHECK(InstallFromPackage(source_pkg, bad, {}, builds).status == InstallStatus::kForeignFolder);
-        CHECK(ActivateInstalledBuild(bad, base, builds).status == InstallStatus::kForeignFolder);
+        CHECK(InstallFromFolder(source_dir, bad, {}, builds).status == InstallStatus::kUnsafeDestination);
+        CHECK(InstallFromPackage(source_pkg, bad, {}, builds).status == InstallStatus::kUnsafeDestination);
+        CHECK(ActivateInstalledBuild(bad, base, builds).status == InstallStatus::kUnsafeDestination);
         CHECK(RemoveInstalledUpdate(bad, update, builds).status == RemoveStatus::kForeignFolder);
     }
 
@@ -1290,9 +1297,9 @@ void TestUnsafeDestinationPaths(const fs::path& scratch) {
     fs::current_path(relative_cwd);
     for (const GameRoots& bad : {GameRoots{fs::path("relative-prepared"), valid_image},
                                  GameRoots{valid_prepared, fs::path("relative-image")}}) {
-        CHECK(InstallFromFolder(source_dir, bad, {}, builds).status == InstallStatus::kForeignFolder);
-        CHECK(InstallFromPackage(source_pkg, bad, {}, builds).status == InstallStatus::kForeignFolder);
-        CHECK(ActivateInstalledBuild(bad, base, builds).status == InstallStatus::kForeignFolder);
+        CHECK(InstallFromFolder(source_dir, bad, {}, builds).status == InstallStatus::kUnsafeDestination);
+        CHECK(InstallFromPackage(source_pkg, bad, {}, builds).status == InstallStatus::kUnsafeDestination);
+        CHECK(ActivateInstalledBuild(bad, base, builds).status == InstallStatus::kUnsafeDestination);
         CHECK(RemoveInstalledUpdate(bad, update, builds).status == RemoveStatus::kForeignFolder);
     }
     CHECK(!fs::exists(relative_cwd / "relative-prepared"));
@@ -1309,11 +1316,18 @@ void TestUnsafeDestinationPaths(const fs::path& scratch) {
 #endif
     if (linked) {
         const GameRoots linked_destination{linked_parent / valid_prepared.filename(), valid_image};
-        const GameRoots valid{valid_prepared, valid_image};
-        CHECK(InstallGame(source_dir, linked_destination, {}, builds).status == InstallStatus::kForeignFolder);
-        CHECK(InstallGame(linked_parent / source_dir.filename(), valid, {}, builds).status == InstallStatus::kOverlapping);
-        CHECK(InstallFromFolder(linked_parent / source_dir.filename(), valid, {}, builds).status == InstallStatus::kOverlapping);
-        CHECK(InstallFromPackage(linked_parent / source_pkg.filename(), valid, {}, builds).status == InstallStatus::kOverlapping);
+        CHECK(InstallGame(source_dir, linked_destination, {}, builds).status == InstallStatus::kUnsafeDestination);
+        // Issue #27: a link above the player's own files belongs to their system (/home on Fedora Atomic), so the source is
+        // read behind it; the port's own folder is still recognized there, and a source that is a link itself is refused.
+        const fs::path beside = linked_parent / "through-link";
+        const GameRoots own{root / "through-link" / "prepared", root / "through-link" / "image"};
+        fs::create_directories(own.prepared);
+        CHECK(InstallGame(linked_parent / source_dir.filename(), own, {}, builds).status == InstallStatus::kPrepareFailed);
+        CHECK(InstallFromFolder(linked_parent / source_dir.filename(), own, {}, builds).status == InstallStatus::kPrepareFailed);
+        CHECK(InstallFromPackage(linked_parent / source_pkg.filename(), own, {}, builds).status == InstallStatus::kUnsupportedPackage);
+        CHECK(InstallGame(beside, own, {}, builds).status == InstallStatus::kOverlapping);
+        CHECK(InstallGame(beside / "prepared", own, {}, builds).status == InstallStatus::kOverlapping);
+        CHECK(InstallGame(linked_parent, own, {}, builds).status == InstallStatus::kSourceLink);
 #ifdef _WIN32
         AssertIsolatedTestPath(linked_parent.parent_path());
         CHECK(RemoveDirectoryW(linked_parent.c_str()));
@@ -1431,28 +1445,32 @@ void TestRealPackages(const fs::path& scratch) {
 
 } // namespace
 
-int main() {
+// --issue27 runs what issue #27 touches: sources, destinations, recovery and the source menu.
+int main(int argc, char** argv) {
     const TestTempDir fixture("aln-game-install");
     const auto& scratch = fixture.path;
     SetIsolatedScratchRoot(scratch);
-    TestProfile();
-    TestIdentity();
-    TestCompletePackageIdentity();
-    TestLoaderBuild(scratch);
+    const bool all = argc < 2 || std::string_view(argv[1]) != "--issue27";
+    if (all) {
+        TestProfile();
+        TestIdentity();
+        TestCompletePackageIdentity();
+        TestLoaderBuild(scratch);
+        TestPackageGates(scratch);
+        TestOlderUpdate(scratch);
+        TestVersionRefreshAndRemoval(scratch);
+        TestCompletePackageInstall(scratch);
+        TestInstallLineage(scratch);
+        TestVersionManagement(scratch);
+        TestRealPackages(scratch);
+    }
     TestStageUpdateKeepsBase(scratch);
-    TestPackageGates(scratch);
-    TestOlderUpdate(scratch);
     TestFailedInstallKeepsGame(scratch);
-    TestVersionRefreshAndRemoval(scratch);
-    TestCompletePackageInstall(scratch);
-    TestInstallLineage(scratch);
-    TestVersionManagement(scratch);
     TestInterruptedInstallRecovery(scratch);
     TestLockedFiles(scratch);
     TestInstallSource();
     TestExtractedFolderInstallAndReinstall(scratch);
     TestUnsafeDestinationPaths(scratch);
-    TestRealPackages(scratch);
-    std::printf("%s\n", failures ? "FAILED" : "game install tests passed");
+    std::printf("%s, %d checks\n", failures ? "FAILED" : "game install tests passed", checks);
     return failures ? 1 : 0;
 }

@@ -150,6 +150,41 @@
           "description": "device lost report: separate timelines, whole lines, the earliest unfinished submission, bounded size"
         }
       ]
+    },
+    {
+      "number": 27,
+      "title": "Linux: the game cannot be installed from a package or an extracted folder",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue27-game-install-tests",
+          "description": "the production installer behind linked home and data folders, hidden overlaps, unsafe and foreign folders, permissions, interruptions, data folder choice, file dialogs, the player's files in the port's folders, installations and add-ons of earlier versions, the lists of installed files, mount lists, messages and log lines, on synthetic games of the three builds; also junctions and simulated network shares",
+          "platforms": ["Windows"],
+          "minChecks": 6300,
+          "mutations": 45
+        },
+        {
+          "target": "aln-issue27-game-install-tests",
+          "description": "the production installer behind linked home and data folders, hidden overlaps, unsafe and foreign folders, permissions, interruptions, data folder choice, file dialogs, the player's files in the port's folders, installations and add-ons of earlier versions, the lists of installed files, mount lists, messages and log lines, on synthetic games of the three builds; also AppImage folders, real and simulated bind mounts, names the dialog programs cut, other, full and read-only disks",
+          "platforms": ["Linux"],
+          "minChecks": 6400,
+          "mutations": 56
+        },
+        {
+          "target": "aln-game-install-tests",
+          "arguments": ["--issue27"],
+          "description": "sources, destinations, staging, recovery and the source menu as before: the port's own, temporary and linked folders stay refused"
+        },
+        {
+          "target": "aln-paths-tests",
+          "description": "the data folder beside the program or the AppImage, in XDG_DATA_HOME or ALN_PORTABLE_DIR, also behind a link"
+        },
+        {
+          "target": "aln-recomplauncher-tests",
+          "arguments": ["--issue27"],
+          "description": "RecompLauncher's data folder, also behind a link, and its setup step through the same installer"
+        }
+      ]
     }
   ]
 }

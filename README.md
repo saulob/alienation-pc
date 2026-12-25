@@ -89,6 +89,8 @@ Download from the [latest release](https://github.com/saulob/alienation-pc/relea
 2. Run `alienation.exe`. The launcher opens.
 3. On the Play page press **Install game...** and choose **From PKG...** or **From extracted folder...**. When it says Ready to play, press **PLAY**.
 
+If an installation is refused, the launcher says why: the package or folder is missing, cannot be read or is a link, the port's `game` folder cannot be written, is a link, has another folder mounted in it or holds files of something else, or the drive is full. The log has the details, and **Bug Report** can send them without your folder names. Your packages, extracted folders and an earlier installation are left as they were. Keep your own files out of the `game` folder. The port refuses to replace or remove a version when it finds others there; in a version installed by v0.3.0 or earlier, which has no list of its files, it moves whatever it does not recognize to a folder ending in `.kept-files` beside that version and tells you where. Game files you changed are kept the same way in every version.
+
 If the launcher window does not open or draws incorrectly, start the program with `--launcher --launcher-renderer software` (a shortcut's Target on Windows, Launch Options on Steam). The launcher then draws with software rendering for that start only and skips the graphics card detection; nothing is saved and the game itself is not affected. The launcher opens without a working Vulkan driver too, so its settings stay available; only **PLAY** needs Vulkan.
 
 **Linux x86_64 (experimental):** `AlienationPC-v<version>-x86_64.AppImage`. See [Linux and Steam Deck](#linux-and-steam-deck).

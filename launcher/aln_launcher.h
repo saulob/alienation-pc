@@ -150,6 +150,8 @@ typedef enum {
  * ALN_LAUNCHER_GAME_STARTED; when it cannot be created, the launcher stays open with the reason (or explains in a window
  * of its own). */
 AlnLauncherResult aln_launcher_run(const AlnLauncherConfig *config);
+/* 1 once a game installation failed in this launcher: the session log is then kept whatever detailed_logging says. */
+int aln_launcher_install_failed(void);
 
 #ifdef __cplusplus
 }

@@ -686,7 +686,7 @@ int main(int argc, char **argv) {
         aln_startup_phase("launcher handoff");
         AlnLauncherResult launched=aln_launcher_run(&launcher);
         aln_startup_phase("launcher returned");
-        runtime_log_set_detailed(aln_detailed_logging(settings_file));
+        runtime_log_set_detailed(aln_detailed_logging(settings_file) || aln_launcher_install_failed());
         if (launched==ALN_LAUNCHER_QUIT) { runtime_log_mark_clean_exit(); exit(0); }
         if (launched==ALN_LAUNCHER_BLOCKED) exit(1);
 #ifdef _WIN32

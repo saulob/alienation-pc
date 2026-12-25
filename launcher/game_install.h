@@ -8,6 +8,7 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "game_files.h"
@@ -25,8 +26,17 @@ enum class InstallStatus {
     kWrongVersion,
     kIncomplete,
     kReadFailed,
+    kSourceMissing,
+    kSourceDenied,
+    kSourceLink,      // the source is a link, or holds links that cannot be installed
+    kSourceNameCut,   // the file dialog could not pass the whole name on
+    kTemporarySource, // the source is a folder an installation or removal uses while it runs
     kOverlapping,
     kForeignFolder,
+    kUnsafeDestination, // the port's own folders are links or lie in a protected place
+    kMountedFolder,     // something is mounted in the port's own folders, or took their place
+    kDestinationDenied,
+    kInterruptedInstall,
     kNoSpace,
     kWriteFailed,
     kPrepareFailed,
@@ -49,6 +59,9 @@ struct InstallResult {
     InstallStatus status = InstallStatus::kInstalled;
     std::string detail; // for the log, not the UI
     std::vector<std::string> diagnostics; // kUnsupportedBuild: the package's identity, for the log
+    std::string reason; // the exact refusal, as a code for the log
+    std::error_code error; // what the file system answered, when that is the reason
+    std::vector<std::string> trace; // InstallGame: how a failed installation stood, for the log and without paths
     std::string recognition; // a recognized package: its file, build, kind and layer, for the log
     std::string update_title_id, installed_title_id; // kUpdateForOtherTitle
     std::string installed_label; // kOlderUpdate: the newer installed build
@@ -58,7 +71,9 @@ struct InstallResult {
     bool dlc_bundle = false;               // kUnsupportedDlc: a catalog bundle, refused because the game never uses it
     uint64_t bytes = 0;
     size_t files = 0, linked = 0;
+    std::vector<std::filesystem::path> kept; // folders with files of the player's found in the replaced installation
     const GameBuild* build = nullptr; // the build that was installed
+    const GameBuild* source_build = nullptr; // the build the source was identified as
     bool ok() const {
         return status == InstallStatus::kInstalled || status == InstallStatus::kActivated || status == InstallStatus::kUpToDate;
     }
@@ -83,7 +98,8 @@ struct InstallHooks {
 // update's folder that is not active is activated as it is (kActivated, installed_complete_package); one that is not
 // ready is refused (kCompletePackageNeedsReplace). With replace_complete_package either is replaced by the update laid
 // over the base. On any failure or cancellation that build's current installation is left as it was. The source is a
-// .pkg file or a game folder.
+// .pkg file or a game folder; links above it are resolved once and only the physical path is used, while a source that
+// is a link itself is refused. The roots must be physical paths already (PinnedRoot).
 InstallResult InstallGame(const std::filesystem::path& source, const GameRoots& roots, const InstallHooks& hooks = {},
                           std::span<const GameBuild> builds = SupportedBuilds());
 InstallResult InstallFromPackage(const std::filesystem::path& package, const GameRoots& roots,
@@ -92,15 +108,17 @@ InstallResult InstallFromFolder(const std::filesystem::path& source, const GameR
                                 const InstallHooks& hooks = {}, std::span<const GameBuild> builds = SupportedBuilds());
 
 // Lays an unpacked update over an installed base game in `staged_app0`, which must not exist yet. The base game is not
-// changed: its files are linked, and the update's files replace the links.
+// changed: its files, or those `wanted` names, are linked, and the update's files replace the links.
 InstallResult StageUpdate(const std::filesystem::path& base_app0, const std::filesystem::path& update_dir,
-                          const std::filesystem::path& staged_app0);
+                          const std::filesystem::path& staged_app0,
+                          const std::function<bool(const std::string& name)>& wanted = {});
 
 enum class RemoveStatus { kRemoved, kNotUpdate, kNotInstalled, kForeignFolder, kInUse };
 
 struct RemoveResult {
     RemoveStatus status = RemoveStatus::kRemoved;
     std::string detail; // for the log, not the UI
+    std::vector<std::filesystem::path> kept; // folders with files of the player's found in the update's
     bool ok() const { return status == RemoveStatus::kRemoved; }
 };
 
@@ -119,6 +137,7 @@ struct RemoveAllResult {
     size_t removed = 0;
     size_t failed = 0;
     std::string detail;         // for the log, not the UI
+    std::vector<std::filesystem::path> kept;
     bool base_selected = false; // the title's base build is the active build afterwards
     bool base_missing = false;  // nothing was removed: the title's base is not ready to return to
     bool ok() const { return failed == 0 && !base_missing; }
@@ -130,12 +149,15 @@ struct RemoveAllResult {
 RemoveAllResult RemoveInstalledUpdatesOf(const GameRoots& roots, std::string_view title_id,
                                          std::span<const GameBuild> builds = SupportedBuilds());
 
-// Deletes what an interrupted removal left aside. True when nothing is left.
-bool FinishInterruptedRemovals(const GameRoots& roots, std::span<const GameBuild> builds = SupportedBuilds());
+// Deletes what an interrupted removal left aside. True when nothing is left. `kept` gets the folders with the player's
+// files found there.
+bool FinishInterruptedRemovals(const GameRoots& roots, std::span<const GameBuild> builds = SupportedBuilds(),
+                               std::vector<std::filesystem::path>* kept = nullptr);
 
 // Puts back what an installation stopped during its swap left: the previous installation when the new one was not
 // fully in place, else the new one, and clears staging leftovers. True when nothing is left.
-bool FinishInterruptedInstalls(const GameRoots& roots, std::span<const GameBuild> builds = SupportedBuilds());
+bool FinishInterruptedInstalls(const GameRoots& roots, std::span<const GameBuild> builds = SupportedBuilds(),
+                               std::vector<std::filesystem::path>* kept = nullptr);
 
 struct InstalledBuild {
     const GameBuild* build = nullptr;
@@ -159,7 +181,10 @@ struct InstallMessage {
     std::string title;
     std::string text;
 };
+const char* InstallStatusName(InstallStatus status); // for the log
 InstallMessage DescribeInstall(InstallStatus status);
 InstallMessage DescribeInstall(const InstallResult& result);
+// Tells where the player's files are, empty when there were none.
+std::string DescribeKeptFiles(const std::vector<std::filesystem::path>& kept);
 
 } // namespace aln

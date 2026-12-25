@@ -46,8 +46,8 @@ target_compile_options(aln_site_checks PRIVATE -Wall -Wextra)
 add_library(aln_launcher_core STATIC addon_install.cpp boot_image.cpp build_diagnostics.cpp build_features.cpp build_scan.cpp
     dlc_catalog.cpp dlc_diagnostics.cpp dlc_view.cpp
     file_browser.cpp game_files.cpp game_install.cpp game_process.cpp
-    game_profile.cpp header_art.cpp incident_report.cpp install_source.cpp log_scrubber.cpp report_history.cpp online_client.cpp online_settings.cpp
-    online_view.cpp options.cpp page_icons.cpp paths.cpp rankings_model.cpp recomplauncher.cpp frame_rate.c menu_buttons.c pkg_extract.cpp resolution.c settings.cpp
+    game_profile.cpp header_art.cpp incident_report.cpp install_source.cpp installed_files.cpp log_scrubber.cpp report_history.cpp online_client.cpp online_settings.cpp
+    online_view.cpp options.cpp page_icons.cpp paths.cpp rankings_model.cpp recomplauncher.cpp frame_rate.c menu_buttons.c path_links.cpp pkg_extract.cpp resolution.c settings.cpp
     controller_prompts.cpp controller_prompts_style.c controller_prompts_data.c
     controller_prompts_glyphs_data.c exit_game_script.c exit_game_stream.cpp online_status_script.c text_fix.c text_fix_stream.cpp
     ultrawide_layout.cpp ultrawide_screen.cpp ultrawide_screen_pieces.c ultrawide_script.c store_shortcut_script.c unx_assignments_script.c
@@ -257,6 +257,34 @@ target_compile_definitions(aln-game-install-tests PRIVATE ALN_SOURCE_DIR="${PROJ
 target_link_libraries(aln-game-install-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-game-install-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-game-install-tests PRIVATE -Wall -Wextra)
+
+# Issue #27 (tools/test.ps1 -Issue 27): the production installer and the code that finds its folders behind linked home
+# folders, on synthetic games, packages, links, permissions and disks, and generated copies of it with one change each that
+# have to be noticed. No window, no game files; not part of the default build.
+set(ISSUE27_GENERATED ${CMAKE_BINARY_DIR}/generated/issue27)
+set(ISSUE27_SOURCES tests/issue27_mutants.cmake tests/mutants.cmake launcher/path_links.h launcher/path_links.cpp
+    launcher/paths.h launcher/paths.cpp launcher/install_source.h launcher/install_source.cpp launcher/installed_files.h
+    launcher/installed_files.cpp launcher/game_install.h launcher/game_install.cpp launcher/addon_install.h
+    launcher/addon_install.cpp)
+list(TRANSFORM ISSUE27_SOURCES PREPEND ${PROJECT_SOURCE_DIR}/)
+set(ISSUE27_MUTANTS)
+foreach(part RANGE 5)
+    set(copies ${ISSUE27_GENERATED}/installer_mutants_${part}.cpp)
+    add_custom_command(OUTPUT ${copies}
+        COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${PROJECT_SOURCE_DIR} -DOUTPUT=${copies} -DPART=${part} -DPARTS=6
+                -DLINUX=$<NOT:$<BOOL:${WIN32}>> -P ${PROJECT_SOURCE_DIR}/tests/issue27_mutants.cmake
+        DEPENDS ${ISSUE27_SOURCES}
+        COMMENT "Generating the issue #27 counter-proofs (${part})"
+        VERBATIM)
+    list(APPEND ISSUE27_MUTANTS ${copies})
+endforeach()
+add_executable(aln-issue27-game-install-tests EXCLUDE_FROM_ALL ../tests/issue27_game_install_tests.cpp ${ISSUE27_MUTANTS})
+target_include_directories(aln-issue27-game-install-tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+target_compile_definitions(aln-issue27-game-install-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+    $<$<BOOL:${WIN32}>:NOMINMAX> $<$<BOOL:${WIN32}>:WIN32_LEAN_AND_MEAN>)
+target_link_libraries(aln-issue27-game-install-tests PRIVATE aln_launcher_core $<$<BOOL:${WIN32}>:advapi32>)
+set_target_properties(aln-issue27-game-install-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-issue27-game-install-tests PRIVATE -Wall -Wextra)
 
 # ALN-ISSUE15: RecompLauncher's data folder, its setup step through the production installer, settings and updater
 # ownership, on synthetic folders in a temporary folder: no window, no game files.

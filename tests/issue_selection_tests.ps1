@@ -45,13 +45,13 @@ try {
     $targets = 'aln-issue26-shader-tests', 'aln-issue26-trace-tests', 'aln-spawn-loop-bound-tests --issue26', 'aln-gpu-crash-trace-tests --issue26'
     Check (($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "issue 26 has exactly its suites, on both platforms: $($names -join '|')"
     Check (@($issue.Suites | ForEach-Object { $_.Mutations } | Measure-Object -Sum).Sum -eq 76) 'and 38 counter-proofs on each'
-    $cmake = Read-Text (Join-Path $root 'CMakeLists.txt')
+    $cmake = (Read-Text (Join-Path $root 'CMakeLists.txt')) + (Read-Text (Join-Path $root 'launcher\CMakeLists.txt'))
     $gate = Read-Text (Join-Path $root 'tools\test.ps1')
     $linux = Read-Text (Join-Path $root 'tools\build.sh')
     $mutants = Read-Text (Join-Path $root 'tests\issue26_mutants.cmake')
     foreach ($number in (Read-IssueRegistry $registry).Keys) {
         foreach ($target in @((Get-RegisteredIssue $registry $number).Suites | ForEach-Object { $_.Target } | Select-Object -Unique)) {
-            Check ($cmake.Contains("add_executable($target ") -and $gate.Contains("@('$target'") -and $linux -match "[( ]$target[ )]") "issue #${number}: $target is a CMake target of both full test runs"
+            Check ($cmake.Contains("add_executable($target ") -and $gate -match "(?:@\(|'exe' )'$target'" -and $linux -match "[( ]$target[ )]") "issue #${number}: $target is a CMake target of both full test runs"
         }
     }
     Check ([regex]::Matches($mutants, '(?m)^    mutant\(').Count -eq 38) 'as many counter-proofs as the generator writes'
@@ -66,6 +66,20 @@ try {
     foreach ($suite in 'frame_pacing_tests.cpp', 'present_tests.cpp') { Check ((Read-Text (Join-Path $root "tests\$suite")).Contains('"--issue5"')) "$suite takes the selector" }
     $names = Get-SuiteNames (Get-RegisteredIssues $registry 5, 13).Suites
     Check ($names.Count -eq 14 -and @($names | Select-Object -Unique).Count -eq 14) "with issue 13, the suites of both: $($names -join '|')"
+
+    $issue = Get-RegisteredIssue $registry 27
+    $names = Get-SuiteNames $issue.Suites
+    $targets = 'aln-issue27-game-install-tests', 'aln-game-install-tests --issue27', 'aln-paths-tests', 'aln-recomplauncher-tests --issue27'
+    Check (($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "issue 27 has exactly its suites, on both platforms: $($names -join '|')"
+    $written = (Read-Text (Join-Path $root 'tests\issue27_mutants.cmake')) -split '(?m)^(?:if\(LINUX\)|else\(\))' | ForEach-Object { [regex]::Matches($_, '(?m)^ *installer_mutant\([a-z]').Count }
+    $tables = foreach ($table in 'Proofs', 'PlatformProofs') { [regex]::Match((Read-Text (Join-Path $root 'tests\issue27_game_install_tests.cpp')), "(?ms)^const CounterProof $table\[\] = \{\n(.*?)^\};").Groups[1].Value }
+    $windows_proofs, $linux_proofs = $tables[1] -split '(?m)^#else$'
+    $proofs = foreach ($table in $tables[0], $linux_proofs, $windows_proofs) { [regex]::Matches($table, '(?m)^    \{"').Count }
+    $registered = @($issue.Suites | Where-Object { $_.Target -eq 'aln-issue27-game-install-tests' } | ForEach-Object { $_.Mutations })
+    Check (($registered -join ' ') -eq "$($written[0] + $written[2]) $($written[0] + $written[1])" -and ($proofs -join ' ') -eq ($written -join ' ')) "with as many counter-proofs as the generator writes: $($written -join ', ') for both, Linux and Windows"
+    foreach ($suite in 'game_install_tests.cpp', 'recomplauncher_tests.cpp') { Check ((Read-Text (Join-Path $root "tests\$suite")).Contains('"--issue27"')) "$suite takes the selector" }
+    $names = Get-SuiteNames (Get-RegisteredIssues $registry 27, 5, 27).Suites
+    Check ($names.Count -eq 16 -and @($names | Select-Object -Unique).Count -eq 16) "with issue 5, the suites of both, each once: $($names -join '|')"
 
     $issue = Get-RegisteredIssue $registry 13
     $names = Get-SuiteNames $issue.Suites
