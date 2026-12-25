@@ -94,10 +94,20 @@ public:
                             });
     }
 
-    /// Removes all protection from a page and ensures GPU data has been flushed if requested
-    void InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush) noexcept {
+    /// aln: UnmarkRegionAsGpuModified for pages whose GPU data reached guest memory ahead of a guest write.
+    void MarkRegionAsLanded(VAddr addr, u64 query_size) noexcept {
+        IteratePages<false>(addr, query_size, [](RegionManager* manager, u64 offset, size_t size) {
+            std::scoped_lock lk{manager->lock};
+            manager->MarkLanded(manager->GetCpuAddr() + offset, size);
+        });
+    }
+
+    /// Removes all protection from a page and ensures GPU data has been flushed if requested. True when the write
+    /// needed no flush only because MarkRegionAsLanded came first.
+    bool InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush) noexcept {
+        bool landed = false;
         IteratePages<false>(
-            cpu_addr, size, [&on_flush](RegionManager* manager, u64 offset, size_t size) {
+            cpu_addr, size, [&on_flush, &landed](RegionManager* manager, u64 offset, size_t size) {
                 const bool should_flush = [&] {
                     // Perform both the GPU modification check and CPU state change with the lock
                     // in case we are racing with GPU thread trying to mark the page as GPU
@@ -108,6 +118,7 @@ public:
                         manager->template IsRegionModified<Type::GPU>(offset, size)) {
                         return true;
                     }
+                    landed |= manager->HasLanded(offset, size);
                     manager->template ChangeRegionState<Type::CPU, true>(
                         manager->GetCpuAddr() + offset, size);
                     return false;
@@ -116,6 +127,7 @@ public:
                     on_flush();
                 }
             });
+        return landed;
     }
 
     /// Call 'func' for each CPU modified range and unmark those pages as CPU modified

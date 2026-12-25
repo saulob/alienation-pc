@@ -106,7 +106,7 @@ try {
 
     # --- accounting, reports and JSON
     $suites = Start-TestRun @('tests\a_tests.ps1', 'tests\b_tests.ps1', 'c', 'd', 'e') -Filter 'some text'
-    Complete-TestSuite $suites[0] 'PASS' @('12 checks passed', 'warning: old option') 0 12
+    Complete-TestSuite $suites[0] 'PASS' @('12 checks passed', 'warning: old option', 'REPORT load | waits', 'REPORT      | 9 -> 1', 'REPORTED') 0 12
     Add-ValidationSkippedPart $suites[0] 'skipped: rsync is not installed'
     Add-ValidationSkippedPart $suites[0] 'skipped: rsync is not installed'
     Complete-TestSuite $suites[1] 'FAIL' @('ok 1', 'FAIL: seats stay assigned', '  expected: 2', 'FAILED: 1 of 9 checks') 1 9
@@ -121,9 +121,10 @@ try {
     Check ($totals.failures -eq 3 -and $totals.checks -eq 21 -and $totals.skippedParts -eq 1) 'a failed build is one failure, checks and skipped parts are not repeated'
     $json = Get-RunText $script:Validation.Name 'summary.json' | ConvertFrom-Json
     Check ($json.result -eq 'FAIL' -and $json.exitCode -eq 1 -and @($json.suites).Count -eq 5 -and @($json.failures).Count -eq 3 -and $json.selection.partial -and $json.selection.filter -eq 'some text') 'summary.json tells the same'
+    Check (($json.suites[0].report -join '/') -ceq 'load | waits/     | 9 -> 1' -and @($json.suites[1].report).Count -eq 0) 'with the tables a suite reports'
     Check ($json.suites[1].log -eq 'suites/002-tests-b-tests.ps1.log' -and $null -eq $json.suites[4].log -and @($json.warnings).Count -eq 1) 'with relative log names and the warnings'
     $summary = Get-RunText $script:Validation.Name 'summary.txt'
-    Check ($summary.Contains('FAIL tests\b_tests.ps1: seats stay assigned') -and $summary.Contains('src/a.cpp:12: unknown type name') -and $summary.Contains('rsync is not installed')) "summary.txt names every cause: $summary"
+    Check ($summary.Contains('FAIL tests\b_tests.ps1: seats stay assigned') -and $summary.Contains('src/a.cpp:12: unknown type name') -and $summary.Contains('rsync is not installed') -and $summary -match 'Report of tests\\a_tests\.ps1\r?\n  load \| waits\r?\n       \| 9 -> 1\r?\n') "summary.txt names every cause and has the tables: $summary"
     $final = @(Get-ValidationFinalLines 80)
     Check ($final[0].Text.StartsWith('FAIL  1/5 suites | 3 failures | ') -and $final[0].Text.EndsWith(' | partial') -and $final[0].Color -eq 'Red') "the first line has the result: $($final[0].Text)"
     Check (@($final | Where-Object { $_.Text -eq 'Failed  b_tests.ps1' }).Count -eq 1 -and @($final | Where-Object { $_.Text -eq 'Reason  src/a.cpp:12: unknown type name ''x''' }).Count -eq 1) 'the failures have their first cause'

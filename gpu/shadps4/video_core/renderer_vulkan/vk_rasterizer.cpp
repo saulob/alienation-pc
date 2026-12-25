@@ -1412,6 +1412,7 @@ std::string MissionName() {
 
 void Rasterizer::EndRecordedCommand() {
     scheduler.KickRecording();
+    buffer_cache.PollReadbacks();
     if (AlnToggle::Disabled(AlnToggle::EarlySubmit)) {
         return;
     }
@@ -1420,6 +1421,7 @@ void Rasterizer::EndRecordedCommand() {
     if (early_submit.OnCommand(scheduler.CurrentTick(), readback_wait_ns,
                                [] { return AlnEarlySubmit::Clock::now(); })) {
         const auto begin = AlnEarlySubmit::Clock::now();
+        buffer_cache.CaptureReadbacks();
         scheduler.Flush();
         const auto spent = std::uint64_t(
             std::chrono::duration_cast<std::chrono::nanoseconds>(AlnEarlySubmit::Clock::now() - begin).count());
@@ -1448,6 +1450,7 @@ void Rasterizer::OnSubmit() {
     texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
     buffer_cache.MirrorDispatchArgs();
+    buffer_cache.EndReadbackSubmission();
     runtime.TickFrame();
     buffer_cache.RetireMigratedArenas();
     for (const auto& line : visual_diag.OnSubmit(
@@ -3547,6 +3550,9 @@ bool Rasterizer::GuestBulkWrite(VAddr dst, const void* src, int value, u64 size,
         !IsGpuSideThread() && OverwriteGpuPages(dst, src, value, size)) {
         return true;
     }
+    if (buffer_cache.CanDeferGuestWrite(dst, size) && DeferGuestWrite(dst, src, value, size)) {
+        return true;
+    }
     if (!write_through) {
         return false;
     }
@@ -3594,6 +3600,27 @@ bool Rasterizer::OverwriteGpuPages(VAddr dst, const void* src, int value, u64 si
     return true;
 }
 
+bool Rasterizer::DeferGuestWrite(VAddr dst, const void* src, int value, u64 size) {
+    namespace WriteThrough = VideoCore::GuestWriteThrough;
+    const auto path = WriteThrough::Choose(dst, src, size, IsGpuSideThread(), [&](VAddr addr, u64 bytes) {
+        return buffer_cache.IsRegionGpuModified(addr, bytes);
+    });
+    if (path != WriteThrough::Path::WriteThrough || !IsMapped(dst, size) ||
+        memory->ClampRangeSize(dst, size) != size) {
+        return false;
+    }
+    const auto bytes = WriteThrough::CaptureBytes(src, value, size);
+    texture_cache.ResolveReadbacks(dst, size, false, VideoCore::ReadbackSource::CpuWrite);
+    if (!buffer_cache.DeferGuestWrite(dst, bytes)) {
+        return false;
+    }
+    texture_cache.InvalidateMemory(dst, size);
+    auto& stats = AlnWriteThroughStats::counters;
+    stats.deferred_writes.fetch_add(1, std::memory_order_relaxed);
+    stats.deferred_write_bytes.fetch_add(size, std::memory_order_relaxed);
+    return true;
+}
+
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks) {
     DrainDrawPipe();
     if (!InvalidateGuestRange(addr, 8, assume_locks, VideoCore::BufferReadback::WriteFault)) {
@@ -3631,16 +3658,14 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
         // Memory range wrapped the address space, cannot be mapped.
         return false;
     }
-    const auto range = decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
-
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
-    return boost::icl::contains(mapped_ranges, range);
+    return mapped_ranges.Contains(addr, size);
 }
 
 void Rasterizer::MapMemory(VAddr addr, u64 size) {
     {
         std::scoped_lock lock{mapped_ranges_mutex};
-        mapped_ranges += decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+        mapped_ranges.Add(addr, size);
     }
 }
 
@@ -3654,7 +3679,7 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     texture_cache.UnmapMemory(addr, size);
     {
         std::scoped_lock lock{mapped_ranges_mutex};
-        mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+        mapped_ranges.Subtract(addr, size);
     }
 }
 

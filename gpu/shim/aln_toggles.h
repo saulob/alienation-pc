@@ -62,6 +62,8 @@ enum : std::uint64_t {
     CpuRewrittenRecheck = 1ull << 52, ///< hash small CPU-rewritten images once per GC tick
     EarlySubmit = 1ull << 53, ///< submit recorded work early while buffer readbacks wait for the GPU
     SmallImageSnapshot = 1ull << 54, ///< small CPU-sourced images are copied while their pages are still protected
+    ReadbackAhead = 1ull << 55, ///< GPU data next to guest writes returns to guest memory before the guest asks for it
+    DeferredGuestWrites = 1ull << 56, ///< guest bulk writes into such pages do not wait for the GPU
     UpdateImageFastPath = 1u << 30,
 };
 inline bool Disabled(std::uint64_t bit) {

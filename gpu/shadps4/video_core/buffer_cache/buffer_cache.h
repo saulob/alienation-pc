@@ -20,12 +20,15 @@
 #include "video_core/buffer_cache/arena_map.h"
 #include "video_core/buffer_cache/backing_memory.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "video_core/buffer_cache/deferred_guest_writes.h"
 #include "video_core/buffer_cache/dispatch_args_mirror.h"
 #include "video_core/buffer_cache/download_batch.h"
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/pending_guest_reads.h"
 #include "video_core/buffer_cache/range_set.h"
+#include "video_core/buffer_cache/readback_ahead.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
+#include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 
 namespace AmdGpu {
 struct Liverpool;
@@ -39,7 +42,6 @@ namespace Vulkan {
 class GraphicsPipeline;
 struct SubmitInfo;
 class Runtime;
-class StagingBufferPool;
 } // namespace Vulkan
 
 namespace VideoCore {
@@ -132,6 +134,21 @@ public:
     /// aln: from a guest thread, writes `bytes` when GuestWriteThrough::IsFullOverwrite holds on the GPU thread,
     /// dropping the GPU data they replace instead of downloading it; false when nothing was written.
     bool OverwriteGpuPages(VAddr device_addr, std::span<const u8> bytes);
+
+    /// aln: whether DeferGuestWrite takes a write of this range: only where guest writes keep hitting GPU data.
+    [[nodiscard]] bool CanDeferGuestWrite(VAddr device_addr, u64 size) const;
+
+    /// aln: from a guest thread, writes `bytes` without waiting for the GPU; false when nothing was written.
+    [[nodiscard]] bool DeferGuestWrite(VAddr device_addr, std::span<const u8> bytes);
+
+    /// aln: before a submission of the recorded work: copies out the GPU data guest writes are expected to need.
+    void CaptureReadbacks();
+
+    /// aln: puts the copies of finished submissions in guest memory; cheap when there are none.
+    void PollReadbacks();
+
+    /// aln: end of a guest submission.
+    void EndReadbackSubmission();
 
     /// Recording thread, before it writes guest memory itself: waits only when a copy of an
     /// earlier upload has yet to read the range.
@@ -230,6 +247,17 @@ private:
 
     void DownloadRuns(std::span<const DownloadRun> runs);
 
+    struct ReadbackOps;
+
+    bool DownloadAhead(VAddr device_addr, u64 size);
+    void WaitForReadback(u64 tick);
+    void LandReadbacks();
+    void PublishReadbackStats() const;
+    const Buffer* WindowArena(VAddr window);
+
+    void ApplyGuestWrites();
+    void UploadBytes(VAddr device_addr, std::span<const u8> bytes);
+
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
                            bool is_texel_buffer);
 
@@ -266,6 +294,9 @@ private:
     RangeSet gpu_modified_ranges;
     PendingGuestReads pending_guest_reads; ///< of the thread that records
     DispatchArgsMirror dispatch_args;
+    ReadbackAhead<Vulkan::StagingBufferRef> readback_ahead;
+    DeferredGuestWrites guest_writes;
+    u32 readback_polls{};
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;

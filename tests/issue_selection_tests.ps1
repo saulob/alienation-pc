@@ -56,6 +56,18 @@ try {
     }
     Check ([regex]::Matches($mutants, '(?m)^    mutant\(').Count -eq 38) 'as many counter-proofs as the generator writes'
 
+    $issue = Get-RegisteredIssue $registry 13
+    $names = Get-SuiteNames $issue.Suites
+    $targets = 'aln-issue13-memory-coherence-tests', 'aln-issue13-readback-tests', 'aln-issue13-performance-tests'
+    Check (($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "issue 13 has exactly its suites, on both platforms: $($names -join '|')"
+    $written = @{}
+    foreach ($part in ((Read-Text (Join-Path $root 'tests\issue13_mutants.cmake')) -split '(?m)^(?:else)?if\(KIND STREQUAL ' | Select-Object -Skip 1)) { $written[($part -split '"')[1]] = [regex]::Matches($part, '(?m)^    mutant\(').Count }
+    foreach ($place in 0..2) {
+        $kind = 'coherence', 'readback', 'performance' | Select-Object -Index $place
+        $proofs = [regex]::Matches((Read-Text (Join-Path $root "tests\$($targets[$place] -replace '^aln-' -replace '-', '_').cpp")), '(?ms)^const CounterProof Proofs\[\] = \{\n(.*?)^\};')[0].Groups[1].Value
+        Check ($issue.Suites[$place].Mutations -eq $written[$kind] -and [regex]::Matches($proofs, '(?m)^    \{"').Count -eq $written[$kind]) "$($targets[$place]) notices as many counter-proofs as the generator writes: $($written[$kind])"
+    }
+
     # --- the particle effect issues, alone and together
     $own = @{ 25 = 'aln-issue25-particle-lifetime-tests'; 11 = 'aln-issue11-pickup-residue-tests'; 23 = 'aln-issue23-transient-lighting-tests' }
     $common = 'aln-particle-effects-common-tests', 'aln-issue26-shader-tests --list-ends'

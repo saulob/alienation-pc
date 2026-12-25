@@ -24,6 +24,31 @@
       ]
     },
     {
+      "number": 13,
+      "title": "Slowdown from write faults on pages with GPU data",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue13-memory-coherence-tests",
+          "description": "whatever CPU and GPU write to the same pages, both see every byte in the order the game wrote it, on sparse and fully resident arenas; particle arguments, counters and CP DMA stay right",
+          "mutations": 20,
+          "minChecks": 670
+        },
+        {
+          "target": "aln-issue13-readback-tests",
+          "description": "copies made ahead of guest writes land in order and never over newer bytes; limits, replaced arenas, unmapped memory, a lost device and guest threads against the renderer's",
+          "mutations": 11,
+          "minChecks": 210
+        },
+        {
+          "target": "aln-issue13-performance-tests",
+          "description": "downloads, GPU waits, submissions and bytes before and after for 4000 and 5000 guest writes in ten simulated seconds, and over two simulated hours",
+          "mutations": 10,
+          "minChecks": 830
+        }
+      ]
+    },
+    {
       "number": 23,
       "title": "Graphical glitches: muzzle flashes and shot effects stay",
       "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],

@@ -13,7 +13,7 @@ namespace VideoCore {
 
 /// Indirect dispatch arguments the GPU writes. The guest CPU reads them back as plain memory a few frames later, which no
 /// page protection reports, so every written value is copied to guest memory once the GPU is done with it.
-/// Complete may run on another thread; everything else belongs to the thread that records.
+/// Complete and Cancel may run on any thread; everything else belongs to the thread that records.
 class DispatchArgsMirror {
 public:
     static constexpr u32 ArgsBytes = 3 * sizeof(u32);

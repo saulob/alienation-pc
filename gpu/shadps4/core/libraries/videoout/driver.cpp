@@ -880,6 +880,11 @@ std::vector<std::string> IncidentExtras() {
         double(load(wt.write_through_bytes)) / 1048576.0, double(load(wt.write_through_ns)) / 1e6,
         load(wt.write_faults), AlnVisualDiag::SessionActive() ? "active" : "inactive",
         mission_size ? std::string(mission, mission_size).c_str() : "not known"));
+    lines.push_back(AlnPerf::Fmt(
+        "GPU readback-ahead (session): %llu write faults without a wait, %llu waits for a copy under way, %llu guest writes "
+        "not waiting, %llu copies, %llu fallbacks, %llu ranges held",
+        load(wt.avoided_waits), load(wt.shared_waits), load(wt.deferred_writes), load(wt.captures),
+        load(wt.ahead_fallbacks), load(wt.live_ranges)));
     return lines;
 }
 

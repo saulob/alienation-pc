@@ -280,7 +280,7 @@ function New-ValidationSuite([int]$Number, [string]$Section, [string]$Name, [str
     if (-not $slug) { $slug = 'suite' }
     return [pscustomobject]@{
         Number = $Number; Section = $Section; Name = $Name; Title = $Title; Log = ('suites/{0:D3}-{1}.log' -f $Number, $slug); Status = 'NOT RUN'; Cause = ''
-        ExitCode = $null; Started = $null; Seconds = 0.0; Checks = [long]0; Summary = ''; Reason = ''; Failures = @(); Skipped = @(); Id = $Id; Interpreter = $Interpreter; Platform = $Platform; Mutations = @(); Issues = @($Issues | Where-Object { $_ })
+        ExitCode = $null; Started = $null; Seconds = 0.0; Checks = [long]0; Summary = ''; Reason = ''; Failures = @(); Skipped = @(); Id = $Id; Interpreter = $Interpreter; Platform = $Platform; Mutations = @(); Report = @(); Issues = @($Issues | Where-Object { $_ })
     }
 }
 
@@ -383,6 +383,7 @@ function Complete-ValidationSuite($Suite, [string]$Status, [double]$Seconds, $Ex
         $Suite.Reason = Protect-ValidationValue $(if ($reason) { $reason } else { "exit code $ExitCode, without output" })
     } elseif ($Problem) { $Suite.Reason = Protect-ValidationValue $Problem }
     $Suite.Summary = Protect-ValidationValue $Suite.Summary
+    $Suite.Report = @($Lines | Where-Object { $_ -cmatch '^REPORT .*\S' } | ForEach-Object { (Protect-ValidationText (ConvertTo-PlainText $_.Substring(7)) $v.Protector).TrimEnd() })
     Add-ValidationWarnings $Lines
     $line = '[{0:HH:mm:ss}] {1} after {2}' -f [datetime]::Now, $Status, (Format-ShortDuration $Seconds)
     if ($null -ne $ExitCode) { $line += " | exit code $ExitCode" }
@@ -563,6 +564,7 @@ function Get-ValidationReport([switch]$Full) {
         "Warnings        $($v.Warnings.Count)"
         foreach ($line in @($v.Warnings | Select-Object -First $(if ($Full) { 50 } else { 5 }))) { "  $line" }
     }
+    foreach ($suite in @($v.Suites | Where-Object { $_.Report.Count })) { ''; "Report of $($suite.Name)"; $suite.Report | ForEach-Object { "  $_" } }
     if ($Full -and $v.Timing.Count) { ''; 'Timing'; $v.Timing }
     if (-not $Full) { ''; "Log             $($v.Log)" }
 }
@@ -589,7 +591,7 @@ function Get-ValidationJson {
         suites = @($v.Suites | ForEach-Object {
                 [ordered]@{ number = $_.Number; id = $_.Id; name = $_.Name; title = $_.Title; section = $_.Section; platform = $(if ($_.Platform) { $_.Platform } else { $null }); issues = @($_.Issues); interpreter = (& $interpreter $_.Interpreter); status = $_.Status; cause = $_.Cause; exitCode = $_.ExitCode
                             started = (& $time $_.Started); seconds = $_.Seconds; checks = $_.Checks; summary = $_.Summary; reason = $_.Reason
-                            log = $(if ($_.Started) { $_.Log } else { $null }); skippedParts = @($_.Skipped)
+                            log = $(if ($_.Started) { $_.Log } else { $null }); skippedParts = @($_.Skipped); report = @($_.Report)
                             mutations = @($_.Mutations | ForEach-Object { [ordered]@{ id = $_.Id; property = $_.Property; expected = $_.Expected; observed = $_.Observed; outcome = $_.Outcome; detected = $_.Detected } }) } })
         failures = @(Get-ValidationFailureList | ForEach-Object {
                 [ordered]@{ name = $_.Real; status = $_.Status; cause = $_.Cause; reason = $_.Reason; lines = @($_.Failures | ForEach-Object { $_.Text }); log = $_.Log } })

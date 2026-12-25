@@ -608,6 +608,41 @@ aln_effect_test(aln-issue23-transient-lighting-tests alngpu $<$<BOOL:${WIN32}>:o
 aln_effect_test(aln-particle-effects-common-tests Threads::Threads)
 target_compile_options(aln-particle-effects-common-tests PRIVATE -Wall -Wextra)
 
+# Issue #13 (tools/test.ps1 -Issue 13): the buffer cache functions as they are in the source, over a guest, a driver and a
+# GPU of the tests' own; generated copies with one change each have to be noticed. No engine and no Vulkan; not part of the
+# default build.
+set(ISSUE13_GENERATED ${CMAKE_BINARY_DIR}/generated/issue13)
+set(ISSUE13_SOURCES tests/issue13_mutants.cmake tests/mutants.cmake
+    gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+    gpu/shadps4/video_core/buffer_cache/readback_ahead.h gpu/shadps4/video_core/buffer_cache/deferred_guest_writes.h
+    gpu/shadps4/video_core/buffer_cache/region_manager.h gpu/shadps4/video_core/buffer_cache/memory_tracker.h
+    gpu/shadps4/video_core/buffer_cache/range_set.h)
+list(TRANSFORM ISSUE13_SOURCES PREPEND ${CMAKE_SOURCE_DIR}/)
+foreach(kind coherence readback performance)
+    add_custom_command(OUTPUT ${ISSUE13_GENERATED}/${kind}_mutants.cpp
+        COMMAND ${CMAKE_COMMAND} -DKIND=${kind} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+                -DOUTPUT=${ISSUE13_GENERATED}/${kind}_mutants.cpp -P ${CMAKE_SOURCE_DIR}/tests/issue13_mutants.cmake
+        DEPENDS ${ISSUE13_SOURCES}
+        COMMENT "Generating the issue #13 counter-proofs (${kind})"
+        VERBATIM)
+endforeach()
+add_executable(aln-issue13-memory-coherence-tests EXCLUDE_FROM_ALL tests/issue13_memory_coherence_tests.cpp
+    ${ISSUE13_GENERATED}/coherence_mutants.cpp)
+add_executable(aln-issue13-readback-tests EXCLUDE_FROM_ALL tests/issue13_readback_tests.cpp
+    ${ISSUE13_GENERATED}/readback_mutants.cpp)
+add_executable(aln-issue13-performance-tests EXCLUDE_FROM_ALL tests/issue13_performance_tests.cpp
+    ${ISSUE13_GENERATED}/performance_mutants.cpp)
+foreach(target aln-issue13-memory-coherence-tests aln-issue13-readback-tests aln-issue13-performance-tests)
+    target_sources(${target} PRIVATE tests/issue13_machine.cpp gpu/shadps4/common/spin_lock.cpp)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    # The shim's log header stands before the engine's.
+    target_include_directories(${target} PRIVATE tests/issue13_shim gpu/shim gpu/shadps4 tests src)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers
+        -Wno-unused-lambda-capture)
+    target_link_libraries(${target} PRIVATE Threads::Threads)
+endforeach()
+
 # Focused tests of the local VK_EXT_device_fault vendor binary artifact (tools/test.ps1); no Vulkan device.
 add_executable(aln-gpu-fault-artifact-tests EXCLUDE_FROM_ALL tests/gpu_fault_artifact_tests.cpp
     src/gpu_fault_artifact.c)
