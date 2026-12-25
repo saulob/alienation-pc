@@ -719,7 +719,7 @@ void TestTelemetry() {
     if (!third_lines.empty()) {
         const std::string* third = &third_lines[0];
         CHECK(third->rfind("GPU Write-Through OFF, last 65 s: 7 write faults, 2 GPU data downloads (0 after reads, "
-                           "0 waited for the GPU, 0.0 KiB, 1.0 ms waiting), 0 write-throughs (0.0 KiB, 0.0 ms), 0 fallbacks",
+                           "0 waited for the GPU, 0.0 KiB, 1.0 ms waiting), 0 write-throughs of new buffers (0.0 KiB, 0.0 ms), 0 fallbacks",
                            0) == 0);
         CHECK(third->find("session: 127 write faults, 32 GPU data downloads (46.5 ms waiting), 900 write-throughs") !=
               std::string::npos);

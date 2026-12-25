@@ -17,6 +17,7 @@
 #include "common/device_lost.h"
 #include "common/polyfill_thread.h"
 #include "aln_copy_pool.h"
+#include "aln_effect_counts.h"
 #include "aln_frame_report.h"
 #include "aln_present.h"
 #include "aln_latency_trace.h"
@@ -373,6 +374,37 @@ extern "C" uint32_t alngpu_options_shortcut_buttons(void) {
 
 extern "C" int alngpu_visual_diag_key(void) {
     return AlnSettings::Get().visual_diag_key;
+}
+
+extern "C" int alngpu_effect_counts_enabled(void) {
+    return AlnSettings::Get().effect_counts && AlnRenderer::Active() == AlnRenderer::Backend::Vulkan ? 1 : 0;
+}
+
+extern "C" uint32_t alngpu_effect_count(uint64_t address, int32_t* countdown, uint32_t guest_value) {
+    const auto answer = AlnEffectCounts::mirror.Read(address, *countdown, guest_value,
+                                                     AlnEffectCounts::frames_submitted.load(std::memory_order_acquire));
+    if (answer.countdown != 0) {
+        *countdown = answer.countdown;
+    }
+    return answer.count;
+}
+
+// The bytes go into guest memory and the GPU's copy of it, in order with the GPU's work and without waiting for it.
+extern "C" int alngpu_write_new_buffer(void* dst, const void* src, uint64_t size) {
+    auto* r = Core::Memory::Instance()->GetRasterizer();
+    return r && r->GuestBulkWrite(reinterpret_cast<VAddr>(dst), src, 0, size, true) ? 1 : 0;
+}
+
+extern "C" int alngpu_mouse_enabled(void) {
+    return AlnSettings::Get().mouse_enabled ? 1 : 0;
+}
+
+extern "C" int alngpu_mouse_aim_stick(const AlnAimWorld* world, uint8_t* x, uint8_t* y) {
+    return g_window && g_window->MouseAimStick(world, *x, *y) ? 1 : 0;
+}
+
+extern "C" uint32_t alngpu_mouse_buttons(void) {
+    return g_window ? g_window->MouseButtons() : 0;
 }
 
 extern "C" int alngpu_latency_trace_enabled(void) {

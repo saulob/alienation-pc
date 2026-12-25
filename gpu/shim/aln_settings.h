@@ -61,7 +61,16 @@ struct Values {
     std::atomic<int> visual_diag_key{SDL_SCANCODE_F3};
     // Read once at start: the Options menu's controller shortcut (aln_options_shortcut.h).
     std::atomic<int> options_shortcut{ALN_OPTIONS_SHORTCUT_DEFAULT};
-    // Read once at start: GPU Write-Through (guest_write_through.h), only through the developer switch below.
+    // Read once at start: the mouse aims (aln_mouse_aim.h) and its buttons act, whatever else is in use; the aim's tuning
+    // in percent.
+    std::atomic<bool> mouse_enabled{false};
+    std::atomic<int> mouse_aim_origin_x{50}, mouse_aim_origin_y{50}, mouse_aim_vertical_scale{100};
+    // Read once at start: how far above the character's feet the weapon is, in centimetres, where the camera is known.
+    std::atomic<int> mouse_aim_height{110};
+    // Read once at start: the game gets the GPU's own particle counts (aln_effect_counts.h) and what the GPU writes lies
+    // on pages of its own (src/effect_counts.h). Off leaves the game's code as it is.
+    std::atomic<bool> effect_counts{true};
+    // Read once at start: GPU Write-Through of every write (guest_write_through.h), only through the developer switch below.
     std::atomic<bool> gpu_write_through{false};
 };
 

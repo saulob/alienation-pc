@@ -22,6 +22,7 @@
 #include "aln_frame_pacing.h"
 #include "aln_flip_stall.h"
 #include "aln_draw_load.h"
+#include "aln_effect_counts.h"
 #include "aln_frame_report.h"
 #include "aln_gpu_time.h"
 #include "aln_latency_trace.h"
@@ -872,11 +873,12 @@ std::vector<std::string> IncidentExtras() {
     const std::size_t mission_size = runtime_mission_name(mission, sizeof(mission));
     lines.push_back(AlnPerf::Fmt(
         "settings: render %dx%d, output %dx%d, aspect ratio %s, SMAA %s, FSR %s; GPU Write-Through %s (session: %llu "
-        "writes through, %.1f MiB, %.1f ms; %llu write faults); Visual Diagnostics %s (its captures wait for the GPU, "
+        "writes through%s, %.1f MiB, %.1f ms; %llu write faults); Visual Diagnostics %s (its captures wait for the GPU, "
         "counted with the readback and tick waits); mission %s",
         settings.image_width.load(), settings.image_height.load(), settings.window_width.load(),
         settings.window_height.load(), settings.aspect_ratio.c_str(), settings.smaa.load() ? "on" : "off",
         settings.fsr1.load() ? "on" : "off", settings.gpu_write_through.load() ? "ON" : "OFF", load(wt.write_throughs),
+        settings.gpu_write_through.load() ? "" : " of new buffers",
         double(load(wt.write_through_bytes)) / 1048576.0, double(load(wt.write_through_ns)) / 1e6,
         load(wt.write_faults), AlnVisualDiag::SessionActive() ? "active" : "inactive",
         mission_size ? std::string(mission, mission_size).c_str() : "not known"));
@@ -931,6 +933,9 @@ public:
             char stepper[320];
             if (stepper_diag_report(seconds, stepper, sizeof(stepper))) {
                 aln_log_line(stdout, stepper);
+            }
+            if (const auto effects = AlnEffectCounts::mirror.Take(); effects.reads != 0) {
+                aln_log_line(stdout, AlnEffectCounts::Line(seconds, effects).c_str());
             }
             Restart(now);
         }

@@ -138,6 +138,8 @@ anything is written; a build whose code differs gets the feature reported unavai
 | Skip Intro isDown / wasPressed / update / vtable slot | `0x129f960` / `0x129fb40` / `0x129fd20` / `0x1f5dc78` | `0x12a4ae0` / `0x12a4cc0` / `0x12a4ea0` / `0x1f59d08` | `0x12a0be0` / `0x12a0dc0` / `0x12a0fa0` / `0x1f51c58` | same fingerprints, unique, same vtable layout |
 | Exit Game native / hud text copy / layout box text | `0x239350` / `0x252943` / `0x25ac45` | `0x23c880` / `0x256183` / `0x25e715` | `0x239f60` / `0x253633` / `0x25bb55` | registered as `exit_game_application`; fingerprints unique |
 | Menu Confirm / Back getters (`lea rsi, name`) | none: the scripts confirm with Cross | `0xb1efb` / `0xb1f6b` ("cross" / "circle") | `0xb18fb` / `0xb196b` ("circle" / "cross") | registered as `engine_get_confirm_button` / `engine_get_cancel_button` |
+| Effect counts: copy / read / the effects' countdown | `0xf9003` / `0xf9060` / `0x2ea6d6` | `0xfbd63` / `0xfbdc0` / `0x2ef856` | not checked | looked for at start, each by its masked bytes and only where they are there once; one missing or there twice leaves all of them, and the row below, unpatched (`effect_counts = 0` too) |
+| Buffer memory: counter size / allocate / fill / zero | `0xf7f01` / `0xf7d09`, `0xf7d6c` / `0xf7e78` / `0xf7f81` | `0xfac61` / `0xfaa69`, `0xfaacc` / `0xfabd8` / `0xface1` | not checked | as above |
 
 The simulation runs at the engine's frame rate in every build: the frame update multiplies the engine's delta by the same
 `an__delta_t_multiplier` tunable (1.00 `0x14035fc`, 1.06 `0x140a01c`) and the engine starts with `SetFps(59.94)` (1.00

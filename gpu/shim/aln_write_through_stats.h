@@ -114,12 +114,13 @@ inline std::string Line(bool enabled, bool window_closed, int seconds, const Sna
     std::snprintf(text, sizeof(text),
                   "GPU Write-Through %s, %slast %d s: %llu write faults, %llu GPU data downloads (%llu after reads, "
                   "%llu waited for the GPU, %.1f KiB, %.1f ms waiting), "
-                  "%llu write-throughs (%.1f KiB, %.1f ms), %llu fallbacks (%llu GPU-modified source, %llu other); "
+                  "%llu write-throughs%s (%.1f KiB, %.1f ms), %llu fallbacks (%llu GPU-modified source, %llu other); "
                   "session: %llu write faults, %llu GPU data downloads (%.1f ms waiting), %llu write-throughs "
                   "(%.1f KiB), %llu fallbacks",
                   enabled ? "ON" : "OFF", window_closed ? "window closed, " : "", seconds, u(window.write_faults),
                   u(window.downloads), u(window.read_downloads), u(window.download_waits),
                   window.download_bytes / 1024.0, window.download_ns / 1e6, u(window.write_throughs),
+                  enabled ? "" : " of new buffers",
                   window.write_through_bytes / 1024.0,
                   window.write_through_ns / 1e6, u(window.source_fallbacks + window.other_fallbacks),
                   u(window.source_fallbacks), u(window.other_fallbacks), u(session.write_faults),

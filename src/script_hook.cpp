@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "aim_player.h"
 #include "aln_cheats.h"
 #include "aln_move_speed.h"
 #include "aln_noclip.h"
@@ -1463,6 +1464,7 @@ aln::noclip::Frame ObserveNoClip(const VmContext &vm, bool wanted) {
     f.scripted = !FlagSet(vm.self, kAliveHash);
     for (const uint32_t flag : kScriptedFlags) f.scripted = f.scripted || FlagSet(vm.self, flag);
     f.has_pos = VecField(vm.self, kPosHash, &f.pos);
+    if (f.has_pos && aln::noclip::Usable(f.pos)) aln::aim::NotePlayer(f.pos.x, f.pos.y, f.pos.z);
     f.has_marker = VecField(vm.self, kWallhackMarkerHash, &f.marker);
     const float speed = NumberField(vm.self, kMoveSpeedHash);
     f.move_speed = std::isfinite(speed) ? speed : 0.0f;

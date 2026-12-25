@@ -16,6 +16,7 @@
 #include <vector>
 #include <queue>
 
+#include "aln_effect_counts.h"
 #include "common/assert.h"
 #include "common/slot_vector.h"
 #include "common/types.h"
@@ -101,6 +102,7 @@ public:
 
     void SubmitDone() noexcept {
         std::scoped_lock lk{submit_mutex};
+        AlnEffectCounts::frames_submitted.fetch_add(1, std::memory_order_release);
         submit_done = true;
         submit_cv.notify_one();
     }

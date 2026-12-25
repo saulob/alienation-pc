@@ -1,6 +1,7 @@
 // The game window (SDL3) the renderer presents to.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,7 +41,8 @@ namespace {
 }
 
 void TracePress(const SDL_Event& event) {
-    if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat)) {
+    if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) ||
+        (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && AlnSettings::Get().mouse_enabled)) {
         AlnLatencyTrace::press_ns.store(event.common.timestamp, std::memory_order_relaxed);
     }
 }
@@ -153,6 +155,9 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title, GraphicsApi api
                 settings.show_resolution_title ? "on" : "off");
     const SDL_DisplayMode* current = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
     std::printf("Display: refresh %.2f Hz\n", current ? current->refresh_rate : 0.0f);
+    std::printf("Mouse: %s, aim origin %d%% x %d%% of the image, vertical scale %d%%\n",
+                settings.mouse_enabled ? "on" : "off", settings.mouse_aim_origin_x.load(), settings.mouse_aim_origin_y.load(),
+                settings.mouse_aim_vertical_scale.load());
 #ifndef _WIN32
     std::printf("Session: %s\n", AlnPresent::DescribeSession(AlnPresent::GamescopeSession(), std::getenv).c_str());
 #endif
@@ -260,6 +265,9 @@ void WindowSDL::ToggleBorderless() {
 // Window thread. Visible while an overlay needs the mouse or focus is away; otherwise the last
 // gameplay input device decides, in Windowed and Borderless alike.
 void WindowSDL::UpdateCursor() {
+    if (AlnSettings::Get().mouse_enabled) {
+        return; // the cursor is the crosshair: never hidden
+    }
     const bool focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
     if (const auto visible = cursor.Update(true, focused, AlnOverlay::CapturesInput())) {
         if (*visible) {
@@ -268,6 +276,67 @@ void WindowSDL::UpdateCursor() {
             SDL_HideCursor();
         }
     }
+}
+
+// Window thread. The cursor's place is worked out on every pass, so a resize or a new image size needs no mouse event.
+void WindowSDL::UpdateMouse() {
+    const auto& settings = AlnSettings::Get();
+    if (!settings.mouse_enabled) {
+        return;
+    }
+    AlnMouseAim::View view{.image_width = settings.image_width,
+                           .image_height = settings.image_height,
+                           .stretch = settings.presentation == AlnGraphics::Stretch};
+    mouse_buttons.store(SDL_GetMouseState(&view.cursor_x, &view.cursor_y), std::memory_order_relaxed);
+    SDL_GetWindowSize(window, &view.window_width, &view.window_height);
+    const auto spot = AlnMouseAim::OnImage(view);
+    std::scoped_lock lock{mouse_mutex};
+    mouse_spot = spot;
+}
+
+bool WindowSDL::MouseAimStick(const AlnAimWorld* world, u8& x, u8& y) {
+    std::scoped_lock lock{mouse_mutex};
+    if (!mouse_spot) {
+        return false;
+    }
+    const auto& settings = AlnSettings::Get();
+    AlnMouseAim::WorldAim aim;
+    if (world) {
+        aim = AlnMouseAim::StickInWorld(*mouse_spot, *world, static_cast<float>(settings.mouse_aim_height) / 100.0f);
+    }
+    if (aim.usable) {
+        ReportMouseAim(*world, aim.origin);
+    } else {
+        aim.stick = AlnMouseAim::StickFrom(*mouse_spot, {.origin_x = settings.mouse_aim_origin_x,
+                                                         .origin_y = settings.mouse_aim_origin_y,
+                                                         .vertical_scale = settings.mouse_aim_vertical_scale});
+    }
+    if (!aim.stick) {
+        return false;
+    }
+    x = aim.stick->x;
+    y = aim.stick->y;
+    return true;
+}
+
+// Under mouse_mutex. The first place of the character on the image, then each one a tenth of the image from the last.
+void WindowSDL::ReportMouseAim(const AlnAimWorld& world, const AlnMouseAim::Spot& origin) {
+    constexpr int kLines = 20;
+    if (mouse_origin_lines >= kLines ||
+        (mouse_origin_logged && std::fabs(origin.across - mouse_origin_logged->across) < 0.1f &&
+         std::fabs(origin.down - mouse_origin_logged->down) < 0.1f)) {
+        return;
+    }
+    mouse_origin_logged = origin;
+    ++mouse_origin_lines;
+    const auto feet = AlnMouseAim::OnScreen(world, 0.0f);
+    const float* m = world.clip;
+    const float pitch = std::atan2(-m[7], std::hypot(m[3], m[11])) * 180.0f / 3.14159265f;
+    std::printf("Mouse: the character is at %.1f%% x %.1f%% of the image (feet %.1f%% x %.1f%%), camera %.1f away, looking "
+                "down %.1f degrees\n",
+                origin.across * 100.0f, origin.down * 100.0f, feet ? feet->across * 100.0f : -1.0f,
+                feet ? feet->down * 100.0f : -1.0f,
+                AlnMouseAim::ClipOf(world, 0.0f).w / std::hypot(m[3], m[7], m[11]), pitch);
 }
 
 // Window thread. Only the gamepads runtime_pad.c opened produce these events.
@@ -423,6 +492,7 @@ bool WindowSDL::PollEvents() {
         }
     }
     UpdateCursor();
+    UpdateMouse();
     return is_open;
 }
 
