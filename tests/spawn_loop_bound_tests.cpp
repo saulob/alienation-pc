@@ -16,6 +16,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -593,7 +594,7 @@ Info ComputeInfo(bool gds) {
 
 // Any compute shader using GDS may be rewritten, whatever its hash; nothing else changes.
 void TestRevision() {
-    CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(true)) == 3);
+    CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(true)) == 4);
     CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(false)) == 0);
     Info vertex = ComputeInfo(true);
     vertex.hw_stage = HwStage::Vertex;
@@ -1377,10 +1378,10 @@ void TestStaleCacheBypassed() {
         }
     }
     CHECK(ShaderBinaryName(Spawner106, 0, 0) == "0x00000000e114750a_0");
-    CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r3");
+    CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r4");
     CHECK(ShaderBinaryName(Spawner106, 0, gds + 100) ==
-          "0x00000000e114750a_0_r103");
-    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r109");
+          "0x00000000e114750a_0_r104");
+    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r110");
     CHECK(ShaderBinaryName(0x03813bb4ULL, 2, Optimization::SpawnLoopBoundRevision(ComputeInfo(false))) ==
           "0x0000000003813bb4_2");
 
@@ -1399,11 +1400,8 @@ void TestStaleCacheBypassed() {
             CHECK(call.find("SpirvBlobName(") != std::string::npos);
         }
     }
-    CHECK(serialization.find("const u32 spawn = Shader::Optimization::SpawnLoopBoundRevision(info);") !=
-          std::string::npos);
-    CHECK(serialization.find("Shader::Optimization::Wave64BinaryRevision(info)") !=
-          std::string::npos);
-    CHECK(serialization.find("const u32 revision = wave64 ? spawn + wave64 : spawn;") != std::string::npos);
+    // What SpirvRevision answers is checked in aln-gpu-crash-trace-tests, which links it.
+    CHECK(serialization.find("ShaderBinaryName(info.pgm_hash, perm_idx, SpirvRevision(info))") != std::string::npos);
     CHECK(serialization.find("SpirvBlobName(info, perm_idx)") != std::string::npos);
     CHECK(serialization.find("LoadShaderSpirv(program->info, spec.runtime_info, perm_idx") != std::string::npos);
     CHECK(serialization.find("LoadShaderSpirv(candidate->info, spec.runtime_info, loaded_idx") != std::string::npos);
@@ -1524,9 +1522,54 @@ void TestRecompilerContract() {
     CHECK(pass != std::string::npos && dce != std::string::npos && dce < pass);
 }
 
+// Issue #26, through the whole translation: a group appends, then its first lane appends again to read the count. Only
+// where subgroups are narrower than the group does one barrier, with GDS memory released and acquired, go in between.
+void TestTranslationOrdersAppends() {
+    constexpr u32 Code[] = {
+        0xBEEB03FF, 0x00000000, // s_mov_b32 vcc_hi, 0
+        0xBEFC0380,             // s_mov_b32 m0, 0
+        0xD8FA0004, 0x01000000, // ds_append v1, offset 4, gds
+        0x7DA40080,             // v_cmpx_eq_u32 vcc, 0, v0
+        0xBF880002,             // s_cbranch_execz to the end
+        0xD8FA0004, 0x02000000, // ds_append v2, offset 4, gds
+        0xBF810000,             // s_endpgm
+    };
+    using Ops = std::vector<IR::Opcode>;
+    const auto ordered_ops = [&](u32 subgroup_size) {
+        Pools pools;
+        Info info{};
+        info.hw_stage = HwStage::Compute;
+        info.sw_stage = SwStage::Compute;
+        RuntimeInfo runtime_info{};
+        runtime_info.Initialize(HwStage::Compute, SwStage::Compute);
+        runtime_info.hw.cs.workgroup_size = {64, 1, 1};
+        Profile profile{};
+        profile.subgroup_size = subgroup_size;
+        profile.max_shared_memory_size = 64u * 1024u;
+        const IR::Program program = TranslateProgram(Code, pools, info, runtime_info, profile);
+        Ops ops;
+        for (const IR::Block* block : program.blocks) {
+            for (const IR::Inst& inst : *block) {
+                const IR::Opcode op = inst.GetOpcode();
+                if (op == IR::Opcode::BufferAtomicIAdd32 || op == IR::Opcode::Barrier ||
+                    op == IR::Opcode::WorkgroupMemoryBarrier || op == IR::Opcode::DeviceMemoryBarrier ||
+                    op == IR::Opcode::SubgroupBarrier) {
+                    ops.push_back(op);
+                }
+            }
+        }
+        return ops;
+    };
+    using enum IR::Opcode;
+    CHECK(ordered_ops(32) ==
+          (Ops{BufferAtomicIAdd32, WorkgroupMemoryBarrier, Barrier, WorkgroupMemoryBarrier, BufferAtomicIAdd32}));
+    CHECK(ordered_ops(64) == (Ops{BufferAtomicIAdd32, BufferAtomicIAdd32}));
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool issue26 = argc == 2 && std::string_view{argv[1]} == "--issue26";
     TestRevision();
     TestNotice();
     TestPatternIsExact();
@@ -1537,13 +1580,16 @@ int main() {
     TestIncrementPlacement(Variant::IncrementFirst);
     TestTwoAppendsToOneCounter();
     TestRealSpawner();
-    TestRealWave64Ballots();
-    TestReportedShaders();
-    TestReportedArkShipShaders();
+    if (!issue26) { // other reports: ballots and shaders the bound leaves alone
+        TestRealWave64Ballots();
+        TestReportedShaders();
+        TestReportedArkShipShaders();
+    }
     TestPathologicalBounded();
     TestWorkgroupBounded();
     TestStaleCacheBypassed();
     TestRecompilerContract();
+    TestTranslationOrdersAppends();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

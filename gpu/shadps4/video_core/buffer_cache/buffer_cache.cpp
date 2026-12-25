@@ -176,11 +176,22 @@ void BufferCache::SmallGuestCopy(const AlnCopyPool::Item& item) {
         item.run(item);
         return;
     }
+    NotePendingRead(item.source, item.size);
     if (scheduler.IsRecordingDeferred() && !AlnToggle::Disabled(AlnToggle::PoolSmallCopies)) {
         scheduler.RecordHostCopy([item] { item.run(item); });
         return;
     }
     AlnCopyPool::QueueCopy(item);
+}
+
+void BufferCache::NotePendingRead(VAddr device_addr, u64 size) {
+    pending_guest_reads.Add(scheduler.HostCopyEpoch(), device_addr, size);
+}
+
+void BufferCache::WaitPendingReads(VAddr device_addr, u64 size) {
+    if (pending_guest_reads.Overlap(scheduler.HostCopyEpoch(), device_addr, size)) {
+        scheduler.WaitHostCopies();
+    }
 }
 
 void BufferCache::ExtendWriteFault(VAddr device_addr) {
@@ -504,6 +515,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
             if (staging.size < Chunk) {
                 SmallGuestCopy(item);
             } else {
+                NotePendingRead(item.source, item.size);
                 AlnCopyPool::Async([item] { item.run(item); });
             }
         }
@@ -890,6 +902,7 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
             });
         };
         for (auto& copy : copies) {
+            NotePendingRead(copy.dstOffset, copy.size);
             group->push_back({copy.dstOffset, staging.mapped + copy.srcOffset, copy.size});
             group_bytes += copy.size;
             copy.srcOffset += staging.offset;

@@ -1,0 +1,241 @@
+# tools\test.ps1 -Issue: the registry on small files, then the script itself on a copied tree with its own registry, stand-in
+# test programs, ninja and WSL. Everything lives in a temporary folder owned by this test: nothing is compiled, no
+# distribution is started, and no game, window or network is used.
+[CmdletBinding()]
+param()
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $root 'tools\_issues.ps1')
+. (Join-Path $root 'tools\_validation.ps1')
+. (Join-Path $PSScriptRoot 'support\test_temp_dir.ps1')
+
+$script:checks = 0
+$script:failures = 0
+function Check([bool]$Passed, [string]$Name) {
+    $script:checks++
+    if (-not $Passed) {
+        $script:failures++
+        Write-Host "FAIL: $Name" -ForegroundColor Red
+    }
+}
+
+$shell = (Get-Process -Id $PID).Path
+$utf8 = New-Object Text.UTF8Encoding($false)
+$fixture = New-TestTempDirectory 'aln-issue-tests' $root
+$work = $fixture.Path
+
+function Write-Text([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, $utf8) }
+function Read-Text([string]$Path) { if (Test-Path -LiteralPath $Path) { return [IO.File]::ReadAllText($Path) }; return '' }
+function Get-RegistryProblem([string]$Json, [int]$Number = 26) {
+    $file = Join-Path $work 'registry.json'
+    Write-Text $file $Json
+    try { $null = Get-RegisteredIssue $file $Number; return '' } catch { return $_.Exception.Message }
+}
+
+try {
+    # --- the registry of this repository
+    $registry = Join-Path $root 'tools\issues.json'
+    $issue = Get-RegisteredIssue $registry 26
+    $names = @($issue.Suites | ForEach-Object { "$($_.Platform) $($_.Target) $($_.Arguments -join ' ')".Trim() })
+    $targets = 'aln-issue26-shader-tests', 'aln-issue26-trace-tests', 'aln-spawn-loop-bound-tests --issue26', 'aln-gpu-crash-trace-tests --issue26'
+    Check (($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "issue 26 has exactly its suites, on both platforms: $($names -join '|')"
+    Check (@($issue.Suites | ForEach-Object { $_.Mutations } | Measure-Object -Sum).Sum -eq 76) 'and 38 counter-proofs on each'
+    $cmake = Read-Text (Join-Path $root 'CMakeLists.txt')
+    $gate = Read-Text (Join-Path $root 'tools\test.ps1')
+    $linux = Read-Text (Join-Path $root 'tools\build.sh')
+    $mutants = Read-Text (Join-Path $root 'tests\issue26_mutants.cmake')
+    foreach ($number in (Read-IssueRegistry $registry).Keys) {
+        foreach ($target in @((Get-RegisteredIssue $registry $number).Suites | ForEach-Object { $_.Target } | Select-Object -Unique)) {
+            Check ($cmake.Contains("add_executable($target ") -and $gate.Contains("@('$target'") -and $linux -match "[( ]$target[ )]") "issue #${number}: $target is a CMake target of both full test runs"
+        }
+    }
+    Check ([regex]::Matches($mutants, '(?m)^    mutant\(').Count -eq 38) 'as many counter-proofs as the generator writes'
+
+    # --- what counts as a counter-proof that was noticed
+    $outcomes = 'DETECTED', 'SURVIVED', 'BASELINE FAILED', 'NOT EXERCISED', 'INFRASTRUCTURE ERROR'
+    $parsed = @(Get-ValidationMutations @($outcomes | ForEach-Object { "MUTATION $_ $($_.ToLowerInvariant() -replace ' ', '-') | property: kept | expected: a ""b"" | observed: x where ""a | b"" belongs" }))
+    Check ((@($parsed | ForEach-Object { $_.Outcome }) -join '|') -ceq ($outcomes -join '|')) 'every outcome of a counter-proof is read'
+    Check (@($parsed | Where-Object { $_.Detected }).Count -eq 1 -and $parsed[0].Detected) 'and only DETECTED counts as noticed'
+    Check ($parsed[2].Id -ceq 'baseline-failed' -and $parsed[2].Property -ceq 'kept' -and $parsed[2].Expected -ceq 'a "b"' -and $parsed[2].Observed -ceq 'x where "a | b" belongs') 'with its property, the symptom expected and what was seen'
+    $twice = @(Get-ValidationMutations 'MUTATION SURVIVED one | property: p | expected: e | observed: o', 'MUTATION DETECTED one | property: p | expected: e | observed: o')
+    Check ($twice.Count -eq 1 -and -not $twice[0].Detected) 'a counter-proof reported twice is noticed only if it was both times'
+    Check (@(Get-ValidationMutations 'MUTATION UNKNOWN one | property: p | expected: e | observed: o', 'MUTATION DETECTED one').Count -eq 0) 'and any other line is none'
+
+    # --- registries that must be refused
+    $suite = '{ "target": "aln-a-tests" }'
+    Check ((Get-RegistryProblem "{ `"issues`": [ { `"number`": 26, `"suites`": [ $suite ] } ] }" 25) -like 'no test is registered for issue #25 (registered: #26)*nothing was run') 'an unknown issue is named with the known ones'
+    Check ((Get-RegistryProblem '{ "issues": [] }') -like '*(registered: none)*') 'an empty registry knows no issue'
+    Check ((Get-RegistryProblem '{ "issues": [ { "number": 26, "suites": [] } ] }') -like 'issue #26 has no suite*nothing was run') 'an issue without suites is an error'
+    Check ((Get-RegistryProblem "{ `"issues`": [ { `"number`": 26, `"suites`": [ $suite ] }, { `"number`": 26, `"suites`": [ $suite ] } ] }") -like '*twice') 'an issue registered twice is refused'
+    Check ((Get-RegistryProblem "{ `"issues`": [ { `"number`": `"26 GPU`", `"suites`": [ $suite ] } ] }") -like '*is not an issue number') 'only numbers are issues'
+    Check ((Get-RegistryProblem '{ "issues": [ { "number": 26, "suites": [ { "target": "alienation" } ] } ] }') -like '*is not a test target') 'only test targets are suites'
+    Check ((Get-RegistryProblem '{ "issues": [ { "number": 26, "suites": [ { "target": "aln-a-tests", "platforms": ["Mac"] } ] } ] }') -like "*runs on 'Mac'") 'only Windows and Linux are platforms'
+    Check ((Get-RegistryProblem '{ not json') -like '*cannot be read*') 'a damaged registry is refused'
+    $file = Join-Path $work 'registry.json'
+    Write-Text $file '{ "issues": [ { "number": 3, "suites": [ { "target": "aln-a-tests" }, { "target": "aln-a-tests" }, { "target": "aln-a-tests", "arguments": ["--b"] }, { "target": "aln-c-tests", "platforms": ["Linux"] } ] } ] }'
+    $names = @((Get-RegisteredIssue $file 3).Suites | ForEach-Object { "$($_.Platform) $($_.Target) $($_.Arguments -join ' ')".Trim() }) -join '|'
+    Check ($names -eq 'Windows aln-a-tests|Windows aln-a-tests --b|Linux aln-a-tests|Linux aln-a-tests --b|Linux aln-c-tests') "a suite named twice runs once, other arguments are another suite, a platform can be left out: $names"
+
+    # --- tools\test.ps1 on a copied tree
+    $tree = Join-Path $work ('tree a' + [char]0x00e7 + [char]0x65e5)
+    $temp = Join-Path $work 'temp'
+    $marks = Join-Path $work 'marks'
+    $bin = Join-Path $work 'bin'
+    $built = Join-Path $tree 'build\cmake\clang64\bin'
+    New-Item -ItemType Directory -Path (Join-Path $tree 'tools'), (Join-Path $tree 'tests\support'), (Join-Path $tree 'gpu'), $built, $temp, $marks, $bin | Out-Null
+    Copy-Item -Path (Join-Path $root 'tools\*.ps1'), (Join-Path $root 'tools\tree_snapshot.py') -Destination (Join-Path $tree 'tools')
+    Copy-Item -LiteralPath (Join-Path $root 'tests\support\test_temp_dir.ps1') -Destination (Join-Path $tree 'tests\support')
+    Write-Text (Join-Path $tree 'CMakeLists.txt') "project(alienation_pc VERSION 9.9.9 LANGUAGES C)`n"
+    Write-Text (Join-Path $tree '.gitignore') "/build/`n"
+    Write-Text (Join-Path $tree 'gpu\deps.txt') "# none`n"
+    Write-Text (Join-Path $tree 'build\cmake\clang64\build.ninja') "# stand-in`n"
+    Write-Text (Join-Path $tree 'tools\issues.json') @'
+{ "issues": [
+  { "number": 26, "title": "Stand-in", "suites": [ { "target": "aln-a-tests", "description": "first", "mutations": 2 }, { "target": "aln-b-tests", "arguments": ["--part"], "description": "second" } ] },
+  { "number": 27, "title": "Another", "suites": [ { "target": "aln-b-tests", "description": "second" } ] },
+  { "number": 28, "title": "Needs a game", "gameBuilds": ["CUSA00062-1.06"], "suites": [ { "target": "aln-b-tests", "description": "second" } ] }
+] }
+'@
+    # The stand-ins are batch files, so the copies name those; the real wsl.exe cannot be reached.
+    foreach ($change in @(@('test.ps1', '$($Suite.Name).exe', '$($Suite.Name).cmd'), @('test.ps1', '"$Name.exe"', '"$Name.cmd"'), @('_linux_tests.ps1', 'wsl.exe', 'wsl.cmd'), @('release-inputs.ps1', 'wsl.exe', 'wsl.cmd'))) {
+        $path = Join-Path $tree "tools\$($change[0])"
+        $text = Read-Text $path
+        Check ($text.Contains($change[1])) "$($change[0]) names $($change[1])"
+        Write-Text $path $text.Replace($change[1], $change[2])
+    }
+    Write-Text (Join-Path $tree 'tools\_common.ps1') ((Read-Text (Join-Path $tree 'tools\_common.ps1')) + "`nfunction Get-ToolchainStatus { @{ Ready = `$true; Bin = '$bin' } }`n")
+
+    $proofs = 'echo MUTATION DETECTED one ^| property: kept ^| expected: broken ^| observed: broken'
+    $second = 'property: ordered ^| expected: broken ^| observed:'
+    # What both platforms' stand-ins print: %1 is the scenario, %2 the target.
+    Write-Text (Join-Path $bin 'suite.cmd') (@('@echo off', 'if "%~2"=="aln-b-tests" goto b', $proofs,
+            "if `"%~1`"==`"survives`" (echo MUTATION SURVIVED two ^| $second kept) else if not `"%~1`"==`"forgets`" if not `"%~1`"==`"baseline`" echo MUTATION DETECTED two ^| $second broken",
+            "if `"%~1`"==`"baseline`" echo MUTATION BASELINE FAILED two ^| $second not run",
+            'if "%~1"=="fails" (echo FAIL: a.cpp:7: seats stay assigned& echo 9 checks, 1 failures& exit /b 1)', 'if "%~1"=="slow" exit /b 124', 'echo 10 checks, 0 failures', 'exit /b 0',
+            ':b', 'echo arguments %~3', 'echo 7 checks, 0 failures', 'exit /b 0') -join "`r`n")
+    function Write-Binaries { foreach ($name in 'aln-a-tests', 'aln-b-tests') { Write-Text (Join-Path $built "$name.cmd") "@echo off`r`necho $name>>`"%MARKS%\windows.txt`"`r`ncall `"$bin\suite.cmd`" `"%FAKE_WINDOWS%`" $name %*`r`n" } }
+    Write-Binaries
+    Write-Text (Join-Path $bin 'ninja.cmd') (@('@echo off', 'echo %*>>"%MARKS%\ninja.txt"', 'echo %* | findstr /c:" -n " >nul && goto plan', 'echo %* | findstr /r /c:" aln-[ab]-tests" >nul || exit /b 0',
+            'if "%FAKE_WINDOWS%"=="broken" (echo src/made.cpp:12:5: error: unknown type name ''seat''& exit /b 1)', 'type nul >"%MARKS%\compiled"', 'exit /b 0',
+            ':plan', 'if "%FAKE_WINDOWS%"=="broken" echo [1/1] Linking aln-a-tests.exe', 'if "%FAKE_WINDOWS%"=="stale" if not exist "%MARKS%\compiled" echo [1/1] Linking aln-a-tests.exe', 'exit /b 0') -join "`r`n")
+    Write-Text (Join-Path $bin 'wsl.cmd') (@('@echo off', 'echo %*>>"%MARKS%\wsl.txt"', 'if "%~1"=="--list" (echo Ubuntu-24.04& if not "%FAKE_LINUX%"=="none" echo UbuntuBuild)', 'if "%~1"=="--list" exit /b 0',
+            'if "%~4"=="/bin/uname" (echo Linux x86_64& exit /b 0)', 'if "%~4"=="/usr/bin/wslpath" (echo /wsl/test-linux-targets.sh& exit /b 0)',
+            'shift & shift & shift & shift & shift & shift & shift & shift', 'if "%~1"=="run" goto run', 'set mode=%~1', ':next', 'shift', 'if "%~1"=="" goto done', 'if "%~1"=="--fetch" goto next', 'if "%~1"=="--jobs" (shift& goto next)',
+            'set state=current', 'if "%~1"=="aln-a-tests" (if "%FAKE_LINUX%"=="broken" set state=missing)', 'if "%~1"=="aln-a-tests" (if "%FAKE_LINUX%"=="stale" set state=stale)', 'echo @@aln-linux %~1 %state%', 'goto next',
+            ':done', 'if "%mode%"=="build" if "%FAKE_LINUX%"=="broken" (echo src/linux.cpp:3:1: error: no member named ''seat''& exit /b 1)', 'exit /b 0',
+            ':run', 'echo %~3>>"%MARKS%\linux.txt"', "call `"$bin\suite.cmd`" `"%FAKE_LINUX%`" %3 %4", 'exit /b %errorlevel%') -join "`r`n")
+
+    $logs = Join-Path $tree 'build\logs\validation'
+    $repository = Join-Path $work 'tree.git'
+    $historyFile = Join-Path $tree 'build\test-history\timings.json'
+    $settings = @{ GIT_DIR = $repository; GIT_WORK_TREE = $tree; TEMP = $temp; TMP = $temp; MARKS = $marks; PATH = "$bin;$env:PATH"; ALN_VALIDATION_ROOT = $null; ALN_TEST_ANIMATE = $null
+        ALN_TEST_HISTORY = $null; ALN_TEST_PACKAGES = $null; ALN_TEST_DLC_PACKAGES = $null; FAKE_WINDOWS = $null; FAKE_LINUX = $null }
+    $before = @{}
+    foreach ($name in $settings.Keys) { $before[$name] = [Environment]::GetEnvironmentVariable($name) }
+
+    function Invoke-Runner([string[]]$Arguments, [string]$Windows = '', [string]$Linux = '') {
+        Get-ChildItem -LiteralPath $marks | Remove-Item
+        $env:FAKE_WINDOWS = $Windows
+        $env:FAKE_LINUX = $Linux
+        $preference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $encoding = [Console]::OutputEncoding
+        try { [Console]::OutputEncoding = $utf8; $text = & $shell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $tree 'tools\test.ps1') @Arguments 2>&1 | Out-String -Width 500; $code = $LASTEXITCODE }
+        finally { [Console]::OutputEncoding = $encoding; $ErrorActionPreference = $preference }
+        $lines = @($text -split "\r?\n" | Where-Object { $_ -and $_ -notmatch '^\d+% \|' })
+        $folder = if ($lines.Count -and $lines[-1] -match '^Log: (.+)\\validation\.log$') { $Matches[1] } else { '' }
+        $json = $null
+        if ($folder) { $json = Read-Text (Join-Path $folder 'summary.json') | ConvertFrom-Json }
+        return [pscustomobject]@{ Code = $code; Text = $text; Lines = $lines; Folder = $folder; Json = $json; Log = $(if ($folder) { Read-Text (Join-Path $folder 'validation.log') } else { '' })
+            Ninja = (Read-Text (Join-Path $marks 'ninja.txt')); Wsl = (Read-Text (Join-Path $marks 'wsl.txt')); Ran = @{ Windows = (Read-Text (Join-Path $marks 'windows.txt')); Linux = (Read-Text (Join-Path $marks 'linux.txt')) } }
+    }
+    function Get-Statuses($Run) { return @($Run.Json.suites | ForEach-Object { $_.status }) -join ' ' }
+
+    try {
+        & git init --bare --quiet $repository
+        & git config --file (Join-Path $repository 'config') core.bare false
+        foreach ($name in $settings.Keys) { [Environment]::SetEnvironmentVariable($name, $settings[$name]) }
+
+        # Nothing is run, built or written for a list, an unknown issue or a contradiction.
+        $run = Invoke-Runner @('-Issue', '26', '-List')
+        $listed = @($run.Lines | Where-Object { $_ -match '^  aln-' } | ForEach-Object { ($_ -replace '\)\s.*$', ')').Trim() }) -join '|'
+        Check ($run.Code -eq 0 -and $run.Lines[0] -eq 'Issue #26: Stand-in' -and $listed -eq 'aln-a-tests (Windows)|aln-b-tests --part (Windows)|aln-a-tests (Linux)|aln-b-tests --part (Linux)' -and $run.Lines[-1] -eq '4 suites') "-List names the suites of both platforms and no other: $($run.Text)"
+        $quiet = -not $run.Ninja -and -not $run.Wsl -and -not $run.Ran.Windows
+        foreach ($case in @(@('5'), 'no test is registered for issue #5'), @(@('26', '-Filter', 'aln-a'), 'cannot be used together'), @(@('26', '-Release'), 'cannot be used together'), @(@('26', '-Build', '-NoBuild'), 'cannot be used together'), @(@('GPU'), 'Issue'), @(@('0'), 'Issue')) {
+            $run = Invoke-Runner (@('-Issue') + $case[0])
+            Check ($run.Code -ne 0 -and $run.Text.Contains($case[1])) "-Issue $($case[0] -join ' ') is refused with its reason: $($run.Text)"
+            $quiet = $quiet -and -not $run.Ninja -and -not $run.Wsl -and -not $run.Ran.Windows
+        }
+        Check ($quiet -and -not (Test-Path -LiteralPath $logs)) 'and none of these runs, builds or writes anything'
+
+        # Both platforms pass: three lines, one report.
+        $run = Invoke-Runner @('-Issue', '26') 'stale'
+        Check ($run.Code -eq 0 -and ($run.Lines[0..1] -join '|') -ceq 'PASS  Issue #26 | Windows PASS | Linux PASS|Checks 34 | Mutations 4/4' -and $run.Lines.Count -eq 3 -and $run.Lines[2] -ceq "Log: $logs\run_001\validation.log") "a passing issue is three lines, with the whole path: $($run.Text)"
+        Check ((Get-Statuses $run) -eq 'PASS PASS PASS PASS' -and $run.Json.totals.checks -eq 34 -and $run.Json.totals.suites -eq 4 -and $run.Json.totals.mutations -eq 4) 'the checks of each platform are counted once'
+        Check ((@($run.Json.platforms | ForEach-Object { "$($_.name) $($_.result)" }) -join '|') -eq 'Windows PASS|Linux PASS' -and (@($run.Json.suites | ForEach-Object { $_.platform }) -join ' ') -eq 'Windows Windows Linux Linux' -and $run.Json.selection.issue -eq 26 -and @($run.Json.suites[2].mutations).Count -eq 2 -and $run.Json.suites[2].mutations[1].id -eq 'two') 'summary.json has the platform and the counter-proofs of each suite'
+        $builds = @($run.Ninja -split "\r?\n" | Where-Object { $_ -match ' aln-[ab]-tests' -and $_ -notmatch ' -n ' })
+        Check ($builds.Count -eq 1 -and $builds[0] -match ' aln-a-tests$' -and $run.Wsl -match '(?m)/bin/bash /wsl/test-linux-targets\.sh build aln-a-tests aln-b-tests\s*$' -and $run.Wsl -match 'test-linux-targets\.sh run 900 aln-b-tests --part' -and $run.Wsl -notmatch 'Ubuntu-24|--fetch') "only the targets of the issue are built, on Windows only the stale one: $($run.Ninja) $($run.Wsl)"
+        Check ($run.Log.Contains('DETECTED two | ordered | expected: broken | observed: broken') -and $run.Log.Contains('arguments --part') -and $run.Log -match '004 aln-b-tests --part \(Linux\) \| PASS \| \S+ \| exit code 0 \| 7 checks' -and (Read-Text (Join-Path $run.Folder 'summary.txt')).Contains('Mutations       4 of 4 detected')) 'the log has the output, the platforms and the counter-proofs'
+        Check (@(Get-ChildItem -LiteralPath (Join-Path $run.Folder 'suites')).Count -eq 4) 'and each suite of each platform its own'
+
+        # -NoBuild compiles nothing on either side, and nothing that is not current runs.
+        $run = Invoke-Runner @('-Issue', '26', '-NoBuild')
+        Check ($run.Code -eq 0 -and $run.Lines[0] -ceq 'PASS  Issue #26 | Windows PASS | Linux PASS' -and $run.Wsl -match 'sh check aln-a-tests aln-b-tests' -and $run.Wsl -notmatch 'sh build' -and -not (Test-Path -LiteralPath (Join-Path $marks 'compiled'))) "-NoBuild runs current binaries: $($run.Text)"
+        Check ($run.Log.Contains('Previous comparable run:')) 'and is compared with the last run of the same issue'
+        $run = Invoke-Runner @('-Issue', '26', '-NoBuild') 'stale' 'stale'
+        Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Issue #26 | Windows FAIL | Linux FAIL' -and (Get-Statuses $run) -eq 'FAIL PASS FAIL PASS' -and $run.Json.suites[0].reason -like '*older than its sources*' -and $run.Json.suites[2].reason -like 'the Linux binary is older than its sources*') "a stale binary fails on both: $($run.Text)"
+        Check ($run.Ran.Windows -notmatch 'aln-a-tests' -and $run.Ran.Linux -notmatch 'aln-a-tests' -and $run.Wsl -notmatch 'sh build' -and -not (Test-Path -LiteralPath (Join-Path $marks 'compiled'))) 'and neither is run nor built'
+        Get-ChildItem -LiteralPath $built | Remove-Item
+        $run = Invoke-Runner @('-Issue', '27', '-NoBuild')
+        Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Issue #27 | Windows FAIL | Linux PASS' -and $run.Json.suites[0].reason -like 'no test binary*') "a missing Windows binary fails its platform: $($run.Text)"
+        Write-Binaries
+
+        # A failure of either platform, a time limit and a counter-proof nobody noticed each fail the issue.
+        $run = Invoke-Runner @('-Issue', '26', '-Detail') '' 'fails'
+        Check ($run.Code -eq 1 -and $run.Text.Contains('FAIL  Issue #26 | Windows PASS | Linux FAIL') -and $run.Text.Contains('Failed  aln-a-tests (Linux)') -and $run.Json.failures[0].reason -eq 'a.cpp:7: seats stay assigned' -and $run.Text.Contains('arguments --part')) "a Linux failure fails the issue, and -Detail shows the output: $($run.Text)"
+        $run = Invoke-Runner @('-Issue', '26') 'fails' 'slow'
+        Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Issue #26 | Windows FAIL | Linux FAIL' -and (Get-Statuses $run) -eq 'FAIL PASS TIMEOUT PASS') "a Windows failure and a Linux time limit are told apart: $($run.Text)"
+        $run = Invoke-Runner @('-Issue', '26') 'baseline' 'survives'
+        Check ($run.Code -eq 1 -and (Get-Statuses $run) -eq 'FAIL PASS FAIL PASS' -and $run.Lines -contains 'Reason  counter-proof two: SURVIVED, ordered' -and $run.Json.suites[2].exitCode -eq 0 -and $run.Log.Contains('SURVIVED two')) "a surviving counter-proof fails a suite that ended with 0: $($run.Text)"
+        Check ($run.Lines -contains 'Reason  counter-proof two: BASELINE FAILED, ordered' -and $run.Lines -contains 'Checks 34 | Mutations 2/4' -and $run.Json.suites[0].mutations[1].outcome -eq 'BASELINE FAILED') "and so does one whose check already fails without the mistake: $($run.Text)"
+        Check ((Read-Text (Join-Path $run.Folder 'summary.txt')).Contains('Mutations       2 of 4 detected | BASELINE FAILED 1 | SURVIVED 1')) 'the summary tells them apart'
+        $run = Invoke-Runner @('-Issue', '26') 'forgets'
+        Check ($run.Code -eq 1 -and $run.Lines -contains 'Reason  only 1 of 2 counter-proofs ran') "so does one that did not run: $($run.Text)"
+
+        # Linux that cannot run is not validated, whatever Windows did.
+        $run = Invoke-Runner @('-Issue', '26') '' 'none'
+        Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Issue #26 | Windows PASS | Linux NOT VALIDATED' -and $run.Lines -contains 'Failed  Linux' -and $run.Lines -contains 'Not run  2 suites') "without UbuntuBuild the issue does not pass: $($run.Text)"
+        Check ((Get-Statuses $run) -eq 'PASS PASS NOT RUN NOT RUN' -and $run.Json.totals.failures -eq 1 -and $run.Json.suites[2].reason -like 'WSL distribution UbuntuBuild does not exist*' -and $run.Wsl -notmatch 'exec') 'for one reason, and no other distribution is used'
+
+        # A target that does not build is one failure, and its suite is not run.
+        $run = Invoke-Runner @('-Issue', '26') '' 'broken'
+        Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Issue #26 | Windows PASS | Linux FAIL' -and $run.Lines -contains 'Failed  build of the Linux test targets' -and $run.Lines -contains 'Reason  src/linux.cpp:3: no member named ''seat''') "a Linux compile error has its file and line: $($run.Text)"
+        Check ((Get-Statuses $run) -eq 'PASS PASS NOT BUILT PASS' -and $run.Json.totals.failures -eq 1 -and $run.Ran.Linux -notmatch 'aln-a-tests') 'and is counted once'
+        $run = Invoke-Runner @('-Issue', '26') 'broken'
+        Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Issue #26 | Windows FAIL | Linux PASS' -and (Get-Statuses $run) -eq 'NOT BUILT PASS PASS PASS' -and $run.Json.failures[0].reason -like 'src/made.cpp:12:*') "and so has a Windows one: $($run.Text)"
+
+        $run = Invoke-Runner @('-Issue', '28', '-Build', '-Jobs', '2')
+        Check ($run.Ninja -match '-j 2 aln-b-tests' -and $run.Wsl -match 'sh build --jobs 2 --fetch aln-b-tests') "-Build and -Jobs reach both platforms: $($run.Ninja) $($run.Wsl)"
+        Check ($run.Code -eq 1 -and $run.Lines -contains 'Failed  prepared game builds' -and $run.Log.Contains('game\prepared\CUSA00062-1.06\stream.dat')) "a missing game build of the issue is a failure: $($run.Text)"
+        $run = Invoke-Runner @('-Issue', '28', '-SkipGameData')
+        Check ($run.Code -eq 0) "unless -SkipGameData says so: $($run.Text)"
+
+        $history = Read-Text $historyFile | ConvertFrom-Json
+        $keys = @($history.runs.PSObject.Properties | ForEach-Object { $_.Name })
+        Check (@($keys | Where-Object { $_ -match '^issue=(26|28)\|' }).Count -eq $keys.Count -and @($history.suites.PSObject.Properties | Where-Object { $_.Name -notmatch ' \((Windows|Linux)\)' }).Count -eq 0) "each issue and platform has its own history: $($keys -join ', ')"
+
+        # -Filter still selects by text in the whole table, and never the Linux half.
+        $run = Invoke-Runner @('-Filter', 'issue #26', '-List')
+        Check ($run.Code -eq 0 -and $run.Lines[-1] -eq '2 suites' -and $run.Text -notmatch '\(Linux\)|\(Windows\)' -and $run.Text.Contains('aln-issue26-trace-tests')) "-Filter is unchanged: $($run.Text)"
+
+        $everything = @(Get-ChildItem -LiteralPath $logs -Recurse -File | ForEach-Object { Read-Text $_.FullName }) -join "`n"
+        Check (-not $everything.Contains($work)) 'no report names this folder'
+    } finally { foreach ($name in $before.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name]) } }
+} finally {
+    Remove-TestTempDirectory $fixture
+}
+
+Write-Host "$script:checks checks, $script:failures failed"
+exit $(if ($script:failures) { 1 } else { 0 })

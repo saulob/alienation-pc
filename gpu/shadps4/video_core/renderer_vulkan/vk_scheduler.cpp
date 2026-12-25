@@ -317,6 +317,7 @@ void Scheduler::WaitHostCopies() {
     }
     AlnStats::WaitTimer timer{AlnStats::copy_threads_wait_ns};
     AlnCopyPool::WaitAsync();
+    ++host_copy_epoch;
 }
 
 void Scheduler::KickRecording(bool force, std::source_location origin) {

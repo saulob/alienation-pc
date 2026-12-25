@@ -538,6 +538,38 @@ target_include_directories(aln-gpu-crash-trace-tests PRIVATE gpu/shim gpu/shadps
 target_compile_definitions(aln-gpu-crash-trace-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(aln-gpu-crash-trace-tests PRIVATE alngpu)
 
+# Issue #26 (tools/test.ps1 -Issue 26): the spawn loop passes, the order of CP DMA writes and the dispatch history of the GPU
+# crash trace, each against generated copies with one change that the tests have to notice; not part of the default build.
+set(ISSUE26_GENERATED ${CMAKE_BINARY_DIR}/generated/issue26)
+function(aln_issue26_mutants kind)
+    list(TRANSFORM ARGN PREPEND ${CMAKE_SOURCE_DIR}/)
+    add_custom_command(OUTPUT ${ISSUE26_GENERATED}/${kind}_mutants.cpp
+        COMMAND ${CMAKE_COMMAND} -DKIND=${kind} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+                -DOUTPUT=${ISSUE26_GENERATED}/${kind}_mutants.cpp -P ${CMAKE_SOURCE_DIR}/tests/issue26_mutants.cmake
+        DEPENDS ${CMAKE_SOURCE_DIR}/tests/issue26_mutants.cmake ${ARGN}
+        COMMENT "Generating the issue #26 counter-proofs (${kind})"
+        VERBATIM)
+endfunction()
+aln_issue26_mutants(spawn gpu/shadps4/shader_recompiler/ir/passes/spawn_loop_bound.cpp)
+aln_issue26_mutants(trace gpu/shim/common/gpu_trace.h gpu/shim/common/gpu_trace.cpp)
+aln_issue26_mutants(dma gpu/shadps4/video_core/buffer_cache/pending_guest_reads.h)
+
+add_executable(aln-issue26-shader-tests EXCLUDE_FROM_ALL tests/issue26_shader_tests.cpp
+    tests/issue26_dma_tests.cpp ${ISSUE26_GENERATED}/spawn_mutants.cpp ${ISSUE26_GENERATED}/dma_mutants.cpp)
+set_target_properties(aln-issue26-shader-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-issue26-shader-tests PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
+    gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+target_compile_definitions(aln-issue26-shader-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(aln-issue26-shader-tests PRIVATE alngpu $<$<BOOL:${WIN32}>:onecore>)
+
+add_executable(aln-issue26-trace-tests EXCLUDE_FROM_ALL tests/issue26_trace_tests.cpp gpu/shim/common/gpu_trace.cpp
+    ${ISSUE26_GENERATED}/trace_mutants.cpp)
+set_target_properties(aln-issue26-trace-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-issue26-trace-tests PRIVATE gpu/shim gpu/shadps4 src tests)
+target_compile_definitions(aln-issue26-trace-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(aln-issue26-trace-tests PRIVATE -Wall -Wextra)
+target_link_libraries(aln-issue26-trace-tests PRIVATE Threads::Threads)
+
 # Focused tests of the local VK_EXT_device_fault vendor binary artifact (tools/test.ps1); no Vulkan device.
 add_executable(aln-gpu-fault-artifact-tests EXCLUDE_FROM_ALL tests/gpu_fault_artifact_tests.cpp
     src/gpu_fault_artifact.c)

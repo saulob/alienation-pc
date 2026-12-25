@@ -1365,7 +1365,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     const vk::Pipeline handle = pipeline->Handle();
     const vk::Buffer args = buffer->Handle();
     const u64 args_offset = base;
-    pipeline->TraceUse(Common::GpuTrace::IndirectGroups);
+    pipeline->TraceUse(Common::GpuTrace::PackIndirect(address + offset));
     const bool bind_pipeline = scheduler.GetBoundState().BindComputePipeline(handle);
     if (draw_profile.Due()) {
         draw_profile.Add(UsesGds(cs) ? AlnDrawLoad::Kind::GdsDispatch : AlnDrawLoad::Kind::Dispatch, cs.pgm_hash, 0, 0);
@@ -3455,6 +3455,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
     if (!is_gds) {
         texture_cache.ClearMeta(address);
         if (!buffer_cache.IsRegionGpuModified(address, num_bytes)) {
+            buffer_cache.WaitPendingReads(address, num_bytes);
             u32* buffer = std::bit_cast<u32*>(address);
             std::fill(buffer, buffer + (num_bytes / sizeof(u32)), value);
             return;
@@ -3486,6 +3487,7 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {
             // Both buffers were not transferred to GPU yet. Can safely copy in host memory.
+            buffer_cache.WaitPendingReads(dst, num_bytes);
             std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
             return;
         }

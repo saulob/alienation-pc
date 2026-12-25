@@ -7,6 +7,8 @@
 
 namespace Shader {
 struct Info;
+struct Profile;
+struct RuntimeInfo;
 }
 
 namespace Shader::IR {
@@ -19,16 +21,25 @@ namespace Shader::Optimization {
 /// returned index is below a fixed budget, so a huge emitter count keeps a dispatch appending to
 /// a spent budget for seconds. Once a lane's append returns an index at or above the budget, its
 /// next append adds everything the lane has left and the loop ends: accepted particles and the
-/// final counter value are those of the original loop. Returns how many loops were bounded.
+/// final counter value are those of the original loop. A loop whose random state is read later, or
+/// that appends under a condition, ends early only when its lane alone still wants more than the
+/// whole budget: its own particles are the same. One that appends under a condition also ends once
+/// no draw can meet the condition or its random state repeats without an append. Returns how many
+/// loops were bounded.
 u32 BoundSpawnAppendLoops(IR::Program& program);
+
+/// A 64-lane wave finishes an append on every lane before the next instruction. On narrower
+/// subgroups a lane that reads the counter back could run before the rest of its group appended, so
+/// the group meets at a barrier first. Returns how many barriers were placed.
+u32 OrderWaveAppends(IR::Program& program, const RuntimeInfo& runtime_info, const Profile& profile);
 
 /// The line a normal log carries for each shader translation that bounded a loop.
 std::string SpawnLoopBoundNotice(u64 pgm_hash, u32 loops);
 
-inline constexpr u32 SpawnLoopShaderRevision = 3;
+inline constexpr u32 SpawnLoopShaderRevision = 4;
 
-/// Nonzero for shaders the pass may change (compute shaders that use GDS): SPIR-V they cached
-/// before the pass must not be reused.
+/// Nonzero for shaders these passes may change (compute shaders that use GDS): SPIR-V they cached
+/// before the passes must not be reused.
 u32 SpawnLoopBoundRevision(const Info& info);
 
 } // namespace Shader::Optimization

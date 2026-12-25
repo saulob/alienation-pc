@@ -11,6 +11,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -79,7 +80,7 @@ char dispatch_summary[384];
 constexpr u32 ComputePerSet = 256;
 constexpr u32 GraphicsPerSet = 64;
 constexpr u32 GraphicsPrinted = 16;
-constexpr u32 DispatchesPerSet = 32;
+constexpr u32 DispatchesPrinted = 32;
 constexpr u32 DmaPerSet = 16;
 constexpr u32 KeptSets = 32;
 constexpr u32 TrackedHeaps = 16;
@@ -89,8 +90,14 @@ struct GraphicsUse {
     std::atomic<u64> vs{}, gs{}, ps{};
 };
 
+struct ComputeUse {
+    std::atomic<u64> cs{};
+    std::atomic<u32> revision{};
+};
+
 struct DispatchUse {
     std::atomic<u64> cs{}, groups{};
+    std::atomic<bool> barrier{};
 };
 
 struct AtomicResourceUse {
@@ -113,7 +120,7 @@ struct ShaderSet {
     std::atomic<u32> compute_count{};
     std::atomic<u32> graphics_count{};
     std::atomic<u64> dispatch_count{};
-    std::array<std::atomic<u64>, ComputePerSet> compute{};
+    std::array<ComputeUse, ComputePerSet> compute{};
     std::array<GraphicsUse, GraphicsPerSet> graphics{};
     std::array<DispatchUse, DispatchesPerSet> dispatches{};
     std::atomic<u32> dma_count{};
@@ -158,6 +165,22 @@ void CopyResourceUse(AtomicResourceUse& to, const ResourceUse& from) noexcept {
     to.info.store(from.info, std::memory_order_relaxed);
 }
 
+void CopyShaderUses(ShaderSet& to, const ShaderSet& from) noexcept {
+    const u32 compute = from.compute_count.load(std::memory_order_relaxed);
+    for (u32 i = 0; i < std::min(compute, ComputePerSet); ++i) {
+        CopyRelaxed(to.compute[i].cs, from.compute[i].cs);
+        CopyRelaxed(to.compute[i].revision, from.compute[i].revision);
+    }
+    const u64 dispatches = from.dispatch_count.load(std::memory_order_relaxed);
+    for (u32 i = 0; i < std::min<u64>(dispatches, DispatchesPerSet); ++i) {
+        CopyRelaxed(to.dispatches[i].cs, from.dispatches[i].cs);
+        CopyRelaxed(to.dispatches[i].groups, from.dispatches[i].groups);
+        CopyRelaxed(to.dispatches[i].barrier, from.dispatches[i].barrier);
+    }
+    to.compute_count.store(compute, std::memory_order_relaxed);
+    to.dispatch_count.store(dispatches, std::memory_order_relaxed);
+}
+
 ResourceUse ReadResourceUse(const AtomicResourceUse& use) noexcept {
     ResourceUse out;
     out.kind = use.kind.load(std::memory_order_relaxed);
@@ -199,28 +222,19 @@ void ClearResourceSnapshot(ResourceSnapshot& snapshot) noexcept {
 }
 
 void CopyShaderSet(ShaderSet& to, const ShaderSet& from) noexcept {
-    const u32 compute = from.compute_count.load(std::memory_order_relaxed);
-    for (u32 i = 0; i < std::min(compute, ComputePerSet); ++i) {
-        CopyRelaxed(to.compute[i], from.compute[i]);
-    }
+    CopyShaderUses(to, from);
     const u32 graphics = from.graphics_count.load(std::memory_order_relaxed);
     for (u32 i = 0; i < std::min(graphics, GraphicsPerSet); ++i) {
         CopyRelaxed(to.graphics[i].vs, from.graphics[i].vs);
         CopyRelaxed(to.graphics[i].gs, from.graphics[i].gs);
         CopyRelaxed(to.graphics[i].ps, from.graphics[i].ps);
     }
-    for (u32 i = 0; i < DispatchesPerSet; ++i) {
-        CopyRelaxed(to.dispatches[i].cs, from.dispatches[i].cs);
-        CopyRelaxed(to.dispatches[i].groups, from.dispatches[i].groups);
-    }
     const u32 dma = from.dma_count.load(std::memory_order_relaxed);
     for (u32 i = 0; i < std::min(dma, DmaPerSet); ++i) {
         CopyRelaxed(to.dma[i], from.dma[i]);
     }
-    to.compute_count.store(compute, std::memory_order_relaxed);
     to.graphics_count.store(graphics, std::memory_order_relaxed);
     to.dma_count.store(dma, std::memory_order_relaxed);
-    CopyRelaxed(to.dispatch_count, from.dispatch_count);
     CopyResourceSnapshot(to.first_resources, from.first_resources);
     CopyResourceSnapshot(to.last_resources, from.last_resources);
     CopyRelaxed(to.commands, from.commands);
@@ -266,28 +280,19 @@ void KeepRecordedShaders(u64 tick) noexcept {
         PreserveEarliest(set);
     }
     set.tick.store(0, std::memory_order_relaxed);
-    const u32 compute = recording_set.compute_count.load(std::memory_order_relaxed);
-    for (u32 i = 0; i < std::min(compute, ComputePerSet); ++i) {
-        CopyRelaxed(set.compute[i], recording_set.compute[i]);
-    }
+    CopyShaderUses(set, recording_set);
     const u32 graphics = recording_set.graphics_count.load(std::memory_order_relaxed);
     for (u32 i = 0; i < std::min(graphics, GraphicsPerSet); ++i) {
         CopyRelaxed(set.graphics[i].vs, recording_set.graphics[i].vs);
         CopyRelaxed(set.graphics[i].gs, recording_set.graphics[i].gs);
         CopyRelaxed(set.graphics[i].ps, recording_set.graphics[i].ps);
     }
-    for (u32 i = 0; i < DispatchesPerSet; ++i) {
-        CopyRelaxed(set.dispatches[i].cs, recording_set.dispatches[i].cs);
-        CopyRelaxed(set.dispatches[i].groups, recording_set.dispatches[i].groups);
-    }
     const u32 dma = recording_set.dma_count.load(std::memory_order_relaxed);
     for (u32 i = 0; i < std::min(dma, DmaPerSet); ++i) {
         CopyRelaxed(set.dma[i], recording_set.dma[i]);
     }
-    set.compute_count.store(compute, std::memory_order_relaxed);
     set.graphics_count.store(graphics, std::memory_order_relaxed);
     set.dma_count.store(dma, std::memory_order_relaxed);
-    CopyRelaxed(set.dispatch_count, recording_set.dispatch_count);
     CopyResourceSnapshot(set.first_resources, recording_set.first_resources);
     CopyResourceSnapshot(set.last_resources, recording_set.last_resources);
     CopyRelaxed(set.commands, recording_set.commands);
@@ -312,7 +317,11 @@ void KeepRecordedShaders(u64 tick) noexcept {
 
 void PrintGroups(char* out, size_t size, u64 groups) noexcept {
     if (groups & IndirectGroups) {
-        std::snprintf(out, size, "indirect");
+        if (const u64 address = groups & IndirectAddressMask) {
+            std::snprintf(out, size, "indirect@%#llx", (unsigned long long)address);
+        } else {
+            std::snprintf(out, size, "indirect");
+        }
         return;
     }
     std::snprintf(out, size, "%llux%llux%llu", (unsigned long long)(groups & 0x1FFFFF),
@@ -320,15 +329,55 @@ void PrintGroups(char* out, size_t size, u64 groups) noexcept {
                   (unsigned long long)((groups >> 42) & 0x1FFFFF));
 }
 
-void PrintShaderSet(const ShaderSet& set) noexcept {
+// In the order they were recorded. Group counts of an indirect dispatch never reach the CPU.
+void PrintDispatches(const ShaderSet& set, u32 limit) noexcept {
+    const u64 dispatches = set.dispatch_count.load(std::memory_order_relaxed);
+    if (dispatches == 0) {
+        return;
+    }
+    const u64 shown = std::min<u64>(dispatches, std::min(limit, DispatchesPerSet));
+    const u64 first = dispatches - shown;
+    aln_log_linef(stderr, "GPU trace:   dispatches %llu..%llu of %llu (oldest first):",
+                  (unsigned long long)first + 1, (unsigned long long)dispatches,
+                  (unsigned long long)dispatches);
+    u32 indirect = 0, barriers = 0;
+    for (u64 i = first; i < dispatches; i += 4) {
+        char line[256];
+        int used = std::snprintf(line, sizeof(line), "GPU trace:    ");
+        for (u64 j = i; j < std::min(i + 4, dispatches); ++j) {
+            const DispatchUse& use = set.dispatches[j % DispatchesPerSet];
+            const u64 packed = use.groups.load(std::memory_order_relaxed);
+            const bool barrier = use.barrier.load(std::memory_order_relaxed);
+            char groups[48];
+            PrintGroups(groups, sizeof(groups), packed);
+            used += std::snprintf(line + used, sizeof(line) - size_t(used), " cs %#010llx %s%s",
+                                  (unsigned long long)use.cs.load(std::memory_order_relaxed), groups,
+                                  barrier ? " *" : "");
+            indirect += (packed & IndirectGroups) ? 1 : 0;
+            barriers += barrier ? 1 : 0;
+        }
+        aln_log_line(stderr, line);
+    }
+    if (indirect || barriers || first) {
+        aln_log_linef(stderr,
+                      "GPU trace:   of these %llu: %u indirect (group counts unknown to the CPU), %u after a "
+                      "barrier (*); %llu older omitted",
+                      (unsigned long long)shown, indirect, barriers, (unsigned long long)first);
+    }
+}
+
+void PrintShaderSet(const ShaderSet& set, u32 dispatch_limit = DispatchesPrinted) noexcept {
     const u32 compute = set.compute_count.load(std::memory_order_relaxed);
     const u32 compute_kept = std::min(compute, ComputePerSet);
     for (u32 i = 0; i < compute_kept; i += 8) {
-        char line[160];
+        char line[288];
         int used = std::snprintf(line, sizeof(line), "GPU trace:   cs");
         for (u32 j = i; j < std::min(i + 8, compute_kept); ++j) {
             used += std::snprintf(line + used, sizeof(line) - size_t(used), " %#010llx",
-                                  (unsigned long long)set.compute[j].load(std::memory_order_relaxed));
+                                  (unsigned long long)set.compute[j].cs.load(std::memory_order_relaxed));
+            if (const u32 revision = set.compute[j].revision.load(std::memory_order_relaxed)) {
+                used += std::snprintf(line + used, sizeof(line) - size_t(used), "_r%u", revision);
+            }
         }
         aln_log_line(stderr, line);
     }
@@ -360,26 +409,7 @@ void PrintShaderSet(const ShaderSet& set) noexcept {
         }
         aln_log_line(stderr, line);
     }
-    const u64 dispatches = set.dispatch_count.load(std::memory_order_relaxed);
-    if (dispatches == 0) {
-        return;
-    }
-    const u64 first = dispatches > DispatchesPerSet ? dispatches - DispatchesPerSet : 0;
-    aln_log_linef(stderr, "GPU trace:   dispatches %llu..%llu of %llu (oldest first):",
-                  (unsigned long long)first + 1, (unsigned long long)dispatches,
-                  (unsigned long long)dispatches);
-    for (u64 i = first; i < dispatches; i += 4) {
-        char line[192];
-        int used = std::snprintf(line, sizeof(line), "GPU trace:    ");
-        for (u64 j = i; j < std::min(i + 4, dispatches); ++j) {
-            const DispatchUse& use = set.dispatches[j % DispatchesPerSet];
-            char groups[48];
-            PrintGroups(groups, sizeof(groups), use.groups.load(std::memory_order_relaxed));
-            used += std::snprintf(line + used, sizeof(line) - size_t(used), " cs %#010llx %s",
-                                  (unsigned long long)use.cs.load(std::memory_order_relaxed), groups);
-        }
-        aln_log_line(stderr, line);
-    }
+    PrintDispatches(set, dispatch_limit);
 }
 
 u32 PipelineCount(const ShaderSet& set) noexcept {
@@ -508,7 +538,7 @@ void PrintUnfinishedShaders(u64 submitted, u64 completed) noexcept {
                       (unsigned long long)set.dispatch_count.load(std::memory_order_relaxed));
         const bool detailed = found <= UnfinishedPrinted || i == 0 || i + 1 == found;
         if (detailed) {
-            PrintShaderSet(set);
+            PrintShaderSet(set, i == 0 ? DispatchesPerSet : DispatchesPrinted);
             if (i == 0 && found > 1) {
                 PrintRemainingGraphics(set, GraphicsPrinted);
             }
@@ -901,7 +931,8 @@ void NoteShaders(PipelineKind kind, u64 first, u64 second, u64 third) noexcept {
     if (kind == PipelineKind::Compute) {
         const u32 index = recording_set.compute_count.fetch_add(1, std::memory_order_relaxed);
         if (index < ComputePerSet) {
-            recording_set.compute[index].store(first, std::memory_order_relaxed);
+            recording_set.compute[index].cs.store(first, std::memory_order_relaxed);
+            recording_set.compute[index].revision.store(u32(second), std::memory_order_relaxed);
         }
         return;
     }
@@ -924,8 +955,12 @@ void NoteDmaShader(u64 hash) noexcept {
 
 void NoteResources(PipelineKind kind, const ResourceUse* uses, u32 count, bool barrier,
                    u64 bind_generation) noexcept {
-    (void)kind;
     recording_set.commands.fetch_add(1, std::memory_order_relaxed);
+    const u64 dispatches = recording_set.dispatch_count.load(std::memory_order_relaxed);
+    if (kind == PipelineKind::Compute && barrier && dispatches != 0) {
+        recording_set.dispatches[(dispatches - 1) % DispatchesPerSet].barrier.store(
+            true, std::memory_order_relaxed);
+    }
     FillResourceSnapshot(recording_set.last_resources, uses, count, barrier, bind_generation);
     if (recording_set.first_resources.count.load(std::memory_order_relaxed) == 0 && count != 0) {
         FillResourceSnapshot(recording_set.first_resources, uses, count, barrier, bind_generation);
@@ -1031,6 +1066,20 @@ void ThreadName(u32 tid, char* out, size_t size) noexcept {
         LocalFree(description);
     }
     CloseHandle(thread);
+#else
+    char path[48];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%u/comm", tid);
+    const int file = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (file < 0) {
+        return;
+    }
+    char name[32];
+    const ssize_t length = ::read(file, name, sizeof(name));
+    ::close(file);
+    if (length > 1) {
+        name[length - 1] = '\0'; // over the newline
+        CopyBounded(out, size, name);
+    }
 #endif
 }
 
@@ -1075,6 +1124,7 @@ void SetLastDispatch(u64 cs, u64 groups) noexcept {
     DispatchUse& use = recording_set.dispatches[index % DispatchesPerSet];
     use.cs.store(cs, std::memory_order_relaxed);
     use.groups.store(groups, std::memory_order_relaxed);
+    use.barrier.store(false, std::memory_order_relaxed);
 }
 
 void SetDispatchSummary(const char* summary) noexcept {

@@ -22,6 +22,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/download_batch.h"
 #include "video_core/buffer_cache/fault_manager.h"
+#include "video_core/buffer_cache/pending_guest_reads.h"
 #include "video_core/buffer_cache/range_set.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -131,6 +132,10 @@ public:
     /// dropping the GPU data they replace instead of downloading it; false when nothing was written.
     bool OverwriteGpuPages(VAddr device_addr, std::span<const u8> bytes);
 
+    /// Recording thread, before it writes guest memory itself: waits only when a copy of an
+    /// earlier upload has yet to read the range.
+    void WaitPendingReads(VAddr device_addr, u64 size);
+
     /// Finds a buffer for the specified region.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
                                                              bool is_written,
@@ -224,6 +229,7 @@ private:
     /// aln: batched small copies on the copy threads (AlnCopyPool::QueueCopy).
     static void RunGuestCopy(const AlnCopyPool::Item& item);
     void SmallGuestCopy(const AlnCopyPool::Item& item);
+    void NotePendingRead(VAddr device_addr, u64 size);
 
     const Buffer* UploadCopies(const Buffer* arena, std::span<vk::BufferCopy> copies,
                                size_t total_size_bytes);
@@ -249,6 +255,7 @@ private:
     StreamBuffer stream_buffer;
     Buffer gds_buffer;
     RangeSet gpu_modified_ranges;
+    PendingGuestReads pending_guest_reads; ///< of the thread that records
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;

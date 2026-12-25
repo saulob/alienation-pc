@@ -1,0 +1,31 @@
+{
+  "issues": [
+    {
+      "number": 26,
+      "title": "GPU device lost in heavy combat",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue26-shader-tests",
+          "description": "particle spawn loops end with the pool or without progress, wave64 appends stay in order in the SPIR-V and give the console's group counts, uploads precede later CP DMA writes, the report's 40 compute shaders in each prepared build",
+          "mutations": 30
+        },
+        {
+          "target": "aln-issue26-trace-tests",
+          "description": "device lost report: all 40 dispatches of the unfinished submission in order, indirect ones, barriers and revisions",
+          "mutations": 8
+        },
+        {
+          "target": "aln-spawn-loop-bound-tests",
+          "arguments": ["--issue26"],
+          "description": "issue #10: the spawn loops bounded before stay bounded with the same particles, slots and counters, and old cached SPIR-V is refused"
+        },
+        {
+          "target": "aln-gpu-crash-trace-tests",
+          "arguments": ["--issue26"],
+          "description": "device lost report: separate timelines, whole lines, the earliest unfinished submission, bounded size"
+        }
+      ]
+    }
+  ]
+}

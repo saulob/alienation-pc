@@ -208,6 +208,8 @@ in a checkout on a Windows drive start them with `bash` (`bash tools/build.sh`),
 | --- | --- |
 | `tools/build.sh` | fetches `gpu/deps.txt`, builds `build/cmake/linux/bin/alienation` (RelWithDebInfo, like Windows); `--config Release` builds `build/cmake/linux-release/bin/alienation` |
 | `tools/build.sh --test` | the Linux test gate: every portable suite, a check that every test target is run, the Python suites (Python 3.9+), the lobby tests and the online HLE test on a loopback lobby (Node.js 22.13+), `git diff --check` in a checkout, and the platform parity summary; non-zero on any failure or missing dependency |
+| `tools/build.sh --target <name>` | builds only that target (repeat it for more) without the loader; `--jobs N` limits the workers and `--no-fetch` stops instead of fetching a missing dependency |
+| `tools/test-linux-targets.sh build\|check\|run` | builds, checks or runs single test programs of `build/cmake/linux`; the Linux half of `tools\test.ps1 -Issue <number>` on Windows |
 | `packaging/linux/test-deps.sh CHECKOUT` | prepares the Python environment and the Node.js that `--test` needs; run once, needs network access |
 | `tests/ubuntubuild_tests.sh` | checks these scripts themselves with synthetic files and fake commands: no build, network or shared environment; part of `--test` and, on Windows, of `tools\test.ps1 -Filter UbuntuBuild` |
 | `tools/package-linux.sh` | builds Release in `build/cmake/linux-release`, refuses a RelWithDebInfo or stale build, then writes `dist/AlienationPC-v<version>-x86_64.AppImage` and `.sha256`; debug symbols in `dist/<name>-symbols/`, not packaged |
@@ -219,7 +221,8 @@ in a checkout on a Windows drive start them with `bash` (`bash tools/build.sh`),
 `UbuntuBuild` is an Ubuntu 20.04 distribution provisioned once for several projects (`ubuntu-build/docs/MIGRATION.md`;
 `ub-doctor` checks it). Inside it the scripts above enter `ub-run --project aln --config <config>` themselves, with their
 arguments and exit code unchanged: `release` for the packagers and the AppImage runtime, `test` for `tools/build.sh`,
-`tools/test-linux-launcher.sh` and `packaging/linux/test-deps.sh`. `ub-run` gives a build:
+`tools/test-linux-targets.sh`, `tools/test-linux-launcher.sh` and `packaging/linux/test-deps.sh`. `ub-run` gives a
+build:
 
 - one work folder per project and configuration (`$UB_WORK`), where `tools/package-release-linux.sh` mirrors the sources,
   with one build at a time in it, at most 4 workers and a private `TMPDIR` removed at the end;

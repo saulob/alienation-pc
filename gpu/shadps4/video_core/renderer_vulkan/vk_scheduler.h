@@ -898,6 +898,11 @@ public:
     /// submission that reads them. Waits for all.
     void WaitHostCopies();
 
+    /// Changes when WaitHostCopies() returns: copies noted under an older value are done.
+    [[nodiscard]] u64 HostCopyEpoch() const noexcept {
+        return host_copy_epoch;
+    }
+
     /// Runs `copy` on the recording thread in order with the commands (the thread spins for
     /// work anyway, so small copies cost no wakeup); WaitHostCopies() covers it.
     template <typename Func>
@@ -1046,6 +1051,7 @@ private:
     bool recorder_sleeping = false; ///< waiting on recorder_cv (guarded by recorder_mutex)
     bool direct_mode = false; ///< the command buffer is recorded on the caller's thread
     u64 host_copies_issued = 0;
+    u64 host_copy_epoch = 0;
     std::atomic<u64> host_copies_done{0};
     std::atomic<u64> deferred_signals_issued{0}; ///< by the thread recording (A or B)
     std::shared_ptr<std::atomic<u64>> deferred_signals_done =

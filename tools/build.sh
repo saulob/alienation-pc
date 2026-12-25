@@ -6,6 +6,8 @@
 #   tools/build.sh --config Release   build build/cmake/linux-release/bin/alienation
 #   tools/build.sh --clean    delete the selected build directory first
 #   tools/build.sh --test     also build and run the portable focused tests (the Linux counterpart of tools/test.ps1)
+#   tools/build.sh --target T build only the target T, again for more, and not the loader (tools/test-linux-targets.sh)
+#   tools/build.sh --no-fetch stop when a dependency of gpu/deps.txt is missing or outdated instead of fetching it
 #   tools/build.sh --jobs N   at most N build workers (ninja -j N); default: ninja's own choice
 #   tools/build.sh --run [args...]   start the loader that was just built (arguments after --run go to it)
 #
@@ -19,22 +21,25 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/tools/_linux_env.sh"
 require_ub_run
 config=RelWithDebInfo
-clean=0 test=0 run=0 jobs=()
+clean=0 test=0 run=0 fetch=1 jobs=() only=()
 loader_args=()
 while (($#)); do
     case $1 in
         --config) config=${2:?--config needs RelWithDebInfo or Release}; shift ;;
         --clean) clean=1 ;;
         --test) test=1 ;;
+        --target) only+=("${2:?--target needs a name}"); shift ;;
+        --no-fetch) fetch=0 ;;
         --jobs) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || { echo '--jobs needs a positive number' >&2; exit 2; }; jobs=(-j "$2"); shift ;;
         --run) run=1; shift; loader_args=("$@"); break ;;
-        -h|--help) sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
     shift
 done
 step() { printf '\n==> %s\n' "$*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
+if ((${#only[@]} && (test || run))); then echo '--target builds only what it names: not with --test or --run' >&2; exit 2; fi
 
 case $config in
     RelWithDebInfo) build_dir=$root/build/cmake/linux ;;
@@ -148,6 +153,7 @@ while read -r path url commit; do
     expected=$commit
     [[ -n $fingerprint ]] && expected=$commit$'\n'$fingerprint
     [[ -f $dir/.aln_commit && $(<"$dir/.aln_commit") == "$expected" ]] && continue
+    ((fetch)) || die "gpu/$path is missing or outdated and --no-fetch was given"
     echo "Fetching $path (${commit:0:7})"
     rm -rf "$dir"
     mkdir -p "$dir"
@@ -171,11 +177,15 @@ if ! grep -qs "CMAKE_BUILD_TYPE:STRING=$config" "$build_dir/CMakeCache.txt" || [
 fi
 step 'Building'
 targets=(alienation)
-tests=(aln-image-format-tests aln-custom-value-guard-tests aln-resolution-patch-tests aln-frame-pacing-tests aln-gameplay-frame-rate-tests aln-runtime-tests aln-sigpipe-tests aln-fault-signal-tests aln-runtime-overlay-tests aln-savedata-tests aln-stall-diag-tests aln-content-tests aln-addon-install-tests aln-np-tests aln-online-status-tests aln-online-view-tests aln-rankings-tests aln-unx-tests aln-abi-probe-tests aln-score-tests aln-local-pad-tests aln-controller-prompts-tests aln-true-ultrawide-tests aln-exit-game-tests aln-exit-game-menu-tests aln-store-shortcut-tests aln-unx-assignments-tests aln-text-fix-tests aln-menu-buttons-tests aln-options-shortcut-tests aln-cheats-tests aln-script-hook-tests aln-skip-intro-tests aln-stepper-diag-tests aln-module-history-tests aln-rtc-tests aln-ime-keyboard-tests aln-json2-tests aln-thread-cancel-tests aln-guest-wait-chain-tests aln-avplayer-thread-tests aln-tiling-tests aln-gds-lane-offset-tests aln-spawn-loop-bound-tests aln-gpu-crash-trace-tests aln-gpu-fault-artifact-tests aln-gpu-recording-tests aln-pipeline-cache-tests aln-renderer-selection-tests aln-opengl-backend-tests aln-opengl-perf-tests aln-cursor-tests aln-window-tests aln-sdl-compat-tests aln-present-tests aln-trophy-tests aln-incident-tests aln-paths-tests aln-game-install-tests aln-recomplauncher-tests aln-build-diagnostics-tests aln-update-tests aln-update-network-tests aln-audio-backlog-tests aln-texel-readback-tests aln-buffer-arena-tests aln-gpu-write-through-tests aln-gpu-readback-tests aln-visual-diag-tests aln-perf-monitor-tests aln-gpu-write-through-settings-tests aln-command-snapshot-tests aln-device-lost-tests aln-launcher-renderer-tests aln-launcher-startup-tests aln-launcher-ui-tests aln-render-lifetime-tests aln-shader-interface-tests aln-video-frame-tests aln-wave64-lowering-tests aln-shader-translate-tests)
+tests=(aln-image-format-tests aln-custom-value-guard-tests aln-resolution-patch-tests aln-frame-pacing-tests aln-gameplay-frame-rate-tests aln-runtime-tests aln-sigpipe-tests aln-fault-signal-tests aln-runtime-overlay-tests aln-savedata-tests aln-stall-diag-tests aln-content-tests aln-addon-install-tests aln-np-tests aln-online-status-tests aln-online-view-tests aln-rankings-tests aln-unx-tests aln-abi-probe-tests aln-score-tests aln-local-pad-tests aln-controller-prompts-tests aln-true-ultrawide-tests aln-exit-game-tests aln-exit-game-menu-tests aln-store-shortcut-tests aln-unx-assignments-tests aln-text-fix-tests aln-menu-buttons-tests aln-options-shortcut-tests aln-cheats-tests aln-script-hook-tests aln-skip-intro-tests aln-stepper-diag-tests aln-module-history-tests aln-rtc-tests aln-ime-keyboard-tests aln-json2-tests aln-thread-cancel-tests aln-guest-wait-chain-tests aln-avplayer-thread-tests aln-tiling-tests aln-gds-lane-offset-tests aln-spawn-loop-bound-tests aln-gpu-crash-trace-tests aln-issue26-shader-tests aln-issue26-trace-tests aln-gpu-fault-artifact-tests aln-gpu-recording-tests aln-pipeline-cache-tests aln-renderer-selection-tests aln-opengl-backend-tests aln-opengl-perf-tests aln-cursor-tests aln-window-tests aln-sdl-compat-tests aln-present-tests aln-trophy-tests aln-incident-tests aln-paths-tests aln-game-install-tests aln-recomplauncher-tests aln-build-diagnostics-tests aln-update-tests aln-update-network-tests aln-audio-backlog-tests aln-texel-readback-tests aln-buffer-arena-tests aln-gpu-write-through-tests aln-gpu-readback-tests aln-visual-diag-tests aln-perf-monitor-tests aln-gpu-write-through-settings-tests aln-command-snapshot-tests aln-device-lost-tests aln-launcher-renderer-tests aln-launcher-startup-tests aln-launcher-ui-tests aln-render-lifetime-tests aln-shader-interface-tests aln-video-frame-tests aln-wave64-lowering-tests aln-shader-translate-tests)
 # Run with a loopback development lobby below. The Windows-only suites (memory, log, crash guard, update helper) are
 # not defined here; tests/feature_parity_tests.py names their Linux counterparts.
 lobby_tests=(aln-online-hle-tests aln-incident-upload-tests)
 ((test)) && targets+=("${tests[@]}" "${lobby_tests[@]}")
+if ((${#only[@]})); then
+    ninja -C "$build_dir" -k 0 "${jobs[@]}" "${only[@]}"
+    exit 0
+fi
 ninja -C "$build_dir" "${jobs[@]}" "${targets[@]}"
 loader=$build_dir/bin/alienation
 [[ -x $loader ]] || die "Missing $loader"

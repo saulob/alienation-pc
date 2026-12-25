@@ -1049,8 +1049,11 @@ void TestBinaryCacheFallbacksAreUntouched() {
 
     // A changed Wave64 lowering changes the SPIR-V name before binary lookup, so the old blob
     // (and the pipeline binary keyed from it) is not eligible.
-    CHECK(Count(serialization, "Wave64BinaryRevision(info)") == 2);
-    CHECK(Pos(serialization, "Wave64BinaryRevision(info)") < Pos(serialization, "ShaderBinaryName"));
+    const auto revision = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_spirv_revision.h");
+    CHECK(Count(revision, "Wave64BinaryRevision(info)") == 1);
+    CHECK(Count(serialization, "Wave64BinaryRevision(info)") == 1);
+    CHECK(Count(serialization, "ShaderBinaryName(") == 1);
+    CHECK(Count(serialization, "ShaderBinaryName(info.pgm_hash, perm_idx, SpirvRevision(info))") == 1);
     CHECK(Count(serialization, "LoadShaderSpirv(") == 5);
     const auto wave64 =
         ReadSource("gpu/shadps4/shader_recompiler/ir/passes/lower_wave64_pass.cpp");
