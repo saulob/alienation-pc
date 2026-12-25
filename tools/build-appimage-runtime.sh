@@ -7,17 +7,23 @@
 #   tools/build-appimage-runtime.sh OUT [WORK_DIR]   build when OUT is missing or the pins or patches changed, write OUT
 #   tools/build-appimage-runtime.sh --check FILE     verify a runtime
 #
-# ALN_APPIMAGE_RUNTIME=FILE takes an existing build of the reviewed runtime instead of building one (the chroot build
-# stops reproducing it when the Alpine packages move on); FILE is used only if its SHA-256 is the pinned RUNTIME_SHA256.
+# The chroot build stops reproducing the reviewed runtime when the Alpine packages move on, so an existing copy is used
+# first: ALN_APPIMAGE_RUNTIME=FILE, then the UbuntuBuild runtime store ($UB_RUNTIME_STORE). A copy is accepted only with the
+# pinned RUNTIME_SHA256; its manifest (FILE.manifest, or runtime.manifest in the store) may be missing but not name other
+# pins. OUT is replaced only by a runtime that passed every check.
 #
-# Needs root (it builds in a chroot inside a private mount namespace; passwordless sudo is used when not root), git, tar, unshare,
-# curl or wget, and network access for the source, the Alpine root file system and its packages, and the libfuse and
-# squashfuse sources upstream's scripts download (those carry their own SHA-256 checks). WORK_DIR holds the fetched source
-# and the build (default: out/appimage-runtime in this repository).
+# Building needs root (a chroot inside a private mount namespace; passwordless sudo is used when not root), git, tar,
+# unshare, curl or wget, and network access for the source, the Alpine root file system and its packages, and the libfuse
+# and squashfuse sources upstream's scripts download (those carry their own SHA-256 checks). WORK_DIR holds the fetched
+# source and the build (default: out/appimage-runtime in this repository).
 set -euo pipefail
+[[ -z ${UB_RUN_ID:-} && -x /opt/ubuntu-build/bin/ub-run ]] && exec /opt/ubuntu-build/bin/ub-run --project aln --config release -- bash "$0" "$@"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PATCH_DIR="$ROOT/patches/appimage-runtime"
+# shellcheck source=_linux_env.sh
+. "$ROOT/tools/_linux_env.sh"
+require_ub_run
 
 # shellcheck source=../patches/appimage-runtime/baseline.env
 . "$PATCH_DIR/baseline.env"
@@ -41,12 +47,45 @@ check_runtime() {
   "$file" --appimage-version 2>&1 | grep -qF "$VERSION_MARK" || fail "$file is not the runtime built from the pinned source"
 }
 
-download() {  # url file sha256
-  if [ ! -f "$2" ] || ! echo "$3  $2" | sha256sum -c --status -; then
-    rm -f "$2"
-    if command -v curl >/dev/null; then curl -fsSL -o "$2" "$1"; else wget -q -O "$2" "$1"; fi
+is_current() {  # out
+  has_sha256 "$1" "$RUNTIME_SHA256" && [ -f "$1.stamp" ] && [ "$(cat "$1.stamp")" = "$(fingerprint)" ] &&
+    runtime_manifest_ok "$1.manifest" && (check_runtime "$1") >/dev/null 2>&1
+}
+
+install_runtime() {  # source manifest out
+  local new="$3.new.$$"
+  if ! runtime_manifest_ok "$2"; then
+    echo "AppImage runtime: $2 names other pins than patches/appimage-runtime; $1 is not used" >&2
+    return 1
   fi
-  echo "$3  $2" | sha256sum -c --status - || fail "$2 does not match its pinned SHA-256"
+  [ -e "$2" ] || echo "AppImage runtime: $1 has no manifest; accepted by its reviewed SHA-256" >&2
+  mkdir -p "$(dirname "$3")"
+  if ! copy_pinned "$1" "$new" "$RUNTIME_SHA256" 755 || ! (check_runtime "$new") || ! mv -fT "$new" "$3"; then
+    rm -f "$new"
+    return 1
+  fi
+  if [ -e "$2" ]; then cp "$2" "$3.manifest"; else rm -f "$3.manifest"; fi && fingerprint > "$3.stamp"
+}
+
+store_seed() {  # out
+  local dir="${UB_RUNTIME_STORE:-}/$RUNTIME_SHA256"
+  [ -n "${UB_RUNTIME_STORE:-}" ] && [ -e "$dir/runtime-x86_64" ] || return 1
+  if ! has_sha256 "$dir/runtime-x86_64" "$RUNTIME_SHA256"; then
+    echo "AppImage runtime: $dir/runtime-x86_64 is damaged; not used" >&2
+    return 1
+  fi
+  install_runtime "$dir/runtime-x86_64" "$dir/runtime.manifest" "$1"
+}
+
+# Best effort: a valid entry of the shared store is left alone and a damaged one is repaired.
+store_keep() {  # runtime
+  local dir="${UB_RUNTIME_STORE:-}/$RUNTIME_SHA256"
+  [ -n "${UB_RUNTIME_STORE:-}" ] && ! has_sha256 "$dir/runtime-x86_64" "$RUNTIME_SHA256" || return 0
+  {
+    mkdir -p "$dir" &&
+      { [ ! -f "$1.manifest" ] || copy_pinned "$1.manifest" "$dir/runtime.manifest" "$(sha256sum < "$1.manifest" | cut -d' ' -f1)"; } &&
+      copy_pinned "$1" "$dir/runtime-x86_64" "$RUNTIME_SHA256" 755
+  } 2>/dev/null || echo "NOTE: $1 was not stored in $UB_RUNTIME_STORE" >&2
 }
 
 as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
@@ -83,7 +122,7 @@ build_runtime() {  # out work
   fetch_source "$src"
 
   echo "== Alpine $ALPINE_VERSION root file system"
-  download "https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION%.*}/releases/x86_64/alpine-minirootfs-$ALPINE_VERSION-x86_64.tar.gz" \
+  fetch_pinned "https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION%.*}/releases/x86_64/alpine-minirootfs-$ALPINE_VERSION-x86_64.tar.gz" \
     "$tarball" "$ALPINE_SHA256"
   if grep -qs " $root/" /proc/mounts; then fail "$root still has mounts; unmount them first"; fi
   as_root rm -rf "$root"
@@ -120,13 +159,10 @@ build_runtime() {  # out work
 }
 
 write_manifest() {  # runtime work
-  local patch
   {
     echo "AppImage runtime build manifest"
-    echo "upstream: $RUNTIME_REPO tag $RUNTIME_TAG commit $RUNTIME_COMMIT"
-    for patch in "$PATCH_DIR"/*.patch; do echo "patch: $(basename "$patch") sha256 $(sha256sum "$patch" | cut -d' ' -f1)"; done
-    echo "alpine: $ALPINE_VERSION minirootfs sha256 $ALPINE_SHA256"
-    echo "runtime: $(basename "$1") sha256 $(sha256sum "$1" | cut -d' ' -f1)"
+    runtime_manifest_pins | grep -v '^runtime: '
+    echo "runtime: $(basename "$1") sha256 $(sha256sum < "$1" | cut -d' ' -f1)"
     echo "installed in the build root (versions as resolved by apk at build time):"
     sed 's/^/  /' "$2/toolchain.txt"
   } > "$1.manifest"
@@ -145,30 +181,29 @@ case "${1:-}" in
   *)
     OUT="$(realpath -m "$1")"
     WORK="$(realpath -m "${2:-$ROOT/out/appimage-runtime}")"
-    STAMP="$OUT.stamp"
-    if [ -f "$OUT" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$(fingerprint)" ] && check_runtime "$OUT" >/dev/null 2>&1 &&
-      [ "$(sha256sum "$OUT" | cut -d' ' -f1)" = "$RUNTIME_SHA256" ]; then
+    if is_current "$OUT"; then
+      store_keep "$OUT"
       echo "AppImage runtime: current ($(fingerprint))"
     elif [ -n "${ALN_APPIMAGE_RUNTIME:-}" ]; then
-      mkdir -p "$(dirname "$OUT")"
-      cp "$ALN_APPIMAGE_RUNTIME" "$OUT.new"
-      chmod 755 "$OUT.new"
-      GIVEN="$(sha256sum "$OUT.new" | cut -d' ' -f1)"
-      [ "$GIVEN" = "$RUNTIME_SHA256" ] || { rm -f "$OUT.new";
-        fail "ALN_APPIMAGE_RUNTIME has SHA-256 $GIVEN, not the reviewed $RUNTIME_SHA256 (patches/appimage-runtime/baseline.env)"; }
-      check_runtime "$OUT.new"
-      mv -f "$OUT.new" "$OUT"
-      fingerprint > "$STAMP"
+      [ -f "$ALN_APPIMAGE_RUNTIME" ] || fail "ALN_APPIMAGE_RUNTIME names no file: $ALN_APPIMAGE_RUNTIME"
+      GIVEN="$(sha256sum < "$ALN_APPIMAGE_RUNTIME" | cut -d' ' -f1)"
+      [ "$GIVEN" = "$RUNTIME_SHA256" ] ||
+        fail "ALN_APPIMAGE_RUNTIME has SHA-256 $GIVEN, not the reviewed $RUNTIME_SHA256 (patches/appimage-runtime/baseline.env)"
+      install_runtime "$ALN_APPIMAGE_RUNTIME" "$ALN_APPIMAGE_RUNTIME.manifest" "$OUT" || fail "$ALN_APPIMAGE_RUNTIME was refused; $OUT was not changed"
+      store_keep "$OUT"
       echo "AppImage runtime: the reviewed runtime from $ALN_APPIMAGE_RUNTIME, sha256 $GIVEN"
+    elif store_seed "$OUT"; then
+      echo "AppImage runtime: preserved copy ($(fingerprint)), sha256 $RUNTIME_SHA256"
     else
-      rm -f "$STAMP"
-      build_runtime "$OUT" "$WORK"
-      check_runtime "$OUT"
-      BUILT="$(sha256sum "$OUT" | cut -d' ' -f1)"
-      [ "$BUILT" = "$RUNTIME_SHA256" ] ||
-        fail "the runtime built here has SHA-256 $BUILT, not the reviewed $RUNTIME_SHA256 (patches/appimage-runtime/baseline.env). If the Alpine packages changed, review the new build and update RUNTIME_SHA256."
-      fingerprint > "$STAMP"
-      echo "AppImage runtime: built ($(fingerprint)), sha256 $BUILT"
+      BUILT="$WORK/built-runtime-x86_64"
+      build_runtime "$BUILT" "$WORK"
+      check_runtime "$BUILT"
+      SHA256="$(sha256sum < "$BUILT" | cut -d' ' -f1)"
+      [ "$SHA256" = "$RUNTIME_SHA256" ] ||
+        fail "the runtime built here has SHA-256 $SHA256, not the reviewed $RUNTIME_SHA256 (patches/appimage-runtime/baseline.env); $OUT was not changed. If the Alpine packages changed, use the reviewed copy (ALN_APPIMAGE_RUNTIME, docs/LINUX.md), or review $BUILT and update RUNTIME_SHA256."
+      install_runtime "$BUILT" "$BUILT.manifest" "$OUT" || fail "$BUILT was refused; $OUT was not changed"
+      store_keep "$OUT"
+      echo "AppImage runtime: built ($(fingerprint)), sha256 $SHA256"
     fi
     ;;
 esac

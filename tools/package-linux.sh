@@ -11,11 +11,14 @@
 # The official AppImage is always Release. A RelWithDebInfo or stale build is refused before anything is staged.
 #
 # Needs patchelf, binutils, curl, git and dpkg (Debian/Ubuntu: licence texts come from the packages of the bundled
-# libraries). Build on Ubuntu 20.04 (packaging/linux/ci-deps.sh): the glibc of the build host is the oldest one the
-# AppImage runs on. GPU drivers, the Vulkan loader, X11/Wayland and glibc always come from the player's system.
-# The patched AppImage runtime is built by tools/build-appimage-runtime.sh, which needs root or sudo (docs/LINUX.md).
+# libraries). Build on Ubuntu 20.04 (UbuntuBuild; elsewhere packaging/linux/ci-deps.sh): the glibc of the build host is
+# the oldest one the AppImage runs on. GPU drivers, the Vulkan loader, X11/Wayland and glibc always come from the player's
+# system. The AppImage runtime comes from tools/build-appimage-runtime.sh (docs/LINUX.md).
 set -euo pipefail
+[[ -z ${UB_RUN_ID:-} && -x /opt/ubuntu-build/bin/ub-run ]] && exec /opt/ubuntu-build/bin/ub-run --project aln --config release -- bash "$0" "$@"
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+. "$root/tools/_linux_env.sh"
+require_ub_run
 skip_build=0 clean=0 verify_dir= out_dir=
 while (($#)); do
     case $1 in
@@ -23,7 +26,7 @@ while (($#)); do
         --clean) clean=1 ;;
         --out-dir) out_dir=${2:?--out-dir needs a folder}; shift ;;
         --verify) verify_dir=$(cd -- "${2:?--verify needs a folder}" && pwd) || exit 2; shift ;;
-        -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -180,7 +183,7 @@ for tool in patchelf objdump objcopy readelf strip curl dpkg dpkg-query ldd sha2
 done
 host_glibc=$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)
 newer_than "$host_glibc" "$max_glibc" &&
-    die "This system has glibc $host_glibc. Release AppImages are built on Ubuntu 20.04 (glibc $max_glibc): see packaging/linux/ci-deps.sh."
+    die "This system has glibc $host_glibc. Release AppImages are built on Ubuntu 20.04 (glibc $max_glibc): UbuntuBuild, or see packaging/linux/ci-deps.sh."
 
 version=$(sed -nE 's/^project\(alienation_pc VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt)
 [[ -n $version ]] || die 'project VERSION not found in CMakeLists.txt'
@@ -199,7 +202,7 @@ step "Alienation PC $version - Linux AppImage (Release, local only)"
 if ((!skip_build)); then
     build_args=(--config Release)
     ((clean)) && build_args+=(--clean)
-    "$root/tools/build.sh" "${build_args[@]}"
+    bash "$root/tools/build.sh" "${build_args[@]}"
 fi
 [[ -x $loader ]] || die "Missing $loader (run without --skip-build)"
 bash "$root/tools/check-release-build.sh" "$build_dir" "$loader"
@@ -328,7 +331,7 @@ for lib in $(cd "$appdir/usr/lib" && ls -- *.so* compat/*.so* 2>/dev/null | sed 
     elif component=${source_built[${lib%%.so*}]:-} && [[ -n $component && $(readlink -f -- "$path") == /usr/local/lib/* ]]; then
         texts=()
         for text in /usr/local/share/licenses/"$component"/*; do [[ $text == *.stamp ]] || texts+=("$text"); done
-        ((${#texts[@]})) && [[ -f ${texts[0]} ]] || die "No licence text in /usr/local/share/licenses/$component (run packaging/linux/ci-deps.sh)"
+        ((${#texts[@]})) && [[ -f ${texts[0]} ]] || die "No licence text in /usr/local/share/licenses/$component (UbuntuBuild: ub-doctor checks it; elsewhere run packaging/linux/ci-deps.sh)"
         mkdir -p "$licenses/system/$component"
         install -m644 "${texts[@]}" "$licenses/system/$component/"
         printf '\n%s (%s, built from source by packaging/linux/ci-deps.sh)\n  Licence text: licenses/system/%s/\n' \
@@ -343,14 +346,9 @@ check_appdir "$appdir"
 
 step 'Writing the AppImage'
 tool=$work/appimagetool-$appimagetool_version-x86_64.AppImage
-if [[ ! -x $tool ]]; then
-    curl -fL --retry 3 -o "$tool.part" \
-        "https://github.com/AppImage/appimagetool/releases/download/$appimagetool_version/appimagetool-x86_64.AppImage"
-    echo "$appimagetool_sha256  $tool.part" | sha256sum -c - || die 'appimagetool does not match the pinned checksum'
-    chmod +x "$tool.part"
-    mv "$tool.part" "$tool"
-fi
-echo "$appimagetool_sha256  $tool" | sha256sum -c --status - || die 'appimagetool does not match the pinned checksum'
+fetch_pinned "https://github.com/AppImage/appimagetool/releases/download/$appimagetool_version/appimagetool-x86_64.AppImage" \
+    "$tool" "$appimagetool_sha256" || die 'appimagetool is not available'
+chmod 755 "$tool"
 # appimagetool would otherwise download the unpinned "continuous" runtime.
 runtime=$work/runtime-aln-x86_64
 bash tools/build-appimage-runtime.sh "$runtime" "$work/appimage-runtime"

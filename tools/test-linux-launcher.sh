@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# Syntax-only compile with g++ of the launcher sources that both platforms share, with the build's warning flags, then the
-# launcher renderer and startup suites compiled and run: no CMake, no window, no SDL, no Vulkan. tools/test.ps1 runs it
-# through WSL; it works on any Linux with g++.
+# Syntax-only compile of the launcher sources that both platforms share, with the build's warning flags, then the launcher
+# renderer and startup suites compiled and run: no CMake, no window, no SDL, no Vulkan. It works on any Linux with g++ or
+# clang++ (CXX names another compiler).
 # Usage: tools/test-linux-launcher.sh [repository root]
 set -u
+[[ -z ${UB_RUN_ID:-} && -x /opt/ubuntu-build/bin/ub-run ]] && exec /opt/ubuntu-build/bin/ub-run --project aln --config test -- bash "$0" "$@"
 root="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$root" || exit 2
+source "$root/tools/_linux_env.sh"
+require_ub_run || exit 1
 source "$root/tools/_test_temp.sh"
-cxx=${CXX:-g++}
+cxx=${CXX:-$(command -v g++ || command -v clang++)}
+[[ -n $cxx ]] || { echo 'ERROR: neither g++ nor clang++ was found' >&2; exit 1; }
 
 flags=(-std=c++20 -fsyntax-only -Wall -Wextra -Ilauncher -Isrc -Igpu/shim -Ithird_party/trg-launcher/include)
 failed=0

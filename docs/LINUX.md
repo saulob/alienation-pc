@@ -151,17 +151,27 @@ The released upstream runtime stops when FUSE fails, so the project builds its o
 - `patches/appimage-runtime/0001-extract-and-run-when-fuse-fails.patch` adds the fallback, gives each run its own
   extraction folder and fixes the cleanup.
 - `tools/build-appimage-runtime.sh` fetches the pinned commit, applies the patch, builds it in the pinned Alpine chroot
-  and refuses a result that does not match the pinned SHA-256; it rebuilds only when the pins, the patches or the script
-  change (a fingerprint stamp). `--check FILE` verifies a runtime or a finished AppImage, and `tools/package-linux.sh`
-  checks the written AppImage with it.
+  and refuses a result that does not match the pinned SHA-256. It takes an existing copy of the reviewed file first and
+  does nothing while the installed runtime matches the pins and the patches. `--check FILE` verifies a runtime or a
+  finished AppImage, and `tools/package-linux.sh` checks the written AppImage with it.
 - The reviewed runtime has SHA-256 `9e458da0…4ab8`, the same file Dragon's Crown Pro, Odin Sphere and 13 Sentinels pin.
   The chroot build resolves Alpine packages when it runs, so it stops reproducing that file once they move on (a newer
   `zlib` alone gives another binary of the same size); a rebuilt result is therefore never a reason to change the pin.
-  `ALN_APPIMAGE_RUNTIME=FILE` makes the build script use an existing copy, and only if its SHA-256 is the pinned one.
-  `tools/package-release.ps1` keeps that copy in the ignored `cache/appimage-runtime/runtime-x86_64`, copies it from a
-  WSL packaging cache (`tools/import-appimage-runtime.sh`) when missing and deletes any file with another hash.
-  `tools/package-linux.sh` then checks that the bytes in front of the written AppImage's file system equal the pinned
+- Where a runtime may come from, in order: `ALN_APPIMAGE_RUNTIME=FILE`, the UbuntuBuild runtime store
+  (`$UB_RUNTIME_STORE`), a new build. `tools/package-release.ps1` keeps a copy in the ignored
+  `cache/appimage-runtime/runtime-x86_64` and hands it over; when it is missing or damaged it asks
+  `tools/import-appimage-runtime.sh` for one from that store or a WSL packaging cache of this project or a sibling port.
+- `tools/package-linux.sh` then checks that the bytes in front of the written AppImage's file system equal the pinned
   runtime, apart from the sections `appimagetool` fills (`.digest_md5`, `.upd_info`, `.sha256_sig`, `.sig_key`).
+
+What makes a runtime acceptable is the same for every source, in the Linux scripts and on Windows:
+
+| | Rule |
+| --- | --- |
+| SHA-256 | Mandatory. It must be `RUNTIME_SHA256` of `patches/appimage-runtime/baseline.env`, the only authority: a hash given by a cache, a manifest or an argument is never trusted instead. |
+| Manifest (`runtime.manifest` in the store, `<file>.manifest` elsewhere) | Records the origin: upstream, tag, commit, patches, Alpine root and the packages of the build. It may be missing, because the reviewed SHA-256 already identifies the file; the scripts then say so. One that names other pins is an inconsistency, and that copy is not used. |
+
+A refused, damaged or interrupted copy never replaces a valid runtime.
 
 ### Updates
 
@@ -190,27 +200,86 @@ adding `data/Alienation_PC` with that URL as its only line, made by hand after t
 
 ## Building
 
-Releases are built on Ubuntu 20.04. `packaging/linux/ci-deps.sh` prepares a clean 20.04 system as root: Clang 20,
-the GCC 14 C++ library, CMake, nasm and the distribution's development packages, plus what 20.04 lacks or ships too old,
-built into `/usr/local` from pinned, checked sources (Vulkan headers, VMA, glslang, Boost headers, fmt, Zydis, xxHash,
-robin-map, OpenSSL 3.5, SDL3 and FFmpeg).
+Releases are built on Ubuntu 20.04, whose glibc 2.31 is the oldest the AppImage runs on: in the shared WSL2 distribution
+[UbuntuBuild](#ubuntubuild), or on [another Ubuntu 20.04](#another-ubuntu-2004). The scripts can be started from any folder;
+in a checkout on a Windows drive start them with `bash` (`bash tools/build.sh`), as Git does not keep their executable bit.
 
 | Command | Result |
 | --- | --- |
 | `tools/build.sh` | fetches `gpu/deps.txt`, builds `build/cmake/linux/bin/alienation` (RelWithDebInfo, like Windows); `--config Release` builds `build/cmake/linux-release/bin/alienation` |
-| `tools/build.sh --test` | the Linux test gate: every portable suite, a check that every test target is run, the Python suites (`.venv` with Python 3.10+), the lobby tests and the online HLE test on a loopback lobby (Node.js 22.13+), `git diff --check` in a checkout, and the platform parity summary; non-zero on any failure or missing dependency |
+| `tools/build.sh --test` | the Linux test gate: every portable suite, a check that every test target is run, the Python suites (Python 3.9+), the lobby tests and the online HLE test on a loopback lobby (Node.js 22.13+), `git diff --check` in a checkout, and the platform parity summary; non-zero on any failure or missing dependency |
+| `packaging/linux/test-deps.sh CHECKOUT` | prepares the Python environment and the Node.js that `--test` needs; run once, needs network access |
+| `tests/ubuntubuild_tests.sh` | checks these scripts themselves with synthetic files and fake commands: no build, network or shared environment; part of `--test` and, on Windows, of `tools\test.ps1 -Filter UbuntuBuild` |
 | `tools/package-linux.sh` | builds Release in `build/cmake/linux-release`, refuses a RelWithDebInfo or stale build, then writes `dist/AlienationPC-v<version>-x86_64.AppImage` and `.sha256`; debug symbols in `dist/<name>-symbols/`, not packaged |
 | `packaging/linux/smoke-test.sh FILE` | starts the AppImage's launcher on a virtual display three ways (extracted, `--appimage-extract-and-run`, the file itself) and checks it stays open and keeps its data beside the file |
-| `tools\package-release.ps1` (Windows) | the Windows ZIP and the AppImage in one run; the AppImage is built in the WSL2 distribution `AlnFocalBuild` (`-WslDistro` picks another Ubuntu 20.04 one) |
+| `tools\package-release.ps1` (Windows) | the Windows ZIP and the AppImage in one run; the AppImage is built in the WSL2 distribution `UbuntuBuild` (`-WslDistro` picks another Ubuntu 20.04 one) |
 
-To make the release environment in WSL2, import the Ubuntu 20.04.5 base image
+### UbuntuBuild
+
+`UbuntuBuild` is an Ubuntu 20.04 distribution provisioned once for several projects (`ubuntu-build/docs/MIGRATION.md`;
+`ub-doctor` checks it). Inside it the scripts above enter `ub-run --project aln --config <config>` themselves, with their
+arguments and exit code unchanged: `release` for the packagers and the AppImage runtime, `test` for `tools/build.sh`,
+`tools/test-linux-launcher.sh` and `packaging/linux/test-deps.sh`. `ub-run` gives a build:
+
+- one work folder per project and configuration (`$UB_WORK`), where `tools/package-release-linux.sh` mirrors the sources,
+  with one build at a time in it, at most 4 workers and a private `TMPDIR` removed at the end;
+- the shared caches of the next section and a cache of this project (`$UB_PROJECT_CACHE`), which holds the Node.js and
+  Python environment of the tests.
+
+The environment belongs to all projects, so no script installs, updates or removes anything in it:
+`packaging/linux/ci-deps.sh` stops there, and a missing tool is reported by name for `ub-doctor` and the maintainer of
+the distribution. If `ub-run` itself is missing the scripts stop instead of building without its limits.
+
+The release, from Windows or from a shell in the distribution:
+
+```powershell
+.\tools\package-release.ps1
+```
+
+```bash
+bash tools/package-release-linux.sh
+```
+
+The tests:
+
+```bash
+bash packaging/linux/test-deps.sh .     # once
+bash tools/build.sh --test
+```
+
+### Shared caches
+
+Downloads with a pinned SHA-256 (`appimagetool`, the Alpine root file system, Node.js) are taken from `$UB_DL_CACHE/<sha256>`
+and the runtime from `$UB_RUNTIME_STORE/<sha256>/`. The hash comes from this repository and is checked on every use:
+
+- a valid file is copied and never written again, so no network is needed while the caches hold the files;
+- a missing file is downloaded, checked and then added; a damaged, empty or cut one is replaced the same way;
+- files are written under a temporary name and renamed when complete, so an interrupted or simultaneous run never leaves
+  a partial file under the final name, and entries of other projects (other hashes) are not touched;
+- a cache that cannot be written gives a note, and the build goes on.
+
+### Another Ubuntu 20.04
+
+`packaging/linux/ci-deps.sh` prepares a clean 20.04 machine, container or WSL2 distribution as root: Clang 20, the GCC 14
+C++ library, CMake, nasm and the distribution's development packages, plus what 20.04 lacks or ships too old, built into
+`/usr/local` from pinned, checked sources (Vulkan headers, VMA, glslang, Boost headers, fmt, Zydis, xxHash, robin-map,
+OpenSSL 3.5, SDL3 and FFmpeg). For WSL2, import the Ubuntu 20.04.5 base image
 (`ubuntu-base-20.04.5-base-amd64.tar.gz` from https://cdimage.ubuntu.com/ubuntu-base/releases/20.04/release/, SHA-256
 `60e216b60947653dc8989be3821380268315b99b2959c29882781541bfe5a426`, listed in that folder's signed `SHA256SUMS`) and
 prepare it once from the repository folder:
 
 ```powershell
-wsl --import AlnFocalBuild <folder> ubuntu-base-20.04.5-base-amd64.tar.gz --version 2
-wsl -d AlnFocalBuild -u root -- bash packaging/linux/ci-deps.sh
+wsl --import <name> <folder> ubuntu-base-20.04.5-base-amd64.tar.gz --version 2
+wsl -d <name> -u root -- bash packaging/linux/ci-deps.sh
+.\tools\package-release.ps1 -WslDistro <name>
 ```
 
-The build never reads another project's sources or build outputs.
+Without `ub-run` the mirror is `~/.cache/alienation-pc-build` and there is no shared cache; a distribution prepared this
+way before UbuntuBuild existed keeps working with `-WslDistro`. `ALN_WSL_BUILD_DIR` names another mirror folder in either
+environment: a new or empty one, or an earlier mirror, because files the checkout does not have are deleted from it.
+
+`-WslDistro` is the only way to choose another distribution. If the chosen one is missing, does not start or has a glibc
+newer than 2.31, the release stops with the reason; no other distribution is tried.
+
+The build uses no sources or build outputs of another project; only the reviewed AppImage runtime, identified by its
+SHA-256, may be copied from a sibling port's packaging cache.

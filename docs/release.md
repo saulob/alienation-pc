@@ -40,11 +40,19 @@ one forbidden item or damage one thing.
 
 ## Linux AppImage
 
-    tools/package-linux.sh            # on Ubuntu 20.04 or WSL
+    tools/package-linux.sh            # in UbuntuBuild or another Ubuntu 20.04
     tools/package-linux.sh --verify squashfs-root    # an AppDir, e.g. from --appimage-extract
 
-`tools\package-release.ps1` runs it in the `AlnFocalBuild` WSL distribution (glibc 2.31 baseline, unchanged) and writes
-`AlienationPC-v<version>-x86_64.AppImage` and `.AppImage.sha256`. See [LINUX.md](LINUX.md).
+`tools\package-release.ps1` runs it through `tools/package-release-linux.sh` in the shared WSL2 distribution `UbuntuBuild`
+(Ubuntu 20.04, the glibc 2.31 baseline), or in the one `-WslDistro` names, and writes
+`AlienationPC-v<version>-x86_64.AppImage` and `.AppImage.sha256`. It never falls back to another distribution: when the
+chosen one cannot be used, the Windows package is still made and the release is reported as not prepared.
+
+The AppImage starts with the reviewed runtime: its SHA-256 must be the one pinned in
+`patches/appimage-runtime/baseline.env`, whatever cache it came from, and a manifest beside it must name the same pins but
+may be missing. [LINUX.md](LINUX.md#building) has the environments, the shared caches and this contract in full.
+
+`tools\test.ps1 -Filter UbuntuBuild` checks all of this without building, packaging or starting a distribution.
 
 ## Publishing a release
 

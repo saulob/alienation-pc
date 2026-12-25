@@ -9,11 +9,15 @@
 #   tools/build.sh --jobs N   at most N build workers (ninja -j N); default: ninja's own choice
 #   tools/build.sh --run [args...]   start the loader that was just built (arguments after --run go to it)
 #
-# Missing tools or libraries are listed; packaging/linux/ci-deps.sh installs them on Ubuntu 20.04 (the release baseline).
+# Missing tools or libraries are listed; UbuntuBuild has them, packaging/linux/ci-deps.sh installs them on another Ubuntu
+# 20.04 (the release baseline).
 # Every run writes one new log (never overwritten, kept when the build fails): build/logs/build/build_NNN.log, or with
 # --run the session log build/logs/alienation_NNN.log, which holds the [build] section and then the game's [run] lines.
 set -euo pipefail
+[[ -z ${UB_RUN_ID:-} && -x /opt/ubuntu-build/bin/ub-run ]] && exec /opt/ubuntu-build/bin/ub-run --project aln --config test -- bash "$0" "$@"
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+. "$root/tools/_linux_env.sh"
+require_ub_run
 config=RelWithDebInfo
 clean=0 test=0 run=0 jobs=()
 loader_args=()
@@ -113,7 +117,7 @@ if command -v pkg-config >/dev/null; then
 fi
 if ((${#missing[@]})); then
     echo "Missing: ${missing[*]}" >&2
-    echo 'packaging/linux/ci-deps.sh prepares the Ubuntu 20.04 release build environment (docs/LINUX.md).' >&2
+    echo 'UbuntuBuild is provisioned once for all projects (ub-doctor checks it); on another Ubuntu 20.04 machine packaging/linux/ci-deps.sh prepares the release build environment (docs/LINUX.md).' >&2
     exit 1
 fi
 
@@ -242,13 +246,19 @@ if ((test)); then
                grep -vxF -f <(printf '%s\n' "${tests[@]}" "${lobby_tests[@]}") || true)
     if [[ -n $unlisted ]]; then echo "Not run by tools/build.sh --test: $unlisted"; failed+=(coverage); else passed+=(coverage); fi
 
+    suite tests/ubuntubuild_tests.sh timed_suite_command bash "$root/tests/ubuntubuild_tests.sh"
+
+    # A checkout on a Windows drive has no Linux .venv: packaging/linux/test-deps.sh keeps the test tools in the project's
+    # UbuntuBuild cache, or the .venv in the WSL mirror of another distribution.
+    test_tools=${UB_PROJECT_CACHE:-/nonexistent}/test-tools
+    [[ -x $test_tools/node/bin/node ]] && PATH=$test_tools/node/bin:$PATH
     venv_python=${ALN_TEST_PYTHON:-$root/.venv/bin/python}
-    # A checkout on a Windows drive has no .venv; packaging/linux/test-deps.sh builds it in the WSL mirror instead.
     if [[ -z ${ALN_TEST_PYTHON:-} && ! -x $venv_python ]]; then
-        venv_python=${ALN_WSL_BUILD_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/alienation-pc-build}/.venv/bin/python
+        venv_python=$test_tools/venv/bin/python
+        [[ -x $venv_python ]] || venv_python=${ALN_WSL_BUILD_DIR:-${UB_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/alienation-pc-build}}/.venv/bin/python
     fi
     if [[ ! -x $venv_python ]]; then
-        for t in "${python_tests[@]}" "$prompt_test"; do missing "$t" 'the project .venv: python3 -m venv .venv && .venv/bin/pip install cryptography pillow numpy'; done
+        for t in "${python_tests[@]}" "$prompt_test"; do missing "$t" 'the project .venv with cryptography, pillow and numpy (packaging/linux/test-deps.sh prepares it)'; done
     elif ! "$venv_python" -I -B -c 'import cryptography, PIL, numpy'; then
         for t in "${python_tests[@]}" "$prompt_test"; do missing "$t" 'cryptography, pillow or numpy in .venv'; done
     else
@@ -262,7 +272,7 @@ if ((test)); then
         node_ok=1
     fi
     if ((!node_ok)); then
-        missing 'lobby backend tests' 'Node.js 22.13 or later (see docs/ONLINE.md)'
+        missing 'lobby backend tests' 'Node.js 22.13 or later (packaging/linux/test-deps.sh prepares it; docs/ONLINE.md)'
         for t in "${lobby_tests[@]}"; do missing "$t" 'Node.js 22.13 or later for the loopback lobby'; done
     else
         suite 'lobby backend tests' timed_suite_command bash -c \
