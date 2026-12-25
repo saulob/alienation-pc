@@ -1,58 +1,7 @@
-# Counter-proofs of issue #26: copies of a source under test, each in a namespace of its own with one change, written to
-# the build folder. The source itself is only read, and a change whose text no longer occurs exactly once stops the build.
-# MutationReached (issue26_check.h) counts, in the changed text, how often the change ran.
+# Counter-proofs of issue #26 (mutants.cmake), written to the build folder.
 #   cmake -DKIND=spawn|trace|dma -DSOURCE_DIR=... -DOUTPUT=... -P issue26_mutants.cmake
 cmake_minimum_required(VERSION 3.20)
-
-function(count_of text needle result)
-    string(LENGTH "${needle}" size)
-    set(count 0)
-    string(FIND "${text}" "${needle}" at)
-    while(NOT at EQUAL -1)
-        math(EXPR count "${count} + 1")
-        math(EXPR at "${at} + ${size}")
-        string(SUBSTRING "${text}" ${at} -1 text)
-        string(FIND "${text}" "${needle}" at)
-    endwhile()
-    set(${result} ${count} PARENT_SCOPE)
-endfunction()
-
-function(change text expected old new what result)
-    count_of("${text}" "${old}" count)
-    if(NOT count EQUAL expected)
-        message(FATAL_ERROR "${what}: the text to change occurs ${count} time(s), not ${expected}:\n${old}")
-    endif()
-    string(REPLACE "${old}" "${new}" text "${text}")
-    set(${result} "${text}" PARENT_SCOPE)
-endfunction()
-
-function(read_source path result)
-    file(READ "${SOURCE_DIR}/${path}" text)
-    string(REPLACE "\r" "" text "${text}")
-    set(${result} "${text}" PARENT_SCOPE)
-endfunction()
-
-function(mutant id old new)
-    string(MAKE_C_IDENTIFIER "${id}" name)
-    change("${SOURCE}" 1 "${old}" "${new}" "${id}" copy)
-    if(ARGC GREATER 3) # a change that is no code of its own: where it takes effect
-        change("${copy}" 1 "${ARGV3}" "${ARGV4}" "${id}" copy)
-    endif()
-    change("${copy}" ${NAMESPACES} "namespace ${NAMESPACE} {" "namespace ${NAMESPACE}${JOIN}${name} {" "${id}" copy)
-    set(entry "    {\"${id}\", ${ENTRY}},\n")
-    string(REPLACE "@NAME@" "${name}" entry "${entry}")
-    string(REPLACE "@NAME@" "${name}" after "${AFTER_COPY}")
-    set(COPIES "${COPIES}${copy}\n${after}" PARENT_SCOPE)
-    set(TABLE "${TABLE}${entry}" PARENT_SCOPE)
-    math(EXPR count "${COUNT} + 1")
-    set(COUNT ${count} PARENT_SCOPE)
-endfunction()
-
-set(COPIES "")
-set(TABLE "")
-set(COUNT 0)
-set(NAMESPACES 1)
-set(AFTER_COPY "")
+include(${CMAKE_CURRENT_LIST_DIR}/mutants.cmake)
 
 if(KIND STREQUAL "spawn")
     read_source(gpu/shadps4/shader_recompiler/ir/passes/spawn_loop_bound.cpp SOURCE)

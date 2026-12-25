@@ -1,6 +1,75 @@
 {
   "issues": [
     {
+      "number": 11,
+      "title": "Remnant artifacting upon picking up items",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue11-pickup-residue-tests",
+          "description": "glows, lights and trails end with the pickup, also when its slot is taken again, and give their buffers back over two hours; the pickup shaders of each prepared build draw nothing for a pickup that is gone",
+          "mutations": 4
+        },
+        {
+          "target": "aln-particle-effects-common-tests",
+          "description": "the guest keeps the newest dispatch arguments and reads guest memory only when no queued packet still writes it, in every order of the events",
+          "mutations": 8
+        },
+        {
+          "target": "aln-issue26-shader-tests",
+          "arguments": ["--list-ends"],
+          "description": "the end of every particle list: 64-thread groups on 32-lane subgroups count and end the list as on the console, and uploads precede later CP DMA writes",
+          "mutations": 10
+        }
+      ]
+    },
+    {
+      "number": 23,
+      "title": "Graphical glitches: muzzle flashes and shot effects stay",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue23-transient-lighting-tests",
+          "description": "flashes, shells and sparks of single shots, bursts and automatic fire end as on the console and never come back with a later shot; the flash, flare, shell and trail shaders of each prepared build",
+          "mutations": 2
+        },
+        {
+          "target": "aln-particle-effects-common-tests",
+          "description": "the guest keeps the newest dispatch arguments and reads guest memory only when no queued packet still writes it, in every order of the events",
+          "mutations": 8
+        },
+        {
+          "target": "aln-issue26-shader-tests",
+          "arguments": ["--list-ends"],
+          "description": "the end of every particle list: 64-thread groups on 32-lane subgroups count and end the list as on the console, and uploads precede later CP DMA writes",
+          "mutations": 10
+        }
+      ]
+    },
+    {
+      "number": 25,
+      "title": "Particle effects are severely bugged",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue25-particle-lifetime-tests",
+          "description": "blood, gore and smoke are drawn for their whole lifetime at 30 and 60 Hz, at every fill level of their pools and over two hours; the particle shaders of each prepared build age, move and fade them as the original code does",
+          "mutations": 4
+        },
+        {
+          "target": "aln-particle-effects-common-tests",
+          "description": "the guest keeps the newest dispatch arguments and reads guest memory only when no queued packet still writes it, in every order of the events",
+          "mutations": 8
+        },
+        {
+          "target": "aln-issue26-shader-tests",
+          "arguments": ["--list-ends"],
+          "description": "the end of every particle list: 64-thread groups on 32-lane subgroups count and end the list as on the console, and uploads precede later CP DMA writes",
+          "mutations": 10
+        }
+      ]
+    },
+    {
       "number": 26,
       "title": "GPU device lost in heavy combat",
       "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],

@@ -171,9 +171,10 @@ function Get-ShellVariant([string[]]$Labels) {
     return ' [{0}]' -f ($parts -join ', ')
 }
 
-# The same selection only: a full run, or the same filter, with the same number of suites and the same variant.
-function Get-RunKey([string]$Filter, [int]$Suites, [string]$Variant = '', [int]$Issue = 0) {
-    if ($Issue) { return 'issue={0}|{1} suites{2}' -f $Issue, $Suites, $Variant }
+# The same selection only: a full run, the same issues or the same filter, with the same number of suites and the same variant.
+function Get-RunKey([string]$Filter, [int]$Suites, [string]$Variant = '', [int[]]$Issue = @()) {
+    $issues = @($Issue | Where-Object { $_ })
+    if ($issues.Count) { return 'issue={0}|{1} suites{2}' -f ($issues -join '+'), $Suites, $Variant }
     if (-not $Filter) { return 'full|{0} suites{1}' -f $Suites, $Variant }
     return 'filter={0}|{1} suites{2}' -f $Filter, $Suites, $Variant
 }

@@ -35,6 +35,7 @@ enum class Count : unsigned {
     IndirectDraws,
     IndirectDrawsGpuArgs,
     IndirectDispatches,
+    DispatchArgsCopies, ///< GPU-written dispatch arguments copied to guest memory
     FeedbackLoopPasses,
     FeedbackLoopGeneral,
     PartialPageChecks,
@@ -1539,12 +1540,13 @@ inline std::string MinuteLine(bool window_closed, int seconds, const Snapshot& w
     std::string line = Format(
         "Visual effects, %slast %d s: %llu GDS dispatches (%llu indirect), GDS writes %llu fills, %llu copies in; "
         "GDS reads %llu copies out, %llu end-of-shader stores; %llu indirect draws (%llu with GPU-written arguments), "
-        "%llu indirect dispatches; %llu feedback-loop passes (%llu in the general layout); ",
+        "%llu indirect dispatches (%llu GPU-written arguments copied back for the game); %llu feedback-loop passes (%llu in "
+        "the general layout); ",
         window_closed ? "window closed, " : "", seconds, U(Get(w, Count::GdsDispatches)),
         U(Get(w, Count::GdsIndirectDispatches)), U(Get(w, Count::GdsFills)), U(Get(w, Count::GdsCopiesIn)),
         U(Get(w, Count::GdsCopiesOut)), U(Get(w, Count::GdsStoreReads)), U(Get(w, Count::IndirectDraws)),
         U(Get(w, Count::IndirectDrawsGpuArgs)), U(Get(w, Count::IndirectDispatches)),
-        U(Get(w, Count::FeedbackLoopPasses)), U(Get(w, Count::FeedbackLoopGeneral)));
+        U(Get(w, Count::DispatchArgsCopies)), U(Get(w, Count::FeedbackLoopPasses)), U(Get(w, Count::FeedbackLoopGeneral)));
     line += DiscrepancyText(w);
     if (!top.empty()) {
         line += "; top GDS shaders";
@@ -2157,11 +2159,12 @@ struct CaptureReport {
 inline std::string StatsLine(const char* what, const Snapshot& s) {
     return Format("%s: %llu guest frames, %llu submissions, %llu GDS dispatches (%llu indirect), %llu GDS fills, "
                   "%llu copies in, %llu copies out, %llu indirect draws (%llu GPU-written args), %llu indirect "
-                  "dispatches, %llu passes recorded, %llu feedback-loop passes (%llu general layout), %llu captures",
+                  "dispatches (%llu arguments copied back), %llu passes recorded, %llu feedback-loop passes (%llu general "
+                  "layout), %llu captures",
                   what, U(Get(s, Count::GuestFrames)), U(Get(s, Count::Submissions)), U(Get(s, Count::GdsDispatches)),
                   U(Get(s, Count::GdsIndirectDispatches)), U(Get(s, Count::GdsFills)), U(Get(s, Count::GdsCopiesIn)),
                   U(Get(s, Count::GdsCopiesOut)), U(Get(s, Count::IndirectDraws)), U(Get(s, Count::IndirectDrawsGpuArgs)),
-                  U(Get(s, Count::IndirectDispatches)), U(Get(s, Count::SessionPasses)),
+                  U(Get(s, Count::IndirectDispatches)), U(Get(s, Count::DispatchArgsCopies)), U(Get(s, Count::SessionPasses)),
                   U(Get(s, Count::FeedbackLoopPasses)), U(Get(s, Count::FeedbackLoopGeneral)),
                   U(Get(s, Count::CapturesRequested)));
 }

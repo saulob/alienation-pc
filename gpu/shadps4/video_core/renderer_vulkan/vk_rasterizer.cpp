@@ -459,62 +459,38 @@ void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
     if (!draw_pipe || !size) {
         return;
     }
-    // Draws write the same buffers over and over: an entry for the range only moves on.
-    const u64 position = draw_pipe->Head();
-    const VAddr end = address + size;
-    for (auto& write : pending_writes) {
-        if (address <= write.end && write.begin <= end) {
-            write.begin = std::min(write.begin, address);
-            write.end = std::max(write.end, end);
-            write.position = position;
-            pending_min = std::min(pending_min, address);
-            pending_max = std::max(pending_max, end);
-            return;
-        }
-    }
-    pending_writes.push_back({address, end, position});
-    pending_min = std::min(pending_min, address);
-    pending_max = std::max(pending_max, end);
+    pending_writes.Note(address, size, draw_pipe->Head());
 }
 
-bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
-    if (pending_writes.empty() || address >= pending_max || address + size <= pending_min) {
-        return false;
+const PreparedStage* Rasterizer::FindPreparedStage(const Shader::Info& stage, const PreparedDraw* prepared) const {
+    if (!prepared || AlnToggle::Disabled(AlnToggle::PreparedResources)) {
+        return nullptr;
     }
-    // Now and then drop entries whose writes the recording thread has done: the bounds shrink.
-    if ((++pending_checks & 63) == 0) {
-        std::erase_if(pending_writes, [&](const PendingWrite& write) {
-            return draw_pipe->Reached(write.position);
-        });
-        pending_min = ~VAddr{0};
-        pending_max = 0;
-        for (const auto& write : pending_writes) {
-            pending_min = std::min(pending_min, write.begin);
-            pending_max = std::max(pending_max, write.end);
+    for (u32 i = 0; i < prepared->num_stages; ++i) {
+        const auto& candidate = prepared->stages[i];
+        if (&candidate.program->info == &stage && candidate.num_buffers == stage.buffers.size()) {
+            return &candidate;
         }
     }
-    const VAddr end = address + size;
-    for (const auto& write : pending_writes) {
-        if (address < write.end && write.begin < end && !draw_pipe->Reached(write.position)) {
-            return true;
-        }
-    }
-    return false;
+    return nullptr;
 }
 
-void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
+void Rasterizer::NoteStageWrites(const Shader::Info& stage, const PreparedStage* prepared_stage) {
+    for (u32 index = 0; index < stage.buffers.size(); ++index) {
+        const auto& desc = stage.buffers[index];
+        if (desc.IsSpecial() || !desc.is_written) {
+            continue;
+        }
+        const auto vsharp = prepared_stage ? prepared_stage->buffer_sharps[index] : desc.GetSharp(stage);
+        if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
+            continue;
+        }
+        NotePendingGpuWrite(vsharp.base_address, memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize()));
+    }
+}
+
+void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedStage* prepared_stage,
                            boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out) {
-    const PreparedStage* prepared_stage = nullptr;
-    if (prepared && !AlnToggle::Disabled(AlnToggle::PreparedResources)) {
-        for (u32 i = 0; i < prepared->num_stages; ++i) {
-            const auto& candidate = prepared->stages[i];
-            if (&candidate.program->info == &stage &&
-                candidate.num_buffers == stage.buffers.size()) {
-                prepared_stage = &candidate;
-                break;
-            }
-        }
-    }
     const u64 alignment = std::max<u64>(instance.StorageMinAlignment(),
                                         instance.UniformMinAlignment());
     const auto copy = [&](u32 index, const void* source, VAddr address, u64 size) {
@@ -544,18 +520,16 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         const auto vsharp = prepared_stage ? prepared_stage->buffer_sharps[index]
                                            : desc.GetSharp(stage);
         const VAddr address = vsharp.base_address;
-        if (address == 0 || vsharp.GetSize() == 0) {
+        if (address == 0 || vsharp.GetSize() == 0 || desc.is_written) {
             continue;
         }
         const u64 size = memory->ClampRangeSize(address, vsharp.GetSize());
-        if (desc.is_written) {
-            NotePendingGpuWrite(address, size);
-            continue;
-        }
         // The stream path of BufferCache::ObtainBuffer, taken here: small, read-only, not
         // written by the GPU (now or by work still queued for the recording thread).
         if (size == 0 || size > VideoCore::BufferCache::STREAM_THRESHOLD ||
-            buffer_cache.IsRegionGpuModified(address, size) || PendingWriteOverlaps(address, size)) {
+            !pending_writes.GuestMemoryIsCurrent(
+                address, size, [this](u64 position) { return draw_pipe->Reached(position); },
+                [this](VAddr begin, u64 bytes) { return buffer_cache.IsRegionGpuModified(begin, bytes); })) {
             continue;
         }
         copy(index, nullptr, address, size);
@@ -597,12 +571,22 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     u32 num_stages = 0;
     u32 size = sizeof(DrawPacket) + AlignPacket(num_blocks * sizeof(u16)) +
                num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);
+    const bool use_ring = constant_ring && !AlnToggle::Disabled(AlnToggle::ConstantRing);
+    // Every write of the packet is noted before any constant is copied: one stage may read what a later one writes.
+    pending_writes.BeginPacket();
+    if (use_ring) {
+        for (const auto* stage : stages) {
+            if (stage) {
+                NoteStageWrites(*stage, FindPreparedStage(*stage, used_prepared));
+            }
+        }
+    }
     for (const auto* stage : stages) {
         if (stage) {
             auto& ring = rings[num_stages];
             ring.clear();
-            if (constant_ring && !AlnToggle::Disabled(AlnToggle::ConstantRing)) {
-                CollectRingBindings(*stage, used_prepared, ring);
+            if (use_ring) {
+                CollectRingBindings(*stage, FindPreparedStage(*stage, used_prepared), ring);
             }
             ++num_stages;
             size += sizeof(PacketStage) +
@@ -685,7 +669,9 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         out += sizeof(AmdGpu::Regs);
     }
     dirty.Clear();
+    AlnCopyPool::FlushBatch();
     draw_pipe->Commit(static_cast<u32>(out - start));
+    pending_writes.EndPacket(draw_pipe->Head());
     PrintPipeStats();
 }
 
@@ -711,6 +697,7 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     u8* out = draw_pipe->Begin(total);
     *reinterpret_cast<TaskPacket*>(out) = {PacketKind::Task, size, task};
     std::memcpy(out + sizeof(TaskPacket), data, size);
+    AlnCopyPool::FlushBatch();
     draw_pipe->Commit(total);
     return true;
 }
@@ -1333,6 +1320,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
                                         u32 size) {
     scheduler.PopPendingOperations();
     const u32 offset = 0;
+    buffer_cache.NoteDispatchArgs(address);
 
     if (!BindResources(pipeline)) {
         return;
@@ -1459,6 +1447,7 @@ void Rasterizer::OnSubmit() {
     }
     texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
+    buffer_cache.MirrorDispatchArgs();
     runtime.TickFrame();
     buffer_cache.RetireMigratedArenas();
     for (const auto& line : visual_diag.OnSubmit(

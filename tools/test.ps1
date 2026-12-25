@@ -67,6 +67,8 @@ Runs only the suites tools\issues.json registers for this issue number, on Windo
 distribution UbuntuBuild, and builds only their targets on both. The run passes only when every suite passed on both and
 every counter-proof (a copy of the fixed code with one mistake) was noticed by a check the code itself passes; without
 Linux it is not validated and fails.
+Several numbers, in any order (-Issue 25,11,23), run in one go: a suite two issues need runs and counts once, and each
+issue has its own result, which only its own suites decide.
 Works with -List, -Build, -NoBuild, -Jobs and -Detail; not with -Filter or -Release.
 
 .PARAMETER Jobs
@@ -85,8 +87,7 @@ param(
     [switch]$Detail,
     [switch]$List,
     [string]$Filter = '',
-    [ValidateRange(1, 999999)]
-    [int]$Issue,
+    [string[]]$Issue,
     [switch]$Release,
     [switch]$Build,
     [switch]$NoBuild,
@@ -109,9 +110,13 @@ $showDetail = $Detail -or $VerbosePreference -eq 'Continue'
 $VerbosePreference = 'SilentlyContinue'
 if ($Build -and $NoBuild) { Stop-Tool '-Build and -NoBuild cannot be used together.' }
 $issueRecord = $null
+$issueNumbers = @()
 if ($PSBoundParameters.ContainsKey('Issue')) {
     if ($Filter -or $Release) { Stop-Tool '-Issue already names its suites: it cannot be used together with -Filter or -Release.' }
-    try { $issueRecord = Get-RegisteredIssue (Join-Path $PSScriptRoot 'issues.json') $Issue } catch { Stop-Tool $_.Exception.Message }
+    try {
+        $issueNumbers = @(ConvertTo-IssueNumbers $Issue)
+        $issueRecord = Get-RegisteredIssues (Join-Path $PSScriptRoot 'issues.json') $issueNumbers
+    } catch { Stop-Tool $_.Exception.Message }
 }
 $root = $script:RepoRoot
 $buildDir = if (-not $BuildDir) { Join-Path $root 'build\cmake\clang64' } elseif ([IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $root $BuildDir }
@@ -168,7 +173,7 @@ Add-MissingShells $s 'build script tests'
 $runnerTests = [ordered]@{
     'tests\progress_tests.ps1' = 'progress area at every width, terminal selection, ETA, ninja steps, timing history and regressions, on simulated time'
     'tests\validation_tests.ps1' = 'reports and sanitising, and this script on a copied tree with synthetic suites: pass, failure, timeout, interruption, failed build'
-    'tests\issue_selection_tests.ps1' = '-Issue: the registry (unknown, empty, repeated, damaged), and this script on a copied tree with stand-in programs, ninja and WSL: exactly the registered suites on Windows and Linux, one report, stale, missing and failed builds, failures of each platform, surviving counter-proofs, Linux unavailable, -List, -Build, -NoBuild and -Filter'
+    'tests\issue_selection_tests.ps1' = '-Issue: the registry (unknown, empty, repeated, damaged), and this script on a copied tree with stand-in programs, ninja and WSL: exactly the registered suites on Windows and Linux, one report, stale, missing and failed builds, failures of each platform, surviving counter-proofs, Linux unavailable, several issues in any order with shared and exclusive failures, -List, -Build, -NoBuild and -Filter'
 }
 foreach ($name in $runnerTests.Keys) { Add-ShellSuites $s $name $runnerTests[$name] 'ValidationRunner: ' }
 Add-MissingShells $s 'runner tests'
@@ -218,6 +223,10 @@ Add-Exes $s @(
     , @('aln-spawn-loop-bound-tests', 'issue #10: every particle spawn loop (one GDS append per index, all writes under the append budget, counters that only grow) stops appending once its budget is spent: normal emitters keep every particle, slot and counter value; saturated, infinite, NaN, negative and extreme emitters finish within budget + 2 appends per lane with the original counter value; near-miss loops are untouched; a bounded loop is printed to the normal log; SPIR-V cached before the bound is never preloaded or warmed up; ALN-GNXP8B: the GDS compute shader cache revision named once; ALN-9GRNM5: a loop with several unconditional appends to one GDS counter under one budget (cs 0x8cdf3073 appends twice per particle) is bounded exactly like one append, counter, writes and slots unchanged, other counters or budgets and loops a constant already caps are left alone; the real cs 0x8cdf3073 decoded from each prepared build''s stream.dat (1.06 and the Asian 1.00; absent from the European 1.00) runs lane by lane before and after the bound over emitters from none to saturated and a counter at the capacity, with partial waves, two waves, interleaved lanes and a counter passing 2^32, comparing counter, writes, slots and particle contents; skipped, and said so, without the prepared game data; FLICKER-C8F261: the real cs 0x7e147ee8 and cs 0x1016fb25 (the two Wave64 ballot warnings of an NVIDIA run) run lane by lane under the native 64-lane ballot and a 32-lane subgroup-local one with every store and counter identical, and with the spawn-loop bound applied; ALN-Q57YTZ: the report''s five spawners stay bounded in each build that carries them, and the four warned shaders'' production subgroup-32 translation matches the native 64-lane run over emitters and image samples; ALN-P4LV6G: the five Ark Ship post-process compute shaders decoded from the prepared build write storage images, keep read-only buffers, and carry no GDS append, GDS shared memory, buffer store or shared loop, so the r3 and Wave64 cache revisions do not cover them')
     , @('aln-issue26-shader-tests', 'issue #26: spawn loops whose append is conditional or whose random state leaves the loop end once the pool is spent and the lane alone wants more than the whole pool, with every record, slot and budget test of the original and trips up to 2^32; pads and counts read back in order when a 64-thread wave is two 32-lane subgroups; the lost submission''s 40 compute shaders classified in each prepared build, and the report''s two spawners cs 0x2d04be9f and 0x4855a58e run lane by lane over records nobody wrote and over the ones their writer produces; a loop also ends when no draw can meet its condition (zero, one, infinity, NaN) or its random state repeats without an append, while a lane that waits 460 draws keeps every iteration; the SPIR-V orders both appends of a group and no barrier is placed after a return or in a loop; a CP DMA fill or copy in guest memory waits only for pending uploads of its range; 30 counter-proofs (copies of the source with one mistake) are noticed, each by a check the source itself passes and with the symptom of its mistake')
     , @('aln-issue26-trace-tests', 'issue #26: the GPU crash trace keeps up to 128 dispatches of an unfinished submission in order (tick 5377833 with its 40 shaders, 129 with one omitted, 1000 around the ring), marks indirect ones with their argument address, those after a barrier and the SPIR-V revision, keeps the earliest unfinished submission and separate timelines, under a tenth of the report; 8 counter-proofs are noticed')
+    , @('aln-issue25-particle-lifetime-tests', 'issue #25: blood, a COMBUSTOR''s death, gore and artillery smoke over a model of the game''s effect manager and of the renderer''s threads draw in every frame what the console draws, at 30 and 60 Hz, started again 1 to 24 frames later, with pools below, at and past their limit and over two hours; the game''s own particle shaders of each prepared build keep, move, fade and drop their particles as the original code does; 4 counter-proofs are noticed')
+    , @('aln-issue11-pickup-residue-tests', 'issue #11: the glows, lights and trails of loot and ammo end with the pickup, also when the next one takes its slot, several go at once, a mission ends or a checkpoint returns, and leave no buffers behind over two hours; the game''s own pickup shaders of each prepared build draw nothing for a pickup that is gone; 4 counter-proofs are noticed')
+    , @('aln-issue23-transient-lighting-tests', 'issue #23: muzzle flashes, side flashes, shells and impact sparks of single shots, bursts and automatic fire end as on the console, a shot 1 to 30 frames later brings nothing of the last one back, and two hours of shooting leave no buffers behind; the game''s own flash, flare, shell and bullet trail shaders of each prepared build; 2 counter-proofs are noticed')
+    , @('aln-particle-effects-common-tests', 'issues #25, #11 and #23: every order of seven GPU writes, CPU writes, submissions and finished copies leaves the guest the newest dispatch arguments; a packet copies guest memory exactly when no queued packet still writes it, over every order of four packets and 32 interleavings; nothing finished is kept; the renderer calls both in the right order; 8 counter-proofs are noticed')
     , @('aln-gpu-crash-trace-tests', 'GPU crash trace and geometry output; ALN-2RDFRU: pipelines of unfinished ticks, heap kinds and budget crossings, buffer fallbacks; ALN-XXJJ7R: a GPU assertion ends through the fatal stop after the GPU trace; ALN-GLZYXD: draw, present, flip and sparse-bind ticks kept per timeline, unfinished-tick pipelines only from draw submissions, a failure on the present timeline printed as one, one fault report and the first failure''s trace kept; issue #10: an unfinished submission names every compute shader, at most 16 graphics pipelines and its newest 128 dispatches in order; ALN-S396F4: trace lines stay whole while another thread writes to the same unbuffered log, an indirect dispatch is printed as indirect (not 0x0x0), line writer cut and format, Vulkan layers and drivers chosen through the environment listed with paths hidden, a module in the game folder marked as such; ALN-X3L4LH: a texture binding is redirected to the depth-stencil image linked at its address only when that image holds the binding''s levels and layers (the report''s 16-layer storage view on a 1 x 1 depth image; levels and layers checked each on its own, zero-sized and overflowing ranges, stale, unregistered and missing links, run on headless Image objects), every depth redirect site passes its view range, a resolved image must cover the requested levels and the requested layers each on its own, Image::GetBarriers partial, full, repeated and zero-sized transitions index only existing subresources, and the report''s transition logs the image metadata once before the barrier assertion ends the process; ALN-PJ28VW: the report''s Intel Arc event shape (a submit and wait per draw tick, DrawRec and present submits between them, tick 1019599 never completed, the wait on 1019601 ended by the semread loss) prints how long each timeline had not advanced, how long the failed wait ran, the longest wait that returned and a wait still pending, the newest 48 events in full with their age, older successful submits and waits as one line per thread and timeline while other events stay whole, under 9 KiB; compute subgroup width on the device line (64 required, fixed, chosen by the driver, unknown); ALN-JBAVZY: a device fault address placed among the buffer device address ranges recorded at creation and destruction (inside with offset and guest address, at the first byte, at the end and past it, outside with the nearest ranges, a destroyed buffer, a reused address with the destroyed one named, two overlapping buffers, nothing recorded, instruction pointers not compared), a fault report reading while another thread creates and destroys buffers, the map bounded at its capacity, the cost of the notes and records measured; the unfinished tick names its raw device-address readers apart, and the trace states a warm or cold shader store with the shaders translated and restored from disk; ALN-SWYMQ3: every vkCmdCopyImage region of Runtime::CopyImage stays inside both images (the report''s 4 layers into a grown 5-layer image copies layers 0..3 and leaves the fifth to the guest upload, 5 into 4, matching layers, partial mips, mismatched sizes, 1 x 1 tails, 3D into a deeper or shallower 3D, 2D array into 3D and back with too few or matching layers, aspects per side), and the report''s event order (the coerced copy between the wait on draw tick 1100000 and the DrawRec submit of 1100001, the semwait loss on 1100003) prints the copy kind, both images'' type, color or depth, layers, base, levels, size and format, the destination''s prior layout and the layers copied, once per coerced mip, never for matching layers; ALN-LFSFCL: a recovered sparse backing allocation is named in the trace with its pieces, memory type and GPU wait; ALN-P4LV6G: the earliest of eighty unfinished draw ticks is kept past the ring with its shaders, first and last bound buffer and image descriptors, and its submission wait, while the old four-set ring loses it')
     , @('aln-gpu-fault-artifact-tests', 'ALN-P4LV6G: the local VK_EXT_device_fault vendor binary artifact: the session log stem names <stem>.gpufault.bin, a taken name moves to _2, the 1 MiB limit truncates and reports the written size, empty or missing data writes nothing, a failed or blocked path returns without a partial file, and the twenty-numbered-attempt bound stops; isolated temporary folders only')
     , @('aln-gpu-recording-tests', 'GPU-E6B831: an attachment written by one rendering instance and used by a later one gets one attachment-stage barrier, continuing instances none; GPU deferred command recording; ALN-ZD2B4D: BoundState deduplication and invalidation, DynamicState::CommitWith fast path, and 1500/2500/5000 draw-per-frame recording benchmark')
@@ -383,15 +392,18 @@ if ($issueRecord) {
     $suites = New-Object System.Collections.Generic.List[object]
     foreach ($row in $issueRecord.Suites) {
         $label = (@($row.Arguments | ForEach-Object { " $_" }) -join '') + " ($($row.Platform))"
-        Add-Suite $row.Platform $(if ($row.Platform -eq 'Linux') { 'linux' } else { 'exe' }) $row.Target $row.Description @{ Label = $label; Args = $row.Arguments; MinChecks = $row.MinChecks; Mutations = $row.Mutations; Platform = $row.Platform }
+        Add-Suite $row.Platform $(if ($row.Platform -eq 'Linux') { 'linux' } else { 'exe' }) $row.Target $row.Description @{ Label = $label; Args = $row.Arguments; MinChecks = $row.MinChecks; Mutations = $row.Mutations; Platform = $row.Platform; Issues = $row.Issues }
     }
 }
 
 if ($List) {
-    if ($issueRecord) { Write-Host "Issue #${Issue}: $($issueRecord.Title)" }
+    if ($issueRecord) { foreach ($record in $issueRecord.Issues) { Write-Host "Issue #$($record.Number): $($record.Title)" } }
     foreach ($group in ($suites | Group-Object Section | Sort-Object { $suites.IndexOf($_.Group[0]) })) {
         Write-Host "==> $($group.Name)" -ForegroundColor Cyan
-        foreach ($suite in $group.Group) { Write-Host ('  {0,-44} {1}' -f ($suite.Name + $suite.Options['Label']), $suite.Description) }
+        foreach ($suite in $group.Group) {
+            $note = if ($issueNumbers.Count -gt 1) { "[$(Format-IssueNumbers $suite.Options['Issues'])] " }
+            Write-Host ('  {0,-44} {1}{2}' -f ($suite.Name + $suite.Options['Label']), $note, $suite.Description)
+        }
     }
     Write-Host ("{0} suites" -f $suites.Count)
     exit 0
@@ -522,14 +534,17 @@ function Get-GitLines([string[]]$Arguments) {
 
 # --- checks --------------------------------------------------------------------------------------------------------
 
-function Test-GameData {
-    if ($SkipGameData) { return New-Result 0 @('skipped: -SkipGameData, the suites that read game\prepared run without the real builds') }
-    $missing = @()
-    foreach ($build in $gameBuilds) {
+function Get-MissingGameFiles([string[]]$Builds) {
+    foreach ($build in $Builds) {
         foreach ($file in 'eboot.bin', 'stream.dat') {
-            if (-not (Test-Path -LiteralPath (Join-Path $root "game\prepared\$build\$file") -PathType Leaf)) { $missing += "game\prepared\$build\$file" }
+            if (-not (Test-Path -LiteralPath (Join-Path $root "game\prepared\$build\$file") -PathType Leaf)) { "game\prepared\$build\$file" }
         }
     }
+}
+
+function Test-GameData {
+    if ($SkipGameData) { return New-Result 0 @('skipped: -SkipGameData, the suites that read game\prepared run without the real builds') }
+    $missing = @(Get-MissingGameFiles $gameBuilds)
     if ($missing) {
         return New-Result 1 (@('The prepared game builds these suites read are not installed:') + ($missing | ForEach-Object { "  $_" }) +
             'Install the games from the launcher (Install game...), or run with -SkipGameData to run without them.')
@@ -910,21 +925,17 @@ function Invoke-NinjaBuild([int]$TargetCount, [scriptblock]$Start) {
 }
 
 # Incremental build of the test targets only; one failed target does not stop the others, and its suite is then NOT BUILT.
-# Returns ninja's exit code.
+# Returns the failed run of ninja, or nothing.
 function Build-TestTargets([string[]]$Targets) {
-    if (-not $Targets.Count) { return 0 }
+    if (-not $Targets.Count) { return $null }
     $workerArgs = if ($Jobs -gt 0) { @('-j', [string]$Jobs) } else { @() }
     Write-Validation ('Building {0} test target(s) incrementally: {1}' -f $Targets.Count, ($Targets -join ', '))
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $build = Invoke-NinjaBuild $Targets.Count { Invoke-Process 'ninja' (@('-C', $buildDir, '-k', '0') + $workerArgs + $Targets) $root 3600 -Live }
-    if ($build.Code -ne 0) {
-        $script:BuildProblem = $true
-        Add-ValidationProblem 'build of the test targets' "ninja exit code $($build.Code)" $build.Lines
-        return $build.Code
-    }
+    if ($build.Code -ne 0) { return $build }
     $steps = @($build.Lines | Where-Object { $_ -match '^\[\d+/\d+\]' }).Count
     Write-Validation ('Built {0} target(s), {1} ninja step(s) in {2}' -f $Targets.Count, $steps, (Format-Elapsed $watch.Elapsed.TotalSeconds))
-    return 0
+    return $null
 }
 
 # Brings the selected C++ test targets up to date before any suite runs (see .DESCRIPTION).
@@ -941,10 +952,14 @@ function Update-TestBinaries([string[]]$Targets) {
         $wanted = @(if ($script:StaleKnown) { $stale } else { $Targets })
         if ($script:StaleKnown -and -not $stale.Count) { Write-Validation ('All {0} selected test binaries are current' -f $Targets.Count) }
     }
-    $code = Build-TestTargets $wanted
+    $failed = Build-TestTargets $wanted
     if ($wanted.Count) {
         $after = @(Get-StaleTargets $wanted)
-        $script:BuildFailed = @(if ($script:StaleKnown) { $after } elseif ($code -ne 0) { $wanted })
+        $script:BuildFailed = @(if ($script:StaleKnown) { $after } elseif ($failed) { $wanted })
+    }
+    if ($failed) {
+        $script:BuildProblem = $true
+        Add-ValidationProblem 'build of the test targets' "ninja exit code $($failed.Code)" $failed.Lines -InSuites:($script:BuildFailed.Count -gt 0)
     }
     $script:Trusted = $true
 }
@@ -969,6 +984,7 @@ function Get-CommandLine($Bound) {
     foreach ($name in $Bound.Keys) {
         $value = $Bound[$name]
         if ($value -is [switch]) { if ($value) { $text += " -$name" }; continue }
+        if ($value -is [array]) { $value = $value -join ',' }
         if ($name -in 'Packages', 'DlcPackages') { $value = '<folder>' }
         $text += " -$name " + $(if ("$value" -match '\s') { "'$value'" } else { "$value" })
     }
@@ -1029,14 +1045,14 @@ $coreOnlySkips = New-Object System.Collections.Generic.List[object]
 
 $historyPath = if ($env:ALN_TEST_HISTORY) { $env:ALN_TEST_HISTORY } else { Join-Path $root 'build\test-history\timings.json' }
 $validationRoot = if ($env:ALN_VALIDATION_ROOT) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:ALN_VALIDATION_ROOT) } else { Join-Path $root 'build\logs\validation' }
-$selection = New-ValidationSelection $Filter $Issue $suites.Count $(if ($issueRecord) { $suites.Count } else { $allSuites.Count })
+$selection = New-ValidationSelection $Filter $issueNumbers $suites.Count $(if ($issueRecord) { $suites.Count } else { $allSuites.Count })
 $variant = Get-RunVariant ([bool]$SkipGameData) ([bool]$Packages) ([bool]$DlcPackages)
-$runKey = Get-RunKey $Filter $suites.Count ($variant + (Get-ShellVariant @($suites | Where-Object { $_.Kind -eq 'script' } | ForEach-Object { $_.Options['Host'].HistoryLabel }))) $Issue
+$runKey = Get-RunKey $Filter $suites.Count ($variant + (Get-ShellVariant @($suites | Where-Object { $_.Kind -eq 'script' } | ForEach-Object { $_.Options['Host'].HistoryLabel }))) $issueNumbers
 $script:History = New-TestHistory $historyPath
 $previousRun = Get-PreviousRun $script:History $runKey
 $terminal = Get-TerminalMode
 $number = 0
-$entries = @(foreach ($suite in $suites) { $number++; New-ValidationSuite $number $suite.Section ($suite.Name + $suite.Options['Label']) (Get-SuiteTitle $suite) $suite.Options['HistoryName'] $suite.Options['Host'] "$($suite.Options['Platform'])" })
+$entries = @(foreach ($suite in $suites) { $number++; New-ValidationSuite $number $suite.Section ($suite.Name + $suite.Options['Label']) (Get-SuiteTitle $suite) $suite.Options['HistoryName'] $suite.Options['Host'] "$($suite.Options['Platform'])" $suite.Options['Issues'] })
 $progressSuites = @($entries | ForEach-Object {
         $estimate = Get-DurationEstimate $script:History ($suites[$_.Number - 1].Options['HistoryName'] + $variant)
         New-ProgressSuite $_.Title $estimate.Seconds $estimate.Known $estimate.Previous
@@ -1082,7 +1098,10 @@ try {
     if ($issueRecord -and $gameBuilds.Count) {
         $data = Test-GameData
         Write-Validation $data.Lines
-        if ($data.Code -ne 0) { Add-ValidationProblem 'prepared game builds' (@($data.Lines | ForEach-Object { $_.Trim() }) -join ' ') }
+        if ($data.Code -ne 0) {
+            $needed = @($issueRecord.Issues | Where-Object { @(Get-MissingGameFiles $_.GameBuilds).Count } | ForEach-Object { $_.Number })
+            Add-ValidationProblem 'prepared game builds' (@($data.Lines | ForEach-Object { $_.Trim() }) -join ' ') -Issues $needed
+        }
     }
     $cppSuites = @($suites | Where-Object { $_.Kind -in 'exe', 'hle' } | ForEach-Object { $_.Name } | Sort-Object -Unique)
     Update-TestBinaries $cppSuites

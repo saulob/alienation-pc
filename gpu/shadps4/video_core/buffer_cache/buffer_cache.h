@@ -20,6 +20,7 @@
 #include "video_core/buffer_cache/arena_map.h"
 #include "video_core/buffer_cache/backing_memory.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "video_core/buffer_cache/dispatch_args_mirror.h"
 #include "video_core/buffer_cache/download_batch.h"
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/pending_guest_reads.h"
@@ -135,6 +136,14 @@ public:
     /// Recording thread, before it writes guest memory itself: waits only when a copy of an
     /// earlier upload has yet to read the range.
     void WaitPendingReads(VAddr device_addr, u64 size);
+
+    /// The arguments of an indirect dispatch being recorded.
+    void NoteDispatchArgs(VAddr args) {
+        dispatch_args.NoteDispatch(args);
+    }
+
+    /// End of a guest submission: guest memory gets the dispatch arguments it wrote once the GPU is done with it.
+    void MirrorDispatchArgs();
 
     /// Finds a buffer for the specified region.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
@@ -256,6 +265,7 @@ private:
     Buffer gds_buffer;
     RangeSet gpu_modified_ranges;
     PendingGuestReads pending_guest_reads; ///< of the thread that records
+    DispatchArgsMirror dispatch_args;
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;

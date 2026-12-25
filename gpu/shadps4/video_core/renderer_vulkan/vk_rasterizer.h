@@ -11,6 +11,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_backend.h"
+#include "video_core/renderer_vulkan/pending_gpu_writes.h"
 #include "video_core/renderer_vulkan/vk_bind_helper.h"
 #include "video_core/renderer_vulkan/vk_constant_ring.h"
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
@@ -241,7 +242,9 @@ private:
     const AmdGpu::ComputeProgram& CsRegs() const;
     static void RunDrawPacket(void* rasterizer, const u8* packet, u32 size);
     struct RingBinding;
-    void CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
+    const PreparedStage* FindPreparedStage(const Shader::Info& stage, const PreparedDraw* prepared) const;
+    void NoteStageWrites(const Shader::Info& stage, const PreparedStage* prepared_stage);
+    void CollectRingBindings(const Shader::Info& stage, const PreparedStage* prepared_stage,
                              boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out);
     void PrintPipeStats();
     /// The registers of the draw being recorded: stage B's copy there, else Liverpool's.
@@ -486,16 +489,8 @@ private:
         u64 offset; ///< in the ring
         VAddr address;
     };
-    struct PendingWrite {
-        VAddr begin;
-        VAddr end;
-        u64 position;
-    };
-    std::vector<PendingWrite> pending_writes;
-    VAddr pending_min = ~VAddr{0}, pending_max = 0; ///< bounds of pending_writes
-    u32 pending_checks = 0;
+    PendingGpuWrites pending_writes; ///< stage A
     u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
-    bool PendingWriteOverlaps(VAddr address, u64 size);
     /// Stage B: the ring bindings of the stages of the packet being recorded.
     struct RingStage {
         const Shader::Info* info;

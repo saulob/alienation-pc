@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdlib>
+#include "aln_copy_pool.h"
 #include "aln_draw_load.h"
 #include "aln_threads.h"
 
@@ -199,6 +200,10 @@ private:
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
             busy_cycles.fetch_add(__rdtsc() - start, std::memory_order_relaxed);
             at += header->size;
+            if (published.load(std::memory_order_acquire) == at) {
+                // Stage A submits this work once the ring reads as consumed: its guest copies must be on their way.
+                AlnCopyPool::FlushBatch();
+            }
             consumed.store(at, std::memory_order_release);
         }
     }

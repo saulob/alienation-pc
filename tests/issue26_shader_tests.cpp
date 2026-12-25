@@ -835,16 +835,25 @@ constexpr Proof Proofs[] = {
     {{"barrier-inside-a-loop", DivergentFlow, "inside a loop"}, NoBarrierInDivergentFlow},
 };
 
+// Whether a proof is about the appends that end a particle list, the part every effect of the game depends on.
+bool IsAboutListEnds(const Proof& proof) {
+    const std::string_view property = proof.property;
+    return property == GroupCount || property == WholeGroup || property == SpirvOrder;
+}
+
 // The production passes first, then the same check on each changed copy.
-void TestPropertiesAndCounterProofs() {
+void TestPropertiesAndCounterProofs(bool (*wanted)(const Proof&) = [](const Proof&) { return true; }) {
     std::map<std::string_view, std::string> baselines;
     for (const Proof& proof : Proofs) {
-        if (!baselines.contains(proof.property)) {
+        if (wanted(proof) && !baselines.contains(proof.property)) {
             baselines[proof.property] = CheckProperty(proof.property, [&] { return proof.check(SpawnPasses{}); });
         }
     }
     CHECK(SpawnMutantCount == std::size(Proofs));
     for (const Proof& proof : Proofs) {
+        if (!wanted(proof)) {
+            continue;
+        }
         const SpawnPasses* passes = MutantPasses(proof.mutant);
         CHECK_SEEN(passes != nullptr, proof.mutant);
         if (passes) {
@@ -1641,6 +1650,33 @@ void CheckPad(const char* build, const Pad& pad, const std::vector<u32>& code) {
         std::size(Starts), lost);
 }
 
+void CheckPads(const char* build, const Codes& codes) {
+    for (const Pad& pad : Pads) {
+        if (const auto it = codes.find(pad.hash); it != codes.end()) {
+            CheckPad(build, pad, it->second);
+        } else {
+            std::printf("  %s cs %#010x: absent\n", build, pad.hash);
+        }
+    }
+}
+
+void TestRealListEnds() {
+    std::set<u64> wanted;
+    for (const Pad& pad : Pads) {
+        wanted.insert(pad.hash);
+    }
+    for (const char* build : {"CUSA00062-1.06", "CUSA04430-1.00"}) {
+        const auto stream = std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared" / build / "stream.dat";
+        if (!std::filesystem::exists(stream)) {
+            std::printf("  SKIPPED %s: no prepared stream.dat\n", build);
+            continue;
+        }
+        const Codes codes = CollectShaders(stream, wanted);
+        CHECK_SEEN(codes.size() == std::size(Pads), fmt::format("{} list ends in {}", codes.size(), build));
+        CheckPads(build, codes);
+    }
+}
+
 void TestRealShaders() {
     std::set<u64> wanted;
     for (const IssueShader& shader : IssueShaders) {
@@ -1685,13 +1721,7 @@ void TestRealShaders() {
                     40 - present);
         CheckReportedSpawners(build.name, codes);
         CheckWrittenRecords(build.name, codes);
-        for (const Pad& pad : Pads) {
-            if (const auto it = codes.find(pad.hash); it != codes.end()) {
-                CheckPad(build.name, pad, it->second);
-            } else {
-                std::printf("  %s cs %#010x: absent\n", build.name, pad.hash);
-            }
-        }
+        CheckPads(build.name, codes);
         for (const u32 hash : Issue10Shaders) {
             const auto it = codes.find(hash);
             if (it == codes.end()) {
@@ -1709,13 +1739,20 @@ void TestRealShaders() {
 
 } // namespace
 
-int main() {
-    TestPropertiesAndCounterProofs();
-    TestExtremeTrips();
-    TestInterleavings();
-    TestBoundedLoopsEmit();
-    TestGuestDma();
-    TestRealShaders();
+// --list-ends: only what the effects of issues #25, #11 and #23 need of it.
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view{argv[1]} == "--list-ends") {
+        TestPropertiesAndCounterProofs(IsAboutListEnds);
+        TestGuestDma();
+        TestRealListEnds();
+    } else {
+        TestPropertiesAndCounterProofs();
+        TestExtremeTrips();
+        TestInterleavings();
+        TestBoundedLoopsEmit();
+        TestGuestDma();
+        TestRealShaders();
+    }
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

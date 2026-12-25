@@ -17,6 +17,7 @@
 #include "aln_diag_copy.h"
 #include "aln_log_repeat.h"
 #include "aln_toggles.h"
+#include "aln_visual_diag.h"
 #include "aln_write_through_stats.h"
 #include "common/alignment.h"
 #include "common/device_lost.h"
@@ -315,9 +316,49 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForDiagnostics(VAddr devi
     return {arena, offset};
 }
 
+void BufferCache::MirrorDispatchArgs() {
+    constexpr u32 ArgsBytes = DispatchArgsMirror::ArgsBytes;
+    boost::container::small_vector<std::pair<const Buffer*, vk::BufferCopy>, 64> sources;
+    const auto batch = dispatch_args.EndSubmission([&](VAddr args) {
+        if (!IsRegionGpuModified(args, 1) || !IsRegionGpuModified(args + ArgsBytes - 1, 1)) {
+            return false;
+        }
+        const auto [arena, offset] = ObtainBufferForDiagnostics(args, ArgsBytes);
+        if (!arena) {
+            return false;
+        }
+        sources.push_back({arena, {offset, sources.size() * DispatchArgsMirror::Stride, ArgsBytes}});
+        return true;
+    });
+    if (!batch) {
+        return;
+    }
+    const auto staging =
+        staging_pool.Request(batch->size() * DispatchArgsMirror::Stride, MemoryType::HostCached, 16, true);
+    boost::container::small_vector<vk::BufferCopy, 64> copies;
+    for (size_t i = 0; i < sources.size(); ++i) {
+        copies.push_back(sources[i].second);
+        copies.back().dstOffset += staging.offset;
+        if (i + 1 == sources.size() || sources[i + 1].first != sources[i].first) {
+            runtime.CopyBuffer(sources[i].first, staging.buffer, copies);
+            copies.clear();
+        }
+    }
+    AlnVisualDiag::Add(AlnVisualDiag::Count::DispatchArgsCopies, batch->size());
+    scheduler.DeferPriorityOperation([this, batch, staging] {
+        staging.Invalidate();
+        dispatch_args.Complete(batch, [&](size_t index, VAddr args) {
+            memory->TryWriteBacking(reinterpret_cast<void*>(args),
+                                    staging.mapped + index * DispatchArgsMirror::Stride, ArgsBytes);
+        });
+        staging_pool.FreeDeferred(staging);
+    });
+}
+
 bool BufferCache::WriteGuestThrough(VAddr device_addr, std::span<const u8> bytes) {
     bool written = false;
     liverpool->SendCommand<true>([&] {
+        dispatch_args.Cancel(device_addr, bytes.size());
         written = GuestWriteThrough::Apply(
             device_addr, bytes,
             [this](VAddr addr, u64 size) { return memory_tracker->MarkGuestWrite(addr, size); },
@@ -355,8 +396,11 @@ bool BufferCache::OverwriteGpuPages(VAddr device_addr, std::span<const u8> bytes
         };
         // The source was captured on the guest thread; only the destination is checked again.
         if (!GuestWriteThrough::IsFullOverwrite(device_addr, nullptr, bytes.size(), TRACKER_BYTES_PER_PAGE,
-                                                is_gpu_modified) ||
-            !memory->TryWriteBacking(reinterpret_cast<void*>(device_addr), bytes.data(), bytes.size())) {
+                                                is_gpu_modified)) {
+            return;
+        }
+        dispatch_args.Cancel(device_addr, bytes.size());
+        if (!memory->TryWriteBacking(reinterpret_cast<void*>(device_addr), bytes.data(), bytes.size())) {
             return;
         }
         const auto covered =
@@ -375,6 +419,7 @@ struct BufferCache::DownloadOps {
 
     void ForEachGpuRange(VAddr addr, u64 size, auto&& add) {
         cache.memory_tracker->ForEachDownloadRange<false>(addr, size, [&](u64 page, u64 page_bytes) {
+            cache.dispatch_args.Cancel(page, page_bytes);
             cache.gpu_modified_ranges.ForEachInRange(page, page_bytes, add);
             cache.gpu_modified_ranges.Subtract(page, page_bytes);
         });
@@ -481,6 +526,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
+        dispatch_args.NoteWrite(device_addr, size);
     }
     return {arena, arena->Offset(device_addr)};
 }

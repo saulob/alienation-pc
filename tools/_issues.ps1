@@ -1,10 +1,19 @@
-# The issue registry (issues.json) and the suites tools\test.ps1 -Issue runs for one issue. An issue is found by its number
-# only, never by text. Works in Windows PowerShell 5.1 and 7.
+# The issue registry (issues.json) and the suites tools\test.ps1 -Issue runs for one or several issues. An issue is found by
+# its number only, never by text. Works in Windows PowerShell 5.1 and 7.
 
 function Get-IssueField($Record, [string]$Name, $Default = $null) {
     $property = $Record.PSObject.Properties[$Name]
     if ($property -and $null -ne $property.Value) { return $property.Value }
     return $Default
+}
+
+# powershell -File hands over 25,11,23 as one text, which a number would read as 251123.
+function ConvertTo-IssueNumbers([string[]]$Values) {
+    $numbers = @(foreach ($part in (@($Values) -join ',').Split(',')) {
+            if ($part.Trim() -notmatch '^[1-9]\d{0,5}$') { throw "-Issue takes issue numbers, one or several separated by commas (-Issue 25,11,23), not '$part'; nothing was run" }
+            [int]$part.Trim()
+        })
+    return @($numbers | Sort-Object -Unique)
 }
 
 function Read-IssueRegistry([string]$Path) {
@@ -48,4 +57,26 @@ function Get-RegisteredIssue([string]$Path, [int]$Number) {
     }
     if (-not $suites.Count) { throw "issue #$Number has no suite in tools\issues.json; nothing was run" }
     return [pscustomobject]@{ Number = $Number; Title = "$(Get-IssueField $record 'title')"; GameBuilds = @(Get-IssueField $record 'gameBuilds' @()); Suites = $suites.ToArray() }
+}
+
+# The suites of several issues, whatever their order: one that two of them need is there once, with the numbers of both.
+function Get-RegisteredIssues([string]$Path, [int[]]$Numbers) {
+    $issues = @($Numbers | Sort-Object -Unique | ForEach-Object { Get-RegisteredIssue $Path $_ })
+    $suites = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    foreach ($platform in 'Windows', 'Linux') {
+        foreach ($issue in $issues) {
+            foreach ($suite in @($issue.Suites | Where-Object { $_.Platform -eq $platform })) {
+                $key = (@($platform, $suite.Target) + $suite.Arguments) -join "`n"
+                if (-not $seen.ContainsKey($key)) {
+                    $seen[$key] = [pscustomobject]@{ Platform = $platform; Target = $suite.Target; Arguments = $suite.Arguments; Description = $suite.Description; MinChecks = 0; Mutations = 0; Issues = @() }
+                    $suites.Add($seen[$key])
+                }
+                $seen[$key].MinChecks = [Math]::Max($seen[$key].MinChecks, $suite.MinChecks)
+                $seen[$key].Mutations = [Math]::Max($seen[$key].Mutations, $suite.Mutations)
+                $seen[$key].Issues += $issue.Number
+            }
+        }
+    }
+    return [pscustomobject]@{ Issues = $issues; GameBuilds = @($issues | ForEach-Object { $_.GameBuilds } | Sort-Object -Unique); Suites = $suites.ToArray() }
 }

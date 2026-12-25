@@ -34,11 +34,14 @@ function Get-RegistryProblem([string]$Json, [int]$Number = 26) {
     try { $null = Get-RegisteredIssue $file $Number; return '' } catch { return $_.Exception.Message }
 }
 
+function Get-SuiteNames($Suites) { return @($Suites | ForEach-Object { "$($_.Platform) $($_.Target) $($_.Arguments -join ' ')".Trim() }) }
+function Get-NumbersProblem([string[]]$Values) { try { return "read as $(@(ConvertTo-IssueNumbers $Values) -join ' ')" } catch { return $_.Exception.Message } }
+
 try {
     # --- the registry of this repository
     $registry = Join-Path $root 'tools\issues.json'
     $issue = Get-RegisteredIssue $registry 26
-    $names = @($issue.Suites | ForEach-Object { "$($_.Platform) $($_.Target) $($_.Arguments -join ' ')".Trim() })
+    $names = Get-SuiteNames $issue.Suites
     $targets = 'aln-issue26-shader-tests', 'aln-issue26-trace-tests', 'aln-spawn-loop-bound-tests --issue26', 'aln-gpu-crash-trace-tests --issue26'
     Check (($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "issue 26 has exactly its suites, on both platforms: $($names -join '|')"
     Check (@($issue.Suites | ForEach-Object { $_.Mutations } | Measure-Object -Sum).Sum -eq 76) 'and 38 counter-proofs on each'
@@ -52,6 +55,38 @@ try {
         }
     }
     Check ([regex]::Matches($mutants, '(?m)^    mutant\(').Count -eq 38) 'as many counter-proofs as the generator writes'
+
+    # --- the particle effect issues, alone and together
+    $own = @{ 25 = 'aln-issue25-particle-lifetime-tests'; 11 = 'aln-issue11-pickup-residue-tests'; 23 = 'aln-issue23-transient-lighting-tests' }
+    $common = 'aln-particle-effects-common-tests', 'aln-issue26-shader-tests --list-ends'
+    $effects = Read-Text (Join-Path $root 'tests\particle_effects_mutants.cmake')
+    $written = @{}
+    foreach ($part in ($effects -split '(?m)^(?:else)?if\(KIND STREQUAL ' | Select-Object -Skip 1)) { $written[($part -split '"')[1]] = [regex]::Matches($part, '(?m)^    mutant\(').Count }
+    $union = @()
+    foreach ($number in 25, 11, 23) {
+        $issue = Get-RegisteredIssue $registry $number
+        $names = Get-SuiteNames $issue.Suites
+        $union += $names
+        Check (($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in @($own[$number]) + $common) { "$platform $target" } }) -join '|')) "issue $number has its own suite and the shared ones, on both platforms, and no other: $($names -join '|')"
+        Check ($issue.Suites[0].Mutations -eq $written["issue$number"] -and $issue.Suites[1].Mutations -eq $written['common'] -and $issue.GameBuilds.Count -eq 3) "with as many counter-proofs as their generator writes, on the three builds: $($issue.Suites[0].Mutations) and $($issue.Suites[1].Mutations)"
+    }
+    $ends = [regex]::Matches((Read-Text (Join-Path $root 'tests\issue26_shader_tests.cpp')), '(?m)^    \{\{"[a-z-]+", (?:GroupCount|WholeGroup|SpirvOrder),').Count
+    $uploads = [regex]::Matches(($mutants -split 'KIND STREQUAL "dma"')[1], '(?m)^    mutant\(').Count
+    Check ($ends + $uploads -eq (Get-RegisteredIssue $registry 25).Suites[2].Mutations) "and the list ends with theirs: $ends and $uploads"
+    $orders = @(foreach ($typed in '25,11,23', '11,23,25', '25,25,11,23', '23, 25, 11') {
+            $together = Get-RegisteredIssues $registry (ConvertTo-IssueNumbers $typed)
+            (@($together.Suites | ForEach-Object { "$($_.Platform) $($_.Target) $($_.Arguments -join ' ') $($_.Mutations) $($_.Issues -join '+')" }) -join '|')
+        })
+    Check (@($orders | Select-Object -Unique).Count -eq 1) "the order and repeated numbers change nothing: $($orders -join "`n")"
+    $names = Get-SuiteNames $together.Suites
+    Check ($names.Count -eq 10 -and (@($names | Sort-Object) -join '|') -eq (@($union | Sort-Object -Unique) -join '|')) "together they are the union, each suite once: $($names -join '|')"
+    Check (@($together.Suites | Where-Object { ($_.Issues -join ' ') -eq '11 23 25' }).Count -eq 4 -and @($together.Suites | Where-Object { $_.Issues.Count -eq 1 }).Count -eq 6) 'the shared suites belong to all three, the others to one'
+    $names = Get-SuiteNames (Get-RegisteredIssues $registry 25, 26).Suites
+    Check ($names -contains 'Windows aln-issue26-shader-tests' -and $names -contains 'Windows aln-issue26-shader-tests --list-ends' -and $names.Count -eq 14) "one program with other arguments is another suite: $($names -join '|')"
+
+    # --- the numbers as they are typed
+    foreach ($case in @(@(@('25,11,23'), '11 23 25'), @(@('25', '11', '23'), '11 23 25'), @(@('25,25, 11'), '11 25'), @(@('26'), '26'))) { Check ((Get-NumbersProblem $case[0]) -eq "read as $($case[1])") "-Issue $($case[0] -join ' ') is $($case[1]): $(Get-NumbersProblem $case[0])" }
+    foreach ($value in '', ',', '25,', '25,,11', '0', '25,0', '-25', '25 11', '25;11', 'GPU', '2.5', '1234567') { Check ((Get-NumbersProblem $value) -like '-Issue takes issue numbers*nothing was run') "-Issue '$value' is refused: $(Get-NumbersProblem $value)" }
 
     # --- what counts as a counter-proof that was noticed
     $outcomes = 'DETECTED', 'SURVIVED', 'BASELINE FAILED', 'NOT EXERCISED', 'INFRASTRUCTURE ERROR'
@@ -95,7 +130,8 @@ try {
 { "issues": [
   { "number": 26, "title": "Stand-in", "suites": [ { "target": "aln-a-tests", "description": "first", "mutations": 2 }, { "target": "aln-b-tests", "arguments": ["--part"], "description": "second" } ] },
   { "number": 27, "title": "Another", "suites": [ { "target": "aln-b-tests", "description": "second" } ] },
-  { "number": 28, "title": "Needs a game", "gameBuilds": ["CUSA00062-1.06"], "suites": [ { "target": "aln-b-tests", "description": "second" } ] }
+  { "number": 28, "title": "Needs a game", "gameBuilds": ["CUSA00062-1.06"], "suites": [ { "target": "aln-b-tests", "description": "second" } ] },
+  { "number": 29, "title": "Shares", "suites": [ { "target": "aln-a-tests", "description": "first", "mutations": 2 }, { "target": "aln-b-tests", "description": "second" } ] }
 ] }
 '@
     # The stand-ins are batch files, so the copies name those; the real wsl.exe cannot be reached.
@@ -163,11 +199,13 @@ try {
         $listed = @($run.Lines | Where-Object { $_ -match '^  aln-' } | ForEach-Object { ($_ -replace '\)\s.*$', ')').Trim() }) -join '|'
         Check ($run.Code -eq 0 -and $run.Lines[0] -eq 'Issue #26: Stand-in' -and $listed -eq 'aln-a-tests (Windows)|aln-b-tests --part (Windows)|aln-a-tests (Linux)|aln-b-tests --part (Linux)' -and $run.Lines[-1] -eq '4 suites') "-List names the suites of both platforms and no other: $($run.Text)"
         $quiet = -not $run.Ninja -and -not $run.Wsl -and -not $run.Ran.Windows
-        foreach ($case in @(@('5'), 'no test is registered for issue #5'), @(@('26', '-Filter', 'aln-a'), 'cannot be used together'), @(@('26', '-Release'), 'cannot be used together'), @(@('26', '-Build', '-NoBuild'), 'cannot be used together'), @(@('GPU'), 'Issue'), @(@('0'), 'Issue')) {
+        foreach ($case in @(@('5'), 'no test is registered for issue #5'), @(@('26', '-Filter', 'aln-a'), 'cannot be used together'), @(@('26', '-Release'), 'cannot be used together'), @(@('26', '-Build', '-NoBuild'), 'cannot be used together'), @(@('GPU'), 'Issue'), @(@('0'), 'Issue'), @(@('26,5'), 'no test is registered for issue #5'), @(@('26,,27'), 'Issue'), @(@('26,27', '-Filter', 'aln-a'), 'cannot be used together')) {
             $run = Invoke-Runner (@('-Issue') + $case[0])
             Check ($run.Code -ne 0 -and $run.Text.Contains($case[1])) "-Issue $($case[0] -join ' ') is refused with its reason: $($run.Text)"
             $quiet = $quiet -and -not $run.Ninja -and -not $run.Wsl -and -not $run.Ran.Windows
         }
+        $lists = @(foreach ($typed in '26,29', '29,26', '29,26,29') { $run = Invoke-Runner @('-Issue', $typed, '-List'); $quiet = $quiet -and -not $run.Ninja -and -not $run.Wsl; $run.Lines -join "`n" })
+        Check (@($lists | Select-Object -Unique).Count -eq 1 -and $lists[0] -match '(?m)^Issue #26: Stand-in\nIssue #29: Shares$' -and $lists[0] -match 'aln-a-tests \(Windows\)\s+\[#26 #29\] first' -and $lists[0] -match 'aln-b-tests --part \(Linux\)\s+\[#26\] second' -and $lists[0].EndsWith('6 suites')) "several issues list their union once, whatever the order: $($lists[0])"
         Check ($quiet -and -not (Test-Path -LiteralPath $logs)) 'and none of these runs, builds or writes anything'
 
         # Both platforms pass: three lines, one report.
@@ -222,9 +260,30 @@ try {
         $run = Invoke-Runner @('-Issue', '28', '-SkipGameData')
         Check ($run.Code -eq 0) "unless -SkipGameData says so: $($run.Text)"
 
+        # Several issues: one run and one report, and each issue fails only by its own suites.
+        function Get-Results($Run) { return @($Run.Json.issues | ForEach-Object { "#$($_.number) $($_.result) $(@($_.platforms | ForEach-Object { $_.result }) -join '/') $($_.passed)/$(@($_.suites).Count) $($_.checks) $($_.mutationsDetected)/$($_.mutations)" }) -join ' | ' }
+        $run = Invoke-Runner @('-Issue', '29,26,29')
+        Check ($run.Code -eq 0 -and $run.Lines[0] -ceq 'PASS  Issues #26, #29 | Windows PASS | Linux PASS' -and (Get-Statuses $run) -eq 'PASS PASS PASS PASS PASS PASS' -and $run.Json.totals.checks -eq 48 -and $run.Json.totals.mutations -eq 4) "a shared suite runs and counts once: $($run.Text)"
+        Check ((Get-Results $run) -eq '#26 PASS PASS/PASS 4/4 34 4/4 | #29 PASS PASS/PASS 4/4 34 4/4' -and (@($run.Json.selection.issues) -join ' ') -eq '26 29' -and $null -eq $run.Json.selection.issue) "and belongs to both: $(Get-Results $run)"
+        Check (@($run.Ran.Windows -split "\r?\n" | Where-Object { $_ -match 'aln-a-tests' }).Count -eq 1 -and @($run.Ran.Linux -split "\r?\n" | Where-Object { $_ -match 'aln-a-tests' }).Count -eq 1 -and $run.Log.Contains('arguments --part')) 'one program with other arguments runs for each'
+        $summary = Read-Text (Join-Path $run.Folder 'summary.txt')
+        Check ($summary.Contains('PASS  #29 | Windows PASS | Linux PASS | 4/4 suites | 34 checks | Mutations 4/4') -and $summary.Contains('PASS  shared by several | Windows PASS | Linux PASS | 2/2 suites | 20 checks | Mutations 4/4') -and @(Get-ChildItem -LiteralPath (Join-Path $run.Folder 'suites')).Count -eq 6) "the one report has each issue and what they share: $summary"
+        $run = Invoke-Runner @('-Issue', '26,29', '-NoBuild') '' 'fails'
+        Check ($run.Code -eq 1 -and $run.Wsl -notmatch 'sh build' -and (Get-Results $run) -eq '#26 FAIL PASS/FAIL 3/4 33 4/4 | #29 FAIL PASS/FAIL 3/4 33 4/4' -and $run.Json.totals.failures -eq 1 -and $run.Log.Contains('Previous comparable run:')) "a shared failure fails both and is counted once: $($run.Text)"
+        $run = Invoke-Runner @('-Issue', '27,26') 'fails'
+        Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Issues #26, #27 | Windows FAIL | Linux PASS' -and (Get-Results $run) -eq '#26 FAIL FAIL/PASS 3/4 33 4/4 | #27 PASS PASS/PASS 2/2 14 0/0') "a failure of one issue leaves the other passed: $($run.Text)"
+        $run = Invoke-Runner @('-Issue', '26,27') '' 'survives'
+        Check ($run.Code -eq 1 -and (Get-Results $run) -eq '#26 FAIL PASS/FAIL 3/4 34 3/4 | #27 PASS PASS/PASS 2/2 14 0/0' -and $run.Lines -contains 'Reason  counter-proof two: SURVIVED, ordered') "so does a surviving counter-proof: $($run.Text)"
+        $run = Invoke-Runner @('-Issue', '26,27') '' 'broken'
+        Check ($run.Code -eq 1 -and (Get-Results $run) -eq '#26 FAIL PASS/FAIL 3/4 24 2/2 | #27 PASS PASS/PASS 2/2 14 0/0') "and a target that does not build: $($run.Text)"
+        $run = Invoke-Runner @('-Issue', '26,27') '' 'none'
+        Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Issues #26, #27 | Windows PASS | Linux NOT VALIDATED' -and (Get-Results $run) -eq '#26 FAIL PASS/NOT VALIDATED 2/4 17 2/2 | #27 FAIL PASS/NOT VALIDATED 1/2 7 0/0') "no issue passes on one platform alone: $($run.Text)"
+        $run = Invoke-Runner @('-Issue', '27,28')
+        Check ($run.Code -eq 1 -and (Get-Results $run) -eq '#27 PASS PASS/PASS 2/2 14 0/0 | #28 FAIL PASS/PASS 2/2 14 0/0' -and $run.Lines -contains 'Failed  prepared game builds') "a missing game build fails the issue that needs it: $($run.Text)"
+
         $history = Read-Text $historyFile | ConvertFrom-Json
         $keys = @($history.runs.PSObject.Properties | ForEach-Object { $_.Name })
-        Check (@($keys | Where-Object { $_ -match '^issue=(26|28)\|' }).Count -eq $keys.Count -and @($history.suites.PSObject.Properties | Where-Object { $_.Name -notmatch ' \((Windows|Linux)\)' }).Count -eq 0) "each issue and platform has its own history: $($keys -join ', ')"
+        Check (@($keys | Where-Object { $_ -match '^issue=(26|28|26\+29|27\+28)\|' }).Count -eq $keys.Count -and @($history.suites.PSObject.Properties | Where-Object { $_.Name -notmatch ' \((Windows|Linux)\)' }).Count -eq 0) "each selection and platform has its own history: $($keys -join ', ')"
 
         # -Filter still selects by text in the whole table, and never the Linux half.
         $run = Invoke-Runner @('-Filter', 'issue #26', '-List')

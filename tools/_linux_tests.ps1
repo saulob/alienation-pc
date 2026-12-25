@@ -39,7 +39,7 @@ function Update-LinuxBinaries([string[]]$Targets) {
     if (-not $Targets.Count) { return }
     Set-RunStage 'Preparing' "Linux ($script:LinuxDistro)"
     $script:LinuxProblem = Get-LinuxProblem
-    if ($script:LinuxProblem) { Add-ValidationProblem 'Linux' $script:LinuxProblem; return }
+    if ($script:LinuxProblem) { Add-ValidationProblem 'Linux' $script:LinuxProblem -InSuites; return }
     if ($NoBuild) { $run = Invoke-Linux (@('check') + $Targets) 900 }
     else {
         $options = @(if ($Jobs -gt 0) { '--jobs'; "$Jobs" }; if ($Build) { '--fetch' })
@@ -51,7 +51,7 @@ function Update-LinuxBinaries([string[]]$Targets) {
     if ($run.Code -eq 0 -and ($NoBuild -or -not $left.Count)) { return }
     $script:LinuxNotBuilt = -not $NoBuild
     $what = if ($NoBuild) { 'check of the Linux test targets' } else { 'build of the Linux test targets' }
-    Add-ValidationProblem $what $(if ($run.TimedOut) { $run.Lines[-1] } elseif ($run.Code) { "exit code $($run.Code)" } else { "not current after the build: $($left -join ', ')" }) $run.Lines
+    Add-ValidationProblem $what $(if ($run.TimedOut) { $run.Lines[-1] } elseif ($run.Code) { "exit code $($run.Code)" } else { "not current after the build: $($left -join ', ')" }) $run.Lines -InSuites:($left.Count -gt 0)
 }
 
 function Get-LinuxBinaryProblem([string]$Name) {

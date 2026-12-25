@@ -546,7 +546,7 @@ function(aln_issue26_mutants kind)
     add_custom_command(OUTPUT ${ISSUE26_GENERATED}/${kind}_mutants.cpp
         COMMAND ${CMAKE_COMMAND} -DKIND=${kind} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
                 -DOUTPUT=${ISSUE26_GENERATED}/${kind}_mutants.cpp -P ${CMAKE_SOURCE_DIR}/tests/issue26_mutants.cmake
-        DEPENDS ${CMAKE_SOURCE_DIR}/tests/issue26_mutants.cmake ${ARGN}
+        DEPENDS ${CMAKE_SOURCE_DIR}/tests/issue26_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/mutants.cmake ${ARGN}
         COMMENT "Generating the issue #26 counter-proofs (${kind})"
         VERBATIM)
 endfunction()
@@ -569,6 +569,44 @@ target_include_directories(aln-issue26-trace-tests PRIVATE gpu/shim gpu/shadps4 
 target_compile_definitions(aln-issue26-trace-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(aln-issue26-trace-tests PRIVATE -Wall -Wextra)
 target_link_libraries(aln-issue26-trace-tests PRIVATE Threads::Threads)
+
+# Issues #25, #11 and #23 (tools/test.ps1 -Issue 25,11,23): the game's particle effects over a model of its effect manager
+# and of the renderer's threads, and its own particle shaders; what the three share is a target of its own. Each has
+# generated copies with one change that the tests have to notice; not part of the default build.
+set(PARTICLE_EFFECTS_GENERATED ${CMAKE_BINARY_DIR}/generated/particle_effects)
+foreach(kind issue25 issue11 issue23 common)
+    add_custom_command(OUTPUT ${PARTICLE_EFFECTS_GENERATED}/${kind}_mutants.cpp
+        COMMAND ${CMAKE_COMMAND} -DKIND=${kind} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+                -DOUTPUT=${PARTICLE_EFFECTS_GENERATED}/${kind}_mutants.cpp
+                -P ${CMAKE_SOURCE_DIR}/tests/particle_effects_mutants.cmake
+        DEPENDS ${CMAKE_SOURCE_DIR}/tests/particle_effects_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/mutants.cmake
+                ${CMAKE_SOURCE_DIR}/gpu/shadps4/video_core/buffer_cache/dispatch_args_mirror.h
+                ${CMAKE_SOURCE_DIR}/gpu/shadps4/video_core/renderer_vulkan/pending_gpu_writes.h
+        COMMENT "Generating the particle effect counter-proofs (${kind})"
+        VERBATIM)
+endforeach()
+
+function(aln_effect_test target)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(${target} PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
+        gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    target_link_libraries(${target} PRIVATE ${ARGN})
+endfunction()
+
+add_executable(aln-issue25-particle-lifetime-tests EXCLUDE_FROM_ALL tests/issue25_particle_lifetime_tests.cpp
+    ${PARTICLE_EFFECTS_GENERATED}/issue25_mutants.cpp)
+add_executable(aln-issue11-pickup-residue-tests EXCLUDE_FROM_ALL tests/issue11_pickup_residue_tests.cpp
+    ${PARTICLE_EFFECTS_GENERATED}/issue11_mutants.cpp)
+add_executable(aln-issue23-transient-lighting-tests EXCLUDE_FROM_ALL tests/issue23_transient_lighting_tests.cpp
+    ${PARTICLE_EFFECTS_GENERATED}/issue23_mutants.cpp)
+add_executable(aln-particle-effects-common-tests EXCLUDE_FROM_ALL tests/particle_effects_common_tests.cpp
+    ${PARTICLE_EFFECTS_GENERATED}/common_mutants.cpp)
+aln_effect_test(aln-issue25-particle-lifetime-tests alngpu $<$<BOOL:${WIN32}>:onecore>)
+aln_effect_test(aln-issue11-pickup-residue-tests alngpu $<$<BOOL:${WIN32}>:onecore>)
+aln_effect_test(aln-issue23-transient-lighting-tests alngpu $<$<BOOL:${WIN32}>:onecore>)
+aln_effect_test(aln-particle-effects-common-tests Threads::Threads)
+target_compile_options(aln-particle-effects-common-tests PRIVATE -Wall -Wextra)
 
 # Focused tests of the local VK_EXT_device_fault vendor binary artifact (tools/test.ps1); no Vulkan device.
 add_executable(aln-gpu-fault-artifact-tests EXCLUDE_FROM_ALL tests/gpu_fault_artifact_tests.cpp
