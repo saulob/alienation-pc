@@ -3,6 +3,7 @@
 #define ALNGPU_H
 #include <stddef.h>
 #include <stdint.h>
+#include "aln_aim_world.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -60,6 +61,14 @@ int alngpu_session_always_focused(void);
 uint32_t alngpu_options_shortcut_buttons(void);
 /* The SDL scancode of the Visual Diagnostics shortcut; 0 when it is Off. */
 int alngpu_visual_diag_key(void);
+/* The mouse_enabled setting; known once alngpu_init returned. */
+int alngpu_mouse_enabled(void);
+/* With mouse_enabled: 1, and player 1's right stick towards the cursor as PS4 stick bytes, aimed from the character's place
+ * in `world`; NULL aims from the fixed origin. Without the setting, or with the cursor on the character: 0, x and y
+ * unchanged. */
+int alngpu_mouse_aim_stick(const AlnAimWorld *world, uint8_t *x, uint8_t *y);
+/* The mouse buttons held, as SDL_BUTTON_*MASK bits; 0 without mouse_enabled. */
+uint32_t alngpu_mouse_buttons(void);
 /* ALN_INPUT_LATENCY_TRACE=1: 1 when set; the SDL_GetTicksNS time of the newest host button or key press. */
 int alngpu_latency_trace_enabled(void);
 uint64_t alngpu_latency_press_ns(void);

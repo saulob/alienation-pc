@@ -139,6 +139,7 @@ set(ALN_RUNTIME_SOURCES
     src/custom_value_guard.c
     src/skip_intro.c
     src/ultrawide_camera.c
+    src/aim_camera.cpp
     src/stepper_diag.c
     src/video_side_fill.c)
 # The built-in system fonts are assembled into runtime_font.c (.incbin): rebuild it when a font changes.
@@ -602,6 +603,14 @@ set_target_properties(aln-cursor-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_R
 target_include_directories(aln-cursor-tests PRIVATE gpu/shim src)
 target_compile_definitions(aln-cursor-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_options(aln-cursor-tests PRIVATE -Wall -Wextra -Werror)
+
+# Focused tests of the camera hooks mouse aiming uses (tools/test.ps1); not part of the default build.
+add_executable(aln-aim-camera-tests EXCLUDE_FROM_ALL tests/aim_camera_tests.cpp src/aim_camera.cpp src/ultrawide_camera.c
+    src/guest_hook.c)
+set_target_properties(aln-aim-camera-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-aim-camera-tests PRIVATE src)
+target_compile_definitions(aln-aim-camera-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_compile_options(aln-aim-camera-tests PRIVATE -Wall -Wextra -Werror)
 
 # Focused tests of the windowed-mode size and centring arithmetic; not part of the default build.
 add_executable(aln-window-tests EXCLUDE_FROM_ALL tests/window_fit_tests.cpp)

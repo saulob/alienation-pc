@@ -3,11 +3,13 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include "common/types.h"
 #include "aln_cursor.h"
 #include "aln_frame_report.h"
+#include "aln_mouse_aim.h"
 #include "aln_renderer.h"
 
 struct SDL_Window;
@@ -55,6 +57,11 @@ public:
     void BeginTextInput(const std::string& initial, const std::string& prompt);
     /// 0 while typing, 1 confirmed (Enter), 2 cancelled (Escape); text is UTF-8.
     int PollTextInput(std::string& text);
+    /// Player 1's right stick towards the cursor, from the character's place in `world` or, without one, from the fixed
+    /// origin; false (no mouse_enabled, or no direction) leaves both bytes alone. Callable from any thread.
+    bool MouseAimStick(const AlnAimWorld* world, u8& x, u8& y);
+    /// The mouse buttons held (SDL button mask); none without mouse_enabled. Callable from any thread.
+    u32 MouseButtons() const { return mouse_buttons.load(std::memory_order_relaxed); }
 
 private:
     std::atomic<s32> width, height;
@@ -72,9 +79,16 @@ private:
     void UpdateFpsTitle();
     void UpdateDisplayRefresh();
     void UpdateCursor();
+    void UpdateMouse();
     bool TrackControllerEvent(const SDL_Event& event);
     std::unordered_map<u32, PadActivity> pad_activity; ///< window thread
     AlnCursor::State cursor; ///< window thread
+    void ReportMouseAim(const AlnAimWorld& world, const AlnMouseAim::Spot& origin);
+    std::mutex mouse_mutex;                                ///< the two below
+    std::optional<AlnMouseAim::Spot> mouse_spot;           ///< the cursor on the game's image
+    std::optional<AlnMouseAim::Spot> mouse_origin_logged;  ///< the last place of the character in the log
+    int mouse_origin_lines{};
+    std::atomic<u32> mouse_buttons{0}; ///< SDL button mask
     void RefreshTitle();
     std::chrono::steady_clock::time_point fps_started{};
     AlnFrameReport::Counters fps_counters{};
