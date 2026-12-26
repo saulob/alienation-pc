@@ -16,8 +16,8 @@ endmacro()
 
 change_header(gpu/shim/aln_flip_slots.h AlnFlipSlots "AlnFlipSlots_@NAME@, AlnFramePacing, AlnPresent, AlnPacingStats")
 mutant(late-flip-waits-for-a-vblank
-    "        return UseSlot(now, held, complete);\n"
-    "        return ::MutationReached() ? Result::NoSlot : UseSlot(now, held, complete);\n")
+    "        return UseSlot(now, complete);\n"
+    "        return ::MutationReached() ? Result::NoSlot : UseSlot(now, complete);\n")
 mutant(submissions-always-wait-for-a-vblank
     "return pace.VblankWaitIsFree() ? Answer"
     "return pace.VblankWaitIsFree() || ::MutationReached() ? Answer")
@@ -36,9 +36,6 @@ mutant(lost-slots-made-up
 mutant(newest-frame-first
     "            request = std::move(ready_.front());\n            ready_.pop_front();\n"
     "            ::MutationReached();\n            request = std::move(ready_.back());\n            ready_.pop_back();\n")
-mutant(presenter-backlog-ignored
-    "if (held()) {"
-    "if (held() && !::MutationReached()) {")
 mutant(original-rate-flips-every-vblank
     "vblank % (static_cast<std::uint64_t>(flip_rate) + 1) == 0;"
     "vblank % (static_cast<std::uint64_t>(::MutationReached() ? 0 : flip_rate) + 1) == 0;")
@@ -50,9 +47,12 @@ mutant(opening-wakes-nobody
     "        ::MutationReached();\n")
 
 change_header(gpu/shim/aln_present.h AlnPresent "AlnFlipSlots, AlnFramePacing, AlnPresent_@NAME@, AlnPacingStats")
-mutant(repeat-counted-as-backlog
+mutant(presenter-holds-the-game
+    "            if (entry.flip) {\n"
+    "            if (entry.flip && !::MutationReached()) {\n")
+mutant(repeat-counted-as-a-new-frame
     "        entries.push_back({std::move(work), false});\n"
-    "        entries.push_back({std::move(work), ::MutationReached()});\n        ++queued_flips;\n")
+    "        entries.push_back({std::move(work), ::MutationReached()});\n")
 
 change_header(gpu/shim/aln_frame_pacing.h AlnFramePacing "AlnFlipSlots, AlnFramePacing_@NAME@, AlnPresent, AlnPacingStats")
 mutant(late-frame-adds-a-present

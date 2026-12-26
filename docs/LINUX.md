@@ -101,8 +101,9 @@ host that cannot keep the gameplay rate plays in slow motion, as the game never 
 30 FPS (Original). The Vulkan presenter repeats frames, on Linux as on Windows.
 
 Under Gamescope (Steam Deck Gaming Mode, detected by `GAMESCOPE_WAYLAND_DISPLAY`) the swapchain asks for the surface's
-minimum image count and a guest flip waits until the presenter has taken the previous frame, which keeps a Steam frame
-limit from queueing frames (`tests/present_tests.cpp`). Gamescope paces presentation itself, so VSync Off and Frame rate
+minimum image count. On every system a new frame takes the place of one the presenter has not taken yet, so a Steam frame
+limit, a frame generation layer or a display slower than the game shows fewer frames, without a queue and without slowing
+the game down (`tests/issue5_pipeline.h`). Gamescope paces presentation itself, so VSync Off and Frame rate
 settings above the display's refresh may not show there. Gamescope shows the game full screen; display mode and
 monitor selection have no effect in Gaming Mode.
 

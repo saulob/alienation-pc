@@ -68,8 +68,6 @@ extern std::atomic<u32> g_aln_pending_draws;
 
 namespace Libraries::VideoOut {
 
-static std::atomic<u32> g_trace_flip_waits;
-
 // CPU time of the GPU command thread so far; 0 before it starts.
 static u64 GpuThreadCpuNs() {
 #ifdef _WIN32
@@ -101,6 +99,7 @@ static void TracePresent(std::chrono::steady_clock::time_point submitted) {
     static Clock::time_point window_start = Clock::now();
     static double sum_ms, max_ms;
     static u32 flips;
+    static u64 last_replaced;
     const auto now = Clock::now();
     const double ms = std::chrono::duration<double, std::milli>(now - submitted).count();
     sum_ms += ms;
@@ -110,9 +109,11 @@ static void TracePresent(std::chrono::steady_clock::time_point submitted) {
     if (window < 5.0) {
         return;
     }
+    const u64 replaced = AlnPacingStats::replaced.load(std::memory_order_relaxed);
     std::printf("Latency trace: present: flip submitted -> presented avg %.1f ms, max %.1f ms, %.1f flips/s; "
-                "%u flips waited for the presenter\n",
-                sum_ms / flips, max_ms, flips / window, g_trace_flip_waits.exchange(0));
+                "%llu frames replaced by a newer one\n",
+                sum_ms / flips, max_ms, flips / window, static_cast<unsigned long long>(replaced - last_replaced));
+    last_replaced = replaced;
     window_start = now;
     sum_ms = max_ms = 0;
     flips = 0;
@@ -167,43 +168,23 @@ VideoOutDriver::VideoOutDriver(u32 width, u32 height) {
     aln_boot_diag_set_videoout_probe(&FlipStallProbe);
 }
 
-void VideoOutDriver::RunPresenter(std::function<void()> work, bool if_idle) {
+void VideoOutDriver::RunPresenter(std::function<void()> work, VideoCore::PresentFrame* flip) {
+    std::optional<SwapWork> replaced;
     {
         std::scoped_lock lock{swap_mutex};
-        if (!if_idle) {
-            swap_queue.PushFlip(std::move(work));
-        } else if (!swap_queue.PushRedraw(std::move(work))) {
+        if (flip) {
+            replaced = swap_queue.PushFlip({std::move(work), flip});
+        } else if (!swap_queue.PushRedraw({std::move(work), nullptr})) {
             return; // a redraw of the last frame is pointless while frames are queued
         }
         AlnPacingStats::NotePresentQueue(swap_queue.Size());
     }
+    if (replaced) {
+        presenter->RetireFrame(replaced->flip);
+        AlnPacingStats::replaced.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     swap_cv.notify_one();
-}
-
-// Gamescope only: its frame limit (30 FPS) runs below the vblank and must delay the guest's flips, as presenting on
-// the vblank thread did; otherwise frames pile up in the swap queue.
-bool VideoOutDriver::FlipWaitsForPresenter() {
-    if (!AlnPresent::GamescopeSession()) {
-        return false;
-    }
-    {
-        std::scoped_lock lock{swap_mutex};
-        if (!swap_queue.FlipQueued()) {
-            AlnFlipStall::NoteDeferral(false);
-            return false;
-        }
-    }
-    AlnFlipStall::NoteDeferral(true);
-    if (AlnFlipSlots::pace.ready.load(std::memory_order_relaxed) != 0) {
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
-            std::printf("VideoOut: a flip waited for the previous present (first time; "
-                        "ALN_INPUT_LATENCY_TRACE=1 counts them)\n");
-        }
-        g_trace_flip_waits.fetch_add(1, std::memory_order_relaxed);
-    }
-    return true;
 }
 
 void VideoOutDriver::SwapThread(std::stop_token token) {
@@ -216,7 +197,7 @@ void VideoOutDriver::SwapThread(std::stop_token token) {
             if (!swap_cv.wait(lock, token, [this] { return !swap_queue.Empty(); })) {
                 return;
             }
-            work = swap_queue.Take();
+            work = swap_queue.Take().run;
         }
         const AlnFlipStall::Waiting busy{AlnFlipStall::swap_busy_since_ns};
         work();
@@ -241,6 +222,7 @@ bool VideoOutDriver::DescribeFlipStall(s64 queue, char* line, std::size_t size) 
         state.swap_queue = static_cast<std::int64_t>(swap_queue.Size());
     }
     state.vblanks = main_port.vblank_status.count;
+    state.replaced = AlnPacingStats::replaced.load(std::memory_order_relaxed);
     state.flip_rate = main_port.flip_rate;
     auto& settings = AlnSettings::Get();
     state.frame_rate = settings.frame_rate.load();
@@ -447,21 +429,22 @@ bool VideoOutDriver::Flip(const Request& req, const AlnFlipSlots::Slot& slot) {
     }
     const bool present = flip_filter.Presents(AlnSettings::Get().frame_rate.load(), slot.vblank);
     AlnOverlay::LogGuestFlip();
-    // Update HDR status before presenting, then present the frame on the swap thread.
-    RunPresenter([this, frame = req.frame, hdr = req.port->is_hdr, submitted = req.submitted, present] {
-        if (!present) {
-            presenter->RetireFrame(frame);
-            return;
-        }
-        presenter->SetHDR(hdr);
-        presenter->Present(frame);
-        aln_boot_diag_count(ALN_DIAG_PRESENT);
-        static const bool first_present = (aln_checkpoint("VideoOut: first frame presented"), true);
-        (void)first_present;
-        if (AlnLatencyTrace::enabled) {
-            TracePresent(submitted);
-        }
-    });
+    if (!present) {
+        presenter->RetireFrame(req.frame);
+    } else {
+        // Update HDR status before presenting, then present the frame on the swap thread.
+        const auto show = [this, frame = req.frame, hdr = req.port->is_hdr, submitted = req.submitted] {
+            presenter->SetHDR(hdr);
+            presenter->Present(frame);
+            aln_boot_diag_count(ALN_DIAG_PRESENT);
+            static const bool first_present = (aln_checkpoint("VideoOut: first frame presented"), true);
+            (void)first_present;
+            if (AlnLatencyTrace::enabled) {
+                TracePresent(submitted);
+            }
+        };
+        RunPresenter(show, req.frame);
+    }
     Vulkan::FrameCapture::OnFlip(req.index >= 0 ? req.port->buffer_slots[req.index].address_left
                                                 : 0);
 
@@ -718,7 +701,7 @@ void VideoOutDriver::DrawBlankFrame() {
     RunPresenter([this] {
         const auto empty_frame = presenter->PrepareBlankFrame(true);
         presenter->Present(empty_frame, false, false);
-    }, true);
+    });
 }
 
 void VideoOutDriver::DrawLastFrame() {
@@ -727,7 +710,7 @@ void VideoOutDriver::DrawLastFrame() {
         if (frame != nullptr) {
             presenter->Present(frame, true);
         }
-    }, true);
+    });
 }
 
 void VideoOutDriver::RepeatLastFrame() {
@@ -739,7 +722,7 @@ void VideoOutDriver::RepeatLastFrame() {
         if (frame != nullptr) {
             presenter->Present(frame, true);
         }
-    }, true);
+    });
 }
 
 namespace {
@@ -893,9 +876,9 @@ std::vector<std::string> IncidentExtras() {
     const auto& pace = AlnFlipSlots::pace;
     lines.push_back(AlnPerf::Fmt(
         "guest flips (session): %llu on their vblank, %llu after it, %llu slots missed; now %u slots kept in a row, %u flips "
-        "waiting for a slot",
+        "waiting for a slot; %llu frames not shown (the presenter still had an older one)",
         load(pace.on_time), load(pace.late), load(pace.missed), pace.kept.load(std::memory_order_relaxed),
-        pace.ready.load(std::memory_order_relaxed)));
+        pace.ready.load(std::memory_order_relaxed), load(AlnPacingStats::replaced)));
     return lines;
 }
 
@@ -997,6 +980,7 @@ private:
             window.on_time = pace.on_time.load() - on_time_;
             window.late = pace.late.load() - late_;
             window.missed = pace.missed.load() - missed_;
+            window.replaced = AlnPacingStats::replaced.load() - replaced_;
             window.display_hz = AlnSettings::Get().display_refresh_hz.load();
             aln_log_line(stdout, AlnPacingStats::FrameLine(window).c_str());
             aln_log_line(stdout, AlnPacingStats::PaceLine(window).c_str());
@@ -1021,6 +1005,7 @@ private:
         on_time_ = AlnFlipSlots::pace.on_time.load();
         late_ = AlnFlipSlots::pace.late.load();
         missed_ = AlnFlipSlots::pace.missed.load();
+        replaced_ = AlnPacingStats::replaced.load();
     }
 
     AlnFrameReport::SummaryClock clock_;
@@ -1029,7 +1014,7 @@ private:
     AlnFrameReport::Counters counters_{};
     u64 cpu_ns_ = 0, idle_ns_ = 0, tick_wait_ns_ = 0, recorder_ns_ = 0, copies_ns_ = 0, draws_ = 0;
     u64 frame_waits_ = 0, frame_wait_ns_ = 0;
-    u64 on_time_ = 0, late_ = 0, missed_ = 0;
+    u64 on_time_ = 0, late_ = 0, missed_ = 0, replaced_ = 0;
 };
 } // namespace
 
@@ -1098,7 +1083,7 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
     });
     AlnFlipStall::request_pushed_ns.store(AlnStats::SteadyNs(), std::memory_order_relaxed);
     flips.AtReady(
-        std::chrono::steady_clock::now(), [this] { return FlipWaitsForPresenter(); },
+        std::chrono::steady_clock::now(),
         [this](const Request& request, const AlnFlipSlots::Slot& slot) {
             if (Flip(request, slot)) {
                 late_frame.Shown();
@@ -1160,7 +1145,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         bool new_frame = false;
         auto& vblank_status = main_port.vblank_status;
         const auto slot = flips.AtVblank(
-            vblank_status.count, main_port.flip_rate, tick_start, [this] { return FlipWaitsForPresenter(); },
+            vblank_status.count, main_port.flip_rate, tick_start,
             [&](const Request& request, const AlnFlipSlots::Slot& flip_slot) {
                 new_frame = true;
                 Flip(request, flip_slot);

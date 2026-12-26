@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -65,14 +66,20 @@ inline std::uint32_t ImageCount(std::uint32_t surface_min, std::uint32_t surface
     return count;
 }
 
-/// Work for the swap thread; the caller locks. Only a queued flip is backlog: a redraw shows an old frame and never holds
-/// back a new one.
+/// Work for the swap thread; the caller locks. A flip takes the place of one that still waits, so a display, frame limit
+/// or layer slower than the game shows fewer frames and never holds the game back.
 template <typename Work>
 class SwapQueue {
 public:
-    void PushFlip(Work work) {
+    /// The flip that will not be shown any more, if one was waiting.
+    std::optional<Work> PushFlip(Work work) {
+        for (Entry& entry : entries) {
+            if (entry.flip) {
+                return std::exchange(entry.work, std::move(work));
+            }
+        }
         entries.push_back({std::move(work), true});
-        ++queued_flips;
+        return std::nullopt;
     }
 
     /// Refused while anything is queued or running.
@@ -87,7 +94,6 @@ public:
     Work Take() {
         Entry entry = std::move(entries.front());
         entries.pop_front();
-        queued_flips -= entry.flip ? 1 : 0;
         busy = true;
         return std::move(entry.work);
     }
@@ -104,10 +110,6 @@ public:
         return entries.size();
     }
 
-    bool FlipQueued() const {
-        return queued_flips != 0;
-    }
-
 private:
     struct Entry {
         Work work;
@@ -115,7 +117,6 @@ private:
     };
 
     std::deque<Entry> entries;
-    std::size_t queued_flips = 0;
     bool busy = false;
 };
 

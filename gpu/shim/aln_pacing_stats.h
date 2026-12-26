@@ -90,6 +90,7 @@ private:
 
 inline std::array<Histogram, SeriesCount> series;
 inline std::atomic<std::uint32_t> present_queue_worst{0};
+inline std::atomic<std::uint64_t> replaced{0}; ///< frames a newer one replaced before the presenter took them, all session
 inline std::atomic<int> present_mode{-1}; ///< VkPresentModeKHR of the swapchain
 
 inline void Add(Series which, std::uint64_t ns) {
@@ -169,7 +170,7 @@ private:
 
 struct Window {
     std::array<Summary, SeriesCount> s{};
-    std::uint64_t on_time = 0, late = 0, missed = 0;
+    std::uint64_t on_time = 0, late = 0, missed = 0, replaced = 0;
     std::uint32_t present_queue = 0;
     int present_mode = -1;
     double display_hz = 0;
@@ -209,13 +210,14 @@ inline std::string PaceLine(const Window& w) {
                        : w.present_mode == 1 ? "Mailbox"
                        : w.present_mode == 2 ? "Fifo"
                                              : "not known";
-    char text[768];
+    char text[1024];
     std::snprintf(text, sizeof(text),
-                  "Frame pacing: %llu flips on their vblank, %llu after it by %s ms, %llu slots missed; vblank interval %s; "
-                  "acquire %s, present %s, queue lock contended %llu times %s; present queue at most %u; present mode %s, "
-                  "display %.2f Hz",
+                  "Frame pacing: %llu flips on their vblank, %llu after it by %s ms, %llu slots missed, %llu frames not shown "
+                  "(the presenter still had an older one); vblank interval %s; acquire %s, present %s, queue lock contended %llu "
+                  "times %s; present queue at most %u; present mode %s, display %.2f Hz",
                   static_cast<unsigned long long>(w.on_time), static_cast<unsigned long long>(w.late),
                   Text(w.s[FlipLate]).c_str(), static_cast<unsigned long long>(w.missed),
+                  static_cast<unsigned long long>(w.replaced),
                   Text(w.s[VblankInterval]).c_str(), Text(w.s[Acquire]).c_str(), Text(w.s[Present]).c_str(),
                   static_cast<unsigned long long>(w.s[QueueLock].count), Text(w.s[QueueLock]).c_str(), w.present_queue,
                   mode, w.display_hz);

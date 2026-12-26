@@ -16,6 +16,7 @@
 #include "log_scrubber.h"
 #include "net/json.h"
 #include "net/online_config.h"
+#include "performance_report.h"
 #include "report_history.h"
 
 namespace aln {
@@ -191,9 +192,6 @@ std::string WithVisualDiagnostics(std::string_view scrubbed, std::string_view bl
 
 // The game writes the Visual Diagnostics timeline (src/aln_visual_timeline.h) and its performance incidents
 // (gpu/shim/aln_perf_monitor.h) into the log itself; these are their report sections, read from the whole log.
-inline constexpr char kPerformanceReportBegin[] = "PERFORMANCE REPORT BEGIN";
-inline constexpr char kPerformanceReportEnd[] = "PERFORMANCE REPORT END";
-inline constexpr size_t kPerformanceReportBytes = 16 * 1024;
 struct LogDiagnostics {
     std::string timeline, performance;
 };

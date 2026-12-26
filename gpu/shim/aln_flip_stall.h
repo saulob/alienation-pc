@@ -10,9 +10,8 @@
 
 namespace AlnFlipStall {
 
-inline std::atomic<std::uint64_t> request_pushed_ns{0}, flip_taken_ns{0}, deferrals{0}, deferred_since_ns{0},
-    swap_busy_since_ns{0}, label_wait_since_ns{0}, frame_wait_since_ns{0}, tick_waits_running{0},
-    tick_wait_since_ns{0};
+inline std::atomic<std::uint64_t> request_pushed_ns{0}, flip_taken_ns{0}, swap_busy_since_ns{0},
+    label_wait_since_ns{0}, frame_wait_since_ns{0}, tick_waits_running{0}, tick_wait_since_ns{0};
 
 // One thread at a time per stamp (the GPU command thread, the presenter thread).
 class Waiting {
@@ -50,19 +49,9 @@ public:
     TickWait& operator=(const TickWait&) = delete;
 };
 
-inline void NoteDeferral(bool deferred) {
-    if (!deferred) {
-        deferred_since_ns.store(0, std::memory_order_relaxed);
-        return;
-    }
-    deferrals.fetch_add(1, std::memory_order_relaxed);
-    std::uint64_t none = 0;
-    deferred_since_ns.compare_exchange_strong(none, AlnStats::SteadyNs(), std::memory_order_relaxed);
-}
-
 // Counts the driver reads under its own locks; -1 when a lock was busy and the value was not read.
 struct DriverState {
-    std::uint64_t flips = 0, vblanks = 0;
+    std::uint64_t flips = 0, vblanks = 0, replaced = 0;
     std::int64_t pending = -1, gc_queue = -1, requests = -1, swap_queue = -1;
     int flip_rate = 0, frame_rate = 0;
     unsigned cadence = 0;
@@ -86,10 +75,9 @@ inline void FormatAge(char* out, std::size_t size, std::int64_t ms, const char* 
 }
 
 inline void Format(const DriverState& s, std::uint64_t now_ns, char* out, std::size_t size) {
-    char pushed[40], taken[40], deferred[32], busy[32], label[32], frame[32], ticks[48];
+    char pushed[40], taken[40], busy[32], label[32], frame[32], ticks[48];
     FormatAge(pushed, sizeof(pushed), AgeMs(request_pushed_ns.load(std::memory_order_relaxed), now_ns), "never", " ago");
     FormatAge(taken, sizeof(taken), AgeMs(flip_taken_ns.load(std::memory_order_relaxed), now_ns), "never", " ago");
-    FormatAge(deferred, sizeof(deferred), AgeMs(deferred_since_ns.load(std::memory_order_relaxed), now_ns), "not now");
     FormatAge(busy, sizeof(busy), AgeMs(swap_busy_since_ns.load(std::memory_order_relaxed), now_ns), "idle");
     FormatAge(label, sizeof(label), AgeMs(label_wait_since_ns.load(std::memory_order_relaxed), now_ns), "no");
     FormatAge(frame, sizeof(frame), AgeMs(frame_wait_since_ns.load(std::memory_order_relaxed), now_ns), "no");
@@ -103,14 +91,14 @@ inline void Format(const DriverState& s, std::uint64_t now_ns, char* out, std::s
     }
     std::snprintf(out, size,
                   "VideoOut flips %llu, pending %lld (EOP %lld), requests queued %lld, last request %s, last flip taken "
-                  "%s, vblank %llu, flip rate %d; presenter queue %lld, busy %s; Gamescope deferrals %llu "
-                  "(deferring for %s); GPU command thread: display buffer label wait %s, free frame wait %s; GPU tick "
-                  "waits %s; frame rate %d, repeat cadence %u, Gamescope %s, display %.2f Hz",
+                  "%s, vblank %llu, flip rate %d; presenter queue %lld, busy %s, frames replaced "
+                  "%llu; GPU command thread: display buffer label wait %s, free frame wait %s; GPU tick waits %s; frame "
+                  "rate %d, repeat cadence %u, Gamescope %s, display %.2f Hz",
                   static_cast<unsigned long long>(s.flips), static_cast<long long>(s.pending),
                   static_cast<long long>(s.gc_queue), static_cast<long long>(s.requests), pushed, taken,
                   static_cast<unsigned long long>(s.vblanks), s.flip_rate, static_cast<long long>(s.swap_queue), busy,
-                  static_cast<unsigned long long>(deferrals.load(std::memory_order_relaxed)), deferred, label, frame,
-                  ticks, s.frame_rate, s.cadence, s.gamescope ? "yes" : "no", s.display_hz);
+                  static_cast<unsigned long long>(s.replaced), label, frame, ticks, s.frame_rate, s.cadence,
+                  s.gamescope ? "yes" : "no", s.display_hz);
 }
 
 } // namespace AlnFlipStall

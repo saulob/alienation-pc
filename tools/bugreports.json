@@ -298,6 +298,129 @@
           "minChecks": 48
         }
       ]
+    },
+    {
+      "name": "BugReports03",
+      "title": "Low speed, stutter and lost frames, mainly on Linux (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports03-performance-tests",
+          "description": "the four reported computers by the rules of 0.3.0, of the fixes since and of now, every Frame rate mode with outside limits, two simulated hours, and the performance section of a bug report",
+          "mutations": 14,
+          "minChecks": 1300
+        },
+        {
+          "target": "aln-issue13-performance-tests",
+          "description": "issue #13: GPU data downloads and the waits for them before and after, for 4000 and 5000 guest writes in ten simulated seconds and over two hours",
+          "mutations": 10,
+          "minChecks": 830
+        },
+        {
+          "target": "aln-present-tests",
+          "arguments": ["--issue5"],
+          "description": "no flip held back by the presenter in the video-out driver, a newer frame in the place of one still waiting",
+          "minChecks": 28
+        },
+        {
+          "target": "aln-incident-tests",
+          "arguments": ["--performance-report"],
+          "description": "a real bug report of a long session has the incident of the worst frame whole and every other one with its cause",
+          "minChecks": 20
+        }
+      ]
+    },
+    {
+      "name": "ALN-NSELDD",
+      "title": "40 to 43 FPS at a 60 FPS setting on Intel graphics (version 0.3.0, Linux)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports03-performance-tests",
+          "arguments": ["--report", "ALN-NSELDD"],
+          "description": "16 to 18 ms of work a frame on a 120 Hz display cost no second vblank, with and without the waits for GPU data",
+          "mutations": 2,
+          "minChecks": 70
+        },
+        {
+          "target": "aln-issue13-performance-tests",
+          "description": "issue #13: GPU data downloads and the waits for them before and after, for 4000 and 5000 guest writes in ten simulated seconds and over two hours",
+          "mutations": 10,
+          "minChecks": 830
+        }
+      ]
+    },
+    {
+      "name": "ALN-C7FG6B",
+      "title": "Slower on a Steam Deck since the update (version 0.3.0, Linux)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports03-performance-tests",
+          "arguments": ["--report", "ALN-C7FG6B"],
+          "description": "a presenter at 30, 40 or 45 shows fewer frames and leaves the game its speed; the mission's work with and without the waits for GPU data",
+          "mutations": 4,
+          "minChecks": 1000
+        },
+        {
+          "target": "aln-issue13-performance-tests",
+          "description": "issue #13: GPU data downloads and the waits for them before and after, for 4000 and 5000 guest writes in ten simulated seconds and over two hours",
+          "mutations": 10,
+          "minChecks": 830
+        },
+        {
+          "target": "aln-present-tests",
+          "arguments": ["--issue5"],
+          "description": "no flip held back by the presenter in the video-out driver, a newer frame in the place of one still waiting",
+          "minChecks": 28
+        }
+      ]
+    },
+    {
+      "name": "ALN-39TDJL",
+      "title": "Slowdowns in parts of the Ukraine map (version 0.3.0, Linux)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports03-performance-tests",
+          "arguments": ["--report", "ALN-39TDJL"],
+          "description": "17.5 ms of work a frame with repeats at 120 Hz cost no second vblank; every incident is in the report",
+          "mutations": 2,
+          "minChecks": 70
+        },
+        {
+          "target": "aln-issue13-performance-tests",
+          "description": "issue #13: GPU data downloads and the waits for them before and after, for 4000 and 5000 guest writes in ten simulated seconds and over two hours",
+          "mutations": 10,
+          "minChecks": 830
+        },
+        {
+          "target": "aln-incident-tests",
+          "arguments": ["--performance-report"],
+          "description": "a real bug report of a long session has the incident of the worst frame whole and every other one with its cause",
+          "minChecks": 20
+        }
+      ]
+    },
+    {
+      "name": "ALN-5SDHA5",
+      "title": "Stutter at the start of a session (version 0.3.0, NVIDIA)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports03-performance-tests",
+          "arguments": ["--report", "ALN-5SDHA5"],
+          "description": "30 Original and menus on a 50 Hz display, a frame of five seconds, and the report that has to show it",
+          "mutations": 6,
+          "minChecks": 170
+        },
+        {
+          "target": "aln-incident-tests",
+          "arguments": ["--performance-report"],
+          "description": "a real bug report of a long session has the incident of the worst frame whole and every other one with its cause",
+          "minChecks": 20
+        }
+      ]
     }
   ]
 }

@@ -144,7 +144,8 @@ try {
     Check ($lot.Suites[0].Mutations -eq $written['spawn'] + $written['copy'] -and $lot.Suites[1].Mutations -eq $written['trace'] + $written['wait']) "with as many counter-proofs as the generator writes: $($lot.Suites[0].Mutations) and $($lot.Suites[1].Mutations)"
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
     $second = 'ALN-93LGF5', 'ALN-F7ALZY', 'ALN-SWWCCQ', 'ALN-DWGVBQ', 'ALN-YYXTWD'
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'Wave64Ballot') + $second) } | Sort-Object)
+    $third = 'ALN-NSELDD', 'ALN-C7FG6B', 'ALN-39TDJL', 'ALN-5SDHA5'
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'Wave64Ballot') + $second + $third) } | Sort-Object)
     Check ($tickets.Count -eq 5 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
@@ -190,6 +191,26 @@ try {
     }
     Check ((@($union | Sort-Object -Unique) -join '|') -eq (@($names | Sort-Object) -join '|')) 'and the lot is the union of the five, each suite once'
     foreach ($ticket in 'ALN-DWGVBQ', 'ALN-YYXTWD') { Check (@(Get-SuiteNames (Get-RegisteredReport $reports $ticket).Suites).Count -eq 2) "$ticket, about enemies, runs no particle suite" }
+
+    # --- the third lot: speed and stutter
+    $source = (Read-Text (Join-Path $root 'tests\bugreports03_performance_tests.cpp')) -replace "`r"
+    $written = @([regex]::Matches((Read-Text (Join-Path $root 'tests\bugreports03_mutants.cmake')), '(?m)^mutant\(([a-z-]+)') | ForEach-Object { $_.Groups[1].Value })
+    $rows = @([regex]::Matches([regex]::Match($source, '(?ms)^const Proof Proofs\[\] = \{\n(.*?)^\};').Groups[1].Value, '(?m)^    \{\{"([a-z0-9-]+)", .*\}, (\w+)\},$') | ForEach-Object { [pscustomobject]@{ Id = $_.Groups[1].Value; Part = $_.Groups[2].Value } })
+    $speed = Get-RegisteredReport $reports 'bugreports03'
+    $names = Get-SuiteNames $speed.Suites
+    $targets = 'aln-bugreports03-performance-tests', 'aln-issue13-performance-tests', 'aln-present-tests --issue5', 'aln-incident-tests --performance-report'
+    Check ($speed.Name -ceq 'BugReports03' -and $speed.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "BugReports03 has exactly its suites, on both platforms: $($names -join '|')"
+    Check ($written.Count -eq 13 -and (@($rows.Id | Sort-Object -Unique) -join '|') -eq (@($written | Sort-Object) -join '|') -and $speed.Suites[0].Mutations -eq $rows.Count) "each of the $($written.Count) changed copies has a check, and the registry counts every check once: $($speed.Suites[0].Mutations) of $($rows.Count)"
+    $union = @()
+    foreach ($ticket in $third) {
+        $part = [regex]::Match($source, "(?m)^    \{`"$ticket`", (\w+)\},$").Groups[1].Value
+        $alone = Get-RegisteredReport $reports $ticket.ToLowerInvariant()
+        $expected = @($rows | Where-Object { $_.Part -eq $part }).Count
+        Check ($alone.Name -ceq $ticket -and $part -and $expected -gt 0 -and ($alone.Suites[0].Arguments -join ' ') -ceq "--report $ticket" -and $alone.Suites[0].Mutations -eq $expected) "$ticket runs its own part with its $expected counter-proofs: $((Get-SuiteNames $alone.Suites) -join '|')"
+        $union += @($alone.Suites | ForEach-Object { "$($_.Platform) $($_.Target)" })
+    }
+    Check ((@($union | Sort-Object -Unique) -join '|') -eq (@($speed.Suites | ForEach-Object { "$($_.Platform) $($_.Target)" } | Sort-Object) -join '|')) 'and the lot is the union of the four, each suite once'
+    foreach ($file in @{ 'present_tests.cpp' = '"--issue5"'; 'incident_tests.cpp' = '"--performance-report"' }.GetEnumerator()) { Check ((Read-Text (Join-Path $root "tests\$($file.Key)")).Contains($file.Value)) "$($file.Key) takes the selector" }
 
     # --- the 64-lane masks
     $proofs = Read-Text (Join-Path $root 'tests\wave64_ballot_mutants.cmake')

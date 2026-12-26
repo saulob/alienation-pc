@@ -20,7 +20,7 @@
         {
           "target": "aln-present-tests",
           "arguments": ["--issue5"],
-          "description": "present mode, flips held back only under Gamescope and only by queued new frames",
+          "description": "present mode, no flip held back by the presenter, a newer frame in the place of one still waiting",
           "minChecks": 28
         },
         {

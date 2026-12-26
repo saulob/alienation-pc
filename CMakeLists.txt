@@ -734,6 +734,25 @@ target_compile_definitions(aln-issue5-frame-pacing-tests PRIVATE ALN_SOURCE_DIR=
 target_compile_options(aln-issue5-frame-pacing-tests PRIVATE -Wall -Wextra)
 target_link_libraries(aln-issue5-frame-pacing-tests PRIVATE Threads::Threads)
 
+# Bug report lot 03 (tools/test.ps1 -Filter BugReports03): four slow computers in the pipeline of issue #5 and the part of
+# a bug report that explains such a session, with changed copies that have to be noticed; not part of the default build.
+set(BUGREPORTS03_MUTANTS ${CMAKE_BINARY_DIR}/generated/bugreports03/performance_mutants.cpp)
+set(BUGREPORTS03_SOURCES tests/bugreports03_mutants.cmake tests/mutants.cmake gpu/shim/aln_flip_slots.h
+    gpu/shim/aln_present.h launcher/performance_report.h)
+list(TRANSFORM BUGREPORTS03_SOURCES PREPEND ${CMAKE_SOURCE_DIR}/)
+add_custom_command(OUTPUT ${BUGREPORTS03_MUTANTS}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT=${BUGREPORTS03_MUTANTS}
+            -P ${CMAKE_SOURCE_DIR}/tests/bugreports03_mutants.cmake
+    DEPENDS ${BUGREPORTS03_SOURCES}
+    COMMENT "Generating the BugReports03 counter-proofs"
+    VERBATIM)
+add_executable(aln-bugreports03-performance-tests EXCLUDE_FROM_ALL tests/bugreports03_performance_tests.cpp ${BUGREPORTS03_MUTANTS})
+set_target_properties(aln-bugreports03-performance-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-bugreports03-performance-tests PRIVATE gpu/shim gpu/shadps4 launcher tests src)
+target_compile_definitions(aln-bugreports03-performance-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(aln-bugreports03-performance-tests PRIVATE -Wall -Wextra)
+target_link_libraries(aln-bugreports03-performance-tests PRIVATE Threads::Threads)
+
 # Focused tests of the local VK_EXT_device_fault vendor binary artifact (tools/test.ps1); no Vulkan device.
 add_executable(aln-gpu-fault-artifact-tests EXCLUDE_FROM_ALL tests/gpu_fault_artifact_tests.cpp
     src/gpu_fault_artifact.c)

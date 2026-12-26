@@ -209,6 +209,7 @@ void TestScenarios() {
         // Work the resolution does not change sets the rate before and after.
         CHECK_SEEN(std::abs(fps[0][0] - fps[0][1]) < 1.5 && std::abs(fps[1][0] - fps[1][1]) < 1.5, Change(fps[0][0], fps[0][1]));
     }
+    // The limit is on what is shown: the game keeps its speed, and half of its frames are not shown.
     for (const double hz : {60.0, 90.0, 120.0}) {
         const Machine m{.game = 8, .commands = 10, .gpu = 8, .setting = 60, .display_hz = hz, .gamescope = true, .limit_hz = 30,
                         .jitter = 0.05};
@@ -217,9 +218,9 @@ void TestScenarios() {
         const CheckedInput input{"limited to 30 on " + Number(hz, 0) + " Hz"};
         CheckRules(m, run.after);
         CHECK_SEEN(std::abs(run.after.PresentsPerSecond() - 30) < 0.5, Number(run.after.PresentsPerSecond()));
-        CHECK_SEEN(run.after.Fps() < 30.5 && run.after.Fps() > run.before.Fps() - 0.3, Change(run.before.Fps(), run.after.Fps()));
+        CHECK_SEEN(run.before.Fps() < 30.5 && run.after.Fps() > 59.5, Change(run.before.Fps(), run.after.Fps()));
         CHECK_SEEN(run.after.presenter <= 1, std::to_string(run.after.presenter));
-        CHECK_SEEN(run.after.latency_ms < run.before.latency_ms + 1, Change(run.before.latency_ms, run.after.latency_ms));
+        CHECK_SEEN(run.after.shown_latency_ms < run.before.shown_latency_ms, Change(run.before.shown_latency_ms, run.after.shown_latency_ms));
     }
     {
         const Machine m{.game = 8, .commands = 10, .gpu = 8, .flip_rate = 1, .gamescope = true, .limit_hz = 30, .jitter = 0.05};
@@ -413,10 +414,9 @@ void TestFlipQueueThreads() {
             inside.fetch_sub(1);
             done.fetch_add(1);
         };
-        const auto room = [] { return false; };
         std::thread vblanks([&] {
             for (std::uint64_t count = 0; !stop.load(); ++count) {
-                queue.AtVblank(count, 0, Clock::now(), room, complete);
+                queue.AtVblank(count, 0, Clock::now(), complete);
                 if (count % 64 == 0) {
                     const auto closed = queue.Hold();
                     overlaps += inside.load() != 0;
@@ -426,7 +426,7 @@ void TestFlipQueueThreads() {
         });
         for (int frame = 0; frame < Frames; ++frame) {
             queue.Push(frame);
-            queue.AtReady(Clock::now(), room, complete);
+            queue.AtReady(Clock::now(), complete);
             while (done.load() + 3 <= frame) {
                 std::this_thread::yield();
             }
@@ -536,14 +536,16 @@ void TestWiring() {
     CHECK(Contains(gnm, "Register(Platform::InterruptId::GpuIdle, ResetSubmissionLock,"));
 
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
-    CHECK(InOrder(driver, {"void VideoOutDriver::SubmitFlipInternal(", "flips.Push({", "flips.AtReady(", "return FlipWaitsForPresenter();",
+    CHECK(InOrder(driver, {"void VideoOutDriver::SubmitFlipInternal(", "flips.Push({", "flips.AtReady(",
                            "if (Flip(request, slot)) {", "late_frame.Shown();"}));
     CHECK(InOrder(driver, {"if (DebugState.IsGuestThreadsPaused()) {", "flips.CloseSlot();", "continue;", "flips.AtVblank(",
-                           "vblank_status.count, main_port.flip_rate, tick_start, [this] { return FlipWaitsForPresenter(); },",
+                           "vblank_status.count, main_port.flip_rate, tick_start,",
                            "new_frame = true;", "Flip(request, flip_slot);", "vblank_status.count++;", "main_port.vblank_cv.notify_all();"}));
     CHECK(InOrder(driver, {"void VideoOutDriver::Close(s32 handle) {", "flips.Hold();", "main_port.is_open = false;"}));
     CHECK(InOrder(driver, {"void VideoOutDriver::RepeatLastFrame() {", "if (late_frame.TakesRepeat()) {", "return;", "RunPresenter("}));
-    CHECK(InOrder(driver, {"swap_queue.Finished();", "swap_cv.wait(", "work = swap_queue.Take();", "work();"}));
+    CHECK(InOrder(driver, {"swap_queue.Finished();", "swap_cv.wait(", "work = swap_queue.Take().run;", "work();"}));
+    CHECK(InOrder(driver, {"void VideoOutDriver::RunPresenter(", "replaced = swap_queue.PushFlip(", "if (replaced) {",
+                           "presenter->RetireFrame(replaced->flip);", "return;", "swap_cv.notify_one();"}));
     // One log window a minute and one line in a performance incident; nothing a frame.
     CHECK(InOrder(driver, {"void PrintFrameRate(", "AlnPacingStats::TakeWindow();", "AlnPacingStats::FrameLine(window)", "AlnPacingStats::PaceLine(window)",
                            "void Restart(", "AlnPacingStats::TakeWindow();"}));
@@ -571,11 +573,11 @@ const CounterProof Proofs[] = {
     {"slot-takes-every-flip", "one slot takes one flip", "flips in one slot"},
     {"lost-slots-made-up", "lost slots are never made up", "flips at once after a stall"},
     {"newest-frame-first", "frames flip in the game's order", "frame 2 flips first"},
-    {"presenter-backlog-ignored", "flips wait while the presenter has no room", "queue behind a 30 Hz presenter"},
+    {"presenter-holds-the-game", "a slow presenter does not hold the game back", "behind a 30 Hz presenter"},
     {"original-rate-flips-every-vblank", "30 Original stays at 30", "the original 30 FPS game runs at"},
     {"pause-keeps-the-slot", "nothing flips in a pause", "flips while the game is paused"},
     {"opening-wakes-nobody", "opening submissions wakes the waiting game", "sleeps on"},
-    {"repeat-counted-as-backlog", "repeated frames hold back no flip", "holds back the next flip"},
+    {"repeat-counted-as-a-new-frame", "a repeated frame is no new one", "handed back as a new one"},
     {"late-frame-adds-a-present", "late frames add no presents", "at a cadence of 120"},
     {"slow-game-halved", "a slow game is shown whole at 30", "50 of 100 frames"},
     {"repeats-ignore-the-display", "repeats follow the display", "on a 120 Hz display presents 240"},

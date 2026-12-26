@@ -18,6 +18,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "aln_flip_slots.h"
@@ -78,25 +79,32 @@ struct Machine {
     double jitter = 0;        ///< spread of the times above, 0.05 is 5 percent
     double oversleep = 0;     ///< the vblank thread wakes up to this late
     double stall_at = -1, stall = 0;  ///< second, milliseconds: every thread stands still
+    double long_frame_at = -1, long_frame = 0; ///< second, milliseconds: one frame of the game's own, all else goes on
     double pause_at = -1, pause = 0;  ///< seconds
     bool minimized = false;
     bool before = false; ///< the rules up to 0.3.0
+    /// The presenter gets every frame, as it did up to the fix of issue #5 and that included; part of `before`. The flips
+    /// that waited under Gamescope then held the game back as much as the frames that queue here.
+    bool every_frame = false;
     std::uint64_t seed = 5;
 };
 
 struct Totals {
     double seconds = 0;
     std::uint64_t frames = 0, flips = 0, shown = 0, presents = 0, repeats = 0, slots = 0;
+    std::uint64_t replaced = 0; ///< frames a newer one replaced before the presenter took them
     std::uint64_t late = 0, vblank_waits = 0, stale_vblank_waits = 0;
     double lost_ms = 0; ///< in vblank waits, after submissions were open again
     std::size_t ready = 0, presenter = 0; ///< the longest queues
     double latency_ms = 0; ///< from the start of a frame to its flip, on average
     double gpu_busy = 0, commands_busy = 0; ///< shares of the time
     double present_ms = 0, present_p95_ms = 0;
+    double shown_latency_ms = 0; ///< from the start of a frame to its present, on average, of the frames shown
     std::string wrong;
 
     double Fps() const { return double(flips) / seconds; }
     double PresentsPerSecond() const { return double(presents) / seconds; }
+    double NewFramesShown() const { return double(presents - repeats) / seconds; }
 };
 
 /// The engine runs one fixed step a frame and drops the time a longer frame took.
@@ -112,6 +120,7 @@ template <typename Parts>
 class Pipeline {
 public:
     explicit Pipeline(const Machine& machine) : m(machine), random_(machine.seed) {
+        m.every_frame |= m.before;
         repeats_ = Plan();
         StartFrame();
     }
@@ -148,6 +157,7 @@ public:
         Totals t = t_;
         t.seconds = double(now_) / 1e9;
         t.latency_ms = t.flips ? latency_ / double(t.flips) / 1e6 : 0;
+        t.shown_latency_ms = t.presents > t.repeats ? shown_latency_ / double(t.presents - t.repeats) / 1e6 : 0;
         t.gpu_busy = std::min(1.0, gpu_ns_ / double(now_));
         t.commands_busy = std::min(1.0, commands_ns_ / double(now_));
         std::vector<Nanoseconds> gaps = present_gaps_;
@@ -164,6 +174,7 @@ private:
     enum class Commands { Idle, Label, Run, Gpu, FreeFrame };
     struct Shown {
         bool flip, show;
+        Nanoseconds started = 0;
     };
 
     static constexpr int kDisplayBuffers = 3;
@@ -215,6 +226,9 @@ private:
     void StartFrame() {
         started_.push_back(now_);
         game_until_ = Finish(Spread(m.game));
+        if (m.long_frame > 0 && now_ >= Ns(m.long_frame_at * 1e3)) {
+            game_until_ += Ns(std::exchange(m.long_frame, 0));
+        }
         game_ = Game::Work;
     }
 
@@ -327,20 +341,37 @@ private:
                 return true;
             }
             flips_.Push(frame);
-            flips_.AtReady(At(now_), [this] { return Held(); },
-                           [this](std::uint64_t done, const typename Parts::Slot& slot) {
-                               if (Complete(done, slot.vblank)) {
-                                   late_frame_.Shown();
-                               }
-                               ++t_.late;
-                           });
+            flips_.AtReady(At(now_), [this](std::uint64_t done, const typename Parts::Slot& slot) {
+                if (Complete(done, slot.vblank)) {
+                    late_frame_.Shown();
+                }
+                ++t_.late;
+            });
             return true;
         }
         }
         return false;
     }
 
-    bool Held() const { return m.gamescope && (m.before ? !presenter_.Empty() : presenter_.FlipQueued()); }
+    void PushFlip(Shown work) {
+        if (m.every_frame) {
+            every_.push_back(work);
+        } else if (!work.show) {
+            ++free_frames_;
+        } else if (const auto replaced = presenter_.PushFlip(work)) {
+            ++t_.replaced;
+            ++free_frames_;
+        }
+        t_.presenter = std::max(t_.presenter, std::max(presenter_.Size(), every_.size()));
+    }
+
+    void PushRedraw() {
+        if (!m.every_frame) {
+            presenter_.PushRedraw({false, true});
+        } else if (every_.empty() && !presenting_) {
+            every_.push_back({false, true});
+        }
+    }
 
     bool Complete(std::uint64_t frame, std::uint64_t vblank) {
         if (frame != t_.flips && t_.wrong.empty()) {
@@ -352,7 +383,8 @@ private:
         if (slot_flips_ > 1 && t_.wrong.empty()) {
             t_.wrong = "a second flip in one slot, at frame " + std::to_string(frame);
         }
-        latency_ += double(now_ - started_.front());
+        const Nanoseconds started = started_.front();
+        latency_ += double(now_ - started);
         started_.pop_front();
         flip_event_ = true;
         if (frame > 0) {
@@ -360,8 +392,7 @@ private:
         }
         const bool show = filter_.Presents(m.setting, vblank);
         t_.shown += show;
-        presenter_.PushFlip({true, show});
-        t_.presenter = std::max(t_.presenter, presenter_.Size());
+        PushFlip({true, show, started});
         return show;
     }
 
@@ -374,7 +405,7 @@ private:
 
         if (Paused()) {
             flips_.CloseSlot();
-            presenter_.PushRedraw({false, true});
+            PushRedraw();
             return;
         }
         bool new_frame = false;
@@ -384,12 +415,11 @@ private:
             slot_flips_ = 0;
         }
         if (!m.before) {
-            flips_.AtVblank(vblanks_, m.flip_rate, At(now_), [this] { return Held(); },
-                            [&](std::uint64_t frame, const typename Parts::Slot& slot) {
-                                new_frame = true;
-                                Complete(frame, slot.vblank);
-                            });
-        } else if (due && !old_ready_.empty() && !Held()) {
+            flips_.AtVblank(vblanks_, m.flip_rate, At(now_), [&](std::uint64_t frame, const typename Parts::Slot& slot) {
+                new_frame = true;
+                Complete(frame, slot.vblank);
+            });
+        } else if (due && !old_ready_.empty() && !(m.gamescope && !every_.empty())) {
             new_frame = true;
             const std::uint64_t frame = old_ready_.front();
             old_ready_.pop_front();
@@ -410,7 +440,7 @@ private:
 
     void Repeat() {
         if (m.before || !late_frame_.TakesRepeat()) {
-            presenter_.PushRedraw({false, true});
+            PushRedraw();
         }
         repeats_.Repeated(At(now_));
         PlanRepeat();
@@ -420,10 +450,14 @@ private:
         const bool display_paces = !m.minimized && (m.vsync || m.gamescope);
         if (!presenting_) {
             presenter_.Finished();
-            if (presenter_.Empty()) {
+            if (!every_.empty()) {
+                presenting_ = every_.front();
+                every_.pop_front();
+            } else if (!presenter_.Empty()) {
+                presenting_ = presenter_.Take();
+            } else {
                 return false;
             }
-            presenting_ = presenter_.Take();
         }
         if (presenting_->show) {
             if (display_paces && queued_images_ >= kQueuedImages) {
@@ -432,6 +466,7 @@ private:
             queued_images_ += display_paces;
             t_.presents += !m.minimized;
             t_.repeats += !m.minimized && !presenting_->flip;
+            shown_latency_ += !m.minimized && presenting_->flip ? double(now_ - presenting_->started) : 0;
             if (last_present_ >= 0 && present_gaps_.size() < kGapsKept) {
                 present_gaps_.push_back(now_ - last_present_);
             }
@@ -473,11 +508,12 @@ private:
     typename Parts::RepeatPlan repeats_;
     typename Parts::LateFrame late_frame_;
     typename Parts::template SwapQueue<Shown> presenter_;
+    std::deque<Shown> every_; ///< in place of presenter_ when it gets every frame
     std::optional<Shown> presenting_;
 
     Nanoseconds last_present_ = -1;
     std::vector<Nanoseconds> present_gaps_;
-    double latency_ = 0, gpu_ns_ = 0, commands_ns_ = 0;
+    double latency_ = 0, shown_latency_ = 0, gpu_ns_ = 0, commands_ns_ = 0;
 };
 
 template <typename Parts = Production>
@@ -524,18 +560,16 @@ struct Slots {
     typename Parts::template FlipQueue<int> queue{pace};
     std::vector<int> done;
     std::chrono::nanoseconds last_late{};
-    bool held = false;
 
     static Clock::time_point At(double ms) { return Clock::time_point{std::chrono::nanoseconds(Nanoseconds(ms * 1e6))}; }
 
     void Vblank(std::uint64_t count, int flip_rate = 0) {
-        queue.AtVblank(count, flip_rate, At(double(count) * 16.7), [this] { return held; },
+        queue.AtVblank(count, flip_rate, At(double(count) * 16.7),
                        [this](int frame, const typename Parts::Slot& slot) { Done(frame, slot); });
     }
     void Ready(int frame, double ms) {
         queue.Push(frame);
-        queue.AtReady(At(ms), [this] { return held; },
-                      [this](int ready, const typename Parts::Slot& slot) { Done(ready, slot); });
+        queue.AtReady(At(ms), [this](int ready, const typename Parts::Slot& slot) { Done(ready, slot); });
     }
     void Done(int frame, const typename Parts::Slot& slot) {
         done.push_back(frame);
@@ -614,7 +648,7 @@ std::string FlipOrder() {
 template <typename Parts>
 std::string PresenterRoom() {
     const Totals t = Play<Parts>({.display_hz = 90, .gamescope = true, .limit_hz = 30}, 20);
-    return t.presenter <= 1 ? "" : std::to_string(t.presenter) + " flips queue behind a 30 Hz presenter";
+    return t.presenter <= 1 && t.Fps() > 59 ? "" : "the game runs at " + Number(t.Fps()) + " behind a 30 Hz presenter";
 }
 
 template <typename Parts>
@@ -636,11 +670,10 @@ template <typename Parts>
 std::string RepeatsAreNoBacklog() {
     typename Parts::template SwapQueue<int> queue;
     queue.PushRedraw(1);
-    if (queue.FlipQueued()) {
-        return "a repeated frame holds back the next flip";
+    if (queue.PushFlip(2)) {
+        return "a repeated frame is handed back as a new one";
     }
-    queue.PushFlip(2);
-    return queue.FlipQueued() ? "" : "a queued flip is not seen";
+    return queue.Take() == 1 && queue.Take() == 2 ? "" : "the new frame is not shown";
 }
 
 template <typename Parts>
@@ -739,10 +772,10 @@ std::vector<Property> Properties() {
         {"one slot takes one flip", OneFlipASlot<Parts>},
         {"lost slots are never made up", LostSlots<Parts>},
         {"frames flip in the game's order", FlipOrder<Parts>},
-        {"flips wait while the presenter has no room", PresenterRoom<Parts>},
+        {"a slow presenter does not hold the game back", PresenterRoom<Parts>},
         {"30 Original stays at 30", OriginalRate<Parts>},
         {"nothing flips in a pause", PauseClosesSlot<Parts>},
-        {"repeated frames hold back no flip", RepeatsAreNoBacklog<Parts>},
+        {"a repeated frame is no new one", RepeatsAreNoBacklog<Parts>},
         {"late frames add no presents", CadenceKept<Parts>},
         {"a slow game is shown whole at 30", SlowGameShownWhole<Parts>},
         {"repeats follow the display", RepeatsFollowTheDisplay<Parts>},

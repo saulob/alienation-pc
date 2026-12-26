@@ -151,12 +151,13 @@ void TestSessionDescription() {
 struct Delay {
     int worst_ticks = 0; ///< flip submit -> present
     int presents = 0;
+    int flips = 0;
 };
 
 // A model of the flip path in vblank ticks: the guest flips once a display buffer is free (its flip before last
-// completed) and a presenter frame is free; the vblank thread completes a flip by moving it to the swap queue, and
-// with Gamescope pacing only while that queue is empty; the swap thread presents one frame every `present_ticks`.
-Delay FlipDelay(bool gamescope, int frames, int present_ticks, int display_buffers) {
+// completed) and a presenter frame is free; the vblank thread completes a flip by moving it to the swap queue, where it
+// takes the place of one still waiting if `newest`; the swap thread presents one frame every `present_ticks`.
+Delay FlipDelay(bool newest, int frames, int present_ticks, int display_buffers) {
     std::deque<int> requests, swap_queue;
     int free_frames = frames, pending_flips = 0, busy_until = -1, presenting = -1;
     Delay delay;
@@ -174,7 +175,12 @@ Delay FlipDelay(bool gamescope, int frames, int present_ticks, int display_buffe
             swap_queue.pop_front();
             busy_until = t + present_ticks;
         }
-        if (!(gamescope && !swap_queue.empty()) && !requests.empty()) {
+        if (!requests.empty()) {
+            if (newest && !swap_queue.empty()) {
+                swap_queue.pop_front();
+                ++free_frames;
+            }
+            ++delay.flips;
             swap_queue.push_back(requests.front());
             requests.pop_front();
             --pending_flips;
@@ -195,24 +201,23 @@ void TestFlipPacingModel() {
             CHECK(fast_new.worst_ticks == fast_old.worst_ticks && fast_new.presents == fast_old.presents);
             const Delay slow_old = FlipDelay(false, frames, 2, buffers), slow_new = FlipDelay(true, frames, 2, buffers);
             CHECK(slow_new.worst_ticks <= slow_old.worst_ticks && slow_new.presents == slow_old.presents);
+            CHECK(slow_new.flips > slow_old.flips && slow_new.flips == fast_new.flips);
         }
     }
-    // The reporter's case: 4 swapchain images (presenter frames) before, 3 with Gamescope pacing after.
+    // The reporter's case: 4 swapchain images (presenter frames) before, 3 after.
     const Delay before = FlipDelay(false, 4, 2, 2), after = FlipDelay(true, 3, 2, 2);
     std::printf("30 FPS display, 60 Hz vblank: worst flip -> present %d ticks before, %d after\n", before.worst_ticks,
                 after.worst_ticks);
     CHECK(after.worst_ticks < before.worst_ticks && after.presents == before.presents);
 }
 
-void TestFlipPacingIsGamescopeOnly() {
+void TestFlipPacingIsTheSameEverywhere() {
+    // No flip waits for the presenter, under Gamescope or elsewhere; a frame that is not shown goes back at once.
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
-    CHECK(Contains(driver, "bool VideoOutDriver::FlipWaitsForPresenter() {\n"
-                           "    if (!AlnPresent::GamescopeSession()) {\n"
-                           "        return false;\n"
-                           "    }\n"));
-    // Both ways a flip can complete ask it: at the vblank and right after a late frame.
-    CHECK(InOrder(driver, "flips.AtReady(", "return FlipWaitsForPresenter();"));
-    CHECK(InOrder(driver, "flips.AtVblank(", "return FlipWaitsForPresenter();"));
+    const std::string flip = driver.substr(driver.find("bool VideoOutDriver::Flip("));
+    CHECK(InOrder(flip, "if (!present) {", "presenter->RetireFrame(req.frame);"));
+    CHECK(InOrder(flip, "presenter->Present(frame);", "RunPresenter(show, req.frame);"));
+    CHECK(!Contains(driver, "if (AlnPresent::GamescopeSession()") && !Contains(driver, "if (!AlnPresent::GamescopeSession()"));
     // One Gamescope detection: nothing else reads its variable.
     const char* users[] = {"gpu/shadps4/core/libraries/videoout/driver.cpp",
                            "gpu/shadps4/video_core/renderer_vulkan/vk_swapchain.cpp", "gpu/shim/window.cpp",
@@ -226,34 +231,34 @@ void TestFlipPacingIsGamescopeOnly() {
 
 void TestSwapQueueBacklog() {
     AlnPresent::SwapQueue<int> queue;
-    CHECK(queue.Empty() && !queue.FlipQueued());
+    CHECK(queue.Empty() && queue.Size() == 0);
 
-    // A queued redraw is work for the swap thread but no backlog for the flip gate.
+    // A queued redraw keeps its place: the flip after it takes none.
     CHECK(queue.PushRedraw(1));
-    CHECK(!queue.Empty() && !queue.FlipQueued());
     CHECK(!queue.PushRedraw(2) && queue.Size() == 1);
-
-    queue.PushFlip(3);
-    CHECK(queue.FlipQueued() && queue.Size() == 2);
-    CHECK(queue.Take() == 1 && queue.FlipQueued());
+    CHECK(!queue.PushFlip(3) && queue.Size() == 2);
+    CHECK(queue.Take() == 1);
     queue.Finished();
-    CHECK(queue.Take() == 3 && !queue.FlipQueued() && queue.Empty());
+    CHECK(queue.Take() == 3 && queue.Empty());
 
-    // A running flip keeps redraws out; the next flip queues behind it and is the backlog.
+    // A running flip keeps redraws out; the next flips wait behind it one at a time, the newest of them.
     CHECK(!queue.PushRedraw(4));
-    queue.PushFlip(5);
-    CHECK(queue.FlipQueued());
+    CHECK(!queue.PushFlip(5));
+    CHECK(queue.PushFlip(6) == 5 && queue.PushFlip(7) == 6 && queue.Size() == 1);
     queue.Finished();
-    CHECK(!queue.PushRedraw(6));
-    CHECK(queue.Take() == 5);
+    CHECK(!queue.PushRedraw(8));
+    CHECK(queue.Take() == 7);
     queue.Finished();
-    CHECK(queue.PushRedraw(7) && !queue.FlipQueued());
+    CHECK(queue.PushRedraw(9));
 }
 
-void TestFlipGateCountsOnlyFlips() {
+void TestReplacedFlipGivesItsFrameBack() {
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
-    CHECK(InOrder(driver, "bool VideoOutDriver::FlipWaitsForPresenter() {", "if (!swap_queue.FlipQueued()) {"));
-    CHECK(InOrder(driver, "swap_queue.Finished();", "work = swap_queue.Take();"));
+    CHECK(InOrder(driver, "replaced = swap_queue.PushFlip(", "presenter->RetireFrame(replaced->flip);"));
+    CHECK(InOrder(driver, "swap_queue.Finished();", "work = swap_queue.Take().run;"));
+    // It was not presented, so it is ready before one whose present still runs.
+    CHECK(InOrder(ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp"),
+                  "void Presenter::RetireFrame(Frame* frame) {", "free_queue.push_front(frame);"));
 }
 
 void TestSwapchainRecreation() {
@@ -756,9 +761,9 @@ int Report() {
 int main(int argc, char** argv) {
     TestPresentMode();
     TestFlipPacingModel();
-    TestFlipPacingIsGamescopeOnly();
+    TestFlipPacingIsTheSameEverywhere();
     TestSwapQueueBacklog();
-    TestFlipGateCountsOnlyFlips();
+    TestReplacedFlipGivesItsFrameBack();
     if (argc == 2 && std::strcmp(argv[1], "--issue5") == 0) {
         return Report();
     }

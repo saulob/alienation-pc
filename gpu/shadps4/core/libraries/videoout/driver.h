@@ -126,12 +126,17 @@ private:
     /// acquire and present block while the GPU is the bottleneck, which delayed the guest's
     /// vblank events on the vblank thread.
     void SwapThread(std::stop_token token);
-    void RunPresenter(std::function<void()> work, bool if_idle = false);
-    bool FlipWaitsForPresenter();
+    /// Without `flip` the work redraws an old frame and runs only when the swap thread is idle.
+    void RunPresenter(std::function<void()> work, VideoCore::PresentFrame* flip = nullptr);
+
+    struct SwapWork {
+        std::function<void()> run;
+        VideoCore::PresentFrame* flip;
+    };
 
     std::mutex swap_mutex;
     std::condition_variable_any swap_cv;
-    AlnPresent::SwapQueue<std::function<void()>> swap_queue;
+    AlnPresent::SwapQueue<SwapWork> swap_queue;
     std::jthread swap_thread; ///< before present_thread: destroyed after it
 
     VideoOutPort main_port{};

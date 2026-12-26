@@ -40,12 +40,11 @@ struct Slot {
     std::chrono::nanoseconds late{0};
 };
 
-// The finished flips in the order the game made them. `held` tells that the presenter has no room yet; `complete` ends
-// one flip. Neither runs on two threads at once.
+// The finished flips in the order the game made them. `complete` ends one flip and never runs on two threads at once.
 template <typename Request>
 class FlipQueue {
 public:
-    enum class Result { NoSlot, Held, Empty, Completed };
+    enum class Result { NoSlot, Empty, Completed };
     static constexpr std::uint64_t kPauseSlots = 30;
 
     explicit FlipQueue(Pace& pace) : pace_(pace) {}
@@ -57,22 +56,22 @@ public:
     }
 
     // The vblank thread, once a vblank. Empty only at a vblank that opens a slot.
-    template <typename Held, typename Complete>
-    Result AtVblank(std::uint64_t vblank, int flip_rate, Clock::time_point now, Held&& held, Complete&& complete) {
+    template <typename Complete>
+    Result AtVblank(std::uint64_t vblank, int flip_rate, Clock::time_point now, Complete&& complete) {
         std::scoped_lock turn{turn_mutex_};
         const bool due = vblank % (static_cast<std::uint64_t>(flip_rate) + 1) == 0;
         if (due) {
             OpenSlot(vblank, now);
         }
-        const Result result = UseSlot(now, held, complete);
+        const Result result = UseSlot(now, complete);
         return result == Result::Empty && !due ? Result::NoSlot : result;
     }
 
     // The thread that finished a frame, after Push.
-    template <typename Held, typename Complete>
-    Result AtReady(Clock::time_point now, Held&& held, Complete&& complete) {
+    template <typename Complete>
+    Result AtReady(Clock::time_point now, Complete&& complete) {
         std::scoped_lock turn{turn_mutex_};
-        return UseSlot(now, held, complete);
+        return UseSlot(now, complete);
     }
 
     // The rest of the current slot is not used.
@@ -98,13 +97,10 @@ private:
         opened_ = now;
     }
 
-    template <typename Held, typename Complete>
-    Result UseSlot(Clock::time_point now, Held& held, Complete& complete) {
+    template <typename Complete>
+    Result UseSlot(Clock::time_point now, Complete& complete) {
         if (!open_) {
             return Result::NoSlot;
-        }
-        if (held()) {
-            return Result::Held;
         }
         Request request;
         {
