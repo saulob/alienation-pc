@@ -145,7 +145,7 @@ try {
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
     $second = 'ALN-93LGF5', 'ALN-F7ALZY', 'ALN-SWWCCQ', 'ALN-DWGVBQ', 'ALN-YYXTWD'
     $third = 'ALN-NSELDD', 'ALN-C7FG6B', 'ALN-39TDJL', 'ALN-5SDHA5'
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'Wave64Ballot') + $second + $third) } | Sort-Object)
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal') + $second + $third) } | Sort-Object)
     Check ($tickets.Count -eq 5 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
@@ -158,7 +158,11 @@ try {
         Check ($alone.Suites[0].Mutations -eq $expected -and $alone.Suites[1].Mutations -eq $written['wait'] + $between) "with the counter-proofs of the shaders it lists: $($alone.Suites[0].Mutations) of $expected, $($alone.Suites[1].Mutations)"
     }
     foreach ($target in @((Read-ReportRegistry $reports).Keys | ForEach-Object { (Get-RegisteredReport $reports $_).Suites } | ForEach-Object { $_.Target } | Select-Object -Unique)) {
-        Check ($cmake.Contains("add_executable($target ") -and $gate -match "(?:@\(|'exe' )'$target'" -and $linux -match "[( ]$target[ )]") "bug reports: $target is a CMake target of both full test runs"
+        if ($target -like 'server/*') {
+            Check ((Test-Path -LiteralPath (Join-Path $root $target)) -and $gate.Contains("'server\lobby (npm test)'") -and $linux.Contains('"test/*.test.js"')) "bug reports: $target is a Worker test of both full test runs"
+            continue
+        }
+        Check ($cmake.Contains("add_executable($target ") -and $gate -match "(?:@\(|'(?:exe|hle)' )'$target'" -and $linux -match "[( ]$target[ )]") "bug reports: $target is a CMake target of both full test runs"
     }
     Check ((Read-Text (Join-Path $root 'tests\spawn_loop_bound_tests.cpp')).Contains('"--bugreports01"') -and $shaders.Contains('"--first-mission"')) 'their programs take the selectors'
     # --- the second lot: effects that stay or end too soon, and enemies out of sight
@@ -212,6 +216,44 @@ try {
     Check ((@($union | Sort-Object -Unique) -join '|') -eq (@($speed.Suites | ForEach-Object { "$($_.Platform) $($_.Target)" } | Sort-Object) -join '|')) 'and the lot is the union of the four, each suite once'
     foreach ($file in @{ 'present_tests.cpp' = '"--issue5"'; 'incident_tests.cpp' = '"--performance-report"' }.GetEnumerator()) { Check ((Read-Text (Join-Path $root "tests\$($file.Key)")).Contains($file.Value)) "$($file.Key) takes the selector" }
 
+    # --- the fourth lot: the XP of finished missions in the leagues
+    $league = Get-RegisteredReport $reports 'bugreports04'
+    $names = Get-SuiteNames $league.Suites
+    $targets = 'server/lobby/test/bugreports04.test.js', 'aln-bugreports04-xp-tests', 'aln-incident-tests --mission-totals'
+    Check ($league.Name -ceq 'BugReports04' -and $league.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "BugReports04 has exactly its suites, on both platforms: $($names -join '|')"
+    $kinds = @($league.Suites | ForEach-Object { Get-RegisteredKind $_ }) -join ' '
+    Check ($kinds -ceq 'node hle exe linux-node linux linux' -and @($league.Suites | Where-Object { $_.Lobby } | ForEach-Object { $_.Target } | Select-Object -Unique) -eq 'aln-bugreports04-xp-tests') "Node.js runs the Worker's, and the one that signs in gets a lobby of its own: $kinds"
+    $source = (Read-Text (Join-Path $root 'tests\bugreports04_xp_tests.cpp')) -replace "`r"
+    $written = @([regex]::Matches((Read-Text (Join-Path $root 'tests\bugreports04_mutants.cmake')), '(?m)^mutant\(([a-z-]+)') | ForEach-Object { $_.Groups[1].Value })
+    $rows = @([regex]::Matches([regex]::Match($source, '(?ms)^constexpr CounterProof Proofs\[\] = \{\n(.*?)^\};').Groups[1].Value, '(?m)^    \{"([a-z-]+)", ') | ForEach-Object { $_.Groups[1].Value })
+    Check ($written.Count -gt 0 -and ($rows -join '|') -eq ($written -join '|') -and $league.Suites[1].Mutations -eq $rows.Count) "each of the $($written.Count) changed copies has its check: $($league.Suites[1].Mutations) of $($rows.Count)"
+    $worker = (Read-Text (Join-Path $root 'server\lobby\test\bugreports04.test.js')) -replace "`r"
+    $rows = [regex]::Matches([regex]::Match($worker, '(?ms)^const MUTANTS = \[\n(.*?)^\];').Groups[1].Value, "(?m)^  \{ id: '").Count
+    Check ($rows -gt 0 -and $league.Suites[0].Mutations -eq $rows) "and so has every changed copy of the Worker: $($league.Suites[0].Mutations) of $rows"
+    $alone = Get-RegisteredReport $reports 'aln-q9nhm3-xp'
+    Check ($alone.Name -ceq 'ALN-Q9NHM3-XP' -and ((Get-SuiteNames $alone.Suites) -join '|') -eq ($names -join '|') -and (@($alone.Suites.Mutations) -join ' ') -eq (@($league.Suites.Mutations) -join ' ')) "ALN-Q9NHM3-XP is that lot: $((Get-SuiteNames $alone.Suites) -join '|')"
+    Check (@((Get-RegisteredReport $reports 'ALN-Q9NHM3').Suites | Where-Object { $_.Target -notlike 'aln-bugreports01-*' }).Count -eq 0) 'ALN-Q9NHM3 stays the crash of the same report'
+    Check ((Read-Text (Join-Path $root 'tests\incident_tests.cpp')).Contains('"--mission-totals"')) 'the bug report test takes the selector'
+    $entry = Read-Text (Join-Path $root 'tools\test-linux-targets.sh')
+    foreach ($mode in 'lobby', 'node') { Check ($entry -match "(?m)^    $mode\)" -and (Read-Text (Join-Path $root 'tools\_linux_tests.ps1')).Contains("'$mode'")) "both ends of the Linux run know '$mode'" }
+
+    # --- the Worker before a deploy
+    $final = Get-RegisteredReport $reports 'workerfinal'
+    $names = Get-SuiteNames $final.Suites
+    $targets = 'server/lobby/test', 'server/lobby/test/bugreports04.test.js', 'server/lobby/test/worker_final.test.js', 'server/lobby/test/country_totals.test.js', 'aln-bugreports04-xp-tests', 'aln-online-hle-tests', 'aln-unx-tests', 'aln-score-tests', 'aln-rankings-tests', 'aln-incident-tests --mission-totals'
+    Check ($final.Name -ceq 'WorkerFinal' -and $final.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "WorkerFinal has exactly its suites, on both platforms: $($names -join '|')"
+    $kinds = @($final.Suites | ForEach-Object { Get-RegisteredKind $_ }) -join ' '
+    Check ($kinds -ceq 'node node node node hle hle exe exe exe exe linux-node linux-node linux-node linux-node linux linux linux linux linux linux') "Node.js runs all tests of the Worker as well as one file: $kinds"
+    Check ($final.Suites[0].MinTests -ge 782 -and $gate.Contains('$suite.Options[''MinTests'']') -and $entry.Contains('server/lobby/test ]]')) 'and fewer tests than there were are no pass'
+    $lost = @(foreach ($suite in $league.Suites) { if (-not @($final.Suites | Where-Object { $_.Platform -eq $suite.Platform -and $_.Target -eq $suite.Target -and $_.Mutations -ge $suite.Mutations -and $_.MinChecks -ge $suite.MinChecks }).Count) { "$($suite.Platform) $($suite.Target)" } })
+    Check ($lost.Count -eq 0) "it has all of BugReports04: $($lost -join ', ')"
+    foreach ($suite in $final.Suites[2..3]) {
+        $worker = (Read-Text (Join-Path $root $suite.Target)) -replace "`r"
+        $rows = [regex]::Matches([regex]::Match($worker, '(?ms)^const MUTANTS = \[\n(.*?)^\];').Groups[1].Value, "(?m)^  \{ id: '").Count
+        Check ($rows -gt 0 -and $suite.Mutations -eq $rows) "with every changed copy of the Worker in $($suite.Target): $($suite.Mutations) of $rows"
+    }
+    foreach ($wrong in 'server/lobby', 'server/lobby/test/', 'server/lobby/test/support', 'server/lobby/src') { Check (-not (Test-WorkerTarget $wrong)) "'$wrong' is no test of the Worker" }
+
     # --- the 64-lane masks
     $proofs = Read-Text (Join-Path $root 'tests\wave64_ballot_mutants.cmake')
     $written = [regex]::Matches($proofs, '(?m)^    mutant\(').Count
@@ -252,6 +294,15 @@ try {
     $inside = "MUTATION DETECTED two | property: p | expected: e | observed: o$message"
     Check ((@(Get-ValidationTornMutations $whole, $message, $torn, 'ty: p | expected: e | observed: o', $inside) -join '#') -ceq "$torn#$inside") 'a record torn by a message is told from a whole one and from the message'
     Check (@(Get-ValidationMutations 'MUTATION UNKNOWN one | property: p | expected: e | observed: o', 'MUTATION DETECTED one').Count -eq 0) 'and any other line is none'
+
+    $record = { param($Outcome, $Id) "MUTATION $Outcome $Id | property: p | expected: e | observed: o" }
+    $counted = Get-MutationCounts @(
+        [pscustomobject]@{ Expected = 5; Mutations = @(Get-ValidationMutations (& $record 'DETECTED' 'a'), (& $record 'SURVIVED' 'b'), (& $record 'BASELINE FAILED' 'c'), (& $record 'NOT EXERCISED' 'd'), (& $record 'INFRASTRUCTURE ERROR' 'e')) }
+        [pscustomobject]@{ Expected = 7; Mutations = @() }
+        [pscustomobject]@{ Expected = 1; Mutations = @(Get-ValidationMutations (& $record 'DETECTED' 'a'), (& $record 'DETECTED' 'f')) })
+    $said = "$($counted.Expected) $($counted.Executed) $($counted.Detected) $($counted.Survived) $($counted.BaselineFailed) $($counted.NotExecuted) $($counted.Infrastructure)"
+    Check ($said -ceq '14 5 3 1 1 8 1') "a suite that never ran leaves its counter-proofs not executed, and only a run mistake is an execution: $said"
+    Check ($counted.Expected -eq $counted.Executed + $counted.NotExecuted + $counted.Infrastructure) 'each counter-proof is counted in one place'
 
     # --- registries that must be refused
     $suite = '{ "target": "aln-a-tests" }'
@@ -299,6 +350,8 @@ try {
     Write-Text (Join-Path $tree 'tools\bugreports.json') @'
 { "reports": [
   { "name": "Crashes01", "title": "Stand-in reports", "suites": [ { "target": "aln-a-tests", "description": "first", "mutations": 2 }, { "target": "aln-b-tests", "arguments": ["--part"], "description": "second" } ] },
+  { "name": "League01", "title": "Needs Node.js", "suites": [ { "target": "aln-a-tests", "description": "first", "mutations": 2 },
+    { "target": "server/lobby/test/sample.test.js", "platforms": ["Linux"], "description": "Worker", "mutations": 1 }, { "target": "aln-b-tests", "platforms": ["Linux"], "lobby": true, "description": "second", "mutations": 3 } ] },
   { "name": "ALN-AAAAAA", "title": "One report", "gameBuilds": ["CUSA00062-1.06"], "suites": [ { "target": "aln-b-tests", "description": "second" } ] }
 ] }
 '@
@@ -326,10 +379,12 @@ try {
             ':plan', 'if "%FAKE_WINDOWS%"=="broken" echo [1/1] Linking aln-a-tests.exe', 'if "%FAKE_WINDOWS%"=="stale" if not exist "%MARKS%\compiled" echo [1/1] Linking aln-a-tests.exe', 'exit /b 0') -join "`r`n")
     Write-Text (Join-Path $bin 'wsl.cmd') (@('@echo off', 'echo %*>>"%MARKS%\wsl.txt"', 'if "%~1"=="--list" (echo Ubuntu-24.04& if not "%FAKE_LINUX%"=="none" echo UbuntuBuild)', 'if "%~1"=="--list" exit /b 0',
             'if "%~4"=="/bin/uname" (echo Linux x86_64& exit /b 0)', 'if "%~4"=="/usr/bin/wslpath" (echo /wsl/test-linux-targets.sh& exit /b 0)',
-            'shift & shift & shift & shift & shift & shift & shift & shift', 'if "%~1"=="run" goto run', 'set mode=%~1', ':next', 'shift', 'if "%~1"=="" goto done', 'if "%~1"=="--fetch" goto next', 'if "%~1"=="--jobs" (shift& goto next)',
+            'shift & shift & shift & shift & shift & shift & shift & shift', 'if "%~1"=="run" goto run', 'if "%~1"=="lobby" goto run', 'if "%~1"=="nodejs" goto nodejs', 'if "%~1"=="node" goto worker', 'set mode=%~1', ':next', 'shift', 'if "%~1"=="" goto done', 'if "%~1"=="--fetch" goto next', 'if "%~1"=="--jobs" (shift& goto next)',
             'set state=current', 'if "%~1"=="aln-a-tests" (if "%FAKE_LINUX%"=="broken" set state=missing)', 'if "%~1"=="aln-a-tests" (if "%FAKE_LINUX%"=="stale" set state=stale)', 'echo @@aln-linux %~1 %state%', 'goto next',
             ':done', 'if "%mode%"=="build" if "%FAKE_LINUX%"=="broken" (echo src/linux.cpp:3:1: error: no member named ''seat''& exit /b 1)', 'exit /b 0',
-            ':run', 'echo %~3>>"%MARKS%\linux.txt"', "call `"$bin\suite.cmd`" `"%FAKE_LINUX%`" %3 %4", 'exit /b %errorlevel%') -join "`r`n")
+            ':run', 'echo %~3>>"%MARKS%\linux.txt"', "call `"$bin\suite.cmd`" `"%FAKE_LINUX%`" %3 %4", 'if "%~1"=="lobby" for %%i in (x y z) do echo MUTATION DETECTED %%i ^| property: kept ^| expected: broken ^| observed: broken', 'exit /b %errorlevel%',
+            ':nodejs', 'if "%FAKE_LINUX%"=="nonode" if not "%~2"=="--fetch" (echo ERROR: Node.js 22.13 or later for Linux was not found: none in PATH& echo @@aln-linux nodejs missing& exit /b 1)', 'echo @@aln-linux nodejs current', 'exit /b 0',
+            ':worker', $proofs, 'echo 3 checks, 0 failures', 'echo # tests 3', 'echo # pass 3', 'echo # fail 0', 'echo # cancelled 0', 'exit /b 0') -join "`r`n")
 
     $logs = Join-Path $tree 'build\logs\validation'
     $repository = Join-Path $work 'tree.git'
@@ -405,15 +460,31 @@ try {
         Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Issue #26 | Windows FAIL | Linux FAIL' -and (Get-Statuses $run) -eq 'FAIL PASS TIMEOUT PASS') "a Windows failure and a Linux time limit are told apart: $($run.Text)"
         $run = Invoke-Runner @('-Issue', '26') 'baseline' 'survives'
         Check ($run.Code -eq 1 -and (Get-Statuses $run) -eq 'FAIL PASS FAIL PASS' -and $run.Lines -contains 'Reason  counter-proof two: SURVIVED, ordered' -and $run.Json.suites[2].exitCode -eq 0 -and $run.Log.Contains('SURVIVED two')) "a surviving counter-proof fails a suite that ended with 0: $($run.Text)"
-        Check ($run.Lines -contains 'Reason  counter-proof two: BASELINE FAILED, ordered' -and $run.Lines -contains 'Checks 34 | Mutations 2/4' -and $run.Json.suites[0].mutations[1].outcome -eq 'BASELINE FAILED') "and so does one whose check already fails without the mistake: $($run.Text)"
+        Check ($run.Lines -contains 'Reason  counter-proof two: BASELINE FAILED, ordered' -and $run.Lines -contains 'Checks 34 | Mutations 2/4 (1 survived, 1 baseline failed)' -and $run.Json.suites[0].mutations[1].outcome -eq 'BASELINE FAILED') "and so does one whose check already fails without the mistake: $($run.Text)"
         Check ((Read-Text (Join-Path $run.Folder 'summary.txt')).Contains('Mutations       2 of 4 detected | BASELINE FAILED 1 | SURVIVED 1')) 'the summary tells them apart'
         $run = Invoke-Runner @('-Issue', '26') 'forgets'
-        Check ($run.Code -eq 1 -and $run.Lines -contains 'Reason  only 1 of 2 counter-proofs ran') "so does one that did not run: $($run.Text)"
+        Check ($run.Code -eq 1 -and $run.Lines -contains 'Reason  only 1 of 2 counter-proofs ran' -and $run.Lines -contains 'Checks 34 | Mutations 3/4 (1 not executed)') "so does one that did not run: $($run.Text)"
 
         # Linux that cannot run is not validated, whatever Windows did.
         $run = Invoke-Runner @('-Issue', '26') '' 'none'
         Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Issue #26 | Windows PASS | Linux NOT VALIDATED' -and $run.Lines -contains 'Failed  Linux' -and $run.Lines -contains 'Not run  2 suites') "without UbuntuBuild the issue does not pass: $($run.Text)"
         Check ((Get-Statuses $run) -eq 'PASS PASS NOT RUN NOT RUN' -and $run.Json.totals.failures -eq 1 -and $run.Json.suites[2].reason -like 'WSL distribution UbuntuBuild does not exist*' -and $run.Wsl -notmatch 'exec') 'for one reason, and no other distribution is used'
+
+        # Suites that need the Node.js of Linux: looked for before anything is built.
+        $run = Invoke-Runner @('-Filter', 'League01') 'stale'
+        Check ($run.Code -eq 0 -and ($run.Lines[0..1] -join '|') -ceq 'PASS  League01 | Windows PASS | Linux PASS|Checks 30 | Mutations 8/8' -and (Get-Statuses $run) -eq 'PASS PASS PASS PASS') "with Node.js they run: $($run.Text)"
+        Check ($run.Wsl -match '(?s)sh nodejs\s.*sh build aln-a-tests aln-b-tests\s.*sh node 900 server/lobby/test/sample\.test\.js\s.*sh lobby 900 aln-b-tests' -and $run.Wsl -notmatch '--fetch') "and it is asked for first, without the network: $($run.Wsl)"
+        $run = Invoke-Runner @('-Filter', 'League01') 'stale' 'nonode'
+        Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  League01 | Windows PASS | Linux NOT VALIDATED' -and (Get-Statuses $run) -eq 'PASS PASS NOT RUN NOT RUN') "without it the platform is not validated: $($run.Text)"
+        Check ($run.Lines -contains 'Failed  Node.js in UbuntuBuild' -and $run.Lines -contains 'Reason  Node.js 22.13 or later for Linux was not found: none in PATH; one run with -Build prepares it' -and $run.Json.totals.failures -eq 1 -and $run.Log.Contains('/bin/bash /wsl/test-linux-targets.sh nodejs --fetch')) "for one reason, with the way to prepare it: $($run.Text)"
+        Check ($run.Wsl -match 'sh build aln-a-tests\s' -and $run.Wsl -notmatch 'sh build[^\r\n]* aln-b-tests' -and $run.Wsl -notmatch 'sh (node|lobby) ') "what cannot run is not built, the rest still is: $($run.Wsl)"
+        Check ($run.Lines -contains 'Checks 20 | Mutations 4/8 (4 not executed)' -and $run.Json.totals.mutationsExpected -eq 8 -and $run.Json.totals.mutationsExecuted -eq 4 -and $run.Json.totals.mutationsNotExecuted -eq 4 -and $run.Json.totals.mutations -eq 4 -and $run.Json.suites[2].mutationsExpected -eq 1) "and its counter-proofs are missing in the count: $($run.Text)"
+        $summary = Read-Text (Join-Path $run.Folder 'summary.txt')
+        Check ($summary.Contains('expected 8 | executed 4 | detected 4 | survived 0 | baseline failed 0 | not executed 4 | infrastructure failures 0') -and $summary.Contains('0 of 3 counter-proofs detected')) "the summary tells each kind apart: $summary"
+        $run = Invoke-Runner @('-Filter', 'League01', '-Build') '' 'nonode'
+        Check ($run.Code -eq 0 -and $run.Wsl -match 'sh nodejs --fetch') "-Build may prepare it: $($run.Text)"
+        $run = Invoke-Runner @('-Filter', 'League01') '' 'none'
+        Check ($run.Code -eq 1 -and $run.Json.totals.failures -eq 1 -and $run.Lines -contains 'Failed  Linux' -and (Get-Statuses $run) -eq 'PASS NOT RUN NOT RUN NOT RUN') "no Linux at all stays one problem: $($run.Text)"
 
         # A target that does not build is one failure, and its suite is not run.
         $run = Invoke-Runner @('-Issue', '26') '' 'broken'
@@ -451,7 +522,7 @@ try {
 
         $history = Read-Text $historyFile | ConvertFrom-Json
         $keys = @($history.runs.PSObject.Properties | ForEach-Object { $_.Name })
-        Check (@($keys | Where-Object { $_ -match '^issue=(26|28|26\+29|27\+28)\|' }).Count -eq $keys.Count -and @($history.suites.PSObject.Properties | Where-Object { $_.Name -notmatch ' \((Windows|Linux)\)' }).Count -eq 0) "each selection and platform has its own history: $($keys -join ', ')"
+        Check (@($keys | Where-Object { $_ -match '^(issue=(26|28|26\+29|27\+28)|filter=League01)\|' }).Count -eq $keys.Count -and @($history.suites.PSObject.Properties | Where-Object { $_.Name -notmatch ' \((Windows|Linux)\)' }).Count -eq 0) "each selection and platform has its own history: $($keys -join ', ')"
 
         # -Filter still selects by text in the whole table, and never the Linux half.
         $run = Invoke-Runner @('-Filter', 'issue #26', '-List')

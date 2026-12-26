@@ -155,7 +155,7 @@ test('a mission without a valid identity or with invalid numbers is refused', ()
   const p = player(env);
   const good = { score: 5, aliens_killed: 1 };
   for (const [data, run] of [[good, undefined], [good, 'abc'], [good, 'G'.repeat(32)], [{ score: -1, aliens_killed: 1 }, runId()],
-    [{ score: 1.5, aliens_killed: 1 }, runId()], [{ score: 10_000_001 }, runId()], [{ score: 5, aliens_killed: 100_001 }, runId()],
+    [{ score: 1.5, aliens_killed: 1 }, runId()], [{ score: 2_147_483_648 }, runId()], [{ score: 5, aliens_killed: 2_147_483_648 }, runId()],
     [{ score: 'x' }, runId()]]) {
     assert.equal(ask(p, 'submitMissionEndStats', data, { run }).status, 'bad_req', JSON.stringify([data, run]));
   }
@@ -480,7 +480,7 @@ test('every refusal of a mission names its reason and invents no membership', ()
   const hidden = player(env, { statistics: false });
   assert.equal(mission(hidden, 100).note, 'not counted: statistics are not shared');
   const bad = player(env);
-  assert.equal(ask(bad, 'submitMissionEndStats', { score: -1 }, { run: runId() }).note, 'not counted: the mission data is malformed');
+  assert.equal(ask(bad, 'submitMissionEndStats', { score: -1 }, { run: runId() }).note, 'not counted: score -1 is outside 0..2147483647');
   const none = player(env, { country: '' });
   assert.match(mission(none, 100).note, /no country chosen/);
 });

@@ -20,6 +20,9 @@ void unx_mission_event(const std::string& event, const net::Json& data);
 // True once Online play is on, the lobby is signed in and its hello offers the "unx" service (runtime_matching2.cpp).
 bool unx_service_ready();
 
+// The character the game signed in with last; empty before its first login.
+std::string unx_character();
+
 // Installs the NpScore hooks (runtime_score.cpp).
 void score_install();
 

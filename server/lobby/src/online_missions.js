@@ -2,8 +2,8 @@
 // createOnlineMission, the Battles map asks for squads with startViewingOnlineMissions and the server pushes
 // onlineMissionAvailable/Created/Updated/Deleted. Each record is one lobby room: identity, host, members, seats, visibility
 // and invasion state are read from the room every time, and the stored part is only what the host's game sent.
-import { INVADER, characterOf, modeOf, readDescription } from './invasion.js';
-import { wirePlayerId } from './unx.js';
+import { INVADER, charactersOf, modeOf, readDescription } from './invasion.js';
+import { SIGN_IN_AGAIN, wirePlayerId } from './unx.js';
 
 export const ONLINE_MISSIONS_MIGRATION = [
   `CREATE TABLE IF NOT EXISTS online_missions (id INTEGER PRIMARY KEY, room INTEGER NOT NULL UNIQUE, account TEXT NOT NULL,
@@ -143,7 +143,13 @@ export class OnlineMissions {
     return { ...ok(), note: `online mission ${row.id} ended by its host` };
   }
 
+  // The game modes a viewer may be playing.
+  modes(att) {
+    return new Set(att.account ? charactersOf(this.sql, att.account, att.hero).map((c) => c.mode) : []);
+  }
+
   startViewing(att, data) {
+    if (this.modes(att).size > 1) return SIGN_IN_AGAIN;
     const world = isObject(data) ? wholeNumber(data.world_level) : null;
     // Asked again while viewing, the list the game already has is kept: only the differences follow.
     this.sql.run(`INSERT INTO online_mission_viewers (cid, world, fresh, seen) VALUES (?, ?, 1, '{}')
@@ -211,18 +217,18 @@ export class OnlineMissions {
 
   // The records this viewer's Battles map may show, oldest first: what the game's own room search would find.
   visibleFor(att, world) {
-    const viewer = att.account ? characterOf(this.sql, att.account) : null;
-    if (!viewer) return [];
+    const [mode, other] = this.modes(att);
+    if (!mode || other) return [];
     const out = [];
     for (const row of this.sql.all('SELECT * FROM online_missions ORDER BY id')) {
-      const record = this.recordFor(att, viewer, world, row);
+      const record = this.recordFor(att, mode, world, row);
       if (record) out.push(record);
       if (out.length >= MISSION_LIMITS.listed) break;
     }
     return out;
   }
 
-  recordFor(att, viewer, wanted, row) {
+  recordFor(att, mode, wanted, row) {
     const lobby = this.lobby;
     const room = lobby.roomRow(row.room);
     if (!room || room.game !== att.game || room.id === att.room || !lobby.isCompatible(att, room) || !lobby.isPublic(room)) return null;
@@ -235,7 +241,7 @@ export class OnlineMissions {
     if (data.is_private === true) return null;
     if (friendsOnly && owner.account !== att.account && !lobby.areFriends(att.account, owner.account)) return null;
     const ints = JSON.parse(room.ints);
-    if (modeOf(ints) !== viewer.mode) return null;
+    if (modeOf(ints) !== mode) return null;
     const world = intAttr(ints, WORLD_LEVEL_ATTR) ?? wholeNumber(data.world_level);
     if (wanted !== null && world !== wanted) return null;
     const hostId = this.playerId(owner.account);

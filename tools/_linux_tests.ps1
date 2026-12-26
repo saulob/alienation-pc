@@ -9,6 +9,7 @@ $script:LinuxProblem = ''
 $script:LinuxRunning = $false
 $script:LinuxStates = @{}
 $script:LinuxNotBuilt = $false
+$script:LinuxNodeProblem = ''
 
 function Get-LinuxProblem {
     if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { return 'WSL is not installed: wsl.exe was not found' }
@@ -17,6 +18,15 @@ function Get-LinuxProblem {
     $script:LinuxScript = ConvertTo-WslPath $script:LinuxDistro (Join-Path $root 'tools\test-linux-targets.sh')
     if (-not $script:LinuxScript) { return "WSL distribution $script:LinuxDistro cannot reach the folder of this repository" }
     return ''
+}
+
+# Looks once in a run; without Linux its suites are one problem.
+function Test-Linux {
+    if (-not $script:LinuxScript -and -not $script:LinuxProblem) {
+        $script:LinuxProblem = Get-LinuxProblem
+        if ($script:LinuxProblem) { Add-ValidationProblem 'Linux' $script:LinuxProblem -InSuites }
+    }
+    return -not $script:LinuxProblem
 }
 
 function Invoke-Linux([string[]]$Command, [int]$TimeoutSec) {
@@ -35,12 +45,23 @@ function Stop-LinuxOwned {
     & wsl.exe -d $script:LinuxDistro --exec /bin/bash -c $stop 'aln-stop' $runOwner 2>&1 | Out-Null
 }
 
+# The Node.js of the suites with a lobby or a Worker test, before anything is built: without it they cannot run at all.
+function Update-LinuxNode {
+    Set-RunStage 'Preparing' "Node.js of $script:LinuxDistro"
+    if (-not (Test-Linux)) { return }
+    $run = Invoke-Linux (@('nodejs') + @(if ($Build) { '--fetch' })) 900
+    if ($run.Code -eq 0 -and $run.Lines -ccontains '@@aln-linux nodejs current') { return }
+    $said = @($run.Lines | Where-Object { $_ -cmatch '^(ERROR|TIMEOUT): ' })
+    $script:LinuxNodeProblem = if ($said.Count) { $said[-1] -creplace '^ERROR: ' } else { "Node.js in $script:LinuxDistro could not be checked (exit code $($run.Code))" }
+    $how = "wsl.exe -d $script:LinuxDistro --exec /bin/bash $script:LinuxScript nodejs --fetch"
+    Add-ValidationProblem "Node.js in $script:LinuxDistro" "$script:LinuxNodeProblem; one run with -Build prepares it`nThat uses the network and changes only the cache of this project. Without building anything:`n$how" -InSuites
+}
+
 # Builds the targets, or with -NoBuild only looks at them, and keeps what test-linux-targets.sh says of each.
 function Update-LinuxBinaries([string[]]$Targets) {
     if (-not $Targets.Count) { return }
     Set-RunStage 'Preparing' "Linux ($script:LinuxDistro)"
-    $script:LinuxProblem = Get-LinuxProblem
-    if ($script:LinuxProblem) { Add-ValidationProblem 'Linux' $script:LinuxProblem -InSuites; return }
+    if (-not (Test-Linux)) { return }
     if ($NoBuild) { $run = Invoke-Linux (@('check') + $Targets) 900 }
     else {
         $options = @(if ($Jobs -gt 0) { '--jobs'; "$Jobs" }; if ($Build) { '--fetch' })
@@ -65,12 +86,25 @@ function Get-LinuxBinaryProblem([string]$Name) {
     return "the Linux build folder is out of date or could not be planned, so the binary cannot be trusted ($how)"
 }
 
-function Invoke-LinuxSuite([string]$Name, [string[]]$Arguments, [int]$TimeoutSec) {
-    if ($script:LinuxProblem) { return New-Result 127 @($script:LinuxProblem) 'Linux unavailable' }
+function Invoke-LinuxSuite([string]$Name, [string[]]$Arguments, [int]$TimeoutSec, [bool]$Lobby) {
+    if (-not (Test-Linux)) { return New-Result 127 @($script:LinuxProblem) 'Linux unavailable' }
+    if ($Lobby -and $script:LinuxNodeProblem) { return New-Result 127 @($script:LinuxNodeProblem) 'Linux unavailable' }
     $problem = Get-LinuxBinaryProblem $Name
     if ($problem) { return New-Result 127 @($problem) 'test binary' }
-    # The program is stopped inside Linux first; the rest covers the start of the distribution and a wait for a build slot.
-    $run = Invoke-Linux (@('run', "$TimeoutSec", $Name) + $Arguments) ($TimeoutSec + 300)
+    $mode = if ($Lobby) { 'lobby' } else { 'run' }
+    return Invoke-LinuxProgram (@($mode, "$TimeoutSec", $Name) + $Arguments) $TimeoutSec
+}
+
+# The program is stopped inside Linux first; the rest covers the start of the distribution and a wait for a build slot.
+function Invoke-LinuxProgram([string[]]$Command, [int]$TimeoutSec) {
+    $run = Invoke-Linux $Command ($TimeoutSec + 300)
     if ($run.Code -eq 124) { $run.TimedOut = $true }
     return $run
+}
+
+# One test file of the lobby Worker or its test folder: nothing to build, only Node.js.
+function Invoke-LinuxNodeSuite([string]$File, [int]$TimeoutSec) {
+    if (-not (Test-Linux)) { return New-Result 127 @($script:LinuxProblem) 'Linux unavailable' }
+    if ($script:LinuxNodeProblem) { return New-Result 127 @($script:LinuxNodeProblem) 'Linux unavailable' }
+    return Invoke-LinuxProgram @('node', "$TimeoutSec", $File) $TimeoutSec
 }

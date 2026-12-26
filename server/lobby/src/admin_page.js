@@ -1080,7 +1080,9 @@ export const ADMIN_JS = String.raw`(function () {
     stats.appendChild(card('Missions not shared (private)', pair('stats_private')));
     stats.appendChild(card('Missions excluded (modified)', pair('stats_excluded')));
     stats.appendChild(card('Missions duplicated', pair('stats_duplicate')));
+    stats.appendChild(card('Missions sent again with other figures', pair('stats_mismatch')));
     stats.appendChild(card('Missions rejected', pair('stats_rejected')));
+    stats.appendChild(card('Missions rejected, character not known', pair('stats_unattributed')));
     stats.appendChild(card('Scores counted (verified)', pair('score_recorded')));
     stats.appendChild(card('Scores kept apart (unverified)', pair('score_unverified')));
     stats.appendChild(card('Scores not shared (private)', pair('score_private')));

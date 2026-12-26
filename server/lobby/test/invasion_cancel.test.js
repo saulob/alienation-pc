@@ -358,7 +358,7 @@ test('released clients: a plain leave, a kick and cooperative play take nothing 
   const joined = mate.call('room.join', { room });
   assert.equal(joined.code, 'ok');
   assert.ok(joined.room.members.every((m) => !('admission' in m)));
-  assert.deepEqual(env.host.sql.all('SELECT DISTINCT admission FROM members'), [{ admission: '' }]);
+  for (const { admission } of env.host.sql.all('SELECT admission FROM members')) assert.deepEqual(Object.keys(JSON.parse(admission)), ['login']);
   mate.drop();
   const back = verified(env, 'Mate', mate);
   assert.equal(back.call('room.resume', { room, member: joined.me }).code, 'ok');

@@ -33,7 +33,8 @@ The git state is never changed: the checks only read it, and the run fails if a 
 
 .PARAMETER Build
 Builds every selected test target with ninja, current or not (still incremental), and fetches the video core
-dependencies in gpu\deps.txt when they are missing. This is the only mode that uses the network.
+dependencies in gpu\deps.txt, and the Node.js of the Linux suites in UbuntuBuild (for this project only), when they are
+missing. This is the only mode that uses the network.
 
 .PARAMETER NoBuild
 Compiles nothing: a test binary that is missing, older than its sources or cannot be trusted fails its suite.
@@ -62,7 +63,8 @@ Lists the suites by section and exits; nothing is built, run or logged.
 .PARAMETER Filter
 Runs only the suites whose section, name or description contains this text. The run is marked as partial.
 The whole name of a bug report or of a group of them that tools\bugreports.json registers (-Filter ALN-G88X4L, -Filter
-BugReports01) runs its suites on Windows and Linux, with the rules of -Issue.
+BugReports01) runs its suites on Windows and Linux, with the rules of -Issue. -Filter WorkerFinal is everything of the lobby
+Worker and of the programs that talk to it, before a deploy.
 
 .PARAMETER Issue
 Runs only the suites tools\issues.json registers for this issue number, on Windows and as native programs in the WSL
@@ -343,6 +345,7 @@ Add-MissingShells $s 'online instance script'
 Add-Suite $s 'hle' 'aln-incident-upload-tests' 'ALN-YB9NZA: the launcher uploads a report and its crash dump under one Report ID on a loopback lobby; log-only, unsendable dump, resumed retry and receipt guard; a dump changed before filing or before a retry is not sent; Lote 11: a test request asked through the lobby''s /admin API and answered by the launcher code (no request yet, wrong receipt, first answer final, safe retry, already answered, new revision, lost reply recovered by the next check, dashboard shows the same answer, deleted report); R11H8M: downgrade and upgrade through the old My reports code with the lobby asking, answering, asking again and fixing, receipt still valid'
 Add-Suite $s 'hle' 'aln-online-hle-tests' 'Matching2 rooms of 2, 3 and 4 players with a full mesh of peers, four-player invitations, launcher Accept and play, sessions, relay and DGRAM_P2P on a loopback lobby; ALN-YB9NZA: the game joining a squad already in a mission'
 Add-Suite $s 'hle' 'aln-online-hle-tests' 'ALN-8SBSF3: the game''s World Level in the Matching2 room world: World Level 1 stays 0 through create, response, external list and session data, World Level 2 stays separate in search, a level change updates the room and leaving/recreating publishes the new level' @{ Args = @('--world-level'); Label = ' (--world-level)' }
+Add-Suite $s 'hle' 'aln-bugreports04-xp-tests' 'BugReports04 (ALN-Q9NHM3): the XP of a finished mission from the scripts of each prepared build, before and after every script patch of a game start, over the UNX connection to the Worker of a loopback lobby and back in the league: every XP the scripts can add up, the 17 submissions of the report on the Worker of 0.3.0 and on this one, a mission refused four times, answers that never came with crossing resends and a new connection, unverified and modified characters, squads of one to four, a replaced lobby socket with this client and the one of 0.3.0, a change of the character before a resend; which mission and character a resend belongs to, with 19 counter-proofs' @{ Mutations = 19 }
 
 $s = 'Online Worker'
 Add-Suite $s 'node' 'server\lobby (npm test)' 'the whole Worker suite (ALN-8SBSF3: room world 0 is World Level 1, world 1 is World Level 2, older rooms are corrected from attribute 0x4f, a level change updates the room and sessions stay opaque; ALN-E6B429: 128 KiB log_text in UTF-8 bytes, 288 Ki character frame for incident.file only, 0.2.1 64 KiB reports, exact 65535/65536/65537 and 131071/131072 byte payloads stored and downloaded byte for byte, one byte above 128 KiB refused without truncation, the serialized frame measured apart from the log byte limit, oversized and malformed frames refused; ALN-YB9NZA: crash dump upload, storage, admin metadata and download; Lote 11: Awaiting player test, incident.feedback with receipt, revision, first answer final, stale and already answered, its own rate limit, additive migration of old status rows, delete removes the answer, dashboard Player feedback column, filter, detail and New count): protocol, friends, rooms, sessions, relay, edge and ingress abuse protection, hibernation, write budgets, diagnostics, admin data (in memory, no network)'
@@ -410,7 +413,7 @@ if ($registered) {
     $suites = New-Object System.Collections.Generic.List[object]
     foreach ($row in $registered.Suites) {
         $label = (@($row.Arguments | ForEach-Object { " $_" }) -join '') + " ($($row.Platform))"
-        Add-Suite $row.Platform $(if ($row.Platform -eq 'Linux') { 'linux' } else { 'exe' }) $row.Target $row.Description @{ Label = $label; Args = $row.Arguments; MinChecks = $row.MinChecks; Mutations = $row.Mutations; Platform = $row.Platform; Issues = $row.Issues }
+        Add-Suite $row.Platform (Get-RegisteredKind $row) $row.Target $row.Description @{ Label = $label; Args = $row.Arguments; MinChecks = $row.MinChecks; Mutations = $row.Mutations; Lobby = $row.Lobby; MinTests = $row.MinTests; Platform = $row.Platform; Issues = $row.Issues }
     }
 }
 
@@ -605,7 +608,8 @@ function Test-Coverage {
     }
     foreach ($record in (Read-ReportRegistry (Join-Path $PSScriptRoot 'bugreports.json')).Keys) {
         foreach ($row in (Get-RegisteredReport (Join-Path $PSScriptRoot 'bugreports.json') $record).Suites) {
-            if ($runTargets -notcontains $row.Target) { return New-Result 1 @("tools\bugreports.json, ${record}: $($row.Target) is not run by tools\test.ps1") }
+            $run = if (Test-WorkerTarget $row.Target) { Test-Path -LiteralPath (Join-Path $root $row.Target) } else { $runTargets -contains $row.Target }
+            if (-not $run) { return New-Result 1 @("tools\bugreports.json, ${record}: $($row.Target) is not run by tools\test.ps1") }
         }
     }
     $summary = if ($known.Count) { "$($known.Count - $excluded.Count) CMake test targets, all run" } else { 'test scripts and sources all run' }
@@ -887,7 +891,8 @@ function Invoke-SuiteRun($Suite) {
             if ($Suite.Options['Args']) { $arguments = @($Suite.Options['Args']) }
             return Invoke-NativeSuite $exe $arguments
         }
-        'linux' { return Invoke-LinuxSuite $Suite.Name $extra $limit }
+        'linux' { return Invoke-LinuxSuite $Suite.Name $extra $limit $Suite.Options['Lobby'] }
+        'linux-node' { return Invoke-LinuxNodeSuite $Suite.Name $limit }
         'python' {
             $python = Get-VenvPythonOrNull
             if (-not $python) {
@@ -903,6 +908,12 @@ function Invoke-SuiteRun($Suite) {
             return Invoke-Process $Suite.Options['Host'].Path (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script) + $extra) $root $limit -Live
         }
         'node' {
+            # Without the test runner's own process around it, the file's counter-proof records reach the log as it writes them.
+            if ($Suite.Name -cmatch $script:WorkerTestPattern) {
+                $problem = Get-NodeProblem
+                if ($problem) { return New-Result 1 @($problem) 'missing dependency' }
+                return Invoke-Process 'node' @('--no-warnings', '--test-reporter=spec', "test/$(($Suite.Name -split '/')[-1])") (Join-Path $root 'server\lobby') $limit -Live -CodePage 65001
+            }
             $problem = Get-NodeProblem -NeedNpm
             if ($problem) { return New-Result 1 @($problem) 'missing dependency' }
             if ($Suite.Options['Files']) { return Invoke-Process 'node' (@('--test') + $Suite.Options['Files']) (Join-Path $root 'server\lobby') 600 -Live }
@@ -1076,7 +1087,7 @@ $script:History = New-TestHistory $historyPath
 $previousRun = Get-PreviousRun $script:History $runKey
 $terminal = Get-TerminalMode
 $number = 0
-$entries = @(foreach ($suite in $suites) { $number++; New-ValidationSuite $number $suite.Section ($suite.Name + $suite.Options['Label']) (Get-SuiteTitle $suite) $suite.Options['HistoryName'] $suite.Options['Host'] "$($suite.Options['Platform'])" $suite.Options['Issues'] })
+$entries = @(foreach ($suite in $suites) { $number++; New-ValidationSuite $number $suite.Section ($suite.Name + $suite.Options['Label']) (Get-SuiteTitle $suite) $suite.Options['HistoryName'] $suite.Options['Host'] "$($suite.Options['Platform'])" $suite.Options['Issues'] ([int]$suite.Options['Mutations']) })
 $progressSuites = @($entries | ForEach-Object {
         $estimate = Get-DurationEstimate $script:History ($suites[$_.Number - 1].Options['HistoryName'] + $variant)
         New-ProgressSuite $_.Title $estimate.Seconds $estimate.Known $estimate.Previous
@@ -1127,9 +1138,11 @@ try {
             Add-ValidationProblem 'prepared game builds' (@($data.Lines | ForEach-Object { $_.Trim() }) -join ' ') -Issues $needed
         }
     }
+    $linuxNodeSuites = @($suites | Where-Object { $_.Kind -eq 'linux-node' -or ($_.Kind -eq 'linux' -and $_.Options['Lobby']) })
+    if ($linuxNodeSuites.Count) { Update-LinuxNode }
     $cppSuites = @($suites | Where-Object { $_.Kind -in 'exe', 'hle' } | ForEach-Object { $_.Name } | Sort-Object -Unique)
     Update-TestBinaries $cppSuites
-    Update-LinuxBinaries @($suites | Where-Object { $_.Kind -eq 'linux' } | ForEach-Object { $_.Name } | Sort-Object -Unique)
+    Update-LinuxBinaries @($suites | Where-Object { $_.Kind -eq 'linux' -and -not ($script:LinuxNodeProblem -and $linuxNodeSuites -contains $_) } | ForEach-Object { $_.Name } | Sort-Object -Unique)
     Set-RunStage 'Preparing' 'working tree snapshot'
     $afterBuild = Join-Path $diagnostics.Path '001-after-build.json'
     $snapshot = Invoke-TreeSnapshot @('snapshot', $root, $afterBuild)
@@ -1192,15 +1205,18 @@ try {
         if ($torn.Count) { Write-Validation "$($torn.Count) counter-proof record(s) torn by another message" }
         if ($status -eq 'PASS' -and $missed.Count) { $status = 'FAIL'; $problem = "counter-proof $($missed[0].Id): $($missed[0].Outcome), $($missed[0].Property)" }
         elseif ($status -eq 'PASS' -and $torn.Count) { $status = 'FAIL'; $problem = "$($torn.Count) counter-proof record(s) torn: $($torn[0])" }
-        elseif ($status -eq 'PASS' -and $entry.Mutations.Count -lt [int]$suite.Options['Mutations']) { $status = 'FAIL'; $problem = "only $($entry.Mutations.Count) of $($suite.Options['Mutations']) counter-proofs ran" }
+        elseif ($status -eq 'PASS' -and $entry.Mutations.Count -lt $entry.Expected) { $status = 'FAIL'; $problem = "only $($entry.Mutations.Count) of $($entry.Expected) counter-proofs ran" }
         $summary = ''
-        if ($suite.Kind -eq 'node') {
+        if ($suite.Kind -in 'node', 'linux-node') {
             $count = @{}
             foreach ($line in $lines) { if ($line -match '^\D*\b(tests|pass|fail|cancelled)\s+(\d+)\s*$') { $count[$Matches[1]] = [int]$Matches[2] } }
             if ($count.ContainsKey('pass')) { $summary = "$($count['tests']) tests, $($count['pass']) pass"; $checks = $count['pass'] }
             if ($status -eq 'PASS' -and (-not $count.ContainsKey('tests') -or $count['tests'] -eq 0 -or $count['fail'] -ne 0 -or $count['cancelled'] -ne 0 -or $count['pass'] -ne $count['tests'])) {
                 $status = 'FAIL'
                 $problem = 'exit code 0, but the test report shows no tests, or tests that failed, were cancelled or were skipped'
+            } elseif ($status -eq 'PASS' -and $count['tests'] -lt $suite.Options['MinTests']) {
+                $status = 'FAIL'
+                $problem = "only $($count['tests']) tests ran; this suite has at least $($suite.Options['MinTests']) (coverage shrank)"
             }
         } else {
             $last = @($lines | Where-Object { $_ -match '(\d+ checks?|\bOK\b|\bpassed\b|0 failures|0 failed)' })

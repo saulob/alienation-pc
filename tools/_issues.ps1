@@ -33,7 +33,20 @@ function Read-IssueRegistry([string]$Path) {
     return $records
 }
 
-# One suite for each platform, target and arguments, Windows first.
+# A suite is a test target, or one test file of the lobby Worker or all of them (its npm test), which Node.js runs.
+$script:WorkerTestPattern = '^server/lobby/test/[a-z0-9_]+\.test\.js$'
+$script:WorkerTests = 'server/lobby/test'
+
+function Test-WorkerTarget([string]$Target) { return $Target -cmatch $script:WorkerTestPattern -or $Target -ceq $script:WorkerTests }
+
+function Get-RegisteredKind($Suite) {
+    if (Test-WorkerTarget $Suite.Target) { if ($Suite.Platform -eq 'Linux') { return 'linux-node' } else { return 'node' } }
+    if ($Suite.Platform -eq 'Linux') { return 'linux' }
+    if ($Suite.Lobby) { return 'hle' }
+    return 'exe'
+}
+
+# One suite for each platform, target and arguments, Windows first. "lobby" gives it a development lobby of its own.
 function Get-RegisteredSuites($Record, [string]$Where) {
     $platforms = 'Windows', 'Linux'
     $suites = New-Object System.Collections.Generic.List[object]
@@ -41,7 +54,7 @@ function Get-RegisteredSuites($Record, [string]$Where) {
     foreach ($platform in $platforms) {
         foreach ($row in @(Get-IssueField $Record 'suites' @())) {
             $target = "$(Get-IssueField $row 'target')"
-            if ($target -cnotmatch '^aln-[a-z0-9-]+-tests$') { throw "${Where}: '$target' is not a test target" }
+            if ($target -cnotmatch '^aln-[a-z0-9-]+-tests$' -and -not (Test-WorkerTarget $target)) { throw "${Where}: '$target' is not a test target" }
             $on = @(Get-IssueField $row 'platforms' $platforms)
             if (-not $on.Count -or @($on | Where-Object { $platforms -notcontains $_ }).Count) { throw "${Where}: $target runs on '$($on -join ', ')'" }
             $arguments = @(Get-IssueField $row 'arguments' @())
@@ -51,6 +64,7 @@ function Get-RegisteredSuites($Record, [string]$Where) {
             $suites.Add([pscustomobject]@{
                     Platform = $platform; Target = $target; Arguments = $arguments; Description = "$(Get-IssueField $row 'description')"
                     MinChecks = [int](Get-IssueField $row 'minChecks' 1); Mutations = [int](Get-IssueField $row 'mutations' 0)
+                    Lobby = [bool](Get-IssueField $row 'lobby' $false); MinTests = [int](Get-IssueField $row 'minTests' 0)
                 })
         }
     }
@@ -79,7 +93,7 @@ function Get-RegisteredIssues([string]$Path, [int[]]$Numbers) {
             foreach ($suite in @($issue.Suites | Where-Object { $_.Platform -eq $platform })) {
                 $key = (@($platform, $suite.Target) + $suite.Arguments) -join "`n"
                 if (-not $seen.ContainsKey($key)) {
-                    $seen[$key] = [pscustomobject]@{ Platform = $platform; Target = $suite.Target; Arguments = $suite.Arguments; Description = $suite.Description; MinChecks = 0; Mutations = 0; Issues = @() }
+                    $seen[$key] = [pscustomobject]@{ Platform = $platform; Target = $suite.Target; Arguments = $suite.Arguments; Description = $suite.Description; MinChecks = 0; Mutations = 0; Lobby = $suite.Lobby; MinTests = $suite.MinTests; Issues = @() }
                     $suites.Add($seen[$key])
                 }
                 $seen[$key].MinChecks = [Math]::Max($seen[$key].MinChecks, $suite.MinChecks)

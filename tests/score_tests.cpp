@@ -1,5 +1,6 @@
 // The NpScore library served from the Worker: the layouts the game's code reads, the request lifecycle and the results the game
 // treats specially, on a fake Worker. No game, no window.
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -15,9 +16,11 @@ using namespace aln::score;
 
 namespace {
 
+std::atomic<int> g_checks{0};
 int g_failures = 0;
 #define CHECK(cond)                                                          \
     do {                                                                     \
+        ++g_checks;                                                          \
         if (!(cond)) {                                                       \
             std::printf("FAIL line %d: %s\n", __LINE__, #cond);              \
             ++g_failures;                                                    \
@@ -320,9 +323,9 @@ int main() {
     TestFriendsAndOwn();
     TestBoardInfo();
     if (g_failures) {
-        std::printf("FAILED (%d failures)\n", g_failures);
+        std::printf("FAILED (%d checks, %d failures)\n", g_checks.load(), g_failures);
         return 1;
     }
-    std::printf("score tests OK (0 failures)\n");
+    std::printf("score tests OK (%d checks, 0 failures)\n", g_checks.load());
     return 0;
 }

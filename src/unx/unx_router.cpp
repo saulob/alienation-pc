@@ -3,9 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
-#include <mutex>
 
-#include "net/crypto.h"
+#include "unx/mission_runs.h"
 
 namespace aln::unx {
 namespace {
@@ -59,32 +58,21 @@ Value Status(const char* status) {
     return v;
 }
 
-struct LastRun {
-    std::mutex mutex;
-    bool known = false;
-    int64_t score = 0, kills = 0;
-    std::string id;
-};
+// Of the whole session: a resend can come over a new connection.
+MissionRuns& Missions() {
+    static MissionRuns missions;
+    return missions;
+}
 
-LastRun& Last() {
-    static LastRun last;
-    return last;
+// The scripts keep whole numbers in either number type.
+std::optional<int64_t> WholeNumber(const Value* v) {
+    if (v && v->tag == Tag::kInt) return v->integer;
+    if (v && v->tag == Tag::kFloat && v->number >= 0 && v->number < 4294967296.0f && v->number == float(int64_t(v->number)))
+        return int64_t(v->number);
+    return std::nullopt;
 }
 
 } // namespace
-
-std::string mission_run_id(int64_t score, int64_t kills, int64_t retry_count) {
-    LastRun& last = Last();
-    std::lock_guard<std::mutex> lock(last.mutex);
-    if (retry_count > 0 && last.known && last.score == score && last.kills == kills) return last.id;
-    uint8_t bytes[16];
-    net::random_bytes(bytes, sizeof(bytes));
-    static const char digits[] = "0123456789abcdef";
-    std::string id;
-    for (const uint8_t b : bytes) id += {digits[b >> 4], digits[b & 15]};
-    last.known = true, last.score = score, last.kills = kills, last.id = id;
-    return id;
-}
 
 bool is_supported_request(const std::string& req) { return In(req, kSupported, sizeof(kSupported) / sizeof(*kSupported)); }
 
@@ -177,12 +165,8 @@ std::optional<Value> Router::handle(const Value& request) {
     }
     if (facts_.viewing && (req == "startViewingOnlineMissions" || req == "stopViewingOnlineMissions")) {
         const Value* data = request.find(*name_hash("data"));
-        const Value* level = data ? data->find(*name_hash("world_level")) : nullptr;
-        int64_t world = -1;
-        if (level && level->tag == Tag::kInt) world = level->integer;
-        if (level && level->tag == Tag::kFloat && level->number >= 0 && level->number == float(int64_t(level->number)))
-            world = int64_t(level->number);
-        facts_.viewing(req == "startViewingOnlineMissions", world);
+        const auto world = WholeNumber(data ? data->find(*name_hash("world_level")) : nullptr);
+        facts_.viewing(req == "startViewingOnlineMissions", world.value_or(-1));
     }
     if (!is_supported_request(req)) return Status("bad_req");
 
@@ -195,22 +179,26 @@ std::optional<Value> Router::handle(const Value& request) {
         for (const char* secret : {"auth_code", "issuer_id", "session_id", "account_id"}) clean.table.erase(*name_hash(secret));
         body.set("data", to_json(clean));
     }
+    std::optional<MissionRuns::Attempt> mission;
     if (req == "submitMissionEndStats") {
         const Value* data = request.find(*name_hash("data"));
-        auto number = [&](const char* name) -> int64_t {
-            const Value* v = data ? data->find(*name_hash(name)) : nullptr;
-            return v && v->tag == Tag::kInt ? v->integer : 0;
-        };
-        body.set("run", mission_run_id(number("score"), number("aliens_killed"), number("retry_count")));
+        const auto number = [&](const char* name) { return WholeNumber(data ? data->find(*name_hash(name)) : nullptr).value_or(0); };
+        mission = Missions().Identify(number("score"), number("aliens_killed"), number("retry_count"), now_ms(), character_);
+        body.set("run", mission->run);
     }
+    // The lobby's socket can be a new one that saw no login, so the character is named.
+    if (const std::string& own = mission ? mission->character : character_; !own.empty() && (mission || req == "updateOwnPlayerData"))
+        body.set("character", own);
     net::Json client = net::Json::Object();
     client.set("country", facts_.country);
     client.set("statistics", facts_.statistics);
-    if (req == "login" && facts_.integrity) {
+    std::string signing_in;
+    if (req == "login") {
         const Value* data = request.find(*name_hash("data"));
         const Value* character = data ? data->find(*name_hash("character")) : nullptr;
         const Value* id = character ? character->find(*name_hash("id")) : nullptr;
-        client.set("integrity", id && id->tag == Tag::kString ? facts_.integrity(id->text) : -1);
+        if (id && id->tag == Tag::kString) signing_in = id->text;
+        if (facts_.integrity) client.set("integrity", signing_in.empty() ? -1 : facts_.integrity(signing_in));
     }
     body.set("client", std::move(client));
     if (body.dump().size() > kMaxForwarded) return Status("bad_req");
@@ -219,13 +207,20 @@ std::optional<Value> Router::handle(const Value& request) {
     if (req == "stopViewingOnlineMissions") viewing_ = false;
     const int64_t began = now_ms();
     const BackendReply answer = backend_(body);
+    if (mission && Missions().Note(*mission, answer.reachable, answer.body) && facts_.missions) facts_.missions(Missions().Totals());
     if (!answer.reachable) {
+        // The game forgets an unanswered mission with its connection, but sends a refused one again.
+        if (mission && mission->number < kMissionAttempts) return Status("bad_req");
         lost_ = true;
         return std::nullopt;
     }
     const std::string status = answer.body["status"].as_string();
     if (req == "startViewingOnlineMissions" && status != "ok") viewing_ = false;
     if (status == "ok") {
+        if (req == "login") {
+            character_ = signing_in;
+            if (facts_.signed_in) facts_.signed_in(character_);
+        }
         if (req == "subscribeToCountryStatsReports") subscribed_ = true, report_due_ = true;
         if (req == "unsubscribeFromCountryStatsReports") subscribed_ = false;
         if (req == "getBounties") {

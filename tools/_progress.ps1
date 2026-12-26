@@ -178,8 +178,13 @@ function Get-ProgressEta($R, [double]$Now) {
 
 function Get-ProgressSpinnerFrame([long]$Tick) { '|/-\'[[int](((($Tick % 4) + 4) % 4))] }
 
-# 99 at most: the area is gone before the run has a result.
-function Get-RunPercent($R) { return [Math]::Min(99, (Get-ProgressPercent (Get-FinishedSuites $R).Count $R.Total)) }
+# Ninja's steps while building, else the finished suites. 99 at most: the area is gone before the run has a result.
+function Get-RunPercent($R) {
+    $percent = if ($R.Stage -ne 'Building') { Get-ProgressPercent (Get-FinishedSuites $R).Count $R.Total }
+    elseif ($R.Activity -match '^(\d+)/(\d+) ') { Get-ProgressPercent $Matches[1] $Matches[2] }
+    else { 0 }
+    return [Math]::Min(99, $percent)
+}
 
 function Get-StateCount($R, [string]$State) {
     $passed = @($R.Suites | Where-Object { $_.State -eq 'PASS' }).Count

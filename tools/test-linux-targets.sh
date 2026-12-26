@@ -4,8 +4,13 @@
 #   tools/test-linux-targets.sh build [--jobs N] [--fetch] TARGET...   build only these with tools/build.sh, then check them
 #   tools/test-linux-targets.sh check TARGET...                        build nothing, only say which are current
 #   tools/test-linux-targets.sh run SECONDS TARGET [ARGUMENT...]       run one, stopped after SECONDS
+#   tools/test-linux-targets.sh lobby SECONDS TARGET [ARGUMENT...]     the same with a loopback development lobby of its own
+#   tools/test-linux-targets.sh node SECONDS server/lobby/test/X.test.js   run one test file of the Worker with Node.js,
+#                                                  or with server/lobby/test all of them, four at a time (its npm test)
+#   tools/test-linux-targets.sh nodejs [--fetch]   prepare the Node.js of lobby and node: from the shared download cache, or
+#                                                  with --fetch from the network too; then say if there is one
 #
-# build and check end with one line per target: @@aln-linux TARGET current|stale|missing|unplanned
+# build and check end with one line per target: @@aln-linux TARGET current|stale|missing|unplanned; nodejs with one for itself
 # wsl.exe writes both streams to test.ps1's one file from offsets of their own, so either can overwrite the other.
 exec 2>&1
 set -euo pipefail
@@ -16,7 +21,7 @@ require_ub_run
 . "$root/tools/_test_temp.sh"
 build_dir=$root/build/cmake/linux
 
-usage() { sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
 check_targets() {
@@ -51,27 +56,89 @@ report() {
     done
 }
 
+use_node() {
+    find_linux_node || fail "$NODE_PROBLEM (tools/test-linux-targets.sh nodejs --fetch prepares it)"
+    PATH=${NODE%/*}:$PATH
+}
+
+prepare_nodejs() {
+    local options=(--node-only --offline)
+    [[ ${1:-} != --fetch ]] || { options=(--node-only); shift; }
+    (($# == 0)) || { usage >&2; exit 2; }
+    if ! find_linux_node && [[ -n ${UB_PROJECT_CACHE:-} ]]; then
+        bash "$root/packaging/linux/test-deps.sh" "${options[@]}" "$root" || true
+        find_linux_node || true
+    fi
+    if [[ -n $NODE ]]; then echo "Node.js $("$NODE" --version): $NODE"; echo '@@aln-linux nodejs current'; return; fi
+    echo "ERROR: $NODE_PROBLEM"
+    echo '@@aln-linux nodejs missing'
+    return 1
+}
+
+# In memory, on a free loopback port and with an /admin token of this run only.
+start_lobby() {
+    local port token
+    use_node
+    port=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')
+    token=$(node -e 'console.log(require("crypto").randomBytes(16).toString("hex"))')
+    ALN_TEST_ADMIN_TOKEN=$token node --no-warnings "$root/server/lobby/local/server.js" --host 127.0.0.1 --port "$port" --test-admin \
+        >"$work/lobby.log" 2>&1 &
+    lobby_pid=$!
+    for _ in $(seq 1 60); do
+        if curl -fs --max-time 2 "http://127.0.0.1:$port/" >/dev/null 2>&1; then
+            export ALN_TEST_LOBBY="ws://127.0.0.1:$port/" ALN_TEST_ADMIN_TOKEN=$token
+            return
+        fi
+        kill -0 "$lobby_pid" 2>/dev/null || break
+        sleep 0.25
+    done
+    cat "$work/lobby.log"
+    fail 'the development lobby did not start'
+}
+
 run_target() {
-    local limit=${1:-} target=${2:-} code=0
+    local limit=${1:-} target=${2:-}
     [[ $limit =~ ^[1-9][0-9]*$ ]] || { usage >&2; exit 2; }
     check_targets "$target"
     shift 2
     [[ -x $build_dir/bin/$target ]] || fail "no test binary $build_dir/bin/$target"
+    run_isolated "$limit" "$work/run" "$build_dir/bin/$target" "$@"
+}
+
+run_node_file() {
+    local limit=${1:-} file=${2:-}
+    [[ $# == 2 && $limit =~ ^[1-9][0-9]*$ ]] || { usage >&2; exit 2; }
+    if [[ $file == server/lobby/test ]]; then
+        use_node
+        run_isolated "$limit" "$root/server/lobby" node --no-warnings --test --test-concurrency=4 --test-reporter=spec 'test/*.test.js'
+        return
+    fi
+    [[ $file =~ ^server/lobby/test/[a-z0-9_]+\.test\.js$ && -f $root/$file ]] || fail "'$file' is not a test file of the Worker"
+    use_node
+    run_isolated "$limit" "$root/server/lobby" node --no-warnings --test-reporter=spec "test/${file##*/}"
+}
+
+run_isolated() { # seconds folder command...
+    local limit=$1 folder=$2 code=0
+    shift 2
     mkdir -- "$work/home" "$work/run"
     # A window or sound of a Linux program would reach the Windows desktop through WSLg.
     unset DISPLAY WAYLAND_DISPLAY PULSE_SERVER ALN_LOBBY ALN_ONLINE ALN_ONLINE_NAME ALN_UPNP ALN_UDP_PORT ALN_STUN
+    [[ -n $lobby_pid ]] || unset ALN_TEST_LOBBY ALN_TEST_ADMIN_TOKEN
     export SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy HOME=$work/home XDG_CONFIG_HOME=$work/home/.config \
         XDG_DATA_HOME=$work/home/.local/share XDG_CACHE_HOME=$work/home/.cache TMPDIR=$work/run TMP=$work/run TEMP=$work/run
-    (cd -- "$work/run" && exec timeout --kill-after=5s "$limit" "$build_dir/bin/$target" "$@") || code=$?
+    (cd -- "$folder" && exec timeout --kill-after=5s "$limit" "$@") || code=$?
     ((code != 124 && code != 137)) || echo "TIMEOUT: stopped after $limit s"
     return "$code"
 }
 
 mode=${1:-}
-[[ $mode == build || $mode == check || $mode == run ]] || { usage >&2; exit 2; }
+[[ $mode =~ ^(build|check|run|lobby|node|nodejs)$ ]] || { usage >&2; exit 2; }
 shift
 work=$(new_test_temp_directory "$root" aln-linux) || fail 'could not create an isolated test directory'
-trap 'remove_owned_test_tree "$root" "$work" || echo "ERROR: unsafe test cleanup path: $work" >&2' EXIT
+lobby_pid=
+stop_lobby() { [[ -z $lobby_pid ]] || { kill "$lobby_pid" 2>/dev/null || true; wait "$lobby_pid" 2>/dev/null || true; }; }
+trap 'stop_lobby; remove_owned_test_tree "$root" "$work" || echo "ERROR: unsafe test cleanup path: $work" >&2' EXIT
 trap 'exit 143' INT TERM HUP
 
 case $mode in
@@ -93,4 +160,7 @@ case $mode in
         ;;
     check) check_targets "$@"; report "$@" ;;
     run) run_target "$@" ;;
+    lobby) [[ ${1:-} =~ ^[1-9][0-9]*$ ]] || { usage >&2; exit 2; }; check_targets "${@:2:1}"; start_lobby; run_target "$@" ;;
+    node) run_node_file "$@" ;;
+    nodejs) prepare_nodejs "$@" ;;
 esac

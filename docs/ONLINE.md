@@ -588,7 +588,8 @@ Invasion is the game's own player versus player join; nothing of it is reimpleme
   `mode_mismatch`, `not_eligible` (and `full`); the game sees a refused join, the log names the reason. Invade Mission's
   per-build rules are applied by the lobby too (INV-R6E819), so the launcher's Invade and Find Invasion follow them:
   `squad_size` refuses an invader of a 1.00 or KR room that already has three or more members; in a 1.06 room the host's
-  stored UNX character must be known (`host_unknown`) and the invader's level at most the host's plus one (`level_gap`).
+  UNX character (each side's is the one its own connection signed in with) must be known (`host_unknown`) and the invader's level at most the host's plus one (`level_gap`).
+  For a side that has not signed in on its connection every character of the account has to pass, never the last one used.
   The lobby compares the levels stored from each side's UNX login, which is the value the game compares (the armour's
   upgrade level); the game's own Invade Mission still applies its rule before it joins. A Durable Object runs one
   message to the end, so two invaders asking at once are judged one after the other. The seat is freed like any other

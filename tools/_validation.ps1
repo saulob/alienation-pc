@@ -274,13 +274,13 @@ function Start-Validation([string]$RepoRoot, [string]$Root, $Facts, $Selection, 
 }
 
 # Id stays the same from run to run; Interpreter (_powershell.ps1) is only for a PowerShell suite.
-function New-ValidationSuite([int]$Number, [string]$Section, [string]$Name, [string]$Title, [string]$Id = $Name, $Interpreter = $null, [string]$Platform = '', [int[]]$Issues = @()) {
+function New-ValidationSuite([int]$Number, [string]$Section, [string]$Name, [string]$Title, [string]$Id = $Name, $Interpreter = $null, [string]$Platform = '', [int[]]$Issues = @(), [int]$Expected = 0) {
     $slug = ($Title.ToLowerInvariant() -replace '[^a-z0-9.]+', '-').Trim('-', '.')
     if ($slug.Length -gt 60) { $slug = $slug.Substring(0, 60).TrimEnd('-', '.') }
     if (-not $slug) { $slug = 'suite' }
     return [pscustomobject]@{
         Number = $Number; Section = $Section; Name = $Name; Title = $Title; Log = ('suites/{0:D3}-{1}.log' -f $Number, $slug); Status = 'NOT RUN'; Cause = ''
-        ExitCode = $null; Started = $null; Seconds = 0.0; Checks = [long]0; Summary = ''; Reason = ''; Failures = @(); Skipped = @(); Id = $Id; Interpreter = $Interpreter; Platform = $Platform; Mutations = @(); Report = @(); Issues = @($Issues | Where-Object { $_ })
+        ExitCode = $null; Started = $null; Seconds = 0.0; Checks = [long]0; Summary = ''; Reason = ''; Failures = @(); Skipped = @(); Id = $Id; Interpreter = $Interpreter; Platform = $Platform; Expected = $Expected; Mutations = @(); Report = @(); Issues = @($Issues | Where-Object { $_ })
     }
 }
 
@@ -303,6 +303,24 @@ function Get-ValidationMutations([string[]]$Lines) {
 # Records another message of the program tore: what they said is lost, so they never pass unnoticed.
 function Get-ValidationTornMutations([string[]]$Lines) {
     return @($Lines | Where-Object { $_ -cmatch "MUTATION $script:MutationOutcomes " -and ($_ -cnotmatch $script:MutationRecord -or $_ -cmatch 'GPU \[[\w.]+\] <\w+>') })
+}
+
+# Every counter-proof registered for the suites has one place here: a suite that never ran leaves all of its own not executed,
+# and one whose mistake or harness did not run is no execution either.
+function Get-MutationCounts($Suites) {
+    $count = @{}
+    foreach ($outcome in 'DETECTED', 'SURVIVED', 'BASELINE FAILED', 'NOT EXERCISED', 'INFRASTRUCTURE ERROR') { $count[$outcome] = @($Suites | ForEach-Object { $_.Mutations } | Where-Object { $_.Outcome -ceq $outcome }).Count }
+    $expected = 0
+    $unreported = 0
+    foreach ($suite in $Suites) {
+        $wanted = [Math]::Max([int]$suite.Expected, @($suite.Mutations).Count)
+        $expected += $wanted
+        $unreported += $wanted - @($suite.Mutations).Count
+    }
+    return [pscustomobject]@{
+        Expected = $expected; Executed = $count['DETECTED'] + $count['SURVIVED'] + $count['BASELINE FAILED']; Detected = $count['DETECTED']; Survived = $count['SURVIVED']
+        BaselineFailed = $count['BASELINE FAILED']; NotExecuted = $count['NOT EXERCISED'] + $unreported; Infrastructure = $count['INFRASTRUCTURE ERROR']; Unreported = $unreported
+    }
 }
 
 function Get-MutantCount($Suites) { return [int](@($Suites | ForEach-Object { @($_.Mutations | ForEach-Object { $_.Id } | Select-Object -Unique).Count }) | Measure-Object -Sum).Sum }
@@ -423,12 +441,14 @@ function Get-ValidationTotals {
     foreach ($status in 'PASS', 'FAIL', 'TIMEOUT', 'NOT BUILT', 'INTERRUPTED', 'NOT RUN', 'RUNNING') { $count[$status] = @($v.Suites | Where-Object { $_.Status -eq $status }).Count }
     $checks = [long]0
     foreach ($suite in $v.Suites) { $checks += $suite.Checks }
-    $mutations = @($v.Suites | ForEach-Object { $_.Mutations })
+    $proofs = Get-MutationCounts $v.Suites
     return [ordered]@{
         suites = $v.Suites.Count; passed = $count['PASS']; failed = $count['FAIL']; timedOut = $count['TIMEOUT']; notBuilt = $count['NOT BUILT']
         interrupted = $count['INTERRUPTED']; notRun = $count['NOT RUN'] + $v.NotRun.Count; skippedParts = $v.Skipped.Count
         failures = $v.Problems.Count + $count['FAIL'] + $count['TIMEOUT']; checks = $checks
-        mutations = $mutations.Count; mutationsDetected = @($mutations | Where-Object { $_.Detected }).Count; mutants = (Get-MutantCount $v.Suites)
+        mutations = $proofs.Expected - $proofs.Unreported; mutationsDetected = $proofs.Detected; mutants = (Get-MutantCount $v.Suites)
+        mutationsExpected = $proofs.Expected; mutationsExecuted = $proofs.Executed; mutationsSurvived = $proofs.Survived; mutationsBaselineFailed = $proofs.BaselineFailed
+        mutationsNotExecuted = $proofs.NotExecuted; mutationsInfrastructure = $proofs.Infrastructure
     }
 }
 
@@ -443,11 +463,11 @@ function Get-ValidationPlatforms($Suites = $script:Validation.Suites) {
 
 function Get-ValidationShare($Suites, [int]$Problems = 0) {
     $passed = @($Suites | Where-Object { $_.Status -eq 'PASS' }).Count
-    $mutations = @($Suites | ForEach-Object { $_.Mutations })
+    $proofs = Get-MutationCounts $Suites
     $checks = [long]0
     foreach ($suite in $Suites) { $checks += $suite.Checks }
     $state = if ($script:Validation.State -eq 'RUNNING') { 'RUNNING' } elseif ($Problems -or -not $passed -or $passed -ne $Suites.Count) { 'FAIL' } else { 'PASS' }
-    return [pscustomobject]@{ State = $state; Platforms = @(Get-ValidationPlatforms $Suites); Suites = $Suites; Passed = $passed; Checks = $checks; Mutations = $mutations.Count; Detected = @($mutations | Where-Object { $_.Detected }).Count }
+    return [pscustomobject]@{ State = $state; Platforms = @(Get-ValidationPlatforms $Suites); Suites = $Suites; Passed = $passed; Checks = $checks; Mutations = $proofs.Expected - $proofs.Unreported; Detected = $proofs.Detected; Expected = $proofs.Expected }
 }
 
 # Each issue by its own suites: one that several share counts for all of them, and only once in the totals of the run.
@@ -466,7 +486,7 @@ function Get-ValidationIssueLines {
     $line = {
         param([string]$Name, $Share)
         $parts = @("$($Share.State)  $Name") + @($Share.Platforms | ForEach-Object { "$($_.Name) $($_.State)" })
-        (@($parts) + "$($Share.Passed)/$($Share.Suites.Count) suites" + "$(Format-Plural $Share.Checks 'check')" + "Mutations $($Share.Detected)/$($Share.Mutations)") -join ' | '
+        (@($parts) + "$($Share.Passed)/$($Share.Suites.Count) suites" + "$(Format-Plural $Share.Checks 'check')" + "Mutations $($Share.Detected)/$($Share.Expected)") -join ' | '
     }
     foreach ($issue in Get-ValidationIssues) { & $line "#$($issue.Number)" $issue }
     $shared = @($v.Suites | Where-Object { $_.Issues.Count -gt 1 })
@@ -510,12 +530,17 @@ function Get-ValidationShellLines {
     }
 }
 
+function Get-ValidationProofNote($Suite) {
+    $proofs = Get-MutationCounts $Suite
+    if ($proofs.Detected -ne $proofs.Expected) { "$($proofs.Detected) of $($proofs.Expected) counter-proofs detected" }
+}
+
 function Get-ValidationPlatformLines {
     foreach ($group in ($script:Validation.Suites | Where-Object { $_.Platform } | Group-Object Platform | Sort-Object { $_.Group[0].Number })) {
         ''
         "$($group.Name)"
         foreach ($suite in $group.Group) {
-            $parts = @('{0:D3} {1}' -f $suite.Number, $suite.Name; $suite.Status; if ($suite.Started) { Format-ShortDuration $suite.Seconds }; if ($null -ne $suite.ExitCode) { "exit code $($suite.ExitCode)" }; if ($suite.Checks) { "$($suite.Checks) checks" })
+            $parts = @('{0:D3} {1}' -f $suite.Number, $suite.Name; $suite.Status; if ($suite.Started) { Format-ShortDuration $suite.Seconds }; if ($null -ne $suite.ExitCode) { "exit code $($suite.ExitCode)" }; if ($suite.Checks) { "$($suite.Checks) checks" }; Get-ValidationProofNote $suite)
             "  $($parts -join ' | ')$(Get-ValidationSuiteNote $suite)"
             foreach ($mutation in $suite.Mutations) { "      $($mutation.Outcome) $($mutation.Id) | $($mutation.Property) | expected: $($mutation.Expected) | observed: $($mutation.Observed)" }
         }
@@ -534,10 +559,13 @@ function Get-ValidationReport([switch]$Full) {
     $totals = Get-ValidationTotals
     'Suites          PASS {0} | FAIL {1} | TIMEOUT {2} | NOT BUILT {3} | INTERRUPTED {4} | NOT RUN {5}' -f $totals.passed, $totals.failed, $totals.timedOut, $totals.notBuilt, $totals.interrupted, $totals.notRun
     "Checks          $($totals.checks)"
-    if ($totals.mutations) {
+    if ($totals.mutationsExpected) {
         $missed = @($v.Suites | ForEach-Object { $_.Mutations } | Where-Object { -not $_.Detected } | Group-Object Outcome | Sort-Object Name | ForEach-Object { " | $($_.Name) $($_.Count)" }) -join ''
         $copies = if ($totals.mutants -ne $totals.mutations) { " | $($totals.mutants) different mistakes" }
-        "Mutations       $($totals.mutationsDetected) of $($totals.mutations) detected$missed$copies"
+        "Mutations       $($totals.mutationsDetected) of $($totals.mutationsExpected) detected$missed$copies"
+        if ($totals.mutationsDetected -ne $totals.mutationsExpected) {
+            '                expected {0} | executed {1} | detected {2} | survived {3} | baseline failed {4} | not executed {5} | infrastructure failures {6}' -f $totals.mutationsExpected, $totals.mutationsExecuted, $totals.mutationsDetected, $totals.mutationsSurvived, $totals.mutationsBaselineFailed, $totals.mutationsNotExecuted, $totals.mutationsInfrastructure
+        }
     }
     $issueLines = @(Get-ValidationIssueLines)
     if ($issueLines.Count) { ''; 'Issues'; $issueLines | ForEach-Object { "  $_" }; '' }
@@ -599,12 +627,12 @@ function Get-ValidationJson {
         platforms = @(Get-ValidationPlatforms | ForEach-Object { [ordered]@{ name = $_.Name; result = $_.State } })
         issues = @(Get-ValidationIssues | ForEach-Object {
                 [ordered]@{ number = $_.Number; result = $_.State; platforms = @($_.Platforms | ForEach-Object { [ordered]@{ name = $_.Name; result = $_.State } }); suites = @($_.Suites | ForEach-Object { $_.Number })
-                            passed = $_.Passed; shared = $_.Shared; checks = $_.Checks; mutations = $_.Mutations; mutationsDetected = $_.Detected } })
+                            passed = $_.Passed; shared = $_.Shared; checks = $_.Checks; mutations = $_.Mutations; mutationsDetected = $_.Detected; mutationsExpected = $_.Expected } })
         stages = @($v.Stages | ForEach-Object { [ordered]@{ name = $_.Name; seconds = $_.Seconds } })
         suites = @($v.Suites | ForEach-Object {
                 [ordered]@{ number = $_.Number; id = $_.Id; name = $_.Name; title = $_.Title; section = $_.Section; platform = $(if ($_.Platform) { $_.Platform } else { $null }); issues = @($_.Issues); interpreter = (& $interpreter $_.Interpreter); status = $_.Status; cause = $_.Cause; exitCode = $_.ExitCode
                             started = (& $time $_.Started); seconds = $_.Seconds; checks = $_.Checks; summary = $_.Summary; reason = $_.Reason
-                            log = $(if ($_.Started) { $_.Log } else { $null }); skippedParts = @($_.Skipped); report = @($_.Report)
+                            log = $(if ($_.Started) { $_.Log } else { $null }); skippedParts = @($_.Skipped); report = @($_.Report); mutationsExpected = (Get-MutationCounts $_).Expected
                             mutations = @($_.Mutations | ForEach-Object { [ordered]@{ id = $_.Id; property = $_.Property; expected = $_.Expected; observed = $_.Observed; outcome = $_.Outcome; detected = $_.Detected } }) } })
         failures = @(Get-ValidationFailureList | ForEach-Object {
                 [ordered]@{ name = $_.Real; status = $_.Status; cause = $_.Cause; reason = $_.Reason; lines = @($_.Failures | ForEach-Object { $_.Text }); log = $_.Log } })
@@ -711,7 +739,10 @@ function Get-ValidationFinalLines([int]$Width = 0, [string]$LatestProblem = '') 
     if ($totals.notRun) { & $line "Not run  $(Format-Plural $totals.notRun 'suite')" 'Yellow' }
     if ($totals.skippedParts) { & $line "Skipped parts  $($totals.skippedParts)" 'Yellow' }
     foreach ($text in Get-ValidationIssueLines) { & $line $text $(if ($text.StartsWith('PASS')) { 'Green' } else { 'Red' }) }
-    if ($v.Selection.Registered) { & $line "Checks $(Format-Number $totals.checks) | Mutations $($totals.mutationsDetected)/$($totals.mutations)" 'Gray' }
+    if ($v.Selection.Registered) {
+        $missing = @(if ($totals.mutationsSurvived) { "$($totals.mutationsSurvived) survived" }; if ($totals.mutationsBaselineFailed) { "$($totals.mutationsBaselineFailed) baseline failed" }; if ($totals.mutationsNotExecuted) { "$($totals.mutationsNotExecuted) not executed" }; if ($totals.mutationsInfrastructure) { "$($totals.mutationsInfrastructure) infrastructure" })
+        & $line "Checks $(Format-Number $totals.checks) | Mutations $($totals.mutationsDetected)/$($totals.mutationsExpected)$(if ($missing.Count) { " ($($missing -join ', '))" })" 'Gray'
+    }
     if ($v.WriteProblem) { & $line "Log incomplete  $(Protect-ValidationValue $v.WriteProblem)" 'Yellow' }
     elseif ($LatestProblem) { & $line "latest\ not updated  $(Protect-ValidationValue $LatestProblem)" 'Yellow' }
     $log = if ($v.Directory) { Join-Path $v.Directory 'validation.log' } else { '' }

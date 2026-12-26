@@ -980,6 +980,26 @@ set_target_properties(aln-unx-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQU
 target_compile_options(aln-unx-tests PRIVATE -Wall -Wextra)
 target_compile_definitions(aln-unx-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(aln-unx-tests PRIVATE aln_unx aln_net $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+# Bug report lot 04 (tools/test.ps1 -Filter BugReports04): the XP of a mission from each prepared build's own scripts over
+# the UNX connection and a loopback development lobby into the league, with changed copies that have to be noticed.
+set(BUGREPORTS04_MUTANTS ${CMAKE_BINARY_DIR}/generated/bugreports04/runs_mutants.cpp)
+add_custom_command(OUTPUT ${BUGREPORTS04_MUTANTS}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT=${BUGREPORTS04_MUTANTS}
+            -P ${CMAKE_SOURCE_DIR}/tests/bugreports04_mutants.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/tests/bugreports04_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/mutants.cmake
+            ${CMAKE_SOURCE_DIR}/src/unx/mission_runs.h ${CMAKE_SOURCE_DIR}/src/unx/unx_router.h
+            ${CMAKE_SOURCE_DIR}/src/unx/unx_router.cpp
+    COMMENT "Generating the BugReports04 counter-proofs"
+    VERBATIM)
+add_executable(aln-bugreports04-xp-tests EXCLUDE_FROM_ALL tests/bugreports04_xp_tests.cpp ${BUGREPORTS04_MUTANTS}
+    launcher/unx_assignments_script.c launcher/room_leave_script.c launcher/exit_game_script.c launcher/online_status_script.c
+    launcher/ultrawide_script.c launcher/store_shortcut_script.c src/script_hook.cpp src/runtime_hosting.cpp
+    src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp src/runtime_unx.cpp)
+target_include_directories(aln-bugreports04-xp-tests PRIVATE tests gpu/shim src launcher)
+set_target_properties(aln-bugreports04-xp-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_definitions(aln-bugreports04-xp-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_options(aln-bugreports04-xp-tests PRIVATE -Wall -Wextra)
+target_link_libraries(aln-bugreports04-xp-tests PRIVATE aln_unx aln_net ZLIB::ZLIB $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
 # Local co-op input: SDL3 virtual gamepads through libScePad and libSceUserService; no window, no physical controller.
 add_executable(aln-local-pad-tests EXCLUDE_FROM_ALL tests/local_pad_tests.c src/runtime_pad.c src/runtime_users.c)
 target_include_directories(aln-local-pad-tests PRIVATE src)

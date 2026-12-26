@@ -421,6 +421,122 @@
           "minChecks": 20
         }
       ]
+    },
+    {
+      "name": "BugReports04",
+      "title": "League XP of finished missions: ALN-Q9NHM3 (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "server/lobby/test/bugreports04.test.js",
+          "description": "the Worker counts every XP a mission can have, of every difficulty and build, once and in its own round; a mission belongs to the character the client names or its own connection signed in with, never to the account's last one, also over a replaced socket, a second device, a change of the character, a refused login and a restart; its first figures and character stay, sums and places hold past 32 and 53 bits; figures no game can send, floods, private statistics and unverified characters keep their own answers; one to four players, a restart, older clients; the 17 calls of the report",
+          "mutations": 38,
+          "minChecks": 470
+        },
+        {
+          "target": "aln-bugreports04-xp-tests",
+          "lobby": true,
+          "description": "the scripts of each prepared build add the XP up, build the request and send it again over the UNX connection to the Worker, and the league that comes back has it; the report's session on the Worker of 0.3.0 and on this one; a replaced lobby socket with this client and the one of 0.3.0, a change of the character before a resend, a lobby that says nothing",
+          "mutations": 19,
+          "minChecks": 670
+        },
+        {
+          "target": "aln-incident-tests",
+          "arguments": ["--mission-totals"],
+          "description": "a bug report of a long session says what became of its finished missions",
+          "minChecks": 5
+        }
+      ]
+    },
+    {
+      "name": "ALN-Q9NHM3-XP",
+      "title": "XP of missions on LEGEND is missing in the leagues (version 0.3.0), without the crash of the same report",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "server/lobby/test/bugreports04.test.js",
+          "description": "the Worker counts every XP a mission can have, of every difficulty and build, once and in its own round; a mission belongs to the character the client names or its own connection signed in with, never to the account's last one, also over a replaced socket, a second device, a change of the character, a refused login and a restart; its first figures and character stay, sums and places hold past 32 and 53 bits; figures no game can send, floods, private statistics and unverified characters keep their own answers; one to four players, a restart, older clients; the 17 calls of the report",
+          "mutations": 38,
+          "minChecks": 470
+        },
+        {
+          "target": "aln-bugreports04-xp-tests",
+          "lobby": true,
+          "description": "the scripts of each prepared build add the XP up, build the request and send it again over the UNX connection to the Worker, and the league that comes back has it; the report's session on the Worker of 0.3.0 and on this one; a replaced lobby socket with this client and the one of 0.3.0, a change of the character before a resend, a lobby that says nothing",
+          "mutations": 19,
+          "minChecks": 670
+        },
+        {
+          "target": "aln-incident-tests",
+          "arguments": ["--mission-totals"],
+          "description": "a bug report of a long session says what became of its finished missions",
+          "minChecks": 5
+        }
+      ]
+    },
+    {
+      "name": "WorkerFinal",
+      "title": "The lobby Worker before a deploy, with the programs that talk to it",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "server/lobby/test",
+          "description": "every test of the Worker (npm test): protocol, accounts, friends, rooms, relay, invasions, online missions, rankings, bug reports, /admin, limits, hibernation, restarts, and the Worker of 0.3.0 and this one in turns on one database with the clients of both",
+          "minTests": 782
+        },
+        {
+          "target": "server/lobby/test/bugreports04.test.js",
+          "description": "the Worker counts every XP a mission can have, of every difficulty and build, once and in its own round; a mission belongs to the character the client names or its own connection signed in with, never to the account's last one, also over a replaced socket, a second device, a change of the character, a refused login and a restart; its first figures and character stay, sums and places hold past 32 and 53 bits; figures no game can send, floods, private statistics and unverified characters keep their own answers; one to four players, a restart, older clients; the 17 calls of the report",
+          "mutations": 38,
+          "minChecks": 470
+        },
+        {
+          "target": "server/lobby/test/worker_final.test.js",
+          "description": "who a mission, a seat and an invasion belong to: a login kept in its seat over an eviction and a deploy, the client of 0.3.0 without a login, an account with several characters, an invader, a host and a viewer without a login, twelve random sessions of four computers with lost answers, late messages and restarts, every write failing once, refusals with their reason, ranks of every page",
+          "mutations": 31,
+          "minChecks": 5700
+        },
+        {
+          "target": "server/lobby/test/country_totals.test.js",
+          "description": "the country statistics from kept sums are those of all missions, minute by minute as the Worker of 0.3.0 answers them: new missions, players who join, leave or are marked, missions of an older Worker, restarts, every write failing once; the queries and the rows they walk do not grow with the missions or the subscribers",
+          "mutations": 20,
+          "minChecks": 3300
+        },
+        {
+          "target": "aln-bugreports04-xp-tests",
+          "lobby": true,
+          "description": "the scripts of each prepared build add the XP up, build the request and send it again over the UNX connection to the Worker, and the league that comes back has it; the report's session on the Worker of 0.3.0 and on this one; a replaced lobby socket with this client and the one of 0.3.0, a change of the character before a resend, a lobby that says nothing",
+          "mutations": 19,
+          "minChecks": 670
+        },
+        {
+          "target": "aln-online-hle-tests",
+          "lobby": true,
+          "description": "the game's Matching2 rooms, seats, invitations, invasions, relay and UNX connection against this Worker on a loopback lobby",
+          "minChecks": 1045
+        },
+        {
+          "target": "aln-unx-tests",
+          "description": "the UNX connection of the game: wire protocol, router, mission identity and character over lost links, answers of the Worker",
+          "minChecks": 370
+        },
+        {
+          "target": "aln-score-tests",
+          "description": "the score boards of the game on the answers of the Worker",
+          "minChecks": 59
+        },
+        {
+          "target": "aln-rankings-tests",
+          "description": "the launcher's Rankings page on the answers of the Worker",
+          "minChecks": 220
+        },
+        {
+          "target": "aln-incident-tests",
+          "arguments": ["--mission-totals"],
+          "description": "a bug report of a long session says what became of its finished missions",
+          "minChecks": 5
+        }
+      ]
     }
   ]
 }

@@ -26,11 +26,6 @@ struct BackendReply {
 };
 using Backend = std::function<BackendReply(const net::Json& request)>;
 
-// The identity of a finished mission, made when the game first reports it and reused for every resend of that report (the
-// script resends a failed submission with `retry_count` raised), also over a new connection. Another mission, even with
-// the same statistics, gets another identity. 32 lowercase hex digits.
-std::string mission_run_id(int64_t score, int64_t kills, int64_t retry_count);
-
 // True for a host name the original game connects to (prod, prod-qa, qa, show, beta, nonprod).
 bool is_original_host(const std::string& host);
 
@@ -44,6 +39,10 @@ struct ClientFacts {
     // The game's Battles map started (true, with the world level it sent; -1 when it sent none) or stopped showing
     // online missions: startViewingOnlineMissions and stopViewingOnlineMissions, before they go to the Worker.
     std::function<void(bool viewing, int64_t world_level)> viewing;
+    // What became of the missions this session finished (mission_runs.h), one line whenever that changes.
+    std::function<void(const std::string& totals)> missions;
+    // The character the Worker accepted a login of.
+    std::function<void(const std::string& character)> signed_in;
 };
 
 class Router {
@@ -96,6 +95,7 @@ private:
     std::atomic<bool> viewing_{false};
     BountyRefresh bounties_;
     std::string summary_, before_, after_;
+    std::string character_; // of this connection's login
 };
 
 // Requests the Worker implements and requests the game knows but this port does not.

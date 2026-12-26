@@ -167,7 +167,11 @@ Check ((Format-BuildActivity 22 $status) -eq '12/49 (24%) aln-rtc-tests.exe') "b
 Check ((Format-BuildActivity 1 $null) -eq '1 test target' -and (Format-BuildActivity 22 $null) -eq '22 test targets') 'no percentage before ninja reports a step'
 $run = New-Run @(10, 10) 'block' 60
 Set-ProgressStage $run 'Building' (Format-BuildActivity 22 $status) 5
-Check ((Get-ProgressBlock $run 5 60)[1] -eq 'Building   12/49 (24%) aln-rtc-tests.exe' -and (Get-RunPercent $run) -eq 0) 'the build has its own stage and does not count as finished suites'
+Check ((Get-ProgressBlock $run 5 60)[1] -eq 'Building   12/49 (24%) aln-rtc-tests.exe' -and (Get-RunPercent $run) -eq 24) 'the bar follows ninja while building'
+Set-ProgressStage $run 'Building' (Format-BuildActivity 22 $null) 6
+Check ((Get-RunPercent $run) -eq 0) 'no percentage before the first ninja step'
+Set-ProgressStage $run 'Preparing' 'test binaries' 7
+Check ((Get-RunPercent $run) -eq 0) 'the build does not count as finished suites'
 
 . (Join-Path $PSScriptRoot 'support\test_temp_dir.ps1')
 $fixture = New-TestTempDirectory 'aln-progress-tests' $root

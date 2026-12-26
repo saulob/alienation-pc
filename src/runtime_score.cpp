@@ -23,6 +23,7 @@ score::NpScore& Engine() {
             net::Json reply;
             std::string code;
             const std::string req = request["req"].as_string();
+            if (const std::string character = unx_character(); req == "score.record" && !character.empty()) body.set("character", character);
             if (!lobby_call("unx.request", std::move(body), &reply, &code, kScoreTimeoutMs)) {
                 std::printf("NpScore: %s failed (%s)\n", req.c_str(), code.empty() ? "no answer" : code.c_str());
                 return false;

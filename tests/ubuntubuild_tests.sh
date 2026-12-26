@@ -29,8 +29,10 @@ sha_of() { sha256sum <"$1" | cut -d' ' -f1; }
 no_parts() { [[ -z $(find "$1" -name '*.part*' -o -name '*.new*') ]]; }
 
 linux_scripts=(tools/build.sh tools/package-linux.sh tools/package-release-linux.sh tools/build-appimage-runtime.sh
-               tools/import-appimage-runtime.sh tools/test-linux-launcher.sh packaging/linux/test-deps.sh)
-declare -A configs=([tools/build.sh]=test [tools/test-linux-launcher.sh]=test [packaging/linux/test-deps.sh]=test)
+               tools/import-appimage-runtime.sh tools/test-linux-launcher.sh tools/test-linux-targets.sh
+               packaging/linux/test-deps.sh)
+declare -A configs=([tools/build.sh]=test [tools/test-linux-launcher.sh]=test [tools/test-linux-targets.sh]=test
+                    [packaging/linux/test-deps.sh]=test)
 
 # --- syntax and line endings
 for file in "$root"/tools/*.sh "$root"/packaging/linux/*.sh "$root"/tests/*.sh; do
@@ -351,6 +353,73 @@ check 'a refused run mirrors nothing' test "$(grep -c '^rsync ' "$FAKE_LOG")" = 
 check 'and keeps the files there' test -s "$work/other files/keep.txt"
 check 'the packager keeps the baseline' grep -qx 'max_glibc=2.31' "$root/tools/package-linux.sh"
 
+# --- the test targets of one issue (tools/test.ps1 -Issue); the fake ninja plans FAKE_STALE, tools/build.sh is replaced
+targets_build=$tree/build/cmake/linux
+mkdir -p "$targets_build/bin" "$work/targets tmp"
+cat >"$work/bin/ninja" <<'EOF'
+#!/usr/bin/env bash
+echo "ninja $*" >>"$FAKE_LOG"
+[[ " $* " == *' -n '* ]] || exit 0
+[[ -z ${FAKE_REGENERATE:-} ]] || echo '[0/1] Re-running CMake...'
+for target in ${FAKE_STALE:-}; do echo "[1/1] Linking CXX executable bin/$target"; done
+EOF
+cat >"$targets_build/bin/aln-good-tests" <<'EOF'
+#!/usr/bin/env bash
+[[ ${1:-} != --slow ]] || { sleep 20; exit 0; }
+own=$([[ $HOME/ == "$FAKE_TMP"/* && $PWD == "$TMPDIR" && $TMPDIR/ == "$FAKE_TMP"/* ]] && echo own)
+echo "<$*><${DISPLAY-none}><$SDL_VIDEODRIVER><$own><$(ls -A)>"
+echo '5 checks, 0 failures'
+exit "${FAKE_TEST_EXIT:-0}"
+EOF
+cp "$targets_build/bin/aln-good-tests" "$targets_build/bin/aln-old-tests"
+cp "$tree/tools/build.sh" "$work/build.sh"
+cat >"$tree/tools/build.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '<%s>' build "$@"
+echo
+exit "${FAKE_BUILD_EXIT:-0}"
+EOF
+chmod +x "$work/bin/ninja" "$targets_build/bin/aln-good-tests" "$targets_build/bin/aln-old-tests"
+targets() { FAKE_UB_RUN=/nonexistent FAKE_TMP="$work/targets tmp" TMPDIR="$work/targets tmp" bash "$tree/tools/test-linux-targets.sh" "$@" 2>&1; }
+states() { grep '^@@aln-linux ' <<<"$1" | cut -d' ' -f2- | tr '\n' ','; }
+
+said=$(targets check aln-good-tests)
+check 'without a configured build folder no binary is trusted' test "$(states "$said")" = 'aln-good-tests unplanned,'
+echo '# stand-in' >"$targets_build/build.ninja"
+: >"$FAKE_LOG"
+said=$(FAKE_STALE='aln-old-tests aln-unasked-tests' targets check aln-good-tests aln-old-tests aln-none-tests)
+code=$?
+check 'check names the current, stale and missing targets' test "$code $(states "$said")" = '0 aln-good-tests current,aln-old-tests stale,aln-none-tests missing,'
+check_not 'and builds nothing' eval 'grep "^ninja " "$FAKE_LOG" | grep -vE -- " -n | build\.ninja$"'
+said=$(FAKE_REGENERATE=1 targets check aln-good-tests)
+check 'a plan that would only run CMake again is no answer' test "$(states "$said")" = 'aln-good-tests unplanned,'
+said=$(targets build aln-good-tests aln-old-tests)
+check 'build passes only these targets to tools/build.sh, without the network' test "$? $(head -1 <<<"$said")" = \
+    '0 <build><--no-fetch><--target><aln-good-tests><--target><aln-old-tests>'
+said=$(FAKE_BUILD_EXIT=3 FAKE_STALE=aln-good-tests targets build --jobs 2 --fetch aln-good-tests)
+check 'a failed build keeps its exit code and its states' test "$? $said" = \
+    $'3 <build><--jobs><2><--target><aln-good-tests>\n@@aln-linux aln-good-tests stale'
+said=$(DISPLAY=:0 targets run 30 aln-good-tests --part 'a b')
+check 'run gives the program its arguments, a folder and home of its own and no display' test "$? $said" = \
+    $'0 <--part a b><none><dummy><own><>\n5 checks, 0 failures'
+FAKE_TEST_EXIT=4 targets run 30 aln-good-tests >/dev/null
+check 'and returns its exit code' test $? = 4
+said=$(targets run 1 aln-good-tests --slow)
+check 'a program that does not end is stopped' test "$? $said" = '124 TIMEOUT: stopped after 1 s'
+check 'nothing is left of these runs' test -z "$(ls -A "$work/targets tmp")"
+targets run 30 aln-none-tests >/dev/null
+check 'a missing program is an error' test $? = 1
+targets check alienation >/dev/null
+check 'only test targets are accepted' test $? = 1
+for args in '' check build 'run aln-good-tests' 'build --clean aln-good-tests'; do
+    targets $args >/dev/null
+    check "'$args' is refused with the usage" test $? = 2
+done
+cp "$work/build.sh" "$tree/tools/build.sh"
+rm "$work/bin/ninja"
+FAKE_UB_RUN=/nonexistent bash "$tree/tools/build.sh" --target aln-good-tests --test >/dev/null 2>&1
+check 'tools/build.sh does not mix --target with --test' test $? = 2
+
 # --- the shared environment
 guard=$(sed -n '/^if \[\[ ${WSL_DISTRO_NAME:-} == UbuntuBuild/,/^fi$/p' "$root/packaging/linux/ci-deps.sh")
 first_change=$(grep -nE '^\[\[ \$\(id -u\)|apt-get|^work=' "$root/packaging/linux/ci-deps.sh" | head -1 | cut -d: -f1)
@@ -379,6 +448,110 @@ check 'test-deps.sh prepares the test tools in UbuntuBuild' env WSL_DISTRO_NAME=
 check 'in the cache of this project' test -x "$tools_dir/node/bin/node" -a -x "$tools_dir/venv/bin/python"
 check_not 'with no package or shared tool changed' grep -qE '^(apt|apt-get|dpkg-reconfigure|update-alternatives|add-apt-repository|sudo|ln) ' "$FAKE_LOG"
 check_not 'and nothing in the checkout' test -e "$tree/.venv"
+# --- which Node.js the Linux tests take: only programs below $work are seen here, whatever this machine has
+find_node() { # program folders...
+    (
+        set -euo pipefail
+        for folder in "$@"; do PATH=$folder:$PATH; done
+        UB_PROJECT_CACHE=${NODE_CACHE:-}
+        . "$tree/tools/_linux_env.sh"
+        type() { builtin type "$@" | grep -F -- "$work/"; }
+        [[ -z ${FAKE_HANG:-} ]] || timeout() { return 124; }
+        if find_linux_node; then echo "found $NODE"; else echo "$NODE_PROBLEM"; exit 1; fi
+    ) 2>&1
+}
+fake_node() { # folder answer [command]
+    mkdir -p -- "$1"
+    printf '#!/usr/bin/env bash\n[[ $1 != --version ]] || { echo "v%s"; exit 0; }\n[[ $1 != -p ]] || { echo "%s"; exit 0; }\n%s\n' "${2#* }" "$2" "${3:-}" >"$1/node"
+    chmod +x -- "$1/node"
+}
+good="$work/node ção 日本/good" old="$work/node ção 日本/old" bad="$work/node ção 日本/bad" own="$work/node ção 日本/project cache"
+fake_node "$good" 'linux 22.13.0'
+fake_node "$old" 'linux 22.12.9'
+fake_node "$own/test-tools/node/bin" 'linux 22.23.5'
+check 'a current Node.js of PATH is taken, in a folder with spaces and other letters' test "$(find_node "$good")" = "found $good/node"
+check 'the one prepared for this project comes first' test "$(NODE_CACHE=$own find_node "$good")" = "found $own/test-tools/node/bin/node"
+said=$(find_node)
+check 'without any the reason says where it was looked for' test "$? $said" = '1 Node.js 22.13 or later for Linux was not found: none in PATH'
+said=$(NODE_CACHE=$work/empty find_node)
+check 'also in the cache of the project' test "$said" = 'Node.js 22.13 or later for Linux was not found: none in PATH or in the UbuntuBuild cache of this project'
+said=$(find_node "$old")
+check 'an old one is named with its version' test "$? $said" = "1 Node.js 22.13 or later for Linux was not found: $old/node is version 22.12"
+check 'and passed over for a later folder of PATH' test "$(find_node "$good" "$old")" = "found $good/node"
+for version in 'linux 23.0.0' 'linux 100.1.0'; do
+    fake_node "$bad" "$version"
+    check "$version is late enough" test "$(find_node "$bad")" = "found $bad/node"
+done
+for version in 'linux 9.99.0' 'linux 21.99.0'; do
+    fake_node "$bad" "$version"
+    check "$version is not" eval '[[ $(find_node "$bad") == *"$bad/node is version "* ]]'
+done
+fake_node "$bad" 'win32 24.1.0'
+check 'a Node.js of Windows behind a Linux name is refused' eval '[[ $(find_node "$bad") == *"$bad/node runs on win32, not on Linux" ]]'
+fake_node "$bad" 'unexpected'
+check 'and one that does not tell its version' eval '[[ $(find_node "$bad") == *"$bad/node does not tell its version" ]]'
+printf '#!/usr/bin/env bash\necho "error while loading shared libraries" >&2\nexit 127\n' >"$bad/node"
+check 'one that does not start is named with its exit code and message' eval '[[ $(find_node "$bad") == *"$bad/node does not start (exit code 127: error while loading shared libraries)" ]]'
+check 'one that does not answer is left after its time' eval '[[ $(FAKE_HANG=1 find_node "$bad") == *"$bad/node did not answer within 20 s" ]]'
+rm "$bad/node"
+printf 'MZ\0\0' >"$bad/node.exe"
+chmod +x "$bad/node.exe"
+said=$(find_node "$bad")
+check 'node.exe of the Windows PATH is refused as what it is' eval '[[ $said == *"$bad/node"*" is a Windows program"* ]]'
+check 'and does not hide one of Linux' test "$(find_node "$good" "$bad")" = "found $good/node"
+printf '#!/usr/bin/env bash\nexit 1\n' >"$own/test-tools/node/bin/node"
+check 'a broken one of the project does not hide a good one of PATH' test "$(NODE_CACHE=$own find_node "$good")" = "found $good/node"
+
+# --- tools/test-linux-targets.sh prepares it and runs the test files of the Worker with it
+mkdir -p "$tree/server/lobby/test"
+echo '// stand-in' >"$tree/server/lobby/test/sample.test.js"
+fake_node "$work/node/node-x/bin" 'linux 22.23.5' 'echo "<$*><${PWD##*/}><${ALN_TEST_LOBBY-none}>"; exit "${FAKE_NODE_EXIT:-0}"'
+tar -cJf "$FAKE_REMOTE" -C "$work/node" node-x
+sed -i "s/^NODE_SHA256=.*/NODE_SHA256=$(sha_of "$FAKE_REMOTE")/" "$tree/packaging/linux/test-deps.sh"
+sed -i "s|< <(type -aP node node.exe)|< <(type -aP node node.exe \| grep -F -- \"$work/\")|" "$tree/tools/_linux_env.sh"
+nodejs_cache="$work/nodejs project cache" nodejs_dl="$work/nodejs shared cache"
+nodejs() { env -i PATH="$PATH" HOME="$HOME" LC_ALL=C.UTF-8 FAKE_LOG="$FAKE_LOG" FAKE_REMOTE="$FAKE_REMOTE" FAKE_CURL_CUT="${FAKE_CURL_CUT:-}" \
+    FAKE_NODE_EXIT="${FAKE_NODE_EXIT:-0}" FAKE_UB_RUN=/nonexistent WSL_DISTRO_NAME=UbuntuBuild UB_RUN_ID=1 UB_PROJECT_CACHE="$nodejs_cache" \
+    UB_DL_CACHE="$nodejs_dl" TMPDIR="$work/targets tmp" bash "$tree/tools/test-linux-targets.sh" "$@" 2>&1; }
+: >"$FAKE_LOG"
+said=$(nodejs node 30 server/lobby/test/sample.test.js)
+check 'without Node.js a test file of the Worker fails and names what prepares it' eval \
+    '[[ $said == "ERROR: Node.js 22.13 or later for Linux was not found: "*"nodejs --fetch prepares it)" ]]'
+nodejs node 30 server/lobby/test/sample.test.js >/dev/null
+check 'with an error of its own' test $? = 1
+said=$(nodejs nodejs)
+check 'the preparation stops when the shared cache has no Node.js' eval '[[ $said == *"is not in the download cache"* && $(tail -1 <<<"$said") == "@@aln-linux nodejs missing" ]]'
+nodejs nodejs >/dev/null
+check 'with an error' test $? = 1
+check 'and without the network' test "$(downloads)" = 0
+FAKE_CURL_CUT=1 nodejs nodejs --fetch >/dev/null
+check 'a cut download prepares nothing' test "$? $(find "$nodejs_cache" "$nodejs_dl" -type f 2>/dev/null | wc -l)" = '1 0'
+: >"$FAKE_LOG"
+said=$(nodejs nodejs --fetch)
+check '--fetch downloads it once' test "$? $(downloads) $(tail -2 <<<"$said" | tr '\n' ',')" = \
+    "0 1 Node.js v22.23.5: $nodejs_cache/test-tools/node/bin/node,@@aln-linux nodejs current,"
+check 'and leaves the Python environment alone' eval '! grep -q "^python3" "$FAKE_LOG" && [[ ! -e $nodejs_cache/test-tools/venv ]]'
+said=$(nodejs node 30 server/lobby/test/sample.test.js)
+check 'the test file then runs with it, in the folder of the Worker' test "$? $said" = '0 <--no-warnings --test-reporter=spec test/sample.test.js><lobby><none>'
+FAKE_NODE_EXIT=5 nodejs node 30 server/lobby/test/sample.test.js >/dev/null
+check 'and its exit code is kept' test $? = 5
+nodejs nodejs >/dev/null
+check 'a prepared Node.js is used again' test "$? $(downloads)" = '0 1'
+rm -r "$nodejs_cache"
+nodejs nodejs >/dev/null
+check 'a lost one comes back from the shared cache without the network' test "$? $(downloads) $("$nodejs_cache/test-tools/node/bin/node" --version)" = '0 1 v22.23.5'
+fake_node "$nodejs_cache/test-tools/node/bin" 'linux 22.14.0'
+printf 'other bytes' >"$FAKE_REMOTE"
+FAKE_UB_RUN=/nonexistent UB_RUN_ID=1 UB_PROJECT_CACHE="$nodejs_cache" UB_DL_CACHE="$work/none" bash "$tree/packaging/linux/test-deps.sh" --node-only "$tree" >/dev/null 2>&1
+check 'a failed preparation keeps the one that is there' test "$? $("$nodejs_cache/test-tools/node/bin/node" --version)" = '1 v22.14.0'
+check 'nothing unfinished is left' no_parts "$nodejs_cache"
+check_not 'and no package, shared tool or link was changed' grep -qE '^(apt|apt-get|dpkg-reconfigure|update-alternatives|add-apt-repository|sudo|ln) ' "$FAKE_LOG"
+for args in '--offline x' '--node-only' '--node-only --unknown x' 'x y'; do
+    FAKE_UB_RUN=/nonexistent bash "$tree/packaging/linux/test-deps.sh" $args >/dev/null 2>&1
+    check "test-deps.sh refuses '$args'" test $? = 1
+done
+check 'tools/build.sh --test looks for Node.js the same way' eval 'grep -q "^    if ! find_linux_node; then$" "$root/tools/build.sh" && ! grep -q "command -v node" "$root"/tools/*.sh'
+
 check 'tools/build.sh --test looks for them there' eval 'grep -q "test_tools=\${UB_PROJECT_CACHE:-/nonexistent}/test-tools" "$root/tools/build.sh" && grep -q "\$test_tools/venv/bin/python" "$root/tools/build.sh"'
 check_not 'no script upgrades or removes packages, or stops a distribution' grep -nE \
     'apt(-get)? +(-[^ ]+ +)*(upgrade|dist-upgrade|full-upgrade|remove|purge|autoremove)|wsl(\.exe)? +--(shutdown|terminate|unregister|import|install)' \

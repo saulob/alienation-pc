@@ -51,7 +51,7 @@ by `tests/unx_static_tests.py`); **ASSUMED** is an inference.
 | Connection, load balancer | `getServerIP` | yes, locally | answers the virtual endpoint |
 | Login, player id | `login` | yes (Worker) | result `{id}`; the game keeps it as its player id |
 | Player data (level, paragon) | `updateOwnPlayerData` | yes | the logged-in character's level and paragon level |
-| Other players | `getOtherPlayerData` | yes | name, country, armor, level of players who share statistics |
+| Other players | `getOtherPlayerData` | yes | name, country, armor, level of players who share statistics; in a room, of the character its connection signed in with |
 | Global statistics | `getGlobalStats` | yes, but never asked | the 1.06 scripts handle the answer and never send the request |
 | Friends, blocked users | `submitFriends`, `submitBlockedUsers` | answered `ok` locally, dropped | friends stay with the lobby and nothing served uses the game's list; it never travels to the Worker, and the answer stops the script's upload retries |
 | UNX assignments / bounties | `getBounties` | yes (replacement rotation, see Assignments) | the original catalogue lived on the discontinued server |
@@ -59,7 +59,7 @@ by `tests/unx_static_tests.py`); **ASSUMED** is an inference.
 | Global and weekly missions | `getGlobalMissions`, `startGlobalMission`, `completeGlobalMission` | no | same |
 | Online missions | `createOnlineMission`, `updateOnlineMission`, `joinOnlineMission`, `leaveOnlineMission`, `startViewingOnlineMissions`, `stopViewingOnlineMissions`, events `onlineMissionAvailable/Created/Updated/Deleted` | yes (Worker) | one record per public lobby room, see Online missions; `getOnlineMissions` and the mission statistics are not served |
 | Country ranking | `subscribeToCountryStatsReports`, `unsubscribeFromCountryStatsReports`, event `countryStatsReport` | yes (Worker) | totals of the missions players submitted, per chosen country |
-| Leagues (1.06 only) | `getCurrentLeagueGroupData`, `joinLeague`, `submitMissionEndStats` | yes (Worker) | groups of ten, seven-day rounds on the Worker's clock, ranked by the XP of finished missions |
+| Leagues | `getCurrentLeagueGroupData`, `joinLeague`, `submitMissionEndStats` | yes (Worker) | groups of ten, seven-day rounds on the Worker's clock, ranked by the XP of finished missions |
 | Ark Ship and Invasion boards (NpScore) | `sceNpScoreRecordScoreAsync`, `...GetRankingByRangeAsync`, `...GetFriendsRankingAsync`, `...GetRankingByNpIdAsync`, `...GetBoardInfoAsync`, request and poll calls | yes (Worker) | `src/score/np_score.cpp`; the two game-data calls are still answered "signed out" |
 | TSS configuration | `sceNpTssGetDataAsync` | no | |
 
@@ -98,6 +98,12 @@ The table's AVERAGE XP column prints `score` and the ranking sorts by `score_rat
 XP per counted player (`score` rounded down); only the kill totals are sums. `score_ratio` as an average is a replacement
 rule: its original definition is not in the client. `previous_stats` is the newest snapshot at least five minutes old; snapshots are taken at most every ten minutes.
 
+A report does not read every mission. The Worker keeps the sums of each country and character (`server/lobby/src/country_totals.js`,
+in `unx_country_players`, with the last `unx_runs` row summed in `meta` as `country_runs`) and adds only the missions after that
+row, then shares the finished rows with every subscriber until a mission arrives or a player begins or ceases to take part. The
+figures are the same as from all missions, at once and not after a delay. The first report after a deploy sums the whole history,
+in steps that are each kept; missions a Worker of 0.3.0 stored meanwhile are added the same way.
+
 ### Country map selection
 
 The Country screen does not compute a country from the cursor's position. Its render script draws the map into a
@@ -120,16 +126,48 @@ not explained.
 
 ## Mission statistics and leagues
 
-- `submitMissionEndStats` `{score, aliens_killed, league_group_id}` is sent by the result screen when a mission killed at
-  least one alien; `score` is the XP the mission paid. The answer is the league data below. The scripts never send
-  `joinLeague`: playing a mission joins a round.
-- **Mission identity.** The script resends a failed submission up to three times with `retry_count` raised (CONFIRMED in the
-  bytecode). The game port gives each first submission a random 128-bit run id and reuses it for the resends, over a new
-  connection too (`mission_run_id`, `src/unx/unx_router.cpp`); the Worker keeps `(account, run)` unique in `unx_runs`. The
-  statistics never identify a mission: two missions with the same score and kills count twice, a resend counts once.
+- `submitMissionEndStats` `{score, aliens_killed, league_group_id}` is sent by the result screen of a mission with valid
+  statistics that paid XP or killed at least one alien; `score` is the XP the mission paid. Nothing else of the mission is
+  sent or asked: not its difficulty, World Level, mode or whether it was completed, so a mission that was left or failed
+  sends its XP too (CONFIRMED in the scripts of all three builds). The answer is the league data below. The scripts never
+  send `joinLeague`: playing a mission joins a round.
+- **Limits.** The scripts add a mission's XP up in a signed 32-bit number and stop at 2,147,483,647, and that is the most the
+  Worker accepts (`MISSION_LIMITS`, `server/lobby/src/rankings.js`), with as many kills
+  (0.3.0's Worker: 100,000). There is no lower limit in the scripts to use instead: an enemy's XP grows with its level and is
+  multiplied, and an Ark Ship run has no last floor. The Worker of 0.3.0 and earlier refused more than 10,000,000 XP, which long missions of high-level characters pass on any difficulty. The difficulty itself
+  (the last digit of the matchmaking value: in 1.06 0 ROOKIE, 1 PROFESSIONAL, 2 VETERAN, 3 EXPERT, 4 MASTER, 5 LEGEND; on the
+  Ark Ship 0 VETERAN and any other LEGEND; in 1.00 and KR 0 EASY, 1 NORMAL, 2 HARD) only decides the level of the enemies,
+  whose XP grows with it. A league's stored sums go on (they are exact up to 2^53 - 1, where the queries stop them): places,
+  ties, promotions and the log's note use the whole sum, and only the number sent for the League screen stops at 2,147,483,647.
+- **Mission identity.** The script sends a refused submission again after five seconds, up to three times with `retry_count`
+  raised, and then gives the mission up (CONFIRMED in the bytecode). The game port gives each first submission a random
+  128-bit run id and reuses it for the resends, over a new connection and between the resends of another mission too
+  (`MissionRuns`, `src/unx/mission_runs.h`); the Worker keeps `(account, run)` unique in `unx_runs`. The statistics never
+  identify a mission: two missions with the same score and kills count twice, a resend counts once.
+- **Character.** The port names the `character` of a mission, a level and a board score beside the game's request; a resend
+  names the one that finished the mission, whoever is signed in by then. Without a name (0.3.0) it is the character the
+  connection signed in with. That login is stored with the connection's room seat (`members.admission`), so the connection that
+  retakes the seat, or gives up the invader join it was taken with, has it, also after the Worker was evicted or deployed. Without a login it is the only character the account
+  has ever had. The Worker never takes the account's last one: where neither decides, or a resend may be
+  older than a change of the character on that connection, the mission is refused with `login_required`, and a level is
+  answered with the code `link_lost`, on which the client ends the UNX connection and the game signs in again. A name has to
+  be a character that signed in with the same account. A stored mission stays with its character whoever sends it again.
+- **A lobby that does not answer.** The scripts forget a mission whose connection ends, so the port reports a mission without
+  an answer as refused while attempts are left, and the game sends it again under the same id; the connection ends with the last.
+- **What the Worker cannot know.** XP, kills, level and the integrity marks come from the player's computer, and the request
+  has no level, difficulty or duration. The Worker checks their type and range, the attempt (the scripts make four), that a
+  mission has XP or kills, the account, the character, its marks, the identity of the mission and the request rate. A modified
+  client that reports possible figures is not told apart; only a server that plays or observes the mission could do that. The
+  /admin page counts what such a client may cause: missions sent again with other figures, refused, and without a known character.
+  They are totals for a person to look at; nothing is refused or removed because of them.
+- **Answers.** Beside `status` and `result`, which the game reads, the Worker's answer has a `reason` for the port's log and a
+  `note` in words. Accepted: `counted`, `counted_without_xp`, `duplicate_submission`, `character_not_verified`,
+  `duplicate_mismatch` (a stored mission sent again with other figures; the first ones stay), `character_modified`, `statistics_private`. Refused (`bad_req`): `missing_data`, `missing_run`, `invalid_run`,
+  `missing_field`, `invalid_field_type`, `invalid_xp`, `invalid_kills`, `invalid_retry`, `empty_mission`, `no_login`,
+  `login_required`, `unknown_character`, `rate_limited`.
 - League data: `{current?: {id, tier_index, starts_at, end_time, members_promote, members_remain, members_demote},
   concluded: [...]}`; a member is `{id, score}` (the player id of the login), names come from `getOtherPlayerData`. The
-  client orders each zone by score and adds the promotion rewards itself (weekly XP multiplier and bullet colour), so the
+  1.06 client shows each zone in the order received (its `sort` comes from the position, not from the score) and adds the promotion rewards itself (weekly XP multiplier and bullet colour), so the
   Worker sends no rewards and invents none. The result carries no `current` for a player who is not in a league, which the
   game shows as NO ACTIVE LEAGUE with its "play a mission to join" text.
 - A league member row is `{id, user_id, country, score}` (`rankings.js` `leagueView`): the row renderer
@@ -420,7 +458,10 @@ The Worker's `unx_players.country` is the player's country; the launcher and the
 - Missions keep the country of the profile when they were played (`unx_runs.country`), so a change moves nothing.
 - The game's reading of a mission is logged with its reason (`UNX: submitMissionEndStats -> ok (..); counted: league round N,
   country br`, `not counted: the character is marked as modified`, `saved but not counted: the character is not verified...`,
-  `not counted: statistics are not shared`, `already counted (a resend)`).
+  `not counted: statistics are not shared`, `already counted (a resend)`), its XP, kills, attempt and `reason`. A line
+  `UNX missions so far: ...` follows whenever a mission is counted, first refused or given up: missions finished, counted, lost
+  and open, submissions, XP counted and not counted, and how often each reason came. A bug report keeps the newest one, also
+  when its log is cut.
 - The localized names exist in all three builds for the 60 codes (`tests/unx_static_tests.py`).
 
 ## Score boards (NpScore)
@@ -476,8 +517,8 @@ The Worker's `unx_players.country` is the player's country; the launcher and the
    issuer, session and account id are removed before forwarding.
 4. **Worker** (`server/lobby/src/unx.js` and `rankings.js`, tables `unx_players`, `unx_characters` (migration 7), the
    ranking tables of migration 8 (`unx_league_groups`, `unx_league_members`, `unx_scores`, `unx_country_snapshots`,
-   `unx_counters`) and `unx_runs` of migration 9; nothing is altered or dropped. `unx_country_totals`,
-   `unx_country_players`, `unx_submissions` and the score column of `unx_league_members` are superseded and no longer
+   `unx_country_players`, `unx_counters`) and `unx_runs` of migration 9; nothing is altered or dropped. `unx_country_totals`,
+   `unx_submissions` and the score column of `unx_league_members` are superseded and no longer
    used). One player per lobby
    account, one row per `(account, character id)`. Requests are limited per account and per address; a limited request
    answers `bad_req` with `limited` and never closes the lobby socket that carries rooms and invitations.
@@ -543,6 +584,8 @@ tools\test.ps1 -Build -Filter aln-unx-tests            # protocol, router, endpo
 tools\test.ps1 -Build -Filter aln-rankings-tests       # launcher Rankings page model and request cache
 tools\test.ps1 -Build -Filter unx_static               # key, ping frame, hashes against the three prepared builds
 tools\test.ps1 -Build -Filter aln-online-hle-tests     # the game's calls against a real lobby, UNX connection included
+tools\test.ps1 -Filter BugReports04                    # league XP from the game's scripts to the Worker and back, Windows and Linux
+tools\test.ps1 -Filter WorkerFinal                     # the whole Worker and what talks to it, before a deploy, Windows and Linux
 ```
 
 ## Rankings page
@@ -628,8 +671,12 @@ a character's integrity; `score.record`, `submitMissionEndStats`, `login` and `j
 The schema migrations run by themselves on the first request after a deploy (`meta.schema` 6 to 19: new tables, added columns with
 defaults, and the invasion encounter table rebuilt in place by steps 16 and 17; existing rows are kept). `ALN_RANKING_POLICY` (optional) overrides the league and ranking rules. Deploy the Worker before releasing a client that offers the service; an old Worker simply does not offer it.
 
+The Worker of 0.3.0 can be deployed again over this one: both have the schema 19 and read each other's rows
+(`test/worker_rollback.test.js` runs them in turns on one database). It refuses more than 10,000,000 XP again, and a mission a
+client gave up meanwhile is not sent later. That test reads the Worker of 0.3.0 from the git history, so it needs git and a full clone.
+
 ```
-cd server\lobby; node --test "test/*.test.js"
+.\tools\test.ps1 -Filter WorkerFinal
 .\tools\worker.ps1 -DryRun
 .\tools\worker.ps1
 ```

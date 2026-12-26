@@ -191,18 +191,20 @@ std::string WithVisualDiagnostics(std::string_view scrubbed, std::span<const std
 std::string WithVisualDiagnostics(std::string_view scrubbed, std::string_view block, size_t most);
 
 // The game writes the Visual Diagnostics timeline (src/aln_visual_timeline.h) and its performance incidents
-// (gpu/shim/aln_perf_monitor.h) into the log itself; these are their report sections, read from the whole log.
+// (gpu/shim/aln_perf_monitor.h) into the log itself; these are their report sections, read from the whole log. `missions` is
+// the newest line on what became of the session's finished missions (src/unx/mission_runs.h).
 struct LogDiagnostics {
-    std::string timeline, performance;
+    std::string timeline, performance, missions;
 };
 LogDiagnostics DiagnosticsOf(const std::filesystem::path& log);
 LogDiagnostics DiagnosticsOfText(std::string_view text);
 
 // The log text a report sends, at most `most` bytes of whole lines: the log's start when its end does not reach it,
-// the performance incidents, the timeline, the capture and summary blocks, then as much of the log's end as is left
-// without the records those sections already hold. Sections that do not fit are named in a line of their own.
+// the missions line, the performance incidents, the timeline, the capture and summary blocks, then as much of the log's end
+// as is left without the records those sections already hold. Sections that do not fit are named in a line of their own.
 std::string ComposeReportLog(std::string_view scrubbed, std::string_view log_start, std::string_view timeline,
-                             std::string_view performance, std::span<const std::string_view> blocks, size_t most);
+                             std::string_view performance, std::span<const std::string_view> blocks, size_t most,
+                             std::string_view missions = {});
 
 // Scrubs the log's text and bounds it. nullopt when the log cannot be read or holds nothing. With `attach_crash_dump` the log's
 // own dump goes along when it can; the dump is read from the file again when it is sent, never kept in memory.

@@ -17,6 +17,7 @@
 #include "net/identity.h"
 #include "net/lobby_link.h"
 #include "net/online_version.h"
+#include "unx/mission_runs.h"
 #include "utf8.h"
 
 #ifdef _WIN32
@@ -562,6 +563,8 @@ constexpr std::string_view kRunTotals = "Performance incidents this run: ";
 constexpr std::string_view kSoFar = "Performance incidents so far: ";
 constexpr std::string_view kOngoing = "PERFORMANCE STALL ONGOING ";
 constexpr std::string_view kAggregated = "PERFORMANCE INCIDENTS AGGREGATED ";
+constexpr std::string_view kMissions = unx::kMissionTotals;
+constexpr size_t kMostMissionsBytes = 1024;
 
 std::string_view WithoutPrefix(std::string_view line, std::string_view marker) {
     const size_t at = line.find(marker);
@@ -609,6 +612,8 @@ public:
             performance_.Totals(total);
         } else if (const std::string_view so_far = WithoutPrefix(line, kSoFar); !so_far.empty()) {
             performance_.SoFar(so_far);
+        } else if (const std::string_view missions = WithoutPrefix(line, kMissions); !missions.empty()) {
+            missions_ = missions.substr(0, std::min(missions.find('\r'), kMostMissionsBytes));
         }
     }
 
@@ -636,6 +641,7 @@ public:
                            AlnVisualTimeline::ReportEnd + "\n";
         }
         out.performance = performance_.Text();
+        out.missions = std::move(missions_);
         return out;
     }
 
@@ -644,6 +650,7 @@ private:
     bool visual_started_ = false;
     std::optional<IncidentBlock> open_;
     PerformanceReport performance_;
+    std::string missions_;
 };
 
 constexpr std::string_view kLogStartEnd = "--- end of the log's start; the lines up to the log's end below are left out ---\n";
@@ -763,7 +770,8 @@ LogDiagnostics DiagnosticsOf(const fs::path& log) {
 }
 
 std::string ComposeReportLog(std::string_view scrubbed, std::string_view log_start, std::string_view timeline,
-                             std::string_view performance, std::span<const std::string_view> blocks, size_t most) {
+                             std::string_view performance, std::span<const std::string_view> blocks, size_t most,
+                             std::string_view missions) {
     const std::string body = WithoutSummarizedLines(WithRecentPadTrace(scrubbed), !timeline.empty(), !performance.empty());
     // At least a fifth stays for the log's end, where errors and crashes are.
     const size_t front_most = most - most / 5;
@@ -798,6 +806,8 @@ std::string ComposeReportLog(std::string_view scrubbed, std::string_view log_sta
         s.kept = true;
         used += extra;
     }
+    // Decided last, when it is known how much of the log's end stays.
+    const bool missions_lost = !missions.empty() && LastBytes(body, most - used - kMostMissionsBytes - 200).find(missions) == std::string::npos;
     std::string front;
     auto append = [&](std::string_view text) {
         front += text;
@@ -807,6 +817,7 @@ std::string ComposeReportLog(std::string_view scrubbed, std::string_view log_sta
         append(start);
         front += kLogStartEnd;
     }
+    if (missions_lost) append(missions);
     for (size_t i : {size_t(0), size_t(1)}) {
         if (sections[i].kept) append(sections[i].text);
     }
@@ -879,7 +890,8 @@ std::optional<IncidentPackage> BuildIncidentPackage(std::string_view description
     const LogDiagnostics diagnostics = DiagnosticsOf(log.path);
     const std::string timeline = ScrubText(diagnostics.timeline, private_facts);
     const std::string performance = ScrubText(diagnostics.performance, private_facts);
-    std::string text = ComposeReportLog(scrubbed, log_start, timeline, performance, blocks, kMostLogBytes);
+    const std::string missions = ScrubText(diagnostics.missions, private_facts);
+    std::string text = ComposeReportLog(scrubbed, log_start, timeline, performance, blocks, kMostLogBytes, missions);
     std::string legacy = text.size() > kLegacyLogBytes ? WithVisualDiagnostics(WithRecentPadTrace(scrubbed), blocks, kLegacyLogBytes) : std::string();
     if (text.find_first_not_of(" \t\n") == std::string::npos) return std::nullopt;
     const bool clipped = offset > 0 || text.size() < scrubbed.size() || !scrubbed.ends_with(text);

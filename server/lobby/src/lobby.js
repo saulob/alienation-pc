@@ -6,11 +6,11 @@ import { PROTECTION, RateLimiter } from './abuse.js';
 import { ipGroup } from './edge.js';
 import { DUMP_FRAME, INCIDENT, INCIDENT_LIMITED, IncidentDesk, isMinidump, sessionEndOf, readClaim, readClaims, readFeedback, readIncident } from './incidents.js';
 import { CAPABILITIES, Relay } from './relay.js';
-import { Unx, ONLINE_MISSION_REQUESTS, UNX_CAPABILITY, UNX_MIGRATION, PROFILE_MIGRATION } from './unx.js';
+import { Unx, ONLINE_MISSION_REQUESTS, SIGN_IN_AGAIN, UNX_CAPABILITY, UNX_MIGRATION, PROFILE_MIGRATION } from './unx.js';
 import { OnlineMissions, ONLINE_MISSIONS_MIGRATION } from './online_missions.js';
 import { RANKINGS_MIGRATION, RUNS_MIGRATION, resolvePolicy } from './rankings.js';
 import { BOUNTIES_MIGRATION, BOUNTIES_CATALOGUE_MIGRATION } from './bounties.js';
-import { INVADER, INVASION_CAPABILITY, invaderRefusal, invasionOf, readDescription, requestedRole } from './invasion.js';
+import { INVADER, INVASION_CAPABILITY, charactersOf, invaderRefusal, invasionOf, readDescription, requestedRole } from './invasion.js';
 import { DEFENDER_SIDE, INVADER_SIDE, INVASION_ENCOUNTER_MIGRATION, recordEncounter, repairEncounters,
   revokeEncounters,
   settleEncounterSides } from './encounters.js';
@@ -160,8 +160,20 @@ const MIGRATIONS = [
   [`ALTER TABLE members ADD COLUMN admission TEXT NOT NULL DEFAULT ''`],
 ];
 
-// {seq: the room.join, at, written: what it recorded while it can still be taken back}
+// {seq: the room.join, at, written: what it recorded while it can still be taken back, login: seatLogin}
 const admissionOf = (member) => (member.admission ? JSON.parse(member.admission) : null);
+// `held` is the connection that has the seat, or the end of its grace once lost: a Worker that keeps no logins changes
+// either without it, and what it left behind no longer counts.
+const withLogin = (hero, held) => (hero ? { login: { ...hero, held } } : {});
+function seatLogin(member) {
+  const login = admissionOf(member)?.login;
+  return login && login.held === (member.conn ?? member.grace_until) ? { row: login.row, since: login.since } : undefined;
+}
+function heldBy(member, hero, held) {
+  const { login, ...rest } = admissionOf(member) ?? {};
+  const admission = { ...rest, ...withLogin(hero, held) };
+  return Object.keys(admission).length ? JSON.stringify(admission) : '';
+}
 
 // ---- input validation ----
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -301,7 +313,7 @@ export class Lobby {
     this.metrics = new Metrics(host.sql, () => host.now());
     this.incidents = new IncidentDesk(host.sql, this.meta('salt'));
     this.alarmAt = options.alarmAt ?? null;
-    this.unx = new Unx(host.sql, () => host.now(), resolvePolicy(options.rankingPolicy));
+    this.unx = new Unx(host.sql, () => host.now(), resolvePolicy(options.rankingPolicy), (account) => this.seatedLogin(account));
     this.guards = {
       unxAccount: new RateLimiter(PROTECTION.unxAccount),
       scoreAccount: new RateLimiter(PROTECTION.scoreAccount),
@@ -340,10 +352,8 @@ export class Lobby {
   reconcileSeats() {
     const live = new Set(this.host.sockets().map((c) => c.attachment()?.cid).filter(Boolean));
     const until = this.host.now() + LIMITS.graceMs;
-    for (const m of this.host.sql.all('SELECT room, member, conn FROM members WHERE conn IS NOT NULL')) {
-      if (!live.has(m.conn)) {
-        this.host.sql.run('UPDATE members SET conn = NULL, grace_until = ? WHERE room = ? AND member = ?', until, m.room, m.member);
-      }
+    for (const m of this.host.sql.all('SELECT room, member, conn, grace_until, admission FROM members WHERE conn IS NOT NULL')) {
+      if (!live.has(m.conn)) this.holdSeat(m, seatLogin(m), until);
     }
     this.scheduleAlarm();
   }
@@ -602,9 +612,7 @@ export class Lobby {
     if (att.room) {
       const member = this.memberRow(att.room, att.member);
       if (member && member.conn === att.cid) {
-        const until = this.host.now() + LIMITS.graceMs;
-        this.host.sql.run('UPDATE members SET conn = NULL, grace_until = ? WHERE room = ? AND member = ?', until, att.room,
-          att.member);
+        this.holdSeat(member, att.hero, this.host.now() + LIMITS.graceMs);
         this.scheduleAlarm();
       }
     }
@@ -868,6 +876,21 @@ export class Lobby {
     if (s) this.send(s.conn, this.peerEvent(roomId, about, to));
   }
 
+  holdSeat(member, hero, until) {
+    this.host.sql.run('UPDATE members SET conn = NULL, grace_until = ?, admission = ? WHERE room = ? AND member = ?', until,
+      heldBy(member, hero, until), member.room, member.member);
+  }
+
+  // The connection signed in, perhaps with another character, while it has a seat.
+  keepLogin(att) {
+    const member = att.room ? this.memberRow(att.room, att.member) : null;
+    if (!member || member.conn !== att.cid) return;
+    const admission = heldBy(member, att.hero, att.cid);
+    if (admission !== member.admission) {
+      this.host.sql.run('UPDATE members SET admission = ? WHERE room = ? AND member = ?', admission, att.room, att.member);
+    }
+  }
+
   saveAdmission(roomId, memberId, admission) {
     this.host.sql.run('UPDATE members SET admission = ? WHERE room = ? AND member = ?', JSON.stringify(admission), roomId, memberId);
   }
@@ -876,8 +899,21 @@ export class Lobby {
   establishInvasion(roomId) {
     for (const member of this.memberRows(roomId)) {
       const admission = admissionOf(member);
-      if (admission?.written) this.saveAdmission(roomId, member.member, { seq: admission.seq });
+      if (admission?.written) this.saveAdmission(roomId, member.member, { seq: admission.seq, login: admission.login });
     }
+  }
+
+  invaderRefusal(att, room, members) {
+    const owner = members.find((m) => m.member === room.owner) ?? members[0];
+    const host = () => (owner ? charactersOf(this.host.sql, owner.account, seatLogin(owner)) : []);
+    return invaderRefusal(charactersOf(this.host.sql, att.account, att.hero), host, room, members, publicRoom(room));
+  }
+
+  // The login of the account's seat; undefined when none or several characters have one.
+  seatedLogin(account) {
+    const seats = this.host.sql.all('SELECT conn, grace_until, admission FROM members WHERE account = ?', account);
+    const logins = new Map(seats.map(seatLogin).filter(Boolean).map((login) => [login.row, login]));
+    return logins.size === 1 ? [...logins.values()][0] : undefined;
   }
 
   // An invader given up before that leaves no board open: its own, the squad's, or a player's seated beside it.
@@ -908,6 +944,8 @@ export class Lobby {
     const seat = this.memberRows(roomId).find((m) => m.account === att.account && m.role === INVADER && m.conn !== att.cid
       && admissionOf(m)?.seq === msg.abandoned);
     if (!seat) return {};
+    // Only its successor knows that join, as in room.resume.
+    att.hero ??= seatLogin(seat);
     const old = this.socketByCid(seat.conn);
     if (old) this.unseat(old);
     this.removeMember(roomId, seat.member, 'disconnect');
@@ -971,9 +1009,9 @@ export class Lobby {
   insertMember(att, roomId, memberId, bin, role = '') {
     const udp = memberEndpoint(att);
     this.host.sql.run(`INSERT INTO members (room, member, account, name, joined, bin, conn, ip, public_ip, port, lan, version,
-      platform, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, roomId, memberId, att.account, att.name, this.host.now(),
+      platform, role, admission) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, roomId, memberId, att.account, att.name, this.host.now(),
       JSON.stringify(bin), att.cid, udp.ip, udp.public_ip, udp.port, JSON.stringify(udp.lan), att.version ?? '', att.platform ?? '',
-      role);
+      role, heldBy({}, att.hero, att.cid));
   }
 
   exchangeEndpoints(roomId, joinerId) {
@@ -1464,16 +1502,19 @@ const HANDLERS = {
       const account = score ? this.guards.scoreAccount : this.guards.unxAccount;
       if (!account.allows(att.account, now) || !this.guards.unxAddress.allows(group, now)) {
         this.diagnose('unx_limited');
-        return { status: 'bad_req', limited: true, retry_ms: Math.ceil(1000 / (score ? PROTECTION.scoreAccount : PROTECTION.unxAccount).perSecond) };
+        return { status: 'bad_req', limited: true, reason: 'rate_limited', note: 'refused: too many requests', retry_ms: Math.ceil(1000 / (score ? PROTECTION.scoreAccount : PROTECTION.unxAccount).perSecond) };
       }
       account.take(att.account, now);
       this.guards.unxAddress.take(group, now);
     }
     this.diagnose('unx_request');
-    if (ONLINE_MISSION_REQUESTS.includes(msg.req)) return this.missions.handle(att, msg);
-    const answer = this.unx.handle(att, msg);
+    const answer = ONLINE_MISSION_REQUESTS.includes(msg.req) ? this.missions.handle(att, msg) : this.unx.handle(att, msg);
+    if (answer === SIGN_IN_AGAIN) fail('link_lost');
     // A successful login empties the game's own list (remove_all_online_missions): its next view needs the whole list.
-    if (msg.req === 'login' && answer?.status === 'ok') this.missions.forget(att.cid);
+    if (msg.req === 'login' && answer?.status === 'ok') {
+      this.missions.forget(att.cid);
+      this.keepLogin(att);
+    }
     return answer;
   },
 
@@ -1603,7 +1644,7 @@ const HANDLERS = {
     const members = this.memberRows(room.id);
     if (members.length >= room.slots) this.joinFailed('full');
     if (room.flags & FLAG_CLOSED) this.joinFailed('closed');
-    const refusal = role === INVADER ? invaderRefusal(this.host.sql, att.account, room, members, publicRoom(room)) : null;
+    const refusal = role === INVADER ? this.invaderRefusal(att, room, members) : null;
     if (refusal) this.joinFailed(refusal);
     // The game finds its own player among the members by online id: two members must never share one.
     if (members.some((m) => m.name.toLowerCase() === att.name.toLowerCase())) this.joinFailed('name_taken');
@@ -1624,7 +1665,7 @@ const HANDLERS = {
       } else if (members.some((m) => m.role === INVADER)) {
         written = recordEncounter(this.host.sql, now, DEFENDER_SIDE, [att.account]);
       }
-      if (role === INVADER || written.length) this.saveAdmission(roomId, memberId, { seq: msg.seq, at: now, written });
+      if (role === INVADER || written.length) this.saveAdmission(roomId, memberId, { seq: msg.seq, at: now, written, ...withLogin(att.hero, att.cid) });
       this.host.sql.run('UPDATE rooms SET peak_members = MAX(peak_members, ?) WHERE id = ? AND peak_members > 0', members.length + 1,
         roomId);
       this.host.sql.run('UPDATE rooms SET platforms = platforms | ? WHERE id = ? AND platforms > 0', platformBit(att.platform), roomId);
@@ -1696,9 +1737,11 @@ const HANDLERS = {
     this.relays.forgetMember(roomId, msg.member);
     if (old) this.unseat(old);
     const udp = memberEndpoint(att);
+    // Only the connection's successor retakes a seat, so its login still stands.
+    att.hero ??= seatLogin(member);
     this.host.sql.run(`UPDATE members SET conn = ?, grace_until = NULL, held = '[]', name = ?, ip = ?, public_ip = ?, port = ?,
-      lan = ? WHERE room = ? AND member = ?`, att.cid, att.name, udp.ip, udp.public_ip, udp.port, JSON.stringify(udp.lan), roomId,
-      msg.member);
+      lan = ?, admission = ? WHERE room = ? AND member = ?`, att.cid, att.name, udp.ip, udp.public_ip, udp.port,
+      JSON.stringify(udp.lan), heldBy(member, att.hero, att.cid), roomId, msg.member);
     att.room = roomId;
     att.member = msg.member;
     const held = JSON.parse(member.held);

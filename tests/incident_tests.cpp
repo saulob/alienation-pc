@@ -756,6 +756,30 @@ void TestTimelineMissingAndAbsent() {
     }
 }
 
+// ALN-Q9NHM3: what became of the session's finished missions reaches the report when its lines are long out of the log's end.
+void TestMissionTotalsInReport() {
+    const std::string old_totals = "UNX missions so far: finished 1 (counted 1, accepted without counting 0, lost 0, open 0)\n";
+    const std::string totals = "UNX missions so far: finished 5 (counted 1, accepted without counting 0, lost 4, open 0); submissions 17 "
+                               "(accepted 1, refused 16, unanswered 0); XP counted 210000, not counted 293951216; reasons: counted 1, "
+                               "invalid_xp 16\n";
+    const auto report = [](const std::string& log) {
+        TempFolder temp;
+        WriteLog(temp.path, LogName(6), log, 5);
+        const auto package = BuildIncidentPackage("League", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
+        return package ? package->Value("log_text") : std::string();
+    };
+    const std::string filler = Filler(200 * 1024);
+    const std::string whole = report(kGameplaySession + filler + old_totals + filler + totals + IncidentBlock(1, true, 2.5) + filler + "Error: z\n");
+    CHECK(whole.size() <= kMostLogBytes && whole.ends_with("Error: z\n") && CountOf(whole, totals) == 1);
+    CHECK(whole.find(totals) < whole.find(kPerformanceReportBegin) && !Has(whole, old_totals));
+    const std::string near_end = report(kGameplaySession + filler + old_totals + filler + totals + "Error: z\n");
+    CHECK(CountOf(near_end, totals) == 1 && near_end.ends_with(totals + "Error: z\n") && !Has(near_end, old_totals));
+    CHECK(!Has(report(kGameplaySession + filler + "Error: z\n"), "UNX missions"));
+    const std::string endless = "UNX missions so far: " + std::string(5000, 'x') + "\n";
+    const std::string bounded = report(kGameplaySession + filler + endless + filler + "Error: z\n");
+    CHECK(Has(bounded, "UNX missions so far: xxx") && !Has(bounded, std::string(1100, 'x')) && bounded.size() <= kMostLogBytes);
+}
+
 void TestComposeOrderAndBudget() {
     // Everything at its largest: sections in the log's order, the end of the log kept, what does not fit named.
     const std::string start = "[run] start\n" + Filler(20 * 1024, "Start");
@@ -2673,9 +2697,15 @@ void TestDamagedHistoryIsKeptByBothLaunchers() {
 
 int main(int argc, char** argv) {
     const bool performance_report = argc == 2 && std::string_view(argv[1]) == "--performance-report";
-    if (argc > 1 && !performance_report) {
-        std::printf("usage: %s [--performance-report]\n", argv[0]);
+    const bool mission_totals = argc == 2 && std::string_view(argv[1]) == "--mission-totals";
+    if (argc > 1 && !performance_report && !mission_totals) {
+        std::printf("usage: %s [--performance-report|--mission-totals]\n", argv[0]);
         return 2;
+    }
+    TestMissionTotalsInReport();
+    if (mission_totals) {
+        std::printf("%d checks, %d failures\n", g_checks, g_failures);
+        return g_failures ? 1 : 0;
     }
     TestTimelineInReport();
     TestWorstFrameInReport();

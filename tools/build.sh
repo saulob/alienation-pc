@@ -180,7 +180,7 @@ targets=(alienation)
 tests=(aln-image-format-tests aln-custom-value-guard-tests aln-resolution-patch-tests aln-frame-pacing-tests aln-gameplay-frame-rate-tests aln-runtime-tests aln-sigpipe-tests aln-fault-signal-tests aln-runtime-overlay-tests aln-savedata-tests aln-stall-diag-tests aln-content-tests aln-addon-install-tests aln-np-tests aln-online-status-tests aln-online-view-tests aln-rankings-tests aln-unx-tests aln-abi-probe-tests aln-score-tests aln-local-pad-tests aln-controller-prompts-tests aln-true-ultrawide-tests aln-exit-game-tests aln-exit-game-menu-tests aln-store-shortcut-tests aln-unx-assignments-tests aln-bugreports02-phasing-tests aln-text-fix-tests aln-menu-buttons-tests aln-options-shortcut-tests aln-cheats-tests aln-script-hook-tests aln-skip-intro-tests aln-stepper-diag-tests aln-module-history-tests aln-rtc-tests aln-ime-keyboard-tests aln-json2-tests aln-thread-cancel-tests aln-guest-wait-chain-tests aln-avplayer-thread-tests aln-tiling-tests aln-gds-lane-offset-tests aln-spawn-loop-bound-tests aln-gpu-crash-trace-tests aln-issue26-shader-tests aln-issue26-trace-tests aln-bugreports01-shader-tests aln-bugreports01-trace-tests aln-issue25-particle-lifetime-tests aln-issue11-pickup-residue-tests aln-issue23-transient-lighting-tests aln-particle-effects-common-tests aln-bugreports02-effects-tests aln-issue13-memory-coherence-tests aln-issue13-readback-tests aln-issue13-performance-tests aln-issue5-frame-pacing-tests aln-bugreports03-performance-tests aln-gpu-fault-artifact-tests aln-gpu-recording-tests aln-pipeline-cache-tests aln-renderer-selection-tests aln-opengl-backend-tests aln-opengl-perf-tests aln-cursor-tests aln-window-tests aln-sdl-compat-tests aln-present-tests aln-trophy-tests aln-incident-tests aln-paths-tests aln-game-install-tests aln-issue27-game-install-tests aln-recomplauncher-tests aln-build-diagnostics-tests aln-update-tests aln-update-network-tests aln-audio-backlog-tests aln-texel-readback-tests aln-buffer-arena-tests aln-gpu-write-through-tests aln-gpu-readback-tests aln-visual-diag-tests aln-perf-monitor-tests aln-gpu-write-through-settings-tests aln-command-snapshot-tests aln-device-lost-tests aln-launcher-renderer-tests aln-launcher-startup-tests aln-launcher-ui-tests aln-render-lifetime-tests aln-shader-interface-tests aln-video-frame-tests aln-wave64-lowering-tests aln-wave64-ballot-tests aln-shader-translate-tests)
 # Run with a loopback development lobby below. The Windows-only suites (memory, log, crash guard, update helper) are
 # not defined here; tests/feature_parity_tests.py names their Linux counterparts.
-lobby_tests=(aln-online-hle-tests aln-incident-upload-tests)
+lobby_tests=(aln-online-hle-tests aln-incident-upload-tests aln-bugreports04-xp-tests)
 ((test)) && targets+=("${tests[@]}" "${lobby_tests[@]}")
 if ((${#only[@]})); then
     ninja -C "$build_dir" -k 0 "${jobs[@]}" "${only[@]}"
@@ -261,7 +261,6 @@ if ((test)); then
     # A checkout on a Windows drive has no Linux .venv: packaging/linux/test-deps.sh keeps the test tools in the project's
     # UbuntuBuild cache, or the .venv in the WSL mirror of another distribution.
     test_tools=${UB_PROJECT_CACHE:-/nonexistent}/test-tools
-    [[ -x $test_tools/node/bin/node ]] && PATH=$test_tools/node/bin:$PATH
     venv_python=${ALN_TEST_PYTHON:-$root/.venv/bin/python}
     if [[ -z ${ALN_TEST_PYTHON:-} && ! -x $venv_python ]]; then
         venv_python=$test_tools/venv/bin/python
@@ -276,17 +275,12 @@ if ((test)); then
         suite "$prompt_test" timed_suite_command "$venv_python" -I -B "$root/$prompt_test" --no-export
     fi
 
-    node_ok=0
-    if command -v node >/dev/null &&
-       node -e 'process.exit(process.versions.node.split(".").map(Number).reduce((a, n, i) => a || (n - [22, 13, 0][i]), 0) >= 0 ? 0 : 1)'; then
-        node_ok=1
-    fi
-    if ((!node_ok)); then
-        missing 'lobby backend tests' 'Node.js 22.13 or later (packaging/linux/test-deps.sh prepares it; docs/ONLINE.md)'
-        for t in "${lobby_tests[@]}"; do missing "$t" 'Node.js 22.13 or later for the loopback lobby'; done
+    if ! find_linux_node; then
+        for t in 'lobby backend tests' "${lobby_tests[@]}"; do missing "$t" "$NODE_PROBLEM (packaging/linux/test-deps.sh prepares it)"; done
     else
+        PATH=${NODE%/*}:$PATH
         suite 'lobby backend tests' timed_suite_command bash -c \
-            'cd -- "$1" && exec node --no-warnings --test "test/*.test.js"' bash "$root/server/lobby"
+            'cd -- "$1" && exec node --no-warnings --test --test-concurrency=4 "test/*.test.js"' bash "$root/server/lobby"
         # The development lobby in memory on a free loopback port; it never reaches the production service.
         port=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')
         # A token of this run only, for the lobby's loopback /admin API (the developer's side of Bug Report tests).

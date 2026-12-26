@@ -64,7 +64,6 @@ function invade(guest, session) {
 function unsidedEncounters(sql) {
   sql.run('DROP TABLE invasion_encounters');
   sql.run('CREATE TABLE invasion_encounters (account TEXT PRIMARY KEY, at INTEGER NOT NULL)');
-  sql.run('ALTER TABLE members DROP COLUMN admission');
   sql.run(`UPDATE meta SET v = '15' WHERE k = 'schema'`);
 }
 

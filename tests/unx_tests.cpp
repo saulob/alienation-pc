@@ -509,12 +509,16 @@ void TestRankingRequests() {
     router.handle(Request("submitMissionEndStats", 7, data));
     CHECK(backend.last["run"].as_string() != first_run && backend.last["run"].as_string().size() == 32);
     const std::string second_run = backend.last["run"].as_string();
+    // with equal figures a resend continues the mission whose last attempt it follows, whatever was sent in between
     Value other_data = data;
     other_data.set(H("score"), Value::Int(5));
     router.handle(Request("submitMissionEndStats", 7, other_data));
     retry.set(H("retry_count"), Value::Int(2));
     router.handle(Request("submitMissionEndStats", 7, retry));
-    CHECK(backend.last["run"].as_string() != second_run && backend.last["run"].as_string() != first_run);
+    CHECK(backend.last["run"].as_string() == first_run);
+    retry.set(H("retry_count"), Value::Int(1));
+    router.handle(Request("submitMissionEndStats", 7, retry));
+    CHECK(backend.last["run"].as_string() == second_run);
 
     // subscribing starts country reports: the first is due at once, then the owner paces them
     CHECK(!router.wants_reports() && !router.country_report());

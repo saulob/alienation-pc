@@ -15,10 +15,12 @@ using namespace aln::rankings;
 
 namespace {
 
+int g_checks = 0;
 int g_failures = 0;
 
 #define CHECK(cond)                                             \
     do {                                                        \
+        ++g_checks;                                             \
         if (!(cond)) {                                          \
             std::printf("FAIL line %d: %s\n", __LINE__, #cond); \
             ++g_failures;                                       \
@@ -396,6 +398,6 @@ int main() {
     Cache();
     RefreshStatus();
     Presentation();
-    std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "rankings tests OK", g_failures);
+    std::printf("%s (%d checks, %d failures)\n", g_failures ? "FAILED" : "rankings tests OK", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

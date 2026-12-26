@@ -45,10 +45,12 @@ using namespace aln;
 
 namespace {
 
+std::atomic<int> g_checks{0};
 int g_failures = 0;
 
 #define CHECK(cond)                                                      \
     do {                                                                 \
+        ++g_checks;                                                      \
         if (!(cond)) {                                                   \
             std::printf("FAIL line %d: %s\n", __LINE__, #cond);          \
             ++g_failures;                                                \
@@ -756,7 +758,9 @@ std::pair<std::string, std::vector<std::string>> InviteDialog(const std::string&
 }
 
 bool InviteRowsBecome(const std::string& session, const std::vector<std::string>& rows) {
-    return PumpUntil([&] { return InviteDialog(session).second == rows; }, 12000);
+    // Only the last look counts: how many it takes depends on the speed of the computer.
+    const int before = g_checks;
+    return PumpUntil([&] { return g_checks = before, InviteDialog(session).second == rows; }, 12000);
 }
 
 // The A/B log: Alpha creates a 4-seat squad (hidden, its public session, then public) and Bravo's search finds it.
@@ -2496,7 +2500,7 @@ int WorldLevelMain() {
     const Seen::Request one = created ? *created : Seen::Request{};
     CHECK(created && one.error == 0 && one.slots == 4 && one.world == 0);
     if (!created || one.error) {
-        std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "OK", g_failures);
+        std::printf("%s (%d checks, %d failures)\n", g_failures ? "FAILED" : "OK", g_checks.load(), g_failures);
         return g_failures ? 1 : 0;
     }
     const uint64_t room_one = one.room;
@@ -2572,7 +2576,7 @@ int WorldLevelMain() {
     CHECK(back && back->error == 0 && back->world == 0);
     if (back && !back->error) LeaveAsGame(ctx, opt, back->room);
 
-    std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "OK", g_failures);
+    std::printf("%s (%d checks, %d failures)\n", g_failures ? "FAILED" : "OK", g_checks.load(), g_failures);
     return g_failures ? 1 : 0;
 }
 
@@ -2585,7 +2589,7 @@ int main(int argc, char** argv) {
     const char* url = std::getenv("ALN_TEST_LOBBY");
     if (!url || !*url) {
         std::printf("online-hle: identity checks only; set ALN_TEST_LOBBY to a running development lobby\n");
-        std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "OK", g_failures);
+        std::printf("%s (%d checks, %d failures)\n", g_failures ? "FAILED" : "OK", g_checks.load(), g_failures);
         return g_failures ? 1 : 0;
     }
     const TestTempDir fixture("aln-online-hle");
@@ -2933,6 +2937,6 @@ int main(int argc, char** argv) {
     guest.stop();
     std::fflush(stdout);
     CHECK(std::system(("\"" + std::string(argv[0]) + "\" --exit-pending").c_str()) == 0);
-    std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "OK", g_failures);
+    std::printf("%s (%d checks, %d failures)\n", g_failures ? "FAILED" : "OK", g_checks.load(), g_failures);
     return g_failures ? 1 : 0;
 }
