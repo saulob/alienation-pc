@@ -42,7 +42,7 @@ void Record(Event event, u64 a = 0, u64 b = 0, u64 c = 0, u64 d = 0) noexcept;
 // Shaders recorded into the draw submission being built. A pipeline notes itself once per
 // generation; a draw-timeline SetSubmittedTick keeps the set under that tick and starts a new one.
 u64 ShaderGeneration() noexcept;
-// Compute: `second` is the revision of the shader's cached SPIR-V name, 0 for none.
+// Compute: `second` is the revision of the shader's cached SPIR-V name, 0 for none, and `third` its LaneMasks.
 void NoteShaders(PipelineKind kind, u64 first, u64 second = 0, u64 third = 0) noexcept;
 // A shader of the submission being built that reads guest memory through raw device addresses
 // (the BDA page table): the only reads robustness does not bound.

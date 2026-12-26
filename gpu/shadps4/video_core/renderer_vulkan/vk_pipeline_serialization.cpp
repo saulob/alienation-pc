@@ -35,6 +35,7 @@
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/vk_spirv_revision.h"
 #include "video_core/renderer_vulkan/vk_warmup_inbox.h"
+#include "video_core/renderer_vulkan/vk_wave64_meta.h"
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
@@ -42,7 +43,6 @@ static constexpr u32 ShaderBinaryVersion = 10u; // aln: GCN NaN rules, LDS barri
 static constexpr u32 ShaderMetaVersion = 7u; // aln: ImageResource::needs_native
 static constexpr u32 PipelineKeyVersion = 5u; // aln: Info layout (ImageResource::needs_native)
 static constexpr size_t MaxStoredPermutations = 32;
-static constexpr u32 Wave64MetaTag = 0x34365657; // WV64
 } // namespace Serialization
 
 namespace Vulkan {
@@ -632,8 +632,7 @@ void RegisterShaderMeta(const Shader::Info& info,
     spec.Serialize(ar);
     info.Serialize(ar);
     if (info.hw_stage == Shader::HwStage::Compute) {
-        meta.Write(Serialization::Wave64MetaTag);
-        meta.Write(Shader::Optimization::Wave64BinaryRevision(info));
+        WriteWave64Meta(ar, info);
     }
 
     Storage::DataBase::Instance().Save(Storage::BlobType::ShaderMeta,
@@ -674,18 +673,8 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
 
         spec.Deserialize(ar);
         info.Deserialize(ar);
-        if (info.hw_stage == Shader::HwStage::Compute && ar.Remaining() >= sizeof(u32) * 2) {
-            u32 tag{};
-            meta.Read(tag);
-            u32 revision{};
-            meta.Read(revision);
-            if (tag == Serialization::Wave64MetaTag && revision != 0 &&
-                revision != Shader::Optimization::Wave64LoweringRevision) {
-                return false;
-            }
-            if (tag == Serialization::Wave64MetaTag) {
-                info.cached_wave64_revision = revision;
-            }
+        if (info.hw_stage == Shader::HwStage::Compute && !ReadWave64Meta(ar, info)) {
+            return false;
         }
     } catch (const Serialization::CorruptData&) {
         Storage::DataBase::Instance().ReportCorrupt("shader entry");

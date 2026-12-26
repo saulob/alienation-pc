@@ -286,15 +286,26 @@ function New-ValidationSuite([int]$Number, [string]$Section, [string]$Name, [str
 
 # Counter-proofs a suite reports: copies of the tested code with one mistake, which its checks must notice. DETECTED means
 # that the check passes on the code itself, that the mistake ran and that the check saw its symptom; nothing else counts.
+# One mistake may be checked against several properties: each is a counter-proof of its own.
+$script:MutationOutcomes = '(DETECTED|SURVIVED|BASELINE FAILED|NOT EXERCISED|INFRASTRUCTURE ERROR)'
+$script:MutationRecord = "^MUTATION $script:MutationOutcomes (\S+) \| property: (.+?) \| expected: (.+?) \| observed: (.+?)\s*$"
 function Get-ValidationMutations([string[]]$Lines) {
     $found = [ordered]@{}
     foreach ($line in $Lines) {
-        if ($line -cnotmatch '^MUTATION (DETECTED|SURVIVED|BASELINE FAILED|NOT EXERCISED|INFRASTRUCTURE ERROR) (\S+) \| property: (.+?) \| expected: (.+?) \| observed: (.+?)\s*$') { continue }
-        if ($found.Contains($Matches[2]) -and -not $found[$Matches[2]].Detected) { continue }
-        $found[$Matches[2]] = [pscustomobject]@{ Id = $Matches[2]; Property = $Matches[3]; Expected = $Matches[4]; Observed = $Matches[5]; Outcome = $Matches[1]; Detected = $Matches[1] -ceq 'DETECTED' }
+        if ($line -cnotmatch $script:MutationRecord) { continue }
+        $key = "$($Matches[2])|$($Matches[3])"
+        if ($found.Contains($key) -and -not $found[$key].Detected) { continue }
+        $found[$key] = [pscustomobject]@{ Id = $Matches[2]; Property = $Matches[3]; Expected = $Matches[4]; Observed = $Matches[5]; Outcome = $Matches[1]; Detected = $Matches[1] -ceq 'DETECTED' }
     }
     return @($found.Values)
 }
+
+# Records another message of the program tore: what they said is lost, so they never pass unnoticed.
+function Get-ValidationTornMutations([string[]]$Lines) {
+    return @($Lines | Where-Object { $_ -cmatch "MUTATION $script:MutationOutcomes " -and ($_ -cnotmatch $script:MutationRecord -or $_ -cmatch 'GPU \[[\w.]+\] <\w+>') })
+}
+
+function Get-MutantCount($Suites) { return [int](@($Suites | ForEach-Object { @($_.Mutations | ForEach-Object { $_.Id } | Select-Object -Unique).Count }) | Measure-Object -Sum).Sum }
 
 function Write-ValidationText([string]$Text, [bool]$InSuite) {
     $v = $script:Validation
@@ -417,7 +428,7 @@ function Get-ValidationTotals {
         suites = $v.Suites.Count; passed = $count['PASS']; failed = $count['FAIL']; timedOut = $count['TIMEOUT']; notBuilt = $count['NOT BUILT']
         interrupted = $count['INTERRUPTED']; notRun = $count['NOT RUN'] + $v.NotRun.Count; skippedParts = $v.Skipped.Count
         failures = $v.Problems.Count + $count['FAIL'] + $count['TIMEOUT']; checks = $checks
-        mutations = $mutations.Count; mutationsDetected = @($mutations | Where-Object { $_.Detected }).Count
+        mutations = $mutations.Count; mutationsDetected = @($mutations | Where-Object { $_.Detected }).Count; mutants = (Get-MutantCount $v.Suites)
     }
 }
 
@@ -525,7 +536,8 @@ function Get-ValidationReport([switch]$Full) {
     "Checks          $($totals.checks)"
     if ($totals.mutations) {
         $missed = @($v.Suites | ForEach-Object { $_.Mutations } | Where-Object { -not $_.Detected } | Group-Object Outcome | Sort-Object Name | ForEach-Object { " | $($_.Name) $($_.Count)" }) -join ''
-        "Mutations       $($totals.mutationsDetected) of $($totals.mutations) detected$missed"
+        $copies = if ($totals.mutants -ne $totals.mutations) { " | $($totals.mutants) different mistakes" }
+        "Mutations       $($totals.mutationsDetected) of $($totals.mutations) detected$missed$copies"
     }
     $issueLines = @(Get-ValidationIssueLines)
     if ($issueLines.Count) { ''; 'Issues'; $issueLines | ForEach-Object { "  $_" }; '' }

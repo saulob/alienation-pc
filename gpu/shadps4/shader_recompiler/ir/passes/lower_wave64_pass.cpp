@@ -13,6 +13,7 @@
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/breadth_first_search.h"
 #include "shader_recompiler/ir/ir_emitter.h"
+#include "shader_recompiler/ir/passes/mask_observers.h"
 #include "shader_recompiler/ir/passes/resource_pass.h"
 #include "shader_recompiler/ir/passes/wave64_revision.h"
 #include "shader_recompiler/ir/program.h"
@@ -25,7 +26,8 @@ u32 Wave64BinaryRevision(const Info& info) {
         return 0;
     }
     if (info.shared_memory_scratch_size || info.wave64_masked_bit_count ||
-        info.wave64_subgroup_lt_mask || info.wave64_fallback_ballot) {
+        info.wave64_subgroup_lt_mask || info.wave64_fallback_ballot ||
+        info.wave64_unread_mask) {
         return Wave64LoweringRevision;
     }
     return 0;
@@ -493,6 +495,70 @@ static void PlaceFallbackBallots(IR::Program& program) {
     }
 }
 
+static bool IsReadAsData(const IR::Inst& inst) {
+    if (inst.GetOpcode() == IR::Opcode::ReadLane) {
+        return inst.Arg(1).IsImmediate();
+    }
+    return inst.GetOpcode() == IR::Opcode::Ballot &&
+           std::ranges::any_of(inst.Uses(), [](const IR::Use& use) {
+               return use.user->GetOpcode() == IR::Opcode::UnpackUint2x32;
+           });
+}
+
+static void NoteLaneMasks(Info& info, Common::LaneMasks masks) {
+    info.lane_masks = std::max(info.lane_masks, masks);
+}
+
+// The counts and halves of a mask nobody observes are not observed either.
+static void DropUnobservedMask(IR::Inst& inst) {
+    const auto uses = inst.Uses();
+    for (const IR::Use& use : uses) {
+        const IR::Opcode op = use.user->GetOpcode();
+        if (op == IR::Opcode::UnpackUint2x32 || op == IR::Opcode::CompositeExtractU32x2 ||
+            op == IR::Opcode::MaskedBitCount32) {
+            DropUnobservedMask(*use.user);
+        }
+    }
+    if (inst.GetOpcode() == IR::Opcode::Ballot) {
+        inst.ReplaceUsesWithAndRemove(IR::Value{u64{0}});
+    } else if (inst.GetOpcode() != IR::Opcode::UnpackUint2x32 || !inst.HasUses()) {
+        inst.ReplaceUsesWithAndRemove(IR::Value{u32{0}});
+    }
+}
+
+// The GCN append idiom counts the lanes below every appending lane. The count is dead once the append is an atomic
+// per lane, but its register may still reach a phi of a path that cannot read it.
+static void DropUnobservedMasks(IR::Program& program) {
+    std::vector<IR::Inst*> masks;
+    for (IR::Block* block : program.blocks) {
+        for (IR::Inst& inst : *block) {
+            if (IsReadAsData(inst)) {
+                masks.push_back(&inst);
+            }
+        }
+    }
+    const auto observed = FindObservedMasks(program, masks);
+    for (size_t i = 0; i < masks.size(); ++i) {
+        if (!observed[i]) {
+            DropUnobservedMask(*masks[i]);
+            program.info.wave64_unread_mask = true;
+            NoteLaneMasks(program.info, Common::LaneMasks::Unread);
+        }
+    }
+}
+
+static void ReportIncompleteMask(const IR::Program& program, const IR::Inst& inst, Common::LaneMasks reason,
+                                 u32 num_threads, u32 subgroup_size) {
+    LOG_WARNING(Render_Recompiler,
+                "Wave64 {} of cs {:#x} is {}: {} threads on {}-lane subgroups, revision {}",
+                inst.GetOpcode(), program.info.pgm_hash, Common::LaneMasksText(reason), num_threads,
+                subgroup_size, Wave64LoweringRevision);
+    Common::GpuTrace::Record(
+        Common::GpuTrace::Event::NonUniformSubgroupOp, program.info.pgm_hash,
+        Common::GpuTrace::Tag(inst.GetOpcode() == IR::Opcode::Ballot ? "Ballot" : "ReadLane"), u64(reason),
+        u64(num_threads) | u64(subgroup_size) << 32);
+}
+
 void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info,
                            const Profile& profile) {
     if (program.info.hw_stage != HwStage::Compute) {
@@ -508,14 +574,16 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
         if (num_threads <= profile.subgroup_size) {
             return;
         }
+        DropUnobservedMasks(program);
         for (const IR::Block* block : program.blocks) {
-            if (std::ranges::any_of(*block, [](const IR::Inst& inst) {
-                    return inst.GetOpcode() == IR::Opcode::Ballot ||
-                           inst.GetOpcode() == IR::Opcode::ReadLane;
-                })) {
-                LOG_WARNING(Render_Recompiler,
-                            "Wave64 emulation unsupported for subgroup size {} (cs {:#x})",
-                            profile.subgroup_size, program.info.pgm_hash);
+            const auto mask = std::ranges::find_if(*block, [](const IR::Inst& inst) {
+                return inst.GetOpcode() == IR::Opcode::Ballot ||
+                       inst.GetOpcode() == IR::Opcode::ReadLane;
+            });
+            if (mask != block->end()) {
+                NoteLaneMasks(program.info, Common::LaneMasks::SubgroupWidth);
+                ReportIncompleteMask(program, *mask, Common::LaneMasks::SubgroupWidth, num_threads,
+                                     profile.subgroup_size);
                 break;
             }
         }
@@ -525,6 +593,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
         return;
     }
     LowerSubgroupLtMasks(program);
+    DropUnobservedMasks(program);
 
     std::vector<IR::Inst*> worklist;
     const auto uniform_blocks = FindUniformBlocks(program);
@@ -539,10 +608,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             continue;
         }
         for (IR::Inst& inst : *block) {
-            if (inst.GetOpcode() == IR::Opcode::Ballot &&
-                std::ranges::any_of(inst.Uses(), [](const IR::Use& use) {
-                    return use.user->GetOpcode() == IR::Opcode::UnpackUint2x32;
-                })) {
+            if (inst.GetOpcode() == IR::Opcode::Ballot && IsReadAsData(inst)) {
                 if (auto plan = PlanBallotMove(move->second, UnwrapCondition(IR::U1{inst.Arg(0)}))) {
                     moved_ballots.emplace(&inst, std::move(*plan));
                 }
@@ -556,33 +622,22 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
         const auto push_worklist = [&](IR::Inst& inst) {
             if (has_scratch && (is_uniform || moved_ballots.contains(&inst))) {
                 worklist.push_back(&inst);
+                NoteLaneMasks(program.info, is_uniform ? Common::LaneMasks::Completed
+                                                       : Common::LaneMasks::CompletedEarlier);
                 return;
             }
-            const bool is_ballot = inst.GetOpcode() == IR::Opcode::Ballot;
-            bool& reported = is_ballot ? reported_ballot : reported_read_lane;
-            if (std::exchange(reported, true)) {
-                return;
+            const auto reason =
+                has_scratch ? Common::LaneMasks::Divergent : Common::LaneMasks::NoSharedMemory;
+            NoteLaneMasks(program.info, reason);
+            bool& reported =
+                inst.GetOpcode() == IR::Opcode::Ballot ? reported_ballot : reported_read_lane;
+            if (!std::exchange(reported, true)) {
+                ReportIncompleteMask(program, inst, reason, num_threads, profile.subgroup_size);
             }
-            LOG_WARNING(Render_Recompiler,
-                        "Wave64 {} emulation unavailable ({}, cs {:#x}, subgroup size {}): "
-                        "using subgroup-local results; "
-                        "cross-subgroup lanes may be missing",
-                        inst.GetOpcode(), has_scratch ? "non-uniform control flow" : "shared memory limit",
-                        program.info.pgm_hash, profile.subgroup_size);
-            Common::GpuTrace::Record(Common::GpuTrace::Event::NonUniformSubgroupOp,
-                                     program.info.pgm_hash,
-                                     Common::GpuTrace::Tag(is_ballot ? "Ballot" : "ReadLane"));
         };
         for (IR::Inst& inst : block->Instructions()) {
-            if (inst.GetOpcode() == IR::Opcode::ReadLane && inst.Arg(1).IsImmediate()) {
+            if (IsReadAsData(inst)) {
                 push_worklist(inst);
-            } else if (inst.GetOpcode() == IR::Opcode::Ballot) {
-                const auto is_unpack = [](const IR::Use& use) {
-                    return use.user->GetOpcode() == IR::Opcode::UnpackUint2x32;
-                };
-                if (std::ranges::any_of(inst.Uses(), is_unpack)) {
-                    push_worklist(inst);
-                }
             }
         }
     }

@@ -7,6 +7,7 @@
 #include <vector>
 #include <boost/container/static_vector.hpp>
 #include "common/assert.h"
+#include "common/lane_masks.h"
 #include "common/types.h"
 #include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/frontend/copy_shader.h"
@@ -145,6 +146,8 @@ struct Info : InfoPersistent {
     bool wave64_masked_bit_count{};
     bool wave64_subgroup_lt_mask{};
     bool wave64_fallback_ballot{};
+    bool wave64_unread_mask{};
+    Common::LaneMasks lane_masks{};
     std::optional<u32> cached_wave64_revision;
     IR::Type shared_types{};
     bool uses_fp16{};

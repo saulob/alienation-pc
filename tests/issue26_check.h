@@ -8,9 +8,17 @@
 #include <utility>
 #include <vector>
 
+#include "../src/log_line.h"
+
 inline int g_checks = 0;
 inline int g_failures = 0;
 inline std::vector<std::string> g_inputs;
+
+// One write for the whole line: stderr shares the file, and a buffered stdout would leave half a record in it.
+inline void PrintRecord(std::string line, FILE* to = stdout) {
+    line += '\n';
+    aln_log_write(to, line.data(), line.size());
+}
 
 // What is under test, printed with every failure inside its scope.
 struct CheckedInput {
@@ -26,16 +34,16 @@ struct CheckedInput {
 
 inline void ReportFailure(const char* file, int line, const char* expected, const std::string& observed) {
     ++g_failures;
-    std::printf("FAIL %s:%d: %s\n", file, line, expected);
+    PrintRecord(std::string{"FAIL "} + file + ":" + std::to_string(line) + ": " + expected);
     std::string inputs;
     for (const std::string& input : g_inputs) {
         inputs += (inputs.empty() ? "" : " | ") + input;
     }
     if (!inputs.empty()) {
-        std::printf("  input: %s\n", inputs.c_str());
+        PrintRecord("  input: " + inputs);
     }
     if (!observed.empty()) {
-        std::printf("  observed: %s\n", observed.c_str());
+        PrintRecord("  observed: " + observed);
     }
 }
 
@@ -60,7 +68,7 @@ std::string CheckProperty(const char* property, Check&& check) {
     ++g_checks;
     if (!seen.empty()) {
         ++g_failures;
-        std::printf("FAIL %s: %s\n", property, seen.c_str());
+        PrintRecord(std::string{"FAIL "} + property + ": " + seen);
     }
     return seen;
 }
@@ -103,10 +111,10 @@ void CheckMutant(const CounterProof& proof, const std::string& baseline, Check&&
         }
     }
     ++g_checks;
-    std::printf("MUTATION %s %s | property: %s | expected: %s | observed: %s\n", outcome, proof.mutant, proof.property,
-                proof.symptom, seen.empty() ? "the property holds" : seen.c_str());
+    PrintRecord(std::string{"MUTATION "} + outcome + " " + proof.mutant + " | property: " + proof.property +
+                " | expected: " + proof.symptom + " | observed: " + (seen.empty() ? "the property holds" : seen));
     if (std::string{outcome} != "DETECTED") {
         ++g_failures;
-        std::printf("FAIL counter-proof %s: %s\n", proof.mutant, outcome);
+        PrintRecord(std::string{"FAIL counter-proof "} + proof.mutant + ": " + outcome);
     }
 }

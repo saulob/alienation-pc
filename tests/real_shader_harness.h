@@ -159,6 +159,15 @@ inline void ForEachBlock(const std::filesystem::path& stream, const std::functio
     }
 }
 
+// What the recompiler runs behind the wave64 lowering, in its order (recompiler.cpp).
+inline constexpr const char* AfterWave64[] = {"LowerHardwareIntrinsics", "ConstantPropagationPass",
+                                              "DeadCodeEliminationPass"};
+inline void RunAfterWave64(IR::Program& program) {
+    Optimization::LowerHardwareIntrinsics(program);
+    Optimization::ConstantPropagationPass(program.post_order_blocks);
+    Optimization::DeadCodeEliminationPass(program);
+}
+
 struct Translated {
     Pools pools;
     Info info{};
@@ -233,10 +242,10 @@ inline std::unique_ptr<Translated> Translate(const std::vector<u32>& code, u64 h
     Optimization::SsaRepairPass(program);
     Optimization::SsaRewritePass(program);
     Optimization::DeadCodeEliminationPass(program);
-    Optimization::LowerWave64BallotPass(program, runtime_info, profile);
-    Optimization::LowerHardwareIntrinsics(program);
-    Optimization::ConstantPropagationPass(program.post_order_blocks);
-    Optimization::DeadCodeEliminationPass(program);
+    if (passes.wave64) {
+        passes.wave64(program, runtime_info, profile);
+    }
+    RunAfterWave64(program);
     if (bound) {
         out->loops_bounded = passes.bound(program);
         out->barriers_placed = passes.order(program, runtime_info, profile);
@@ -366,7 +375,7 @@ public:
         return result;
     }
 
-private:
+protected:
     struct LaneState {
         std::unordered_map<const IR::Inst*, Vec> values;
         std::unordered_map<const IR::Inst*, u32> store_counts;
@@ -639,6 +648,7 @@ private:
             out.a[1] = u32(mask >> 32);
             break;
         }
+        case IR::Opcode::PackUint2x32:
         case IR::Opcode::UnpackUint2x32:
             out = a(0);
             break;

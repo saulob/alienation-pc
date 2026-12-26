@@ -44,7 +44,8 @@ void Pipeline::TraceUse(u64 groups) const {
         }
         if (note) {
             const auto* info = stages[u32(Shader::SwStage::Compute)];
-            NoteShaders(PipelineKind::Compute, cs, info ? SpirvRevision(*info) : 0);
+            NoteShaders(PipelineKind::Compute, cs, info ? SpirvRevision(*info) : 0,
+                        info ? u64(info->lane_masks) : 0);
             if (info && info->uses_dma) {
                 NoteDmaShader(cs);
             }

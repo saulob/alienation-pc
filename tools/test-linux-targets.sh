@@ -6,6 +6,8 @@
 #   tools/test-linux-targets.sh run SECONDS TARGET [ARGUMENT...]       run one, stopped after SECONDS
 #
 # build and check end with one line per target: @@aln-linux TARGET current|stale|missing|unplanned
+# wsl.exe writes both streams to test.ps1's one file from offsets of their own, so either can overwrite the other.
+exec 2>&1
 set -euo pipefail
 [[ -z ${UB_RUN_ID:-} && -x /opt/ubuntu-build/bin/ub-run ]] && exec /opt/ubuntu-build/bin/ub-run --project aln --config test -- bash "$0" "$@"
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)

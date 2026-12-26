@@ -143,7 +143,7 @@ try {
     Check ($lot.Name -ceq 'BugReports01' -and $lot.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "BugReports01 has exactly its suites, on both platforms: $($names -join '|')"
     Check ($lot.Suites[0].Mutations -eq $written['spawn'] + $written['copy'] -and $lot.Suites[1].Mutations -eq $written['trace'] + $written['wait']) "with as many counter-proofs as the generator writes: $($lot.Suites[0].Mutations) and $($lot.Suites[1].Mutations)"
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -ne 'BugReports01' } | Sort-Object)
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin 'BugReports01', 'Wave64Ballot' } | Sort-Object)
     Check ($tickets.Count -eq 5 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
@@ -159,6 +159,20 @@ try {
         Check ($cmake.Contains("add_executable($target ") -and $gate -match "(?:@\(|'exe' )'$target'" -and $linux -match "[( ]$target[ )]") "bug reports: $target is a CMake target of both full test runs"
     }
     Check ((Read-Text (Join-Path $root 'tests\spawn_loop_bound_tests.cpp')).Contains('"--bugreports01"') -and $shaders.Contains('"--first-mission"')) 'their programs take the selectors'
+    # --- the 64-lane masks
+    $proofs = Read-Text (Join-Path $root 'tests\wave64_ballot_mutants.cmake')
+    $written = [regex]::Matches($proofs, '(?m)^    mutant\(').Count
+    $masks = Get-RegisteredReport $reports 'wave64ballot'
+    $names = Get-SuiteNames $masks.Suites
+    $targets = 'aln-wave64-ballot-tests', 'aln-wave64-lowering-tests --wave64-ballot', 'aln-gpu-crash-trace-tests --wave64-ballot'
+    Check ($masks.Name -ceq 'Wave64Ballot' -and $masks.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "Wave64Ballot has exactly its suites, on both platforms: $($names -join '|')"
+    $tables = foreach ($table in 'LoweringProof LoweringProofs', 'MetadataProof MetadataProofs') { [regex]::Match(((Read-Text (Join-Path $root 'tests\wave64_ballot_tests.cpp')) -replace "`r"), "(?ms)^const $table\[\] = \{\n(.*?)^\};").Groups[1].Value }
+    $rows = @([regex]::Matches(($tables -join ''), '(?m)^    \{\{(\S+), (\w+),') | ForEach-Object { [pscustomobject]@{ Id = $_.Groups[1].Value; Property = $_.Groups[2].Value } })
+    Check (@($rows | Select-Object -ExpandProperty Id -Unique).Count -eq $written -and $masks.Suites[0].Mutations -eq $rows.Count -and @($rows | Group-Object Id, Property | Where-Object { $_.Count -gt 1 }).Count -eq 0) "each of the $written changed copies has a check, and the registry counts every check once: $($masks.Suites[0].Mutations) of $($rows.Count)"
+    foreach ($file in 'wave64_lowering_tests.cpp', 'gpu_crash_trace_tests.cpp') { Check ((Read-Text (Join-Path $root "tests\$file")).Contains('"--wave64-ballot"')) "$file takes the selector" }
+    $entry = @((Read-Text (Join-Path $root 'tools\test-linux-targets.sh')) -split "\r?\n" | Where-Object { $_ -and -not $_.StartsWith('#') })
+    Check ($entry[0] -ceq 'exec 2>&1') 'the Linux runner joins its streams before anything is printed, so a warning of a suite is not overwritten'
+
     $issue = Get-RegisteredIssue $registry 8
     $names = Get-SuiteNames $issue.Suites
     Check (($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { "$platform aln-bugreports01-shader-tests --first-mission"; "$platform aln-bugreports01-trace-tests" }) -join '|') -and $issue.Title -like '*nothing here confirms its cause*') "issue 8 has the part of a first mission and claims no cause: $($issue.Title) $($names -join '|')"
@@ -177,6 +191,13 @@ try {
     Check ($parsed[2].Id -ceq 'baseline-failed' -and $parsed[2].Property -ceq 'kept' -and $parsed[2].Expected -ceq 'a "b"' -and $parsed[2].Observed -ceq 'x where "a | b" belongs') 'with its property, the symptom expected and what was seen'
     $twice = @(Get-ValidationMutations 'MUTATION SURVIVED one | property: p | expected: e | observed: o', 'MUTATION DETECTED one | property: p | expected: e | observed: o')
     Check ($twice.Count -eq 1 -and -not $twice[0].Detected) 'a counter-proof reported twice is noticed only if it was both times'
+    $shared = @(Get-ValidationMutations 'MUTATION BASELINE FAILED one | property: p | expected: e | observed: o', 'MUTATION DETECTED one | property: q | expected: e | observed: o')
+    Check ($shared.Count -eq 2 -and @($shared | Where-Object { $_.Detected }).Count -eq 1 -and (Get-MutantCount @([pscustomobject]@{ Mutations = $shared })) -eq 1) 'one mistake checked against two properties is two counter-proofs of one mutant, and neither hides the other'
+    $whole = 'MUTATION DETECTED one | property: p | expected: e | observed: o'
+    $message = 'GPU [Render.Recompiler] <Warning> lower.cpp:1 Report: text'
+    $torn = 'MUTATION DETECTED two | proper' + $message
+    $inside = "MUTATION DETECTED two | property: p | expected: e | observed: o$message"
+    Check ((@(Get-ValidationTornMutations $whole, $message, $torn, 'ty: p | expected: e | observed: o', $inside) -join '#') -ceq "$torn#$inside") 'a record torn by a message is told from a whole one and from the message'
     Check (@(Get-ValidationMutations 'MUTATION UNKNOWN one | property: p | expected: e | observed: o', 'MUTATION DETECTED one').Count -eq 0) 'and any other line is none'
 
     # --- registries that must be refused

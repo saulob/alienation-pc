@@ -27,6 +27,28 @@
       ]
     },
     {
+      "name": "Wave64Ballot",
+      "title": "64-lane masks of the console's compute shaders on 32-lane subgroups",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-wave64-ballot-tests",
+          "description": "the 22 shaders of the prepared builds whose masks are taken inside a branch, and 17 small programs, run as 64-lane waves and as 32-lane subgroups in several orders: a mask is left out only where no lane can read it, a complete one costs its barriers, and an incomplete one is named",
+          "mutations": 33
+        },
+        {
+          "target": "aln-wave64-lowering-tests",
+          "arguments": ["--wave64-ballot"],
+          "description": "the translation chosen for 8, 16, 32, 64 and 128-lane subgroups"
+        },
+        {
+          "target": "aln-gpu-crash-trace-tests",
+          "arguments": ["--wave64-ballot"],
+          "description": "SPIR-V of the earlier translations is refused, and a device lost report names the pending shaders with incomplete masks"
+        }
+      ]
+    },
+    {
       "name": "ALN-G88X4L",
       "title": "GPU device lost on the last stage, five unfinished submissions (version 0.3.0)",
       "gameBuilds": ["CUSA00062-1.06"],

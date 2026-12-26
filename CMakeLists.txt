@@ -529,6 +529,32 @@ target_include_directories(aln-wave64-lowering-tests PRIVATE gpu/shim gpu/shadps
     gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
 target_link_libraries(aln-wave64-lowering-tests PRIVATE alngpu)
 
+# The 64-lane masks on 32-lane subgroups (tools/test.ps1 -Filter Wave64Ballot): the game's own shaders and small programs
+# against a machine of 64-lane waves, with generated copies with one change that the tests have to notice; not part of the
+# default build.
+set(WAVE64_BALLOT_GENERATED ${CMAKE_BINARY_DIR}/generated/wave64_ballot)
+function(aln_wave64_ballot_mutants kind)
+    list(TRANSFORM ARGN PREPEND ${CMAKE_SOURCE_DIR}/)
+    add_custom_command(OUTPUT ${WAVE64_BALLOT_GENERATED}/${kind}_mutants.cpp
+        COMMAND ${CMAKE_COMMAND} -DKIND=${kind} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+                -DOUTPUT=${WAVE64_BALLOT_GENERATED}/${kind}_mutants.cpp
+                -P ${CMAKE_SOURCE_DIR}/tests/wave64_ballot_mutants.cmake
+        DEPENDS ${CMAKE_SOURCE_DIR}/tests/wave64_ballot_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/mutants.cmake ${ARGN}
+        COMMENT "Generating the 64-lane mask counter-proofs (${kind})"
+        VERBATIM)
+endfunction()
+aln_wave64_ballot_mutants(lowering gpu/shadps4/shader_recompiler/ir/passes/mask_observers.cpp
+    gpu/shadps4/shader_recompiler/ir/passes/lower_wave64_pass.cpp)
+aln_wave64_ballot_mutants(metadata gpu/shadps4/video_core/renderer_vulkan/vk_wave64_meta.h)
+
+add_executable(aln-wave64-ballot-tests EXCLUDE_FROM_ALL tests/wave64_ballot_tests.cpp
+    ${WAVE64_BALLOT_GENERATED}/lowering_mutants.cpp ${WAVE64_BALLOT_GENERATED}/metadata_mutants.cpp)
+set_target_properties(aln-wave64-ballot-tests PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-wave64-ballot-tests PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
+    gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+target_compile_definitions(aln-wave64-ballot-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(aln-wave64-ballot-tests PRIVATE alngpu $<$<BOOL:${WIN32}>:onecore>)
+
 # Focused tests of the geometry shader output bound and the GPU crash trace (tools/test.ps1); not part of the
 # default build.
 add_executable(aln-gpu-crash-trace-tests EXCLUDE_FROM_ALL tests/gpu_crash_trace_tests.cpp)

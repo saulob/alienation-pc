@@ -22,6 +22,7 @@
 #include "common/assert.h"
 #include "common/gpu_address_map.h"
 #include "common/gpu_trace.h"
+#include "common/lane_masks.h"
 #include "common/thread.h"
 #include "log_line.h"
 #include "test_child_process.h"
@@ -225,7 +226,7 @@ void TraceIsBoundedAndPrintedOnce(const char* path) {
         Record(Event::Submit, tick, 1, tick - 1, 0);
     }
     Record(Event::RenderingMismatch, 1);
-    Record(Event::NonUniformSubgroupOp, 0x1234, Tag("Ballot"));
+    Record(Event::NonUniformSubgroupOp, 0x1234, Tag("Ballot"), u64(Common::LaneMasks::Divergent), 64 | (32ull << 32));
     Record(Event::AllocationFallback, 1920, 1080, u64(Fallback::ImageInSystemMemory));
     Record(Event::AllocationFallback, 128ull << 20, Tag("Stream"), u64(Fallback::BufferOverBudget));
     Record(Event::AllocationFallback, 96ull << 20, 0, u64(Fallback::SparseBackingRecovered), 3 | (1ull << 32));
@@ -332,7 +333,8 @@ void TraceIsBoundedAndPrintedOnce(const char* path) {
     CHECK(text.find("Vulkan dispatch vkQueueSubmit test.dll, vkCmdDraw driver.dll") != std::string::npos);
     CHECK(text.find("3 operations waited for GPU ticks, 2 recorded chunks were queued") != std::string::npos);
     CHECK(text.find("unpaired dynamic rendering (kind 1), corrected") != std::string::npos);
-    CHECK(text.find("shader 0x0000000000001234: Ballot in non-uniform control flow") != std::string::npos);
+    CHECK(text.find("shader 0x0000000000001234: Ballot INCOMPLETE in non-uniform control flow, 64 threads on 32-lane "
+                    "subgroups") != std::string::npos);
     CHECK(text.find("image 1920x1080 allocated in system memory") != std::string::npos);
     CHECK(text.find("Stream buffer of 128 MiB allocated over the memory budget") != std::string::npos);
     CHECK(text.find("buffer arena backing of 98304 KiB placed after device memory was full: 3 piece(s), memory type 0, after waiting for the GPU") != std::string::npos);
@@ -1514,8 +1516,8 @@ void SpirvRevisionsTellTranslationsApart() {
     };
     CHECK(SpirvRevision(shader(HwStage::Compute, false, false)) == 0);
     CHECK(SpirvRevision(shader(HwStage::Compute, true, false)) == 5);
-    CHECK(SpirvRevision(shader(HwStage::Compute, false, true)) == 106);
-    CHECK(SpirvRevision(shader(HwStage::Compute, true, true)) == 111);
+    CHECK(SpirvRevision(shader(HwStage::Compute, false, true)) == 107);
+    CHECK(SpirvRevision(shader(HwStage::Compute, true, true)) == 112);
     for (const HwStage graphics : {HwStage::Vertex, HwStage::Geometry, HwStage::Fragment}) {
         CHECK(SpirvRevision(shader(graphics, true, false)) == 0);
         CHECK(SpirvRevision(shader(graphics, true, true)) == 0);
@@ -1525,8 +1527,8 @@ void SpirvRevisionsTellTranslationsApart() {
     Info stored = shader(HwStage::Compute, true, true);
     stored.cached_wave64_revision = 0;
     CHECK(SpirvRevision(stored) == 5);
-    stored.cached_wave64_revision = 106;
-    CHECK(SpirvRevision(stored) == 111);
+    stored.cached_wave64_revision = 107;
+    CHECK(SpirvRevision(stored) == 112);
 
     // Of a translated shader the store keeps InfoPersistent and the wave64 revision, not the wave64 flags.
     for (const bool gds : {false, true}) {
@@ -1538,7 +1540,7 @@ void SpirvRevisionsTellTranslationsApart() {
             CHECK(SpirvRevision(restored) == SpirvRevision(fresh));
             restored.cached_wave64_revision.reset();
             CHECK((SpirvRevision(restored) == SpirvRevision(fresh)) == !wave64);
-            for (const u32 lowering : {100u, 104u, 105u}) {
+            for (const u32 lowering : {100u, 104u, 105u, 106u}) {
                 restored.cached_wave64_revision = lowering;
                 CHECK(SpirvRevision(restored) != SpirvRevision(fresh));
             }
@@ -1550,7 +1552,7 @@ void SpirvRevisionsTellTranslationsApart() {
     for (const u32 hash : {0x2d04be9fu, 0x75b5dfe2u, 0x00ef4d71u, 0x5c7533eeu, 0x878fd566u, 0x262174e9u, 0x71a55369u,
                            0xde5cc361u}) {
         for (const size_t permutation : {size_t{0}, size_t{1}}) {
-            for (const u32 earlier : {0u, 1u, 2u, 3u, 4u, 104u, 106u, 109u, 110u}) {
+            for (const u32 earlier : {0u, 1u, 2u, 3u, 4u, 104u, 106u, 109u, 110u, 111u}) {
                 for (const bool wave64 : {false, true}) {
                     CHECK(ShaderBinaryName(hash, permutation, SpirvRevision(shader(HwStage::Compute, true, wave64))) !=
                           ShaderBinaryName(hash, permutation, earlier));
@@ -1563,9 +1565,47 @@ void SpirvRevisionsTellTranslationsApart() {
     CHECK(ShaderBinaryName(0xe89ed7bb, 0, SpirvRevision(shader(HwStage::Compute, false, false))) ==
           "0x00000000e89ed7bb_0");
     CHECK(ShaderBinaryName(0xe89ed7bb, 0, SpirvRevision(shader(HwStage::Compute, false, true))) ==
-          "0x00000000e89ed7bb_0_r106");
+          "0x00000000e89ed7bb_0_r107");
     CHECK(ShaderBinaryName(0xe89ed7bb, 0, SpirvRevision(shader(HwStage::Fragment, false, false))) ==
           "0x00000000e89ed7bb_0");
+}
+
+// A shader some lanes of which read an incomplete mask is named with every submission it is pending in, however long ago
+// it was translated or restored from the cache; one with whole or unread masks is not.
+int LaneMasksChild(const std::string& path) {
+    using namespace Common::GpuTrace;
+    if (!std::freopen(path.c_str(), "w", stderr)) {
+        return 2;
+    }
+    SetDeviceIdentity("Test GPU (driver 1.0, Vulkan 1.3)");
+    for (u32 i = 0; i < 7; ++i) {
+        NoteShaders(PipelineKind::Compute, 0xA0000000ull + i, 112, i);
+    }
+    SetSubmittedTick(Timeline::Draw, 41);
+    NoteShaders(PipelineKind::Compute, 0xB0000000ull, 112, u64(Common::LaneMasks::Divergent));
+    SetSubmittedTick(Timeline::Draw, 42);
+    SetCompletedTick(Timeline::Draw, 40);
+    VulkanFailure("semwait", -4, 42);
+    std::fflush(stderr);
+    return 0;
+}
+
+void IncompleteMasksAreNamed(const char* self, const std::string& path) {
+    CHECK(RunTestChild(self, "--lane-masks-child", path) == 0);
+    const std::string text = ReadFile(path.c_str());
+    CHECK(Count(text, ": 64-lane masks ") == 4);
+    CHECK(text.find("cs 0xa0000004: 64-lane masks INCOMPLETE in non-uniform control flow") != std::string::npos);
+    CHECK(text.find("cs 0xa0000005: 64-lane masks INCOMPLETE without shared memory left") != std::string::npos);
+    CHECK(text.find("cs 0xa0000006: 64-lane masks INCOMPLETE on this subgroup width") != std::string::npos);
+    CHECK(text.find("cs 0xb0000000: 64-lane masks INCOMPLETE in non-uniform control flow") != std::string::npos);
+}
+
+int LaneMaskTests(const char* self) {
+    const TestTempDir fixture("aln-gpu-crash-trace");
+    SpirvRevisionsTellTranslationsApart();
+    IncompleteMasksAreNamed(self, (fixture.path / "lane_masks.txt").string());
+    std::printf("%d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
 }
 
 // The part tools/test.ps1 -Issue 26 runs: what a device lost report says about unfinished submissions.
@@ -1588,6 +1628,7 @@ int UnfinishedSubmissionTests(const char* self) {
 int main(int argc, char** argv) {
     constexpr auto prefix = "aln-gpu-crash-trace-";
     if (argc == 2 && std::string{argv[1]} == "--issue26") return UnfinishedSubmissionTests(argv[0]);
+    if (argc == 2 && std::string{argv[1]} == "--wave64-ballot") return LaneMaskTests(argv[0]);
     if (argc > 1) {
         if (argc != 3 || !ValidTestChildOutput(argv[2], prefix)) return 2;
         const std::string mode = argv[1], path = argv[2];
@@ -1598,6 +1639,7 @@ int main(int argc, char** argv) {
         if (mode == "--earliest-submission-child") return EarliestSubmissionChild(path);
         if (mode == "--report-transition-child") return ReportTransitionChild(path);
         if (mode == "--copy-event-child") return CopyEventChild(path);
+        if (mode == "--lane-masks-child") return LaneMasksChild(path);
         return 2;
     }
     const TestTempDir fixture("aln-gpu-crash-trace");
@@ -1633,6 +1675,7 @@ int main(int argc, char** argv) {
     TraceLinesStayWhole(argv[0], output("lines.txt"));
     ReportShapeIsTimedAndBounded(argv[0], output("report_shape.txt"));
     EarliestUnfinishedSubmissionIsPreserved(argv[0], output("earliest.txt"));
+    IncompleteMasksAreNamed(argv[0], output("lane_masks.txt"));
     SubgroupSummaries();
     LogLineFormatting(output("format.txt"));
     LayersFromTheEnvironment();

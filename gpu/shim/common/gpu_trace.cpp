@@ -7,6 +7,7 @@
 #include <cstring>
 #include "aln_win_compat.h"
 #include "common/gpu_trace.h"
+#include "common/lane_masks.h"
 #include "log_line.h"
 #ifdef _WIN32
 #include <windows.h>
@@ -95,6 +96,7 @@ struct GraphicsUse {
 struct ComputeUse {
     std::atomic<u64> cs{};
     std::atomic<u32> revision{};
+    std::atomic<u32> lane_masks{};
 };
 
 struct DispatchUse {
@@ -172,6 +174,7 @@ void CopyShaderUses(ShaderSet& to, const ShaderSet& from) noexcept {
     for (u32 i = 0; i < std::min(compute, ComputePerSet); ++i) {
         CopyRelaxed(to.compute[i].cs, from.compute[i].cs);
         CopyRelaxed(to.compute[i].revision, from.compute[i].revision);
+        CopyRelaxed(to.compute[i].lane_masks, from.compute[i].lane_masks);
     }
     const u64 dispatches = from.dispatch_count.load(std::memory_order_relaxed);
     for (u32 i = 0; i < std::min<u64>(dispatches, DispatchesPerSet); ++i) {
@@ -368,6 +371,19 @@ void PrintDispatches(const ShaderSet& set, u32 limit) noexcept {
     }
 }
 
+// Only the shaders some lanes of which got a mask without the other subgroups: a suspect needs no log of its own.
+void PrintIncompleteMasks(const ShaderSet& set) noexcept {
+    const u32 kept = std::min(set.compute_count.load(std::memory_order_relaxed), ComputePerSet);
+    for (u32 i = 0; i < kept; ++i) {
+        const auto masks = LaneMasks(set.compute[i].lane_masks.load(std::memory_order_relaxed));
+        if (LaneMasksIncomplete(masks)) {
+            aln_log_linef(stderr, "GPU trace:   cs %#010llx: 64-lane masks %s",
+                          (unsigned long long)set.compute[i].cs.load(std::memory_order_relaxed),
+                          LaneMasksText(masks));
+        }
+    }
+}
+
 void PrintShaderSet(const ShaderSet& set, u32 dispatch_limit = DispatchesPrinted) noexcept {
     const u32 compute = set.compute_count.load(std::memory_order_relaxed);
     const u32 compute_kept = std::min(compute, ComputePerSet);
@@ -386,6 +402,7 @@ void PrintShaderSet(const ShaderSet& set, u32 dispatch_limit = DispatchesPrinted
     if (compute > compute_kept) {
         aln_log_linef(stderr, "GPU trace:   and %u more compute pipelines", compute - compute_kept);
     }
+    PrintIncompleteMasks(set);
     const u32 graphics = set.graphics_count.load(std::memory_order_relaxed);
     const u32 graphics_shown = std::min(graphics, GraphicsPrinted);
     for (u32 i = 0; i < graphics_shown; ++i) {
@@ -706,8 +723,10 @@ void PrintEntry(u64 seq, const char* when, Event event, u32 thread, const u64 (&
         break;
     case Event::NonUniformSubgroupOp:
         PrintTag(tag, a[1]);
-        aln_log_linef(stderr, "  #%llu%s tid %u shader %#018llx: %s in non-uniform control flow",
-                      (unsigned long long)seq, when, thread, (unsigned long long)a[0], tag);
+        aln_log_linef(stderr, "  #%llu%s tid %u shader %#018llx: %s %s, %llu threads on %llu-lane subgroups",
+                      (unsigned long long)seq, when, thread, (unsigned long long)a[0], tag,
+                      LaneMasksText(LaneMasks(a[2])), (unsigned long long)(a[3] & 0xFFFFFFFF),
+                      (unsigned long long)(a[3] >> 32));
         break;
     case Event::AllocationFallback:
         if (a[2] == u64(Fallback::BufferOverBudget)) {
@@ -939,6 +958,7 @@ void NoteShaders(PipelineKind kind, u64 first, u64 second, u64 third) noexcept {
         if (index < ComputePerSet) {
             recording_set.compute[index].cs.store(first, std::memory_order_relaxed);
             recording_set.compute[index].revision.store(u32(second), std::memory_order_relaxed);
+            recording_set.compute[index].lane_masks.store(u32(third), std::memory_order_relaxed);
         }
         return;
     }

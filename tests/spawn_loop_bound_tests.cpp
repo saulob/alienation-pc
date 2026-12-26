@@ -1333,10 +1333,9 @@ void TestReportedShaders() {
             const auto native = Translate(*code, hash, false, false, 64, 1024);
             const auto lowered = Translate(*code, hash, false, false, 32, 1024);
             CHECK(subgroup_masks(*lowered->program) == 0);
-            CHECK(lowered->info.wave64_masked_bit_count || lowered->info.wave64_subgroup_lt_mask);
-            CHECK(lowered->info.wave64_fallback_ballot);
+            CHECK(lowered->info.wave64_unread_mask && !lowered->info.wave64_fallback_ballot);
             CHECK(Optimization::Wave64BinaryRevision(lowered->info) != 0);
-            CHECK(count(*lowered->program, IR::Opcode::Ballot) == 1); // still a subgroup-local fallback
+            CHECK(count(*lowered->program, IR::Opcode::Ballot) == 0);
             bool match = true;
             for (const u64 seed : {1ULL, 7ULL, 17ULL, 23ULL, 31ULL}) {
                 for (const u32 image : {0u, 0x3f000000u, 0x3f800000u}) {
@@ -1409,7 +1408,7 @@ void TestStaleCacheBypassed() {
     CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r5");
     CHECK(ShaderBinaryName(Spawner106, 0, gds + 100) ==
           "0x00000000e114750a_0_r105");
-    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r111");
+    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r112");
     CHECK(ShaderBinaryName(0x03813bb4ULL, 2, Optimization::SpawnLoopBoundRevision(ComputeInfo(false))) ==
           "0x0000000003813bb4_2");
 
