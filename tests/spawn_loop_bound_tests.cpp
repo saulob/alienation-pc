@@ -594,7 +594,7 @@ Info ComputeInfo(bool gds) {
 
 // Any compute shader using GDS may be rewritten, whatever its hash; nothing else changes.
 void TestRevision() {
-    CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(true)) == 4);
+    CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(true)) == 5);
     CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(false)) == 0);
     Info vertex = ComputeInfo(true);
     vertex.hw_stage = HwStage::Vertex;
@@ -830,9 +830,8 @@ void TestTwoAppendsToOneCounter() {
         CHECK(spent && spent->GetOpcode() == IR::Opcode::UGreaterThanEqual32);
         CHECK(spent && spent->Arg(0) == IR::Value{s.second_append});
     }
-    for (const Variant v : {Variant::SecondAppendOtherCounter, Variant::SecondAppendOtherBudget,
-                            Variant::TwoAppendsConstantCap}) {
-        Spawner s{v};
+    {
+        Spawner s{Variant::TwoAppendsConstantCap};
         const size_t before = s.InstCount();
         CHECK(Optimization::BoundSpawnAppendLoops(s.program) == 0);
         CHECK(s.InstCount() == before);
@@ -871,6 +870,35 @@ void TestTwoAppendsToOneCounter() {
     const Outcome original =
         RunOne(false, 1.0e6f, 1000, 0, 16 * MaxAtomicsPerEmitter, Variant::TwoAppends);
     CHECK(!original.finished);
+}
+
+// Two appends that do not share both counter and budget: the lane ends once both pools are spent, and each append
+// still adds one particle at a time.
+void TestSecondAppendWithItsOwnPool() {
+    for (const Variant v : {Variant::SecondAppendOtherCounter, Variant::SecondAppendOtherBudget}) {
+        Spawner s{v};
+        CHECK(Optimization::BoundSpawnAppendLoops(s.program) == 1);
+        CHECK(s.append->Arg(2).IsImmediate() && s.second_append->Arg(2).IsImmediate());
+        for (const u32 target : {1u, 64u, 2049u, 8192u}) {
+            const auto inputs = InputsFor(target);
+            CHECK(inputs.has_value());
+            if (!inputs) {
+                continue;
+            }
+            for (const u32 start : {0u, Budget / 2 - 1, Budget, Budget + 7}) {
+                const Outcome original = RunOne(false, inputs->first, inputs->second, start, 1u << 16, v);
+                const Outcome bounded = RunOne(true, inputs->first, inputs->second, start, 1u << 16, v);
+                CHECK(original.finished && bounded.finished);
+                CHECK(bounded.writes == original.writes && bounded.counter == original.counter);
+            }
+        }
+        for (const u32 start : {0u, 1000000u}) {
+            const Outcome original = RunOne(false, 1.0e6f, 1000, start, MaxAtomicsPerEmitter, v);
+            const Outcome bounded = RunOne(true, 1.0e6f, 1000, start, MaxAtomicsPerEmitter, v);
+            CHECK(!original.finished && bounded.finished);
+            CHECK(bounded.writes == original.writes);
+        }
+    }
 }
 
 // The real cs 0x8cdf3073 (two appends per particle to one GDS counter, 10624 particles), decoded from each prepared
@@ -1378,10 +1406,10 @@ void TestStaleCacheBypassed() {
         }
     }
     CHECK(ShaderBinaryName(Spawner106, 0, 0) == "0x00000000e114750a_0");
-    CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r4");
+    CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r5");
     CHECK(ShaderBinaryName(Spawner106, 0, gds + 100) ==
-          "0x00000000e114750a_0_r104");
-    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r110");
+          "0x00000000e114750a_0_r105");
+    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r111");
     CHECK(ShaderBinaryName(0x03813bb4ULL, 2, Optimization::SpawnLoopBoundRevision(ComputeInfo(false))) ==
           "0x0000000003813bb4_2");
 
@@ -1569,7 +1597,8 @@ void TestTranslationOrdersAppends() {
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool issue26 = argc == 2 && std::string_view{argv[1]} == "--issue26";
+    const bool loops_only =
+        argc == 2 && (std::string_view{argv[1]} == "--issue26" || std::string_view{argv[1]} == "--bugreports01");
     TestRevision();
     TestNotice();
     TestPatternIsExact();
@@ -1579,8 +1608,9 @@ int main(int argc, char** argv) {
     TestIncrementPlacement(Variant::IncrementBesideAppend);
     TestIncrementPlacement(Variant::IncrementFirst);
     TestTwoAppendsToOneCounter();
+    TestSecondAppendWithItsOwnPool();
     TestRealSpawner();
-    if (!issue26) { // other reports: ballots and shaders the bound leaves alone
+    if (!loops_only) { // other reports: ballots and shaders the bound leaves alone
         TestRealWave64Ballots();
         TestReportedShaders();
         TestReportedArkShipShaders();

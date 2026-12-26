@@ -85,6 +85,8 @@ constexpr u32 DmaPerSet = 16;
 constexpr u32 KeptSets = 32;
 constexpr u32 TrackedHeaps = 16;
 constexpr u32 UnfinishedPrinted = 4;
+constexpr u32 UnfinishedNamed = 8; // the ones between the first and the last list their shaders only this far
+constexpr u32 DispatchesNamed = 8;
 
 struct GraphicsUse {
     std::atomic<u64> vs{}, gs{}, ps{};
@@ -551,10 +553,14 @@ void PrintUnfinishedShaders(u64 submitted, u64 completed) noexcept {
                           (unsigned long long)set.submit_first_wait.load(std::memory_order_relaxed),
                           int(set.submit_result.load(std::memory_order_relaxed)),
                           (unsigned long long)set.commands.load(std::memory_order_relaxed));
+        } else if (i < UnfinishedNamed) {
+            PrintShaderSet(set, DispatchesNamed);
         }
     }
     if (found > UnfinishedPrinted) {
-        aln_log_linef(stderr, "GPU trace: %u unfinished draw ticks in total", found);
+        const u32 unnamed = found > UnfinishedNamed + 1 ? found - UnfinishedNamed - 1 : 0;
+        aln_log_linef(stderr, "GPU trace: %u unfinished draw ticks in total, %u without their shaders listed", found,
+                      unnamed);
     }
     aln_log_linef(stderr, "GPU trace: %u pipelines recorded since the last submission",
                   PipelineCount(recording_set));

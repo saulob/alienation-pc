@@ -305,7 +305,7 @@ try {
     $marks = Join-Path $work 'marks'
     $bin = Join-Path $work 'bin'
     New-Item -ItemType Directory -Path (Join-Path $tree 'tools'), (Join-Path $tree 'tests\support'), (Join-Path $tree 'build\cmake\clang64'), $temp, $marks, $bin | Out-Null
-    Copy-Item -Path (Join-Path $root 'tools\*.ps1'), (Join-Path $root 'tools\tree_snapshot.py') -Destination (Join-Path $tree 'tools')
+    Copy-Item -Path (Join-Path $root 'tools\*.ps1'), (Join-Path $root 'tools\*.json'), (Join-Path $root 'tools\tree_snapshot.py') -Destination (Join-Path $tree 'tools')
     Copy-Item -LiteralPath (Join-Path $root 'tests\support\test_temp_dir.ps1') -Destination (Join-Path $tree 'tests\support')
     [IO.File]::WriteAllText((Join-Path $tree 'CMakeLists.txt'), "project(alienation_pc VERSION 9.9.9 LANGUAGES C)`n")
     [IO.File]::WriteAllText((Join-Path $tree '.gitignore'), "/build/`n")

@@ -1,5 +1,5 @@
-# tools\test.ps1 -Issue: the registry on small files, then the script itself on a copied tree with its own registry, stand-in
-# test programs, ninja and WSL. Everything lives in a temporary folder owned by this test: nothing is compiled, no
+# tools\test.ps1 -Issue and -Filter with a bug report: the registries on small files, then the script itself on a copied tree
+# with its own registries, stand-in test programs, ninja and WSL. Everything lives in a temporary folder owned by this test: nothing is compiled, no
 # distribution is started, and no game, window or network is used.
 [CmdletBinding()]
 param()
@@ -32,6 +32,12 @@ function Get-RegistryProblem([string]$Json, [int]$Number = 26) {
     $file = Join-Path $work 'registry.json'
     Write-Text $file $Json
     try { $null = Get-RegisteredIssue $file $Number; return '' } catch { return $_.Exception.Message }
+}
+
+function Get-ReportProblem([string]$Json, [string]$Name = 'ALN-AAAAAA') {
+    $file = Join-Path $work 'bugreports.json'
+    Write-Text $file $Json
+    try { $null = Get-RegisteredReport $file $Name; return '' } catch { return $_.Exception.Message }
 }
 
 function Get-SuiteNames($Suites) { return @($Suites | ForEach-Object { "$($_.Platform) $($_.Target) $($_.Arguments -join ' ')".Trim() }) }
@@ -121,6 +127,44 @@ try {
     $names = Get-SuiteNames (Get-RegisteredIssues $registry 25, 26).Suites
     Check ($names -contains 'Windows aln-issue26-shader-tests' -and $names -contains 'Windows aln-issue26-shader-tests --list-ends' -and $names.Count -eq 14) "one program with other arguments is another suite: $($names -join '|')"
 
+    # --- the bug reports, alone and together
+    $reports = Join-Path $root 'tools\bugreports.json'
+    $facts = Read-Text (Join-Path $root 'tests\bugreports01_reports.h')
+    $shaders = Read-Text (Join-Path $root 'tests\bugreports01_shader_tests.cpp')
+    $generator = Read-Text (Join-Path $root 'tests\bugreports01_mutants.cmake')
+    $written = @{}
+    foreach ($part in ($generator -split '(?m)^(?:else)?if\(KIND STREQUAL ' | Select-Object -Skip 1)) { $written[($part -split '"')[1]] = [regex]::Matches($part, '(?m)^    mutant\(').Count }
+    $families = @([regex]::Matches($shaders, '(?m)Family::(\w+)\},$') | ForEach-Object { $_.Groups[1].Value })
+    $suspects = @([regex]::Matches($shaders, '(?m)^        \{(0x[0-9a-f]{8}), "[^"]+", Family::(\w+),') | ForEach-Object { [pscustomobject]@{ Hash = $_.Groups[1].Value; Family = $_.Groups[2].Value } })
+    Check ($families.Count -eq $written['spawn'] -and $suspects.Count -eq 6 -and $written['copy'] -eq 1 -and $written['trace'] -eq 2 -and $written['wait'] -eq 1) "every counter-proof the generator writes has its check: $($families.Count), $($suspects.Count) shaders"
+    $lot = Get-RegisteredReport $reports 'bugreports01'
+    $names = Get-SuiteNames $lot.Suites
+    $targets = 'aln-bugreports01-shader-tests', 'aln-bugreports01-trace-tests', 'aln-spawn-loop-bound-tests --bugreports01', 'aln-device-lost-tests'
+    Check ($lot.Name -ceq 'BugReports01' -and $lot.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "BugReports01 has exactly its suites, on both platforms: $($names -join '|')"
+    Check ($lot.Suites[0].Mutations -eq $written['spawn'] + $written['copy'] -and $lot.Suites[1].Mutations -eq $written['trace'] + $written['wait']) "with as many counter-proofs as the generator writes: $($lot.Suites[0].Mutations) and $($lot.Suites[1].Mutations)"
+    $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -ne 'BugReports01' } | Sort-Object)
+    Check ($tickets.Count -eq 5 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
+    foreach ($ticket in $tickets) {
+        $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
+        $here = @($suspects | Where-Object { $listed.Contains($_.Hash) })
+        $expected = @($families | Where-Object { $_ -eq 'Store' -or @($here | ForEach-Object { $_.Family }) -contains $_ }).Count + $(if ($listed.Contains('0x75b5dfe2')) { $written['copy'] } else { 0 })
+        $between = if ([regex]::Match($facts, "(?ms)^inline constexpr Tick Ticks_$($ticket.Substring(4))\[\] = \{(.*?)^\};").Groups[1].Value.Trim().Split("`n").Count -gt 4) { 1 } else { 0 }
+        $alone = Get-RegisteredReport $reports $ticket.ToLowerInvariant()
+        $names = Get-SuiteNames $alone.Suites
+        Check (($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in 'aln-bugreports01-shader-tests', 'aln-bugreports01-trace-tests') { "$platform $target --report $ticket" } }) -join '|')) "$ticket runs its own part of them: $($names -join '|')"
+        Check ($alone.Suites[0].Mutations -eq $expected -and $alone.Suites[1].Mutations -eq $written['wait'] + $between) "with the counter-proofs of the shaders it lists: $($alone.Suites[0].Mutations) of $expected, $($alone.Suites[1].Mutations)"
+    }
+    foreach ($target in @((Read-ReportRegistry $reports).Keys | ForEach-Object { (Get-RegisteredReport $reports $_).Suites } | ForEach-Object { $_.Target } | Select-Object -Unique)) {
+        Check ($cmake.Contains("add_executable($target ") -and $gate -match "(?:@\(|'exe' )'$target'" -and $linux -match "[( ]$target[ )]") "bug reports: $target is a CMake target of both full test runs"
+    }
+    Check ((Read-Text (Join-Path $root 'tests\spawn_loop_bound_tests.cpp')).Contains('"--bugreports01"') -and $shaders.Contains('"--first-mission"')) 'their programs take the selectors'
+    $issue = Get-RegisteredIssue $registry 8
+    $names = Get-SuiteNames $issue.Suites
+    Check (($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { "$platform aln-bugreports01-shader-tests --first-mission"; "$platform aln-bugreports01-trace-tests" }) -join '|') -and $issue.Title -like '*nothing here confirms its cause*') "issue 8 has the part of a first mission and claims no cause: $($issue.Title) $($names -join '|')"
+    Check ($issue.Suites[0].Mutations -eq $lot.Suites[0].Mutations -and $issue.Suites[1].Mutations -eq $lot.Suites[1].Mutations) 'with the same counter-proofs'
+    foreach ($name in 'BugReports', 'BugReports011', 'ALN-G88X4', '*', 'issue #26') { Check ($null -eq (Get-RegisteredReport $reports $name)) "'$name' is no report, but text for the whole table" }
+
     # --- the numbers as they are typed
     foreach ($case in @(@(@('25,11,23'), '11 23 25'), @(@('25', '11', '23'), '11 23 25'), @(@('25,25, 11'), '11 25'), @(@('26'), '26'))) { Check ((Get-NumbersProblem $case[0]) -eq "read as $($case[1])") "-Issue $($case[0] -join ' ') is $($case[1]): $(Get-NumbersProblem $case[0])" }
     foreach ($value in '', ',', '25,', '25,,11', '0', '25,0', '-25', '25 11', '25;11', 'GPU', '2.5', '1234567') { Check ((Get-NumbersProblem $value) -like '-Issue takes issue numbers*nothing was run') "-Issue '$value' is refused: $(Get-NumbersProblem $value)" }
@@ -150,6 +194,13 @@ try {
     $names = @((Get-RegisteredIssue $file 3).Suites | ForEach-Object { "$($_.Platform) $($_.Target) $($_.Arguments -join ' ')".Trim() }) -join '|'
     Check ($names -eq 'Windows aln-a-tests|Windows aln-a-tests --b|Linux aln-a-tests|Linux aln-a-tests --b|Linux aln-c-tests') "a suite named twice runs once, other arguments are another suite, a platform can be left out: $names"
 
+    $file = Join-Path $work 'bugreports.json'
+    Check ((Get-ReportProblem "{ `"reports`": [ { `"name`": `"ALN-AAAAAA`", `"suites`": [ $suite ] }, { `"name`": `"aln-aaaaaa`", `"suites`": [ $suite ] } ] }") -like '*bugreports.json registers aln-aaaaaa twice') 'a report registered twice is refused'
+    Check ((Get-ReportProblem '{ "reports": [ { "name": "ALN-AAAAAA", "suites": [] } ] }') -like 'ALN-AAAAAA has no suite*nothing was run') 'a report without suites is an error'
+    Check ((Get-ReportProblem "{ `"reports`": [ { `"name`": `"ALN *`", `"suites`": [ $suite ] } ] }") -like '*is not a name') 'a name is no pattern'
+    Check ((Get-ReportProblem '{ "reports": [ { "name": "ALN-AAAAAA", "suites": [ { "target": "alienation" } ] } ] }') -like 'tools\bugreports.json, ALN-AAAAAA*is not a test target') 'only test targets are suites of a report'
+    Check ((Get-ReportProblem '{ not json') -like 'tools\bugreports.json cannot be read*') 'a damaged report registry is refused'
+
     # --- tools\test.ps1 on a copied tree
     $tree = Join-Path $work ('tree a' + [char]0x00e7 + [char]0x65e5)
     $temp = Join-Path $work 'temp'
@@ -169,6 +220,12 @@ try {
   { "number": 27, "title": "Another", "suites": [ { "target": "aln-b-tests", "description": "second" } ] },
   { "number": 28, "title": "Needs a game", "gameBuilds": ["CUSA00062-1.06"], "suites": [ { "target": "aln-b-tests", "description": "second" } ] },
   { "number": 29, "title": "Shares", "suites": [ { "target": "aln-a-tests", "description": "first", "mutations": 2 }, { "target": "aln-b-tests", "description": "second" } ] }
+] }
+'@
+    Write-Text (Join-Path $tree 'tools\bugreports.json') @'
+{ "reports": [
+  { "name": "Crashes01", "title": "Stand-in reports", "suites": [ { "target": "aln-a-tests", "description": "first", "mutations": 2 }, { "target": "aln-b-tests", "arguments": ["--part"], "description": "second" } ] },
+  { "name": "ALN-AAAAAA", "title": "One report", "gameBuilds": ["CUSA00062-1.06"], "suites": [ { "target": "aln-b-tests", "description": "second" } ] }
 ] }
 '@
     # The stand-ins are batch files, so the copies name those; the real wsl.exe cannot be reached.
@@ -325,6 +382,23 @@ try {
         # -Filter still selects by text in the whole table, and never the Linux half.
         $run = Invoke-Runner @('-Filter', 'issue #26', '-List')
         Check ($run.Code -eq 0 -and $run.Lines[-1] -eq '2 suites' -and $run.Text -notmatch '\(Linux\)|\(Windows\)' -and $run.Text.Contains('aln-issue26-trace-tests')) "-Filter is unchanged: $($run.Text)"
+
+        # A registered name runs on both platforms with the rules of an issue.
+        $run = Invoke-Runner @('-Filter', 'crashes01', '-List')
+        $listed = @($run.Lines | Where-Object { $_ -match '^  aln-' } | ForEach-Object { ($_ -replace '\)\s.*$', ')').Trim() }) -join '|'
+        Check ($run.Code -eq 0 -and $run.Lines[0] -eq 'Crashes01: Stand-in reports' -and $listed -eq 'aln-a-tests (Windows)|aln-b-tests --part (Windows)|aln-a-tests (Linux)|aln-b-tests --part (Linux)' -and -not $run.Ninja -and -not $run.Wsl) "a report's name lists its suites on both platforms: $($run.Text)"
+        $run = Invoke-Runner @('-Filter', 'crashes01') 'stale'
+        Check ($run.Code -eq 0 -and ($run.Lines[0..1] -join '|') -ceq 'PASS  Crashes01 | Windows PASS | Linux PASS|Checks 34 | Mutations 4/4' -and $run.Lines.Count -eq 3 -and $run.Json.selection.kind -eq 'report' -and $run.Json.selection.report -ceq 'Crashes01' -and $run.Json.totals.mutations -eq 4) "and passes as one, with its counter-proofs: $($run.Text)"
+        $builds = @($run.Ninja -split "\r?\n" | Where-Object { $_ -match ' aln-[ab]-tests' -and $_ -notmatch ' -n ' })
+        Check ($builds.Count -eq 1 -and $builds[0] -match ' aln-a-tests$' -and $run.Wsl -match 'sh build aln-a-tests aln-b-tests' -and $run.Wsl -notmatch '--fetch') "building only its own targets: $($run.Ninja) $($run.Wsl)"
+        $run = Invoke-Runner @('-Filter', 'Crashes01', '-NoBuild') '' 'survives'
+        Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Crashes01 | Windows PASS | Linux FAIL' -and $run.Wsl -notmatch 'sh build' -and $run.Log.Contains('Previous comparable run:')) "a surviving counter-proof fails it: $($run.Text)"
+        $run = Invoke-Runner @('-Filter', 'Crashes01') '' 'none'
+        Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Crashes01 | Windows PASS | Linux NOT VALIDATED') "and so does a missing Linux: $($run.Text)"
+        $run = Invoke-Runner @('-Filter', 'ALN-AAAAAA')
+        Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  ALN-AAAAAA | Windows PASS | Linux PASS' -and $run.Lines -contains 'Failed  prepared game builds') "a missing game build of the report is a failure: $($run.Text)"
+        $run = Invoke-Runner @('-Filter', 'Crashes01', '-Release')
+        Check ($run.Code -ne 0 -and $run.Text.Contains('cannot be used together') -and -not $run.Ninja -and -not $run.Wsl) "-Release is another run: $($run.Text)"
 
         $everything = @(Get-ChildItem -LiteralPath $logs -Recurse -File | ForEach-Object { Read-Text $_.FullName }) -join "`n"
         Check (-not $everything.Contains($work)) 'no report names this folder'

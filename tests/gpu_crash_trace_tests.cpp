@@ -1513,25 +1513,59 @@ void SpirvRevisionsTellTranslationsApart() {
         return info;
     };
     CHECK(SpirvRevision(shader(HwStage::Compute, false, false)) == 0);
-    CHECK(SpirvRevision(shader(HwStage::Compute, true, false)) == 4);
+    CHECK(SpirvRevision(shader(HwStage::Compute, true, false)) == 5);
     CHECK(SpirvRevision(shader(HwStage::Compute, false, true)) == 106);
-    CHECK(SpirvRevision(shader(HwStage::Compute, true, true)) == 110);
-    CHECK(SpirvRevision(shader(HwStage::Vertex, true, false)) == 0);
+    CHECK(SpirvRevision(shader(HwStage::Compute, true, true)) == 111);
+    for (const HwStage graphics : {HwStage::Vertex, HwStage::Geometry, HwStage::Fragment}) {
+        CHECK(SpirvRevision(shader(graphics, true, false)) == 0);
+        CHECK(SpirvRevision(shader(graphics, true, true)) == 0);
+    }
 
     // A stored entry keeps the wave64 revision it was saved with.
     Info stored = shader(HwStage::Compute, true, true);
     stored.cached_wave64_revision = 0;
-    CHECK(SpirvRevision(stored) == 4);
+    CHECK(SpirvRevision(stored) == 5);
     stored.cached_wave64_revision = 106;
-    CHECK(SpirvRevision(stored) == 110);
+    CHECK(SpirvRevision(stored) == 111);
 
-    // What 0.1.0 to 0.3.0 stored for a shader with GDS appends, with and without the wave64 lowering.
-    for (const u32 released : {0u, 1u, 2u, 3u, 104u, 106u, 109u}) {
+    // Of a translated shader the store keeps InfoPersistent and the wave64 revision, not the wave64 flags.
+    for (const bool gds : {false, true}) {
         for (const bool wave64 : {false, true}) {
-            CHECK(ShaderBinaryName(0x2d04be9f, 0, SpirvRevision(shader(HwStage::Compute, true, wave64))) !=
-                  ShaderBinaryName(0x2d04be9f, 0, released));
+            const Info fresh = shader(HwStage::Compute, gds, wave64);
+            Info restored{};
+            static_cast<InfoPersistent&>(restored) = fresh;
+            restored.cached_wave64_revision = Optimization::Wave64BinaryRevision(fresh);
+            CHECK(SpirvRevision(restored) == SpirvRevision(fresh));
+            restored.cached_wave64_revision.reset();
+            CHECK((SpirvRevision(restored) == SpirvRevision(fresh)) == !wave64);
+            for (const u32 lowering : {100u, 104u, 105u}) {
+                restored.cached_wave64_revision = lowering;
+                CHECK(SpirvRevision(restored) != SpirvRevision(fresh));
+            }
         }
     }
+
+    // What 0.1.0 to 0.3.0 and the builds after it stored for a shader with GDS appends, with and without the wave64
+    // lowering: issue #26's shader and the seven whose loops revision 5 changed.
+    for (const u32 hash : {0x2d04be9fu, 0x75b5dfe2u, 0x00ef4d71u, 0x5c7533eeu, 0x878fd566u, 0x262174e9u, 0x71a55369u,
+                           0xde5cc361u}) {
+        for (const size_t permutation : {size_t{0}, size_t{1}}) {
+            for (const u32 earlier : {0u, 1u, 2u, 3u, 4u, 104u, 106u, 109u, 110u}) {
+                for (const bool wave64 : {false, true}) {
+                    CHECK(ShaderBinaryName(hash, permutation, SpirvRevision(shader(HwStage::Compute, true, wave64))) !=
+                          ShaderBinaryName(hash, permutation, earlier));
+                }
+            }
+        }
+    }
+
+    // Shaders the passes leave alone keep the names 0.3.0 gave them.
+    CHECK(ShaderBinaryName(0xe89ed7bb, 0, SpirvRevision(shader(HwStage::Compute, false, false))) ==
+          "0x00000000e89ed7bb_0");
+    CHECK(ShaderBinaryName(0xe89ed7bb, 0, SpirvRevision(shader(HwStage::Compute, false, true))) ==
+          "0x00000000e89ed7bb_0_r106");
+    CHECK(ShaderBinaryName(0xe89ed7bb, 0, SpirvRevision(shader(HwStage::Fragment, false, false))) ==
+          "0x00000000e89ed7bb_0");
 }
 
 // The part tools/test.ps1 -Issue 26 runs: what a device lost report says about unfinished submissions.

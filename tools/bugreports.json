@@ -1,0 +1,125 @@
+{
+  "reports": [
+    {
+      "name": "BugReports01",
+      "title": "GPU device lost: ALN-G88X4L, ALN-MQ2MMS, ALN-UT46H3, ALN-Q9NHM3 and ALN-Z4QR4W (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports01-shader-tests",
+          "description": "spawn loops with several pools, decided by their index, nested or finding no place end on broken records and keep every particle of ordinary ones, also through memory whose copy left a range out; every compute shader the five logs name in each prepared build",
+          "mutations": 26
+        },
+        {
+          "target": "aln-bugreports01-trace-tests",
+          "description": "device lost report: every unfinished submission of the five logs names its shaders and dispatches, and the last completed one is the one the GPU had reached",
+          "mutations": 3
+        },
+        {
+          "target": "aln-spawn-loop-bound-tests",
+          "arguments": ["--bugreports01"],
+          "description": "issue #10: the spawn loops bounded before stay bounded with the same particles, slots and counters, and old cached SPIR-V is refused"
+        },
+        {
+          "target": "aln-device-lost-tests",
+          "description": "one owner, one trace and one shutdown for a lost device, whichever thread waits; waits leave at once"
+        }
+      ]
+    },
+    {
+      "name": "ALN-G88X4L",
+      "title": "GPU device lost on the last stage, five unfinished submissions (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06"],
+      "suites": [
+        {
+          "target": "aln-bugreports01-shader-tests",
+          "arguments": ["--report", "ALN-G88X4L"],
+          "description": "the 20 compute shaders its log names: each spawn loop has an end with the passes",
+          "mutations": 1
+        },
+        {
+          "target": "aln-bugreports01-trace-tests",
+          "arguments": ["--report", "ALN-G88X4L"],
+          "description": "its five unfinished submissions with the shaders version 0.3.0 only counted, and the last completed one",
+          "mutations": 2
+        }
+      ]
+    },
+    {
+      "name": "ALN-MQ2MMS",
+      "title": "GPU device lost after a freeze, three unfinished submissions (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06"],
+      "suites": [
+        {
+          "target": "aln-bugreports01-shader-tests",
+          "arguments": ["--report", "ALN-MQ2MMS"],
+          "description": "the compute shaders its log names; 0x75b5dfe2, 0x878fd566 and 0x71a55369 on ordinary and broken records",
+          "mutations": 18
+        },
+        {
+          "target": "aln-bugreports01-trace-tests",
+          "arguments": ["--report", "ALN-MQ2MMS"],
+          "description": "its unfinished submissions and the last completed one",
+          "mutations": 1
+        }
+      ]
+    },
+    {
+      "name": "ALN-UT46H3",
+      "title": "GPU device lost after a freeze, 88 dispatches unfinished (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06"],
+      "suites": [
+        {
+          "target": "aln-bugreports01-shader-tests",
+          "arguments": ["--report", "ALN-UT46H3"],
+          "description": "the compute shaders its log names; 0x75b5dfe2 and 0x878fd566 on ordinary and broken records",
+          "mutations": 12
+        },
+        {
+          "target": "aln-bugreports01-trace-tests",
+          "arguments": ["--report", "ALN-UT46H3"],
+          "description": "its unfinished submissions and the last completed one",
+          "mutations": 1
+        }
+      ]
+    },
+    {
+      "name": "ALN-Q9NHM3",
+      "title": "GPU device lost in an Ark Ship mission with Online Play (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06"],
+      "suites": [
+        {
+          "target": "aln-bugreports01-shader-tests",
+          "arguments": ["--report", "ALN-Q9NHM3"],
+          "description": "the compute shaders its log names; 0x75b5dfe2 and 0x00ef4d71 on ordinary and broken records, 0xde5cc361 with its effect out of sight",
+          "mutations": 20
+        },
+        {
+          "target": "aln-bugreports01-trace-tests",
+          "arguments": ["--report", "ALN-Q9NHM3"],
+          "description": "its unfinished submissions and the last completed one",
+          "mutations": 1
+        }
+      ]
+    },
+    {
+      "name": "ALN-Z4QR4W",
+      "title": "GPU device lost after six minutes at 30 FPS (Original) (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06"],
+      "suites": [
+        {
+          "target": "aln-bugreports01-shader-tests",
+          "arguments": ["--report", "ALN-Z4QR4W"],
+          "description": "the compute shaders its log names; 0x75b5dfe2 and 0x00ef4d71 on ordinary and broken records, 0xde5cc361 with its effect out of sight",
+          "mutations": 20
+        },
+        {
+          "target": "aln-bugreports01-trace-tests",
+          "arguments": ["--report", "ALN-Z4QR4W"],
+          "description": "its unfinished submissions and the last completed one",
+          "mutations": 1
+        }
+      ]
+    }
+  ]
+}

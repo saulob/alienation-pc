@@ -1,6 +1,7 @@
-# The Linux half of tools\test.ps1 -Issue: the same test targets built and run as native programs in the WSL distribution
-# UbuntuBuild by tools\test-linux-targets.sh. Part of test.ps1: uses its Invoke-Process, New-Result, $root and $runOwner,
-# and release-inputs.ps1. No other distribution is tried, and none is changed, stopped or created.
+# The Linux half of tools\test.ps1 -Issue and of -Filter with a bug report: the same test targets built and run as native
+# programs in the WSL distribution UbuntuBuild by tools\test-linux-targets.sh. Part of test.ps1: uses its Invoke-Process,
+# New-Result, $root and $runOwner, and release-inputs.ps1. No other distribution is tried, and none is changed, stopped or
+# created.
 
 $script:LinuxDistro = 'UbuntuBuild'
 $script:LinuxScript = ''

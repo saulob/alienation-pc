@@ -1,5 +1,6 @@
-# The issue registry (issues.json) and the suites tools\test.ps1 -Issue runs for one or several issues. An issue is found by
-# its number only, never by text. Works in Windows PowerShell 5.1 and 7.
+# The suites tools\test.ps1 runs for one or several issues (issues.json, -Issue) or for players' bug reports
+# (bugreports.json, -Filter with a registered name). An issue is found by its number and a report by its whole name, never by
+# text. Works in Windows PowerShell 5.1 and 7.
 
 function Get-IssueField($Record, [string]$Name, $Default = $null) {
     $property = $Record.PSObject.Properties[$Name]
@@ -16,8 +17,12 @@ function ConvertTo-IssueNumbers([string[]]$Values) {
     return @($numbers | Sort-Object -Unique)
 }
 
+function Read-Registry([string]$Path) {
+    try { return [IO.File]::ReadAllText($Path) | ConvertFrom-Json } catch { throw "tools\$([IO.Path]::GetFileName($Path)) cannot be read: $($_.Exception.Message)" }
+}
+
 function Read-IssueRegistry([string]$Path) {
-    try { $data = [IO.File]::ReadAllText($Path) | ConvertFrom-Json } catch { throw "tools\issues.json cannot be read: $($_.Exception.Message)" }
+    $data = Read-Registry $Path
     $records = @{}
     foreach ($record in @(Get-IssueField $data 'issues' @())) {
         $number = "$(Get-IssueField $record 'number')"
@@ -29,22 +34,16 @@ function Read-IssueRegistry([string]$Path) {
 }
 
 # One suite for each platform, target and arguments, Windows first.
-function Get-RegisteredIssue([string]$Path, [int]$Number) {
-    $records = Read-IssueRegistry $Path
-    if (-not $records.ContainsKey($Number)) {
-        $known = @($records.Keys | Sort-Object | ForEach-Object { "#$_" }) -join ', '
-        throw "no test is registered for issue #$Number (registered: $(if ($known) { $known } else { 'none' })); nothing was run"
-    }
-    $record = $records[$Number]
+function Get-RegisteredSuites($Record, [string]$Where) {
     $platforms = 'Windows', 'Linux'
     $suites = New-Object System.Collections.Generic.List[object]
     $seen = @{}
     foreach ($platform in $platforms) {
-        foreach ($row in @(Get-IssueField $record 'suites' @())) {
+        foreach ($row in @(Get-IssueField $Record 'suites' @())) {
             $target = "$(Get-IssueField $row 'target')"
-            if ($target -cnotmatch '^aln-[a-z0-9-]+-tests$') { throw "tools\issues.json, issue #${Number}: '$target' is not a test target" }
+            if ($target -cnotmatch '^aln-[a-z0-9-]+-tests$') { throw "${Where}: '$target' is not a test target" }
             $on = @(Get-IssueField $row 'platforms' $platforms)
-            if (-not $on.Count -or @($on | Where-Object { $platforms -notcontains $_ }).Count) { throw "tools\issues.json, issue #${Number}: $target runs on '$($on -join ', ')'" }
+            if (-not $on.Count -or @($on | Where-Object { $platforms -notcontains $_ }).Count) { throw "${Where}: $target runs on '$($on -join ', ')'" }
             $arguments = @(Get-IssueField $row 'arguments' @())
             $key = (@($platform, $target) + $arguments) -join "`n"
             if ($on -notcontains $platform -or $seen.ContainsKey($key)) { continue }
@@ -55,8 +54,19 @@ function Get-RegisteredIssue([string]$Path, [int]$Number) {
                 })
         }
     }
+    return $suites.ToArray()
+}
+
+function Get-RegisteredIssue([string]$Path, [int]$Number) {
+    $records = Read-IssueRegistry $Path
+    if (-not $records.ContainsKey($Number)) {
+        $known = @($records.Keys | Sort-Object | ForEach-Object { "#$_" }) -join ', '
+        throw "no test is registered for issue #$Number (registered: $(if ($known) { $known } else { 'none' })); nothing was run"
+    }
+    $record = $records[$Number]
+    $suites = @(Get-RegisteredSuites $record "tools\issues.json, issue #$Number")
     if (-not $suites.Count) { throw "issue #$Number has no suite in tools\issues.json; nothing was run" }
-    return [pscustomobject]@{ Number = $Number; Title = "$(Get-IssueField $record 'title')"; GameBuilds = @(Get-IssueField $record 'gameBuilds' @()); Suites = $suites.ToArray() }
+    return [pscustomobject]@{ Number = $Number; Title = "$(Get-IssueField $record 'title')"; GameBuilds = @(Get-IssueField $record 'gameBuilds' @()); Suites = $suites }
 }
 
 # The suites of several issues, whatever their order: one that two of them need is there once, with the numbers of both.
@@ -79,4 +89,26 @@ function Get-RegisteredIssues([string]$Path, [int[]]$Numbers) {
         }
     }
     return [pscustomobject]@{ Issues = $issues; GameBuilds = @($issues | ForEach-Object { $_.GameBuilds } | Sort-Object -Unique); Suites = $suites.ToArray() }
+}
+
+function Read-ReportRegistry([string]$Path) {
+    $records = @{}
+    foreach ($record in @(Get-IssueField (Read-Registry $Path) 'reports' @())) {
+        $name = "$(Get-IssueField $record 'name')"
+        if ($name -notmatch '^[A-Za-z][A-Za-z0-9-]*$') { throw "tools\bugreports.json: '$name' is not a name" }
+        if ($records.ContainsKey($name)) { throw "tools\bugreports.json registers $name twice" }
+        $records[$name] = $record
+    }
+    return $records
+}
+
+# The suites registered for a bug report or a group of them; nothing when no whole name matches.
+function Get-RegisteredReport([string]$Path, [string]$Name) {
+    $record = (Read-ReportRegistry $Path)[$Name]
+    if (-not $record) { return $null }
+    $name = "$(Get-IssueField $record 'name')"
+    $suites = @(Get-RegisteredSuites $record "tools\bugreports.json, $name")
+    if (-not $suites.Count) { throw "$name has no suite in tools\bugreports.json; nothing was run" }
+    foreach ($suite in $suites) { $suite | Add-Member -NotePropertyName Issues -NotePropertyValue @() }
+    return [pscustomobject]@{ Name = $name; Title = "$(Get-IssueField $record 'title')"; Issues = @(); GameBuilds = @(Get-IssueField $record 'gameBuilds' @()); Suites = $suites }
 }

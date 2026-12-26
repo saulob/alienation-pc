@@ -187,12 +187,12 @@ function Get-ValidationWarnings([string[]]$Lines) {
 
 # ---- the run
 
-# What a run covers: every suite, a filter or the suites of one or several issues.
-function New-ValidationSelection([string]$Filter, [int[]]$Issue, [int]$Selected, [int]$Available) {
+# What a run covers: every suite, a filter, or the suites registered for issues or for a bug report.
+function New-ValidationSelection([string]$Filter, [int[]]$Issue, [int]$Selected, [int]$Available, [string]$Report = '') {
     $issues = @($Issue | Where-Object { $_ })
-    $kind = if ($issues.Count) { 'issue' } elseif ($Filter) { 'filter' } else { 'full' }
-    $text = switch ($kind) { 'issue' { "issue$(if ($issues.Count -gt 1) { 's' }) $($issues -join ', ')" } 'filter' { "filter '$Filter'" } default { 'every suite' } }
-    return [pscustomobject]@{ Kind = $kind; Filter = $Filter; Issues = $issues; Selected = $Selected; Available = $Available; Partial = ($kind -ne 'full'); Text = $text }
+    $kind = if ($issues.Count) { 'issue' } elseif ($Report) { 'report' } elseif ($Filter) { 'filter' } else { 'full' }
+    $text = switch ($kind) { 'issue' { "issue$(if ($issues.Count -gt 1) { 's' }) $($issues -join ', ')" } 'report' { $Report } 'filter' { "filter '$Filter'" } default { 'every suite' } }
+    return [pscustomobject]@{ Kind = $kind; Filter = $Filter; Issues = $issues; Report = $Report; Registered = ($kind -in 'issue', 'report'); Selected = $Selected; Available = $Available; Partial = ($kind -ne 'full'); Text = $text }
 }
 
 function Format-IssueNumbers([int[]]$Numbers) { return @($Numbers | ForEach-Object { "#$_" }) -join ' ' }
@@ -474,7 +474,8 @@ function Get-ValidationFailureList {
 function Get-ValidationHeadline {
     $v = $script:Validation
     $issues = $v.Selection.Issues
-    if ($issues.Count) { return (@("$($v.State)  Issue$(if ($issues.Count -gt 1) { 's' }) $((Format-IssueNumbers $issues).Replace(' ', ', '))") + @(Get-ValidationPlatforms | ForEach-Object { "$($_.Name) $($_.State)" })) -join ' | ' }
+    $name = if ($issues.Count) { "Issue$(if ($issues.Count -gt 1) { 's' }) $((Format-IssueNumbers $issues).Replace(' ', ', '))" } else { $v.Selection.Report }
+    if ($name) { return (@("$($v.State)  $name") + @(Get-ValidationPlatforms | ForEach-Object { "$($_.Name) $($_.State)" })) -join ' | ' }
     $totals = Get-ValidationTotals
     $parts = @("$($v.State)  $($totals.passed)/$($totals.suites) suites")
     if ($totals.failures) { $parts += Format-Plural $totals.failures 'failure' }
@@ -580,7 +581,7 @@ function Get-ValidationJson {
         project = "$($v.Facts['Project'])"; version = "$($v.Facts['Version'])"; branch = "$($v.Facts['Branch'])"; commit = "$($v.Facts['Commit'])"; changes = "$($v.Facts['Changes'])"
         started = (& $time $v.Started); finished = (& $time $v.Finished); seconds = [Math]::Round($v.Clock.Elapsed.TotalSeconds, 2)
         command = (Protect-ValidationValue "$($v.Facts['Command'])"); environment = $environment
-        selection = [ordered]@{ kind = $v.Selection.Kind; filter = (Protect-ValidationValue $v.Selection.Filter); issue = $(if ($v.Selection.Issues.Count -eq 1) { $v.Selection.Issues[0] } else { $null }); issues = @($v.Selection.Issues)
+        selection = [ordered]@{ kind = $v.Selection.Kind; filter = (Protect-ValidationValue $v.Selection.Filter); issue = $(if ($v.Selection.Issues.Count -eq 1) { $v.Selection.Issues[0] } else { $null }); issues = @($v.Selection.Issues); report = $(if ($v.Selection.Report) { $v.Selection.Report } else { $null })
                                 selected = $v.Selection.Selected; available = $v.Selection.Available; partial = $v.Selection.Partial }
         totals = (Get-ValidationTotals)
         platforms = @(Get-ValidationPlatforms | ForEach-Object { [ordered]@{ name = $_.Name; result = $_.State } })
@@ -666,7 +667,7 @@ function Complete-Validation([switch]$Interrupted, [string[]]$Timing = @()) {
     $v.Finished = [datetime]::Now
     $v.Timing = @($Timing)
     $totals = Get-ValidationTotals
-    $incomplete = $v.Selection.Issues.Count -and $totals.passed -ne $totals.suites
+    $incomplete = $v.Selection.Registered -and $totals.passed -ne $totals.suites
     $v.State = if ($Interrupted) { 'INTERRUPTED' } elseif ($totals.failures -or $totals.notBuilt -or -not $totals.passed -or $incomplete) { 'FAIL' } else { 'PASS' }
     Write-ValidationText ("`n[{0:HH:mm:ss}] RESULT" -f $v.Finished) $false
     Write-ValidationText ((Get-ValidationReport -Full) -join "`n") $false
@@ -698,7 +699,7 @@ function Get-ValidationFinalLines([int]$Width = 0, [string]$LatestProblem = '') 
     if ($totals.notRun) { & $line "Not run  $(Format-Plural $totals.notRun 'suite')" 'Yellow' }
     if ($totals.skippedParts) { & $line "Skipped parts  $($totals.skippedParts)" 'Yellow' }
     foreach ($text in Get-ValidationIssueLines) { & $line $text $(if ($text.StartsWith('PASS')) { 'Green' } else { 'Red' }) }
-    if ($v.Selection.Issues.Count) { & $line "Checks $(Format-Number $totals.checks) | Mutations $($totals.mutationsDetected)/$($totals.mutations)" 'Gray' }
+    if ($v.Selection.Registered) { & $line "Checks $(Format-Number $totals.checks) | Mutations $($totals.mutationsDetected)/$($totals.mutations)" 'Gray' }
     if ($v.WriteProblem) { & $line "Log incomplete  $(Protect-ValidationValue $v.WriteProblem)" 'Yellow' }
     elseif ($LatestProblem) { & $line "latest\ not updated  $(Protect-ValidationValue $LatestProblem)" 'Yellow' }
     $log = if ($v.Directory) { Join-Path $v.Directory 'validation.log' } else { '' }

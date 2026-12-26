@@ -908,6 +908,11 @@ private:
             r = count >= 32 ? x(0) >> offset : (x(0) >> offset) & ((1u << count) - 1);
             break;
         }
+        case IR::Opcode::BitFieldSExtract: {
+            const u32 count = std::min(x(2), 32 - (x(1) & 31));
+            r = count == 0 ? 0 : u32(s32(x(0) << (32 - (x(1) & 31) - count)) >> (32 - count));
+            break;
+        }
         case IR::Opcode::SMin32:
             r = u32(std::min(s32(x(0)), s32(x(1))));
             break;

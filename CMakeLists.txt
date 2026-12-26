@@ -570,6 +570,38 @@ target_compile_definitions(aln-issue26-trace-tests PRIVATE ALN_SOURCE_DIR="${CMA
 target_compile_options(aln-issue26-trace-tests PRIVATE -Wall -Wextra)
 target_link_libraries(aln-issue26-trace-tests PRIVATE Threads::Threads)
 
+# The lost devices of version 0.3.0 (tools/test.ps1 -Filter BugReports01): the spawn loops those reports have besides issue
+# #26, a record copy that loses a range, what the crash trace says of the reports' submissions and a wait the loss ends;
+# each with generated copies with one change that the tests have to notice; not part of the default build.
+set(BUGREPORTS01_GENERATED ${CMAKE_BINARY_DIR}/generated/bugreports01)
+function(aln_bugreports01_mutants kind)
+    list(TRANSFORM ARGN PREPEND ${CMAKE_SOURCE_DIR}/)
+    add_custom_command(OUTPUT ${BUGREPORTS01_GENERATED}/${kind}_mutants.cpp
+        COMMAND ${CMAKE_COMMAND} -DKIND=${kind} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+                -DOUTPUT=${BUGREPORTS01_GENERATED}/${kind}_mutants.cpp
+                -P ${CMAKE_SOURCE_DIR}/tests/bugreports01_mutants.cmake
+        DEPENDS ${CMAKE_SOURCE_DIR}/tests/bugreports01_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/mutants.cmake ${ARGN}
+        COMMENT "Generating the BugReports01 counter-proofs (${kind})"
+        VERBATIM)
+endfunction()
+aln_bugreports01_mutants(spawn gpu/shadps4/shader_recompiler/ir/passes/spawn_loop_bound.cpp)
+aln_bugreports01_mutants(copy gpu/shadps4/video_core/buffer_cache/range_set.h)
+aln_bugreports01_mutants(trace gpu/shim/common/gpu_trace.h gpu/shim/common/gpu_trace.cpp)
+aln_bugreports01_mutants(wait gpu/shadps4/video_core/renderer_vulkan/vk_semaphore.h)
+
+add_executable(aln-bugreports01-shader-tests EXCLUDE_FROM_ALL tests/bugreports01_shader_tests.cpp
+    ${BUGREPORTS01_GENERATED}/spawn_mutants.cpp ${BUGREPORTS01_GENERATED}/copy_mutants.cpp)
+add_executable(aln-bugreports01-trace-tests EXCLUDE_FROM_ALL tests/bugreports01_trace_tests.cpp
+    ${BUGREPORTS01_GENERATED}/trace_mutants.cpp ${BUGREPORTS01_GENERATED}/wait_mutants.cpp)
+foreach(target aln-bugreports01-shader-tests aln-bugreports01-trace-tests)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(${target} PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
+        gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    target_link_libraries(${target} PRIVATE alngpu $<$<BOOL:${WIN32}>:onecore>)
+endforeach()
+target_compile_options(aln-bugreports01-trace-tests PRIVATE -Wall -Wextra)
+
 # Issues #25, #11 and #23 (tools/test.ps1 -Issue 25,11,23): the game's particle effects over a model of its effect manager
 # and of the renderer's threads, and its own particle shaders; what the three share is a target of its own. Each has
 # generated copies with one change that the tests have to notice; not part of the default build.

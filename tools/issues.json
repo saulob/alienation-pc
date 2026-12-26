@@ -31,6 +31,24 @@
       ]
     },
     {
+      "number": 8,
+      "title": "Crashes on the first mission (no log: nothing here confirms its cause)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports01-shader-tests",
+          "arguments": ["--first-mission"],
+          "description": "the spawn loops of the later device lost reports as a first mission meets them: on memory nothing wrote and on memory of an earlier attempt every lane ends; the loop shapes themselves",
+          "mutations": 26
+        },
+        {
+          "target": "aln-bugreports01-trace-tests",
+          "description": "what the log of such a crash holds now: every unfinished submission with its shaders and the last completed one",
+          "mutations": 3
+        }
+      ]
+    },
+    {
       "number": 11,
       "title": "Remnant artifacting upon picking up items",
       "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],

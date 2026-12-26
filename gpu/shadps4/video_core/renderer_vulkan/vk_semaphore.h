@@ -71,8 +71,14 @@ void WaitForTick(TimelineTicks& ticks, Common::DeviceLost::Monitor& monitor,
     }
     Common::GpuTrace::Record(Common::GpuTrace::Event::BlockingWait, tick,
                              ticks.gpu_tick.load(std::memory_order_relaxed), u64(timeline));
-    const s32 result =
-        WaitWhileHealthy(monitor, Operation::WaitSemaphores, "semwait", tick, timeline, wait_once);
+    // A lost device reports the tick it had reached when this wait last looked, not when it began.
+    const s32 result = WaitWhileHealthy(monitor, Operation::WaitSemaphores, "semwait", tick, timeline, [&] {
+        const s32 slice = static_cast<s32>(wait_once());
+        if (slice == Timeout) {
+            RefreshKnownTick(ticks, monitor, timeline, read_counter, fail);
+        }
+        return slice;
+    });
     if (result != Success) {
         fail("semwait", result, tick);
     }

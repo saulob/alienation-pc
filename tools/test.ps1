@@ -61,6 +61,8 @@ Lists the suites by section and exits; nothing is built, run or logged.
 
 .PARAMETER Filter
 Runs only the suites whose section, name or description contains this text. The run is marked as partial.
+The whole name of a bug report or of a group of them that tools\bugreports.json registers (-Filter ALN-G88X4L, -Filter
+BugReports01) runs its suites on Windows and Linux, with the rules of -Issue.
 
 .PARAMETER Issue
 Runs only the suites tools\issues.json registers for this issue number, on Windows and as native programs in the WSL
@@ -109,14 +111,19 @@ $clock = [System.Diagnostics.Stopwatch]::StartNew()
 $showDetail = $Detail -or $VerbosePreference -eq 'Continue'
 $VerbosePreference = 'SilentlyContinue'
 if ($Build -and $NoBuild) { Stop-Tool '-Build and -NoBuild cannot be used together.' }
-$issueRecord = $null
+$registered = $null
+$reportName = ''
 $issueNumbers = @()
 if ($PSBoundParameters.ContainsKey('Issue')) {
     if ($Filter -or $Release) { Stop-Tool '-Issue already names its suites: it cannot be used together with -Filter or -Release.' }
     try {
         $issueNumbers = @(ConvertTo-IssueNumbers $Issue)
-        $issueRecord = Get-RegisteredIssues (Join-Path $PSScriptRoot 'issues.json') $issueNumbers
+        $registered = Get-RegisteredIssues (Join-Path $PSScriptRoot 'issues.json') $issueNumbers
     } catch { Stop-Tool $_.Exception.Message }
+} elseif ($Filter) {
+    try { $registered = Get-RegisteredReport (Join-Path $PSScriptRoot 'bugreports.json') $Filter } catch { Stop-Tool $_.Exception.Message }
+    if ($registered) { $reportName = $Filter = $registered.Name }
+    if ($reportName -and $Release) { Stop-Tool "-Filter $reportName already names its suites: it cannot be used together with -Release." }
 }
 $root = $script:RepoRoot
 $buildDir = if (-not $BuildDir) { Join-Path $root 'build\cmake\clang64' } elseif ([IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $root $BuildDir }
@@ -223,6 +230,8 @@ Add-Exes $s @(
     , @('aln-spawn-loop-bound-tests', 'issue #10: every particle spawn loop (one GDS append per index, all writes under the append budget, counters that only grow) stops appending once its budget is spent: normal emitters keep every particle, slot and counter value; saturated, infinite, NaN, negative and extreme emitters finish within budget + 2 appends per lane with the original counter value; near-miss loops are untouched; a bounded loop is printed to the normal log; SPIR-V cached before the bound is never preloaded or warmed up; ALN-GNXP8B: the GDS compute shader cache revision named once; ALN-9GRNM5: a loop with several unconditional appends to one GDS counter under one budget (cs 0x8cdf3073 appends twice per particle) is bounded exactly like one append, counter, writes and slots unchanged, other counters or budgets and loops a constant already caps are left alone; the real cs 0x8cdf3073 decoded from each prepared build''s stream.dat (1.06 and the Asian 1.00; absent from the European 1.00) runs lane by lane before and after the bound over emitters from none to saturated and a counter at the capacity, with partial waves, two waves, interleaved lanes and a counter passing 2^32, comparing counter, writes, slots and particle contents; skipped, and said so, without the prepared game data; FLICKER-C8F261: the real cs 0x7e147ee8 and cs 0x1016fb25 (the two Wave64 ballot warnings of an NVIDIA run) run lane by lane under the native 64-lane ballot and a 32-lane subgroup-local one with every store and counter identical, and with the spawn-loop bound applied; ALN-Q57YTZ: the report''s five spawners stay bounded in each build that carries them, and the four warned shaders'' production subgroup-32 translation matches the native 64-lane run over emitters and image samples; ALN-P4LV6G: the five Ark Ship post-process compute shaders decoded from the prepared build write storage images, keep read-only buffers, and carry no GDS append, GDS shared memory, buffer store or shared loop, so the r3 and Wave64 cache revisions do not cover them')
     , @('aln-issue26-shader-tests', 'issue #26: spawn loops whose append is conditional or whose random state leaves the loop end once the pool is spent and the lane alone wants more than the whole pool, with every record, slot and budget test of the original and trips up to 2^32; pads and counts read back in order when a 64-thread wave is two 32-lane subgroups; the lost submission''s 40 compute shaders classified in each prepared build, and the report''s two spawners cs 0x2d04be9f and 0x4855a58e run lane by lane over records nobody wrote and over the ones their writer produces; a loop also ends when no draw can meet its condition (zero, one, infinity, NaN) or its random state repeats without an append, while a lane that waits 460 draws keeps every iteration; the SPIR-V orders both appends of a group and no barrier is placed after a return or in a loop; a CP DMA fill or copy in guest memory waits only for pending uploads of its range; 30 counter-proofs (copies of the source with one mistake) are noticed, each by a check the source itself passes and with the symptom of its mistake')
     , @('aln-issue26-trace-tests', 'issue #26: the GPU crash trace keeps up to 128 dispatches of an unfinished submission in order (tick 5377833 with its 40 shaders, 129 with one omitted, 1000 around the ring), marks indirect ones with their argument address, those after a barrier and the SPIR-V revision, keeps the earliest unfinished submission and separate timelines, under a tenth of the report; 8 counter-proofs are noticed')
+    , @('aln-bugreports01-shader-tests', 'BugReports01 (ALN-G88X4L, ALN-MQ2MMS, ALN-UT46H3, ALN-Q9NHM3, ALN-Z4QR4W): particle spawn loops with several pools (cs 0x00ef4d71, 0x5c7533ee), decided by their index (0x75b5dfe2, 0x878fd566, 0x262174e9), nested or with a standing index (0x71a55369) and placed only where the depth buffer shows a surface (0xde5cc361) end on records with huge, infinite, negative or old values and keep every record, slot, counter, iteration and random state of ordinary ones, with free, nearly spent and spent pools, in several lane orders and as two 32-lane subgroups; a record torn by the address range loss of issue #13 is endless without the passes and ends with them; the compute shaders the five logs name in each prepared build; 26 counter-proofs are noticed')
+    , @('aln-bugreports01-trace-tests', 'BugReports01: the GPU crash trace names the shaders of every unfinished submission of the five logs, also those between the first and the last one, counts what it leaves out, and a device lost during a wait names the submission the GPU had reached, not the one known when the wait began; a simulated loss still counts waits; 3 counter-proofs are noticed')
     , @('aln-issue25-particle-lifetime-tests', 'issue #25: blood, a COMBUSTOR''s death, gore and artillery smoke over a model of the game''s effect manager and of the renderer''s threads draw in every frame what the console draws, at 30 and 60 Hz, started again 1 to 24 frames later, with pools below, at and past their limit and over two hours; the game''s own particle shaders of each prepared build keep, move, fade and drop their particles as the original code does; 4 counter-proofs are noticed')
     , @('aln-issue11-pickup-residue-tests', 'issue #11: the glows, lights and trails of loot and ammo end with the pickup, also when the next one takes its slot, several go at once, a mission ends or a checkpoint returns, and leave no buffers behind over two hours; the game''s own pickup shaders of each prepared build draw nothing for a pickup that is gone; 4 counter-proofs are noticed')
     , @('aln-issue23-transient-lighting-tests', 'issue #23: muzzle flashes, side flashes, shells and impact sparks of single shots, bursts and automatic fire end as on the console, a shot 1 to 30 frames later brings nothing of the last one back, and two hours of shooting leave no buffers behind; the game''s own flash, flare, shell and bullet trail shaders of each prepared build; 2 counter-proofs are noticed')
@@ -392,17 +401,18 @@ $allSuites = $suites.ToArray()
 if ($Filter) {
     $suites = New-Object System.Collections.Generic.List[object] (, @($suites | Where-Object { "$($_.Section) $($_.Name) $($_.Description)" -like "*$Filter*" }))
 }
-if ($issueRecord) {
-    $gameBuilds = $issueRecord.GameBuilds
+if ($registered) {
+    $gameBuilds = $registered.GameBuilds
     $suites = New-Object System.Collections.Generic.List[object]
-    foreach ($row in $issueRecord.Suites) {
+    foreach ($row in $registered.Suites) {
         $label = (@($row.Arguments | ForEach-Object { " $_" }) -join '') + " ($($row.Platform))"
         Add-Suite $row.Platform $(if ($row.Platform -eq 'Linux') { 'linux' } else { 'exe' }) $row.Target $row.Description @{ Label = $label; Args = $row.Arguments; MinChecks = $row.MinChecks; Mutations = $row.Mutations; Platform = $row.Platform; Issues = $row.Issues }
     }
 }
 
 if ($List) {
-    if ($issueRecord) { foreach ($record in $issueRecord.Issues) { Write-Host "Issue #$($record.Number): $($record.Title)" } }
+    if ($reportName) { Write-Host "${reportName}: $($registered.Title)" }
+    elseif ($registered) { foreach ($record in $registered.Issues) { Write-Host "Issue #$($record.Number): $($record.Title)" } }
     foreach ($group in ($suites | Group-Object Section | Sort-Object { $suites.IndexOf($_.Group[0]) })) {
         Write-Host "==> $($group.Name)" -ForegroundColor Cyan
         foreach ($suite in $group.Group) {
@@ -587,6 +597,11 @@ function Test-Coverage {
     foreach ($record in (Read-IssueRegistry (Join-Path $PSScriptRoot 'issues.json')).Keys) {
         foreach ($row in (Get-RegisteredIssue (Join-Path $PSScriptRoot 'issues.json') $record).Suites) {
             if ($runTargets -notcontains $row.Target) { return New-Result 1 @("tools\issues.json, issue #${record}: $($row.Target) is not run by tools\test.ps1") }
+        }
+    }
+    foreach ($record in (Read-ReportRegistry (Join-Path $PSScriptRoot 'bugreports.json')).Keys) {
+        foreach ($row in (Get-RegisteredReport (Join-Path $PSScriptRoot 'bugreports.json') $record).Suites) {
+            if ($runTargets -notcontains $row.Target) { return New-Result 1 @("tools\bugreports.json, ${record}: $($row.Target) is not run by tools\test.ps1") }
         }
     }
     $summary = if ($known.Count) { "$($known.Count - $excluded.Count) CMake test targets, all run" } else { 'test scripts and sources all run' }
@@ -1050,7 +1065,7 @@ $coreOnlySkips = New-Object System.Collections.Generic.List[object]
 
 $historyPath = if ($env:ALN_TEST_HISTORY) { $env:ALN_TEST_HISTORY } else { Join-Path $root 'build\test-history\timings.json' }
 $validationRoot = if ($env:ALN_VALIDATION_ROOT) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:ALN_VALIDATION_ROOT) } else { Join-Path $root 'build\logs\validation' }
-$selection = New-ValidationSelection $Filter $issueNumbers $suites.Count $(if ($issueRecord) { $suites.Count } else { $allSuites.Count })
+$selection = New-ValidationSelection $Filter $issueNumbers $suites.Count $(if ($registered) { $suites.Count } else { $allSuites.Count }) $reportName
 $variant = Get-RunVariant ([bool]$SkipGameData) ([bool]$Packages) ([bool]$DlcPackages)
 $runKey = Get-RunKey $Filter $suites.Count ($variant + (Get-ShellVariant @($suites | Where-Object { $_.Kind -eq 'script' } | ForEach-Object { $_.Options['Host'].HistoryLabel }))) $issueNumbers
 $script:History = New-TestHistory $historyPath
@@ -1100,11 +1115,11 @@ try {
     if ($snapshot.Code -ne 0) { $script:TreeStopped = $true; throw "Cannot capture initial working tree: $($snapshot.Lines -join ' ')" }
     Write-Validation $snapshot.Lines
 
-    if ($issueRecord -and $gameBuilds.Count) {
+    if ($registered -and $gameBuilds.Count) {
         $data = Test-GameData
         Write-Validation $data.Lines
         if ($data.Code -ne 0) {
-            $needed = @($issueRecord.Issues | Where-Object { @(Get-MissingGameFiles $_.GameBuilds).Count } | ForEach-Object { $_.Number })
+            $needed = @($registered.Issues | Where-Object { @(Get-MissingGameFiles $_.GameBuilds).Count } | ForEach-Object { $_.Number })
             Add-ValidationProblem 'prepared game builds' (@($data.Lines | ForEach-Object { $_.Trim() }) -join ' ') -Issues $needed
         }
     }
