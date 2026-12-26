@@ -95,15 +95,21 @@ inline Scene AtRate(u32 rate, Scene scene) {
 constexpr u32 SessionRate = 30;
 constexpr u32 SessionCycle = 600; // frames after which the session repeats itself
 
+inline std::vector<u32> SessionCheckpoints() {
+    std::vector<u32> frames;
+    for (const u32 minutes : {5u, 15u, 30u, 60u, 120u}) {
+        frames.push_back(minutes * 60 * SessionRate - 1);
+    }
+    return frames;
+}
+
 /// Two hours of the same activity: at every checkpoint, always the idle end of a cycle, nothing may be left of it and the
 /// memory in use may not have grown.
-inline void CheckLongSession(const std::string& name, Scene scene) {
+inline Outcome CheckLongSession(const std::string& name, Scene scene, std::vector<u32> checkpoints = SessionCheckpoints()) {
     scene.dt = 1.0f / SessionRate;
     scene.frames = 120 * 60 * SessionRate;
     scene.first_position = (u64{1} << 32) - 100'000;
-    for (const u32 minutes : {5u, 15u, 30u, 60u, 120u}) {
-        scene.checkpoints.push_back(minutes * 60 * SessionRate - 1);
-    }
+    scene.checkpoints = std::move(checkpoints);
     const Outcome out = Production(scene);
     const CheckedInput input(name + ", two hours");
     CHECK(out.particles_drawn > scene.frames / SessionCycle);
@@ -118,6 +124,7 @@ inline void CheckLongSession(const std::string& name, Scene scene) {
                    std::to_string(at.memory_bytes) + " bytes instead of " +
                        std::to_string(out.checkpoints.front().memory_bytes));
     }
+    return out;
 }
 
 } // namespace Effects

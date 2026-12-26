@@ -143,7 +143,8 @@ try {
     Check ($lot.Name -ceq 'BugReports01' -and $lot.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "BugReports01 has exactly its suites, on both platforms: $($names -join '|')"
     Check ($lot.Suites[0].Mutations -eq $written['spawn'] + $written['copy'] -and $lot.Suites[1].Mutations -eq $written['trace'] + $written['wait']) "with as many counter-proofs as the generator writes: $($lot.Suites[0].Mutations) and $($lot.Suites[1].Mutations)"
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin 'BugReports01', 'Wave64Ballot' } | Sort-Object)
+    $second = 'ALN-93LGF5', 'ALN-F7ALZY', 'ALN-SWWCCQ', 'ALN-DWGVBQ', 'ALN-YYXTWD'
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'Wave64Ballot') + $second) } | Sort-Object)
     Check ($tickets.Count -eq 5 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
@@ -159,6 +160,37 @@ try {
         Check ($cmake.Contains("add_executable($target ") -and $gate -match "(?:@\(|'exe' )'$target'" -and $linux -match "[( ]$target[ )]") "bug reports: $target is a CMake target of both full test runs"
     }
     Check ((Read-Text (Join-Path $root 'tests\spawn_loop_bound_tests.cpp')).Contains('"--bugreports01"') -and $shaders.Contains('"--first-mission"')) 'their programs take the selectors'
+    # --- the second lot: effects that stay or end too soon, and enemies out of sight
+    $written = @{}
+    foreach ($part in ($effects -split '(?m)^(?:else)?if\(KIND STREQUAL ' | Select-Object -Skip 1)) { $written[($part -split '"')[1]] = [regex]::Matches($part, '(?m)^    mutant\(').Count }
+    $sources = @{ 'aln-bugreports02-effects-tests' = Read-Text (Join-Path $root 'tests\bugreports02_effect_tests.cpp'); 'aln-bugreports02-phasing-tests' = Read-Text (Join-Path $root 'tests\bugreports02_phasing_tests.cpp') }
+    $proofs = @(foreach ($target in $sources.Keys) {
+            foreach ($table in 'EffectProof EffectProofs', 'MetadataProof MetadataProofs', 'ScriptProof Proofs') {
+                $rows = [regex]::Match(($sources[$target] -replace "`r"), "(?ms)^const $table\[\] = \{\n(.*?)^\};").Groups[1].Value
+                foreach ($row in [regex]::Matches($rows, '(?ms)^    \{\{+"([a-z0-9-]+)", (.*?)\},\n(?=    \{|\z)')) {
+                    $part = if ($table -like 'Metadata*') { 'AlarmsAndSmoke' } else { [regex]::Match($row.Groups[2].Value, '\b(Items|Growth|AlarmsAndSmoke|Unseen|Vanishing)\b').Value }
+                    [pscustomobject]@{ Target = $target; Kind = $table; Id = $row.Groups[1].Value; Part = $part }
+                }
+            }
+        })
+    $group = Get-RegisteredReport $reports 'bugreports02'
+    $names = Get-SuiteNames $group.Suites
+    $targets = 'aln-bugreports02-effects-tests', 'aln-bugreports02-phasing-tests', 'aln-issue11-pickup-residue-tests', 'aln-issue23-transient-lighting-tests', 'aln-issue25-particle-lifetime-tests', 'aln-particle-effects-common-tests', 'aln-issue13-memory-coherence-tests'
+    Check ($group.Name -ceq 'BugReports02' -and $group.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "BugReports02 has exactly its suites, on both platforms: $($names -join '|')"
+    foreach ($place in 0, 1) { Check ($group.Suites[$place].Mutations -gt 0 -and $group.Suites[$place].Mutations -eq @($proofs | Where-Object { $_.Target -eq $targets[$place] }).Count) "$($targets[$place]) counts each of its counter-proofs: $($group.Suites[$place].Mutations)" }
+    foreach ($table in @{ 'EffectProof EffectProofs' = 'bugreports02'; 'MetadataProof MetadataProofs' = 'metadata' }.GetEnumerator()) { Check (@($proofs | Where-Object { $_.Kind -eq $table.Key } | ForEach-Object { $_.Id } | Sort-Object -Unique).Count -eq $written[$table.Value]) "each changed copy of '$($table.Value)' has a check: $($written[$table.Value])" }
+    $parts = @{ 'ALN-93LGF5' = 'Items'; 'ALN-F7ALZY' = 'Growth'; 'ALN-SWWCCQ' = 'AlarmsAndSmoke'; 'ALN-DWGVBQ' = 'Unseen'; 'ALN-YYXTWD' = 'Vanishing' }
+    $union = @()
+    foreach ($ticket in $second) {
+        $alone = Get-RegisteredReport $reports $ticket.ToLowerInvariant()
+        $own = @($alone.Suites | Where-Object { $sources.ContainsKey($_.Target) })
+        $expected = @($proofs | Where-Object { $_.Part -eq $parts[$ticket] }).Count
+        Check ($alone.Name -ceq $ticket -and $own.Count -eq 2 -and @($own | Where-Object { ($_.Arguments -join ' ') -cne "--report $ticket" -or $_.Mutations -ne $expected -or -not $sources[$_.Target].Contains('{"' + $ticket + '", ' + $parts[$ticket] + '}') }).Count -eq 0) "$ticket runs its own part of one suite with its $expected counter-proofs: $((Get-SuiteNames $own) -join '|')"
+        $union += @($alone.Suites | ForEach-Object { "$($_.Platform) $($_.Target)" })
+    }
+    Check ((@($union | Sort-Object -Unique) -join '|') -eq (@($names | Sort-Object) -join '|')) 'and the lot is the union of the five, each suite once'
+    foreach ($ticket in 'ALN-DWGVBQ', 'ALN-YYXTWD') { Check (@(Get-SuiteNames (Get-RegisteredReport $reports $ticket).Suites).Count -eq 2) "$ticket, about enemies, runs no particle suite" }
+
     # --- the 64-lane masks
     $proofs = Read-Text (Join-Path $root 'tests\wave64_ballot_mutants.cmake')
     $written = [regex]::Matches($proofs, '(?m)^    mutant\(').Count

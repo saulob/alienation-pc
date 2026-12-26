@@ -926,6 +926,10 @@ protected:
         case IR::Opcode::SMin32:
             r = u32(std::min(s32(x(0)), s32(x(1))));
             break;
+        case IR::Opcode::SMedTri32:
+            r = u32(std::max(std::min(s32(x(0)), s32(x(1))),
+                             std::min(std::max(s32(x(0)), s32(x(1))), s32(x(2)))));
+            break;
         case IR::Opcode::SLessThan32:
             r = s32(x(0)) < s32(x(1));
             break;

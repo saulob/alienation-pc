@@ -304,6 +304,11 @@ public:
         return false;
     }
 
+    /// The memory holds something else now.
+    void ForgetMeta(VAddr address) {
+        surface_metas.erase(address);
+    }
+
     /// Updates the state of a slice of the specified metadata surface.
     bool TouchMeta(VAddr address, u32 slice, bool is_clear) {
         auto it = surface_metas.find(address);

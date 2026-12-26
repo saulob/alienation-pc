@@ -37,6 +37,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/texture_cache/image_view.h"
+#include "video_core/texture_cache/metadata_dispatch.h"
 #include "video_core/texture_cache/texel_readback.h"
 #include "video_core/texture_cache/texture_cache.h"
 
@@ -1860,8 +1861,13 @@ void Rasterizer::JoinBindHelper(void* context) {
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
-    if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
-        IsComputeImageClear(pipeline)) {
+    using Count = AlnVisualDiag::Count;
+    const auto replaced = IsComputeImageCopy(pipeline)    ? Count::ReplacedImageCopies
+                          : IsComputeMetaClear(pipeline)  ? Count::ReplacedMetadataClears
+                          : IsComputeImageClear(pipeline) ? Count::ReplacedImageClears
+                                                          : Count::Num;
+    if (replaced != Count::Num) {
+        AlnVisualDiag::Add(replaced);
         return false;
     }
 
@@ -2321,31 +2327,12 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
     // intended to be consumed and in such rare cases (e.g. HTile introspection, CRAA) we
     // will need its full emulation anyways.
     const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
-
-    // Assume if a shader reads metadata, it is a copy shader.
-    for (const auto& desc : info.buffers) {
-        const VAddr address = desc.GetSharp(info).base_address;
-        if (!desc.IsSpecial() && !desc.is_written && texture_cache.IsMeta(address)) {
-            return false;
-        }
+    const auto address_of = [&info](const Shader::BufferResource& desc) { return desc.GetSharp(info).base_address; };
+    const auto kind = VideoCore::NoteMetadataDispatch(info, address_of, texture_cache);
+    if (kind == VideoCore::MetadataDispatch::Reused) {
+        AlnVisualDiag::Add(AlnVisualDiag::Count::MetadataReused);
     }
-
-    // Metadata surfaces are tiled and thus need address calculation to be written properly.
-    // If a shader wants to encode HTILE, for example, from a depth image it will have to compute
-    // proper tile address from dispatch invocation id. This address calculation contains an xor
-    // operation so use it as a heuristic for metadata writes that are probably not clears.
-    if (!info.has_bitwise_xor) {
-        // Assume if a shader writes metadata without address calculation, it is a clear shader.
-        for (const auto& desc : info.buffers) {
-            const VAddr address = desc.GetSharp(info).base_address;
-            if (!desc.IsSpecial() && desc.is_written && texture_cache.ClearMeta(address)) {
-                // Assume all slices were updates
-                LOG_TRACE(Render_Vulkan, "Metadata update skipped");
-                return true;
-            }
-        }
-    }
-    return false;
+    return kind == VideoCore::MetadataDispatch::Clear;
 }
 
 bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {

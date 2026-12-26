@@ -142,6 +142,162 @@
           "mutations": 1
         }
       ]
+    },
+    {
+      "name": "BugReports02",
+      "title": "Visual effects and enemies out of sight: ALN-93LGF5, ALN-F7ALZY, ALN-SWWCCQ, ALN-DWGVBQ and ALN-YYXTWD (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports02-effects-tests",
+          "description": "fights in which alarms, blood, artillery, shots and pickups share pages draw what the console draws, also after a restart, with late copies and over two hours; dispatches over the metadata of released surfaces run; the effect values of the log",
+          "mutations": 12,
+          "minChecks": 1630
+        },
+        {
+          "target": "aln-bugreports02-phasing-tests",
+          "description": "the Phasing Mutant's own code of each prepared build, before and after the port's script patches: when it glows, vanishes and comes back, and that other enemies never do",
+          "mutations": 5,
+          "minChecks": 82
+        },
+        {
+          "target": "aln-issue11-pickup-residue-tests",
+          "description": "issue #11: glows, lights and trails end with the pickup, also when its slot is taken again; the pickup shaders of each prepared build",
+          "mutations": 4
+        },
+        {
+          "target": "aln-issue23-transient-lighting-tests",
+          "description": "issue #23: flashes, shells and sparks of single shots, bursts and automatic fire end as on the console and never come back; the flash and shell shaders of each prepared build",
+          "mutations": 2
+        },
+        {
+          "target": "aln-issue25-particle-lifetime-tests",
+          "description": "issue #25: blood, gore and smoke are drawn for their whole lifetime; the particle shaders of each prepared build",
+          "mutations": 4
+        },
+        {
+          "target": "aln-particle-effects-common-tests",
+          "description": "the guest keeps the newest dispatch arguments and reads guest memory only when no queued packet still writes it, in every order of the events",
+          "mutations": 8
+        },
+        {
+          "target": "aln-issue13-memory-coherence-tests",
+          "description": "issue #13: particle arguments and counters stay right beside guest writes to the same pages, in the renderer's own functions",
+          "mutations": 20,
+          "minChecks": 670
+        }
+      ]
+    },
+    {
+      "name": "ALN-93LGF5",
+      "title": "Weapons and items keep flashing after they are collected (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports02-effects-tests",
+          "arguments": ["--report", "ALN-93LGF5"],
+          "description": "items collected in a fight and before a restart leave nothing on the screen",
+          "mutations": 2,
+          "minChecks": 150
+        },
+        {
+          "target": "aln-issue11-pickup-residue-tests",
+          "description": "issue #11: glows, lights and trails end with the pickup, also when its slot is taken again; the pickup shaders of each prepared build",
+          "mutations": 4
+        },
+        {
+          "target": "aln-particle-effects-common-tests",
+          "description": "the guest keeps the newest dispatch arguments and reads guest memory only when no queued packet still writes it, in every order of the events",
+          "mutations": 8
+        }
+      ]
+    },
+    {
+      "name": "ALN-F7ALZY",
+      "title": "Shots, weapons and items leave effects that pile up over a session (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports02-effects-tests",
+          "arguments": ["--report", "ALN-F7ALZY"],
+          "description": "two hours of alarms and shots cost the same work every ten seconds and leave no effect behind",
+          "mutations": 3,
+          "minChecks": 1090
+        },
+        {
+          "target": "aln-issue11-pickup-residue-tests",
+          "description": "issue #11: glows, lights and trails end with the pickup, also when its slot is taken again; the pickup shaders of each prepared build",
+          "mutations": 4
+        },
+        {
+          "target": "aln-issue23-transient-lighting-tests",
+          "description": "issue #23: flashes, shells and sparks of single shots, bursts and automatic fire end as on the console and never come back; the flash and shell shaders of each prepared build",
+          "mutations": 2
+        },
+        {
+          "target": "aln-particle-effects-common-tests",
+          "description": "the guest keeps the newest dispatch arguments and reads guest memory only when no queued packet still writes it, in every order of the events",
+          "mutations": 8
+        }
+      ]
+    },
+    {
+      "name": "ALN-SWWCCQ",
+      "title": "Red marks stay in the air and artillery smoke goes too soon (version 0.3.0, Linux)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports02-effects-tests",
+          "arguments": ["--report", "ALN-SWWCCQ"],
+          "description": "the marks over alarmed enemies end with their lifetime and never return with the next alarm, artillery smoke lasts, counts 1 to 12 frames late leave nothing behind; the alarm's shaders of each prepared build on 32 and 64-lane subgroups",
+          "mutations": 7,
+          "minChecks": 380
+        },
+        {
+          "target": "aln-issue25-particle-lifetime-tests",
+          "description": "issue #25: blood, gore and smoke are drawn for their whole lifetime; the particle shaders of each prepared build",
+          "mutations": 4
+        },
+        {
+          "target": "aln-particle-effects-common-tests",
+          "description": "the guest keeps the newest dispatch arguments and reads guest memory only when no queued packet still writes it, in every order of the events",
+          "mutations": 8
+        },
+        {
+          "target": "aln-issue13-memory-coherence-tests",
+          "description": "issue #13: particle arguments and counters stay right beside guest writes to the same pages, in the renderer's own functions",
+          "mutations": 20,
+          "minChecks": 670
+        }
+      ]
+    },
+    {
+      "name": "ALN-DWGVBQ",
+      "title": "Enemies that are not seen until they are close (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports02-phasing-tests",
+          "arguments": ["--report", "ALN-DWGVBQ"],
+          "description": "which enemies the game itself hides, and from which distance, on each prepared build; FSR 1 does not run at 1920x1080 on 1920x1080",
+          "mutations": 2,
+          "minChecks": 61
+        }
+      ]
+    },
+    {
+      "name": "ALN-YYXTWD",
+      "title": "Enemies glow white and vanish in the first seconds of a video (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports02-phasing-tests",
+          "arguments": ["--report", "ALN-YYXTWD"],
+          "description": "the glow, the step in which it vanishes, the way it comes back and the effect of a hit, at 30, 60 and 120 frames a second",
+          "mutations": 3,
+          "minChecks": 48
+        }
+      ]
     }
   ]
 }

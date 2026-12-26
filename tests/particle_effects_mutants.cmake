@@ -1,5 +1,7 @@
-# Counter-proofs of issues #25, #11 and #23 and of what they share (mutants.cmake), written to the build folder.
-#   cmake -DKIND=issue25|issue11|issue23|common -DSOURCE_DIR=... -DOUTPUT=... -P particle_effects_mutants.cmake
+# Counter-proofs of issues #25, #11 and #23, of what they share and of BugReports02 (mutants.cmake), written to the build
+# folder.
+#   cmake -DKIND=issue25|issue11|issue23|common|bugreports02|metadata -DSOURCE_DIR=... -DOUTPUT=...
+#         -P particle_effects_mutants.cmake
 cmake_minimum_required(VERSION 3.20)
 include(${CMAKE_CURRENT_LIST_DIR}/mutants.cmake)
 
@@ -98,8 +100,54 @@ elseif(KIND STREQUAL "common")
     mutant(finished-writes-never-let-go
         "        std::erase_if(writes, [&](const Write& write) { return reached(write.position); });\n"
         "        static_cast<void>(reached);\n        ::MutationReached();\n")
+elseif(KIND STREQUAL "bugreports02")
+    change_args_mirror()
+    mutant(group-counts-never-reach-the-guest
+        "it->second.written = true;"
+        "it->second.written = !::MutationReached();")
+    mutant(last-arguments-of-a-batch-lost
+        "for (size_t index = 0; index < batch->size(); ++index) {"
+        "for (size_t index = 0; index + (::MutationReached() ? 1 : 0) < batch->size(); ++index) {")
+    change_pending_writes()
+    mutant(write-noted-before-its-packet
+        "in_packet ? Unposted : head;"
+        "in_packet && !::MutationReached() ? Unposted : head;")
+    mutant(repeated-write-keeps-its-first-position
+        "                write.position = position;\n                return;"
+        "                ::MutationReached();\n                return;")
+elseif(KIND STREQUAL "metadata")
+    set(HEAD "#include \"bugreports02_metadata.h\"\n")
+    set(DECLARATION "Metadata::Variant MetadataMutants")
+    set(COUNTER "MetadataMutantCount")
+    read_source(gpu/shadps4/video_core/texture_cache/metadata_dispatch.h SOURCE)
+    change("${SOURCE}" 1 "#pragma once\n" "" "metadata_dispatch.h" SOURCE)
+    set(NAMESPACE "VideoCore")
+    set(ENTRY "&Metadata::Dispatch<VideoCore_@NAME@::Classifier>")
+    set(AFTER_COPY "namespace VideoCore_@NAME@ {
+struct Classifier {
+    static bool Runs(const auto& info, auto&& address_of, auto& surfaces) {
+        return NoteMetadataDispatch(info, address_of, surfaces) != MetadataDispatch::Clear;
+    }
+};
+}
+")
+    mutant(dispatch-with-other-results-dropped
+        "return other_results ? MetadataDispatch::Reused : MetadataDispatch::Clear;"
+        "return other_results && !::MutationReached() ? MetadataDispatch::Reused : MetadataDispatch::Clear;")
+    mutant(append-counter-not-a-result
+        "other_results |= desc.buffer_type == Shader::BufferType::GdsBuffer;"
+        "other_results |= desc.buffer_type == Shader::BufferType::GdsBuffer && !::MutationReached();")
+    mutant(released-surface-keeps-its-metadata
+        "            surfaces.ForgetMeta(address_of(desc));"
+        "            ::MutationReached();")
+    mutant(clear-not-tracked
+        "            surfaces.ClearMeta(address_of(desc));"
+        "            ::MutationReached();")
+    mutant(encoder-taken-for-a-clear
+        "if (info.has_bitwise_xor) {"
+        "if (info.has_bitwise_xor && !::MutationReached()) {")
 else()
-    message(FATAL_ERROR "KIND must be issue25, issue11, issue23 or common")
+    message(FATAL_ERROR "KIND must be issue25, issue11, issue23, common, bugreports02 or metadata")
 endif()
 
 file(WRITE "${OUTPUT}" "// Written by tests/particle_effects_mutants.cmake.\n${HEAD}\n${COPIES}\

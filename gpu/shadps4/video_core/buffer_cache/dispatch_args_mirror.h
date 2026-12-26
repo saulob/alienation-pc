@@ -35,6 +35,11 @@ public:
         }
     }
 
+    /// How many arguments the GPU was given lately.
+    [[nodiscard]] u64 Known() const {
+        return known.size();
+    }
+
     /// Takes the arguments written since the last call. `take(address)` records a copy, or returns false when the GPU no
     /// longer owns the memory. Null when there is nothing to copy.
     template <typename Take>

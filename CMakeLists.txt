@@ -269,14 +269,22 @@ target_compile_options(aln-exit-game-menu-tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aln-exit-game-menu-tests PRIVATE ZLIB::ZLIB)
 
 # The PlayStation Store shortcut removal on each prepared build's real bytecode (tools/test.ps1); not part of the default build.
-add_executable(aln-unx-assignments-tests EXCLUDE_FROM_ALL tests/unx_assignments_script_tests.cpp launcher/unx_assignments_script.c
-    launcher/room_leave_script.c launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c launcher/store_shortcut_script.c
-    src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp)
-set_target_properties(aln-unx-assignments-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_include_directories(aln-unx-assignments-tests PRIVATE src launcher)
-target_compile_definitions(aln-unx-assignments-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-target_compile_options(aln-unx-assignments-tests PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(aln-unx-assignments-tests PRIVATE ZLIB::ZLIB)
+add_executable(aln-unx-assignments-tests EXCLUDE_FROM_ALL tests/unx_assignments_script_tests.cpp)
+# BugReports02 (tools/test.ps1): the Phasing Mutant's own code on each prepared build, as the game has it and with every
+# script patch of a game start.
+add_executable(aln-bugreports02-phasing-tests EXCLUDE_FROM_ALL tests/bugreports02_phasing_tests.cpp)
+target_include_directories(aln-bugreports02-phasing-tests PRIVATE tests gpu/shim)
+foreach(target aln-unx-assignments-tests aln-bugreports02-phasing-tests)
+    target_sources(${target} PRIVATE launcher/unx_assignments_script.c launcher/room_leave_script.c
+        launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c
+        launcher/store_shortcut_script.c src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp
+        src/guest_hook.c src/runtime_cheats.cpp)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(${target} PRIVATE src launcher)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(${target} PRIVATE ZLIB::ZLIB)
+endforeach()
 
 add_executable(aln-store-shortcut-tests EXCLUDE_FROM_ALL tests/store_shortcut_tests.c launcher/store_shortcut_script.c
     launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c)
@@ -630,9 +638,10 @@ target_compile_options(aln-bugreports01-trace-tests PRIVATE -Wall -Wextra)
 
 # Issues #25, #11 and #23 (tools/test.ps1 -Issue 25,11,23): the game's particle effects over a model of its effect manager
 # and of the renderer's threads, and its own particle shaders; what the three share is a target of its own. Each has
-# generated copies with one change that the tests have to notice; not part of the default build.
+# generated copies with one change that the tests have to notice; not part of the default build. BugReports02
+# (-Filter BugReports02) puts several of the effects into one fight and adds the marks of alarmed enemies.
 set(PARTICLE_EFFECTS_GENERATED ${CMAKE_BINARY_DIR}/generated/particle_effects)
-foreach(kind issue25 issue11 issue23 common)
+foreach(kind issue25 issue11 issue23 common bugreports02 metadata)
     add_custom_command(OUTPUT ${PARTICLE_EFFECTS_GENERATED}/${kind}_mutants.cpp
         COMMAND ${CMAKE_COMMAND} -DKIND=${kind} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
                 -DOUTPUT=${PARTICLE_EFFECTS_GENERATED}/${kind}_mutants.cpp
@@ -640,6 +649,7 @@ foreach(kind issue25 issue11 issue23 common)
         DEPENDS ${CMAKE_SOURCE_DIR}/tests/particle_effects_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/mutants.cmake
                 ${CMAKE_SOURCE_DIR}/gpu/shadps4/video_core/buffer_cache/dispatch_args_mirror.h
                 ${CMAKE_SOURCE_DIR}/gpu/shadps4/video_core/renderer_vulkan/pending_gpu_writes.h
+                ${CMAKE_SOURCE_DIR}/gpu/shadps4/video_core/texture_cache/metadata_dispatch.h
         COMMENT "Generating the particle effect counter-proofs (${kind})"
         VERBATIM)
 endforeach()
@@ -660,9 +670,12 @@ add_executable(aln-issue23-transient-lighting-tests EXCLUDE_FROM_ALL tests/issue
     ${PARTICLE_EFFECTS_GENERATED}/issue23_mutants.cpp)
 add_executable(aln-particle-effects-common-tests EXCLUDE_FROM_ALL tests/particle_effects_common_tests.cpp
     ${PARTICLE_EFFECTS_GENERATED}/common_mutants.cpp)
+add_executable(aln-bugreports02-effects-tests EXCLUDE_FROM_ALL tests/bugreports02_effect_tests.cpp
+    ${PARTICLE_EFFECTS_GENERATED}/bugreports02_mutants.cpp ${PARTICLE_EFFECTS_GENERATED}/metadata_mutants.cpp)
 aln_effect_test(aln-issue25-particle-lifetime-tests alngpu $<$<BOOL:${WIN32}>:onecore>)
 aln_effect_test(aln-issue11-pickup-residue-tests alngpu $<$<BOOL:${WIN32}>:onecore>)
 aln_effect_test(aln-issue23-transient-lighting-tests alngpu $<$<BOOL:${WIN32}>:onecore>)
+aln_effect_test(aln-bugreports02-effects-tests alngpu $<$<BOOL:${WIN32}>:onecore>)
 aln_effect_test(aln-particle-effects-common-tests Threads::Threads)
 target_compile_options(aln-particle-effects-common-tests PRIVATE -Wall -Wextra)
 

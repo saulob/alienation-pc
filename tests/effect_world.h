@@ -126,6 +126,11 @@ public:
         return top - MemoryBase;
     }
 
+    /// Where the next buffers of each size go.
+    [[nodiscard]] const std::map<u64, std::vector<VAddr>>& FreeBuffers() const {
+        return freed;
+    }
+
     u64 args_copies{};
     u64 ring_copies{};
     u64 downloads{};
@@ -717,6 +722,9 @@ struct Checkpoint {
     u32 console_kept;
     u64 memory_bytes;
     u64 console_bytes;
+    u64 args_copies;
+    u64 downloads;
+    std::map<u64, std::vector<VAddr>> free_buffers;
 };
 
 struct Outcome {
@@ -761,7 +769,8 @@ Outcome Play(const Scene& scene) {
         }
         if (std::ranges::find(scene.checkpoints, frame) != scene.checkpoints.end()) {
             out.checkpoints.push_back(
-                {port.EffectsKept(), console.EffectsKept(), port.MemoryBytes(), console.MemoryBytes()});
+                {port.EffectsKept(), console.EffectsKept(), port.MemoryBytes(), console.MemoryBytes(), port.args_copies,
+                 port.downloads, port.FreeBuffers()});
         }
     }
     out.left_behind = s32(port.EffectsKept()) - s32(console.EffectsKept());

@@ -362,12 +362,16 @@ void BufferCache::MirrorDispatchArgs() {
         }
     }
     AlnVisualDiag::Add(AlnVisualDiag::Count::DispatchArgsCopies, batch->size());
-    scheduler.DeferPriorityOperation([this, batch, staging] {
+    AlnVisualDiag::Raise(AlnVisualDiag::peaks.args_known, dispatch_args.Known());
+    scheduler.DeferPriorityOperation([this, batch, staging, frame = AlnVisualDiag::GuestFrame()] {
         staging.Invalidate();
+        AlnVisualDiag::ArgsReturn returned;
         dispatch_args.Complete(batch, [&](size_t index, VAddr args) {
-            memory->TryWriteBacking(reinterpret_cast<void*>(args),
-                                    staging.mapped + index * DispatchArgsMirror::Stride, ArgsBytes);
+            const u8* copy = staging.mapped + index * DispatchArgsMirror::Stride;
+            memory->TryWriteBacking(reinterpret_cast<void*>(args), copy, ArgsBytes);
+            returned.Note(copy);
         });
+        returned.Report(batch->size(), AlnVisualDiag::GuestFrame() - frame);
         staging_pool.FreeDeferred(staging);
     });
 }

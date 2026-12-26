@@ -36,6 +36,13 @@ enum class Count : unsigned {
     IndirectDrawsGpuArgs,
     IndirectDispatches,
     DispatchArgsCopies, ///< GPU-written dispatch arguments copied to guest memory
+    DispatchArgsEmpty,    ///< of these, lists without a particle: the game gives their buffers back
+    DispatchArgsReplaced, ///< of these, dropped because the game wrote the memory first
+    DispatchArgsLate,     ///< of these, landed after more frames than the game waits for them
+    ReplacedMetadataClears, ///< dispatches the renderer did itself
+    ReplacedImageCopies,
+    ReplacedImageClears,
+    MetadataReused, ///< dispatches that wrote where a released surface had its metadata
     FeedbackLoopPasses,
     FeedbackLoopGeneral,
     PartialPageChecks,
@@ -95,6 +102,47 @@ inline std::uint64_t Get(const Snapshot& s, Count count) {
 inline unsigned long long U(std::uint64_t v) {
     return static_cast<unsigned long long>(v);
 }
+
+/// The largest values since the last minute line.
+struct Peaks {
+    std::atomic<std::uint64_t> args_frames{0}; ///< guest frames until copied dispatch arguments landed
+    std::atomic<std::uint64_t> args_known{0};  ///< particle lists dispatched lately
+};
+
+inline Peaks peaks{};
+
+inline void Raise(std::atomic<std::uint64_t>& peak, std::uint64_t value) {
+    std::uint64_t seen = peak.load(std::memory_order_relaxed);
+    while (seen < value && !peak.compare_exchange_weak(seen, value, std::memory_order_relaxed)) {
+    }
+}
+
+inline std::uint64_t GuestFrame() {
+    return counters[std::size_t(Count::GuestFrames)].load(std::memory_order_relaxed);
+}
+
+/// The game hides an effect whose thread group count does not come back within this many frames.
+inline constexpr std::uint64_t ArgsFramesInTime = 4;
+
+/// What one finished copy of dispatch arguments gave back to the game.
+struct ArgsReturn {
+    std::uint64_t written = 0;
+    std::uint64_t empty = 0;
+
+    void Note(const void* args) {
+        std::uint32_t groups;
+        std::memcpy(&groups, args, sizeof(groups));
+        ++written;
+        empty += groups == 0;
+    }
+
+    void Report(std::uint64_t copies, std::uint64_t frames, Counters& c = counters, Peaks& p = peaks) const {
+        Add(Count::DispatchArgsEmpty, empty, c);
+        Add(Count::DispatchArgsReplaced, copies - written, c);
+        Add(Count::DispatchArgsLate, frames > ArgsFramesInTime ? copies : 0, c);
+        Raise(p.args_frames, frames);
+    }
+};
 
 // Compute shaders that bind the GDS buffer, by use. Keys are kept for the session; a full table counts the rest apart.
 class ShaderTally {
@@ -1535,8 +1583,28 @@ inline std::string DiscrepancyText(const Snapshot& s) {
                   U(Get(s, Count::PendingGpuUpdates)), U(Get(s, Count::UnchangedReuploads)));
 }
 
+/// Empty while no particle list came back and the renderer replaced no dispatch.
+inline std::string EffectListsText(const Snapshot& w, std::uint64_t slowest_frames, std::uint64_t most_lists) {
+    std::string text;
+    if (Get(w, Count::DispatchArgsCopies) != 0) {
+        text += Format("particle lists: up to %llu at once, %llu came back empty, %llu copies dropped for newer game data, "
+                       "slowest copy %llu frames, %llu later than %llu frames; ",
+                       U(most_lists), U(Get(w, Count::DispatchArgsEmpty)), U(Get(w, Count::DispatchArgsReplaced)),
+                       U(slowest_frames), U(Get(w, Count::DispatchArgsLate)), U(ArgsFramesInTime));
+    }
+    const std::uint64_t clears = Get(w, Count::ReplacedMetadataClears), copies = Get(w, Count::ReplacedImageCopies),
+                        image_clears = Get(w, Count::ReplacedImageClears), reused = Get(w, Count::MetadataReused);
+    if ((clears | copies | image_clears | reused) != 0) {
+        text += Format("dispatches replaced: %llu metadata clears, %llu image copies, %llu image clears, %llu run over old "
+                       "metadata; ",
+                       U(clears), U(copies), U(image_clears), U(reused));
+    }
+    return text;
+}
+
 inline std::string MinuteLine(bool window_closed, int seconds, const Snapshot& w, const Snapshot& s,
-                              const std::vector<ShaderTally::Entry>& top) {
+                              const std::vector<ShaderTally::Entry>& top, std::uint64_t slowest_frames,
+                              std::uint64_t most_lists) {
     std::string line = Format(
         "Visual effects, %slast %d s: %llu GDS dispatches (%llu indirect), GDS writes %llu fills, %llu copies in; "
         "GDS reads %llu copies out, %llu end-of-shader stores; %llu indirect draws (%llu with GPU-written arguments), "
@@ -1547,6 +1615,7 @@ inline std::string MinuteLine(bool window_closed, int seconds, const Snapshot& w
         U(Get(w, Count::GdsCopiesOut)), U(Get(w, Count::GdsStoreReads)), U(Get(w, Count::IndirectDraws)),
         U(Get(w, Count::IndirectDrawsGpuArgs)), U(Get(w, Count::IndirectDispatches)),
         U(Get(w, Count::DispatchArgsCopies)), U(Get(w, Count::FeedbackLoopPasses)), U(Get(w, Count::FeedbackLoopGeneral)));
+    line += EffectListsText(w, slowest_frames, most_lists);
     line += DiscrepancyText(w);
     if (!top.empty()) {
         line += "; top GDS shaders";
@@ -1572,7 +1641,7 @@ public:
     using Clock = std::chrono::steady_clock;
 
     std::vector<std::string> Poll(Clock::time_point now, const Counters& source = counters,
-                                  const ShaderTally& tally = gds_shaders) {
+                                  const ShaderTally& tally = gds_shaders, Peaks& highest = peaks) {
         if (!started_) {
             started_ = true;
             window_start_ = now;
@@ -1585,24 +1654,26 @@ public:
         if (now - window_start_ < std::chrono::seconds(ReportSeconds)) {
             return {};
         }
-        return Report(now, false, source, tally);
+        return Report(now, false, source, tally, highest);
     }
 
     std::vector<std::string> Final(Clock::time_point now, const Counters& source = counters,
-                                   const ShaderTally& tally = gds_shaders) {
+                                   const ShaderTally& tally = gds_shaders, Peaks& highest = peaks) {
         if (!started_) {
             return {};
         }
-        return Report(now, true, source, tally);
+        return Report(now, true, source, tally, highest);
     }
 
 private:
     std::vector<std::string> Report(Clock::time_point now, bool window_closed, const Counters& source,
-                                    const ShaderTally& tally) {
+                                    const ShaderTally& tally, Peaks& highest) {
         const int seconds = int(std::chrono::duration_cast<std::chrono::seconds>(now - window_start_).count());
         const Snapshot session = Take(source);
         Snapshot window = Since(session, last_);
         const auto top = tally.TopSince(previous_uses_, TopShaders);
+        const std::uint64_t slowest_frames = highest.args_frames.exchange(0, std::memory_order_relaxed);
+        const std::uint64_t most_lists = highest.args_known.exchange(0, std::memory_order_relaxed);
         window_start_ = now;
         last_ = session;
         // Frames and submissions alone are not activity worth a line.
@@ -1611,7 +1682,8 @@ private:
         if (std::all_of(activity.begin(), activity.end(), [](std::uint64_t v) { return v == 0; })) {
             return {};
         }
-        std::vector<std::string> lines{MinuteLine(window_closed, seconds, window, session, top)};
+        std::vector<std::string> lines{
+            MinuteLine(window_closed, seconds, window, session, top, slowest_frames, most_lists)};
         if (Get(window, Count::SessionPasses) != 0 || Get(window, Count::CapturesRequested) != 0) {
             lines.push_back(SessionLine(window_closed, seconds, window));
         }
