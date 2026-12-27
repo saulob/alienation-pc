@@ -288,6 +288,7 @@ struct RunConfig {
     u32 counter_start{};
     u64 lane_mask{~0ull};
     u32 lanes{64};
+    u32 first_lane{}; ///< of the workgroup, for the waves after its first one
     Order order{Order::Serial};
     u64 seed{1};
     bool atomics_return_zero{};
@@ -453,8 +454,12 @@ protected:
     }
 
     Vec Read(const LaneState& s, const IR::Value& v) {
-        unset_reads_ += !v.IsImmediate() && !s.values.contains(v.Inst());
-        return Get(s, v);
+        if (v.IsImmediate()) {
+            return Get(s, v);
+        }
+        const auto it = s.values.find(v.Inst());
+        unset_reads_ += it == s.values.end();
+        return it == s.values.end() ? Vec{} : it->second;
     }
 
     bool Fail(LaneState& s, const std::string& what) {
@@ -625,7 +630,7 @@ protected:
                 const u64 below = local == 0 ? 0 : (~0ull >> (64 - local));
                 r = inst.Arg(1).U32() == 0 ? u32(below) : u32(below >> 32);
             } else {
-                r = s.lane;
+                r = config_.first_lane + s.lane;
             }
             break;
         case IR::Opcode::Ballot: {

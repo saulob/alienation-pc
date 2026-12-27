@@ -145,7 +145,7 @@ try {
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
     $second = 'ALN-93LGF5', 'ALN-F7ALZY', 'ALN-SWWCCQ', 'ALN-DWGVBQ', 'ALN-YYXTWD'
     $third = 'ALN-NSELDD', 'ALN-C7FG6B', 'ALN-39TDJL', 'ALN-5SDHA5'
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal') + $second + $third) } | Sort-Object)
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening') + $second + $third) } | Sort-Object)
     Check ($tickets.Count -eq 6 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
@@ -286,6 +286,18 @@ try {
     foreach ($file in 'wave64_lowering_tests.cpp', 'gpu_crash_trace_tests.cpp') { Check ((Read-Text (Join-Path $root "tests\$file")).Contains('"--wave64-ballot"')) "$file takes the selector" }
     $entry = @((Read-Text (Join-Path $root 'tools\test-linux-targets.sh')) -split "\r?\n" | Where-Object { $_ -and -not $_.StartsWith('#') })
     Check ($entry[0] -ceq 'exec 2>&1') 'the Linux runner joins its streams before anything is printed, so a warning of a suite is not overwritten'
+
+    # --- the particle loops broken records kept going
+    $loops = Get-RegisteredReport $reports 'particleloophardening'
+    $names = Get-SuiteNames $loops.Suites
+    $targets = 'aln-particle-loop-hardening-tests', 'aln-bugreports01-shader-tests', 'aln-issue26-shader-tests', 'aln-spawn-loop-bound-tests --bugreports01', 'aln-wave64-ballot-tests', 'aln-wave64-lowering-tests --wave64-ballot', 'aln-gpu-crash-trace-tests --wave64-ballot'
+    Check ($loops.Name -ceq 'ParticleLoopHardening' -and $loops.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "ParticleLoopHardening has exactly its suites, on both platforms: $($names -join '|')"
+    $written = @([regex]::Matches((Read-Text (Join-Path $root 'tests\particle_loop_hardening_mutants.cmake')), '(?m)^mutant\(([a-z0-9-]+)') | ForEach-Object { $_.Groups[1].Value })
+    $source = (Read-Text (Join-Path $root 'tests\particle_loop_hardening_tests.cpp')) -replace "`r"
+    $rows = @([regex]::Matches([regex]::Match($source, '(?ms)^constexpr Proof Proofs\[\] = \{\n(.*?)^\};').Groups[1].Value, '(?m)^    \{\{(Revision6|"[a-z-]+"), ') | ForEach-Object { $_.Groups[1].Value.Trim('"') -replace '^Revision6$', 'as-revision-6-left-it' })
+    Check ($written.Count -gt 0 -and (@($rows | Sort-Object -Unique) -join '|') -eq (@($written | Sort-Object) -join '|') -and $loops.Suites[0].Mutations -eq $rows.Count) "each of the $($written.Count) changed copies has a check, and the registry counts them all: $($loops.Suites[0].Mutations) of $($rows.Count)"
+    $wrong = @(foreach ($suite in $loops.Suites[1], $loops.Suites[2], $loops.Suites[4]) { $from = @($lot.Suites; $masks.Suites; (Get-RegisteredIssue $registry 26).Suites) | Where-Object { $_.Target -eq $suite.Target } | Select-Object -First 1; if ($from.Mutations -ne $suite.Mutations) { $suite.Target } })
+    Check ($wrong.Count -eq 0) "with every counter-proof of the earlier lots: $($wrong -join ', ')"
 
     $issue = Get-RegisteredIssue $registry 8
     $names = Get-SuiteNames $issue.Suites

@@ -636,6 +636,24 @@ foreach(target aln-bugreports01-shader-tests aln-bugreports01-trace-tests)
 endforeach()
 target_compile_options(aln-bugreports01-trace-tests PRIVATE -Wall -Wextra)
 
+# The three spawn loops BugReports05 left without an end on broken records (tools/test.ps1 -Filter ParticleLoopHardening),
+# with generated copies of the pass with one change that the tests have to notice; not part of the default build.
+set(PARTICLE_LOOP_MUTANTS ${CMAKE_BINARY_DIR}/generated/particle_loop_hardening/spawn_mutants.cpp)
+add_custom_command(OUTPUT ${PARTICLE_LOOP_MUTANTS}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT=${PARTICLE_LOOP_MUTANTS}
+            -P ${CMAKE_SOURCE_DIR}/tests/particle_loop_hardening_mutants.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/tests/particle_loop_hardening_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/mutants.cmake
+            ${CMAKE_SOURCE_DIR}/gpu/shadps4/shader_recompiler/ir/passes/spawn_loop_bound.cpp
+    COMMENT "Generating the ParticleLoopHardening counter-proofs"
+    VERBATIM)
+add_executable(aln-particle-loop-hardening-tests EXCLUDE_FROM_ALL tests/particle_loop_hardening_tests.cpp
+    ${PARTICLE_LOOP_MUTANTS})
+set_target_properties(aln-particle-loop-hardening-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-particle-loop-hardening-tests PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
+    gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+target_compile_definitions(aln-particle-loop-hardening-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(aln-particle-loop-hardening-tests PRIVATE alngpu $<$<BOOL:${WIN32}>:onecore>)
+
 # Issues #25, #11 and #23 (tools/test.ps1 -Issue 25,11,23): the game's particle effects over a model of its effect manager
 # and of the renderer's threads, and its own particle shaders; what the three share is a target of its own. Each has
 # generated copies with one change that the tests have to notice; not part of the default build. BugReports02

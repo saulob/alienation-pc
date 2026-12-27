@@ -743,7 +743,7 @@ struct Range {
     std::vector<const IR::Block*> exit_blocks; // up to the check: they also run as the loop ends
 };
 
-// Header Phi i; break unless (... && i < bound) before anything else.
+// Header Phi i; break unless (... && i < bound), signed or not, before anything else.
 std::optional<Range> RangeOf(const IR::Program& program, const Loop& loop) {
     const auto& list = program.syntax_list;
     Range r{};
@@ -776,7 +776,7 @@ std::optional<Range> RangeOf(const IR::Program& program, const Loop& loop) {
     if (range && range->GetOpcode() == IR::Opcode::LogicalAnd) {
         range = InstOf(range->Arg(1));
     }
-    if (!range || range->GetOpcode() != IR::Opcode::SLessThan32) {
+    if (!range || (range->GetOpcode() != IR::Opcode::SLessThan32 && range->GetOpcode() != IR::Opcode::ULessThan32)) {
         return std::nullopt;
     }
     r.counter = InstOf(range->Arg(0));
@@ -801,6 +801,13 @@ bool Leaves(const IR::Inst& inst, const Loop& loop) {
         return !loop.blocks.contains(use.user->GetParent()) &&
                (use.user->GetOpcode() != IR::Opcode::Phi || !loop.never_exits ||
                 use.user->PhiBlock(use.operand) != loop.never_exits);
+    });
+}
+
+// Computed from values no iteration changes, in a loop only its first check ends: skipped iterations do not change it.
+bool IsSameAtTheEnd(const IR::Inst& inst, const Loop& loop) {
+    return loop.never_exits && VisitSources(&inst, loop, [](const IR::Inst& source) {
+        return IsArithmetic(source.GetOpcode()) ? Visit::Follow : Visit::Refuse;
     });
 }
 
@@ -971,6 +978,9 @@ std::optional<Candidate> Match(const IR::Program& program, const Loop& loop, con
                     continue;
                 }
                 if (!IsRandomState(&inst, loop)) {
+                    if (IsSameAtTheEnd(inst, loop)) {
+                        continue;
+                    }
                     if (!Leaves(inst, loop)) {
                         continue;
                     }

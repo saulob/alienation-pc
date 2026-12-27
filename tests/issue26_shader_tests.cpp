@@ -600,13 +600,13 @@ std::string OldBinariesAreRefused(const SpawnPasses& passes) {
     plain.sw_stage = SwStage::Compute;
     plain.buffers.push_back(BufferResource{.buffer_type = BufferType::Guest});
     const std::string name = ShaderBinaryName(0x2d04be9f, 0, passes.revision(gds.info));
-    for (const u32 earlier : {0u, 1u, 2u, 3u, 4u, 5u}) {
+    for (const u32 earlier : {0u, 1u, 2u, 3u, 4u, 5u, 6u}) {
         if (name == ShaderBinaryName(0x2d04be9f, 0, earlier)) {
             return fmt::format("the store answers with {}", name);
         }
     }
-    if (name != ShaderBinaryName(0x2d04be9f, 0, 6)) {
-        return fmt::format("revision 6 is not used: {}", name);
+    if (name != ShaderBinaryName(0x2d04be9f, 0, 7)) {
+        return fmt::format("revision 7 is not used: {}", name);
     }
     const std::string unchanged = ShaderBinaryName(0xe89ed7bb, 0, passes.revision(plain));
     return unchanged == ShaderBinaryName(0xe89ed7bb, 0, 0) ? std::string{}

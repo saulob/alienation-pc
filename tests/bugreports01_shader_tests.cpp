@@ -440,8 +440,8 @@ std::string ReleasedBinariesAreRefused(const SpawnPasses& passes) {
     for (const u32 hash : {0x75b5dfe2u, 0x00ef4d71u, 0x5c7533eeu, 0x878fd566u, 0x262174e9u, 0x71a55369u, 0xde5cc361u,
                            0x8c0c9537u}) {
         const std::string name = ShaderBinaryName(hash, 0, passes.revision(gds.info));
-        // 3 is in version 0.3.0; 4 ended the loops of issue #26 and none of these, 5 all but the last.
-        for (const u32 earlier : {0u, 1u, 2u, 3u, 4u, 5u}) {
+        // 3 is in version 0.3.0; 4 ended the loops of issue #26 and none of these, 5 all but the last, 6 all of them.
+        for (const u32 earlier : {0u, 1u, 2u, 3u, 4u, 5u, 6u}) {
             if (name == ShaderBinaryName(hash, 0, earlier)) {
                 return fmt::format("the store answers with {}", name);
             }

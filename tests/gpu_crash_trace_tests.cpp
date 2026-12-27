@@ -1515,9 +1515,9 @@ void SpirvRevisionsTellTranslationsApart() {
         return info;
     };
     CHECK(SpirvRevision(shader(HwStage::Compute, false, false)) == 0);
-    CHECK(SpirvRevision(shader(HwStage::Compute, true, false)) == 6);
+    CHECK(SpirvRevision(shader(HwStage::Compute, true, false)) == 7);
     CHECK(SpirvRevision(shader(HwStage::Compute, false, true)) == 107);
-    CHECK(SpirvRevision(shader(HwStage::Compute, true, true)) == 113);
+    CHECK(SpirvRevision(shader(HwStage::Compute, true, true)) == 114);
     for (const HwStage graphics : {HwStage::Vertex, HwStage::Geometry, HwStage::Fragment}) {
         CHECK(SpirvRevision(shader(graphics, true, false)) == 0);
         CHECK(SpirvRevision(shader(graphics, true, true)) == 0);
@@ -1526,9 +1526,9 @@ void SpirvRevisionsTellTranslationsApart() {
     // A stored entry keeps the wave64 revision it was saved with.
     Info stored = shader(HwStage::Compute, true, true);
     stored.cached_wave64_revision = 0;
-    CHECK(SpirvRevision(stored) == 6);
+    CHECK(SpirvRevision(stored) == 7);
     stored.cached_wave64_revision = 107;
-    CHECK(SpirvRevision(stored) == 113);
+    CHECK(SpirvRevision(stored) == 114);
 
     // Of a translated shader the store keeps InfoPersistent and the wave64 revision, not the wave64 flags.
     for (const bool gds : {false, true}) {
@@ -1548,11 +1548,13 @@ void SpirvRevisionsTellTranslationsApart() {
     }
 
     // What 0.1.0 to 0.3.0 and the builds after it stored for a shader with GDS appends, with and without the wave64
-    // lowering: issue #26's shader, the seven whose loops revision 5 changed and the one of revision 6.
+    // lowering: issue #26's shader, the seven whose loops revision 5 changed, the one of revision 6 and
+    // the four of revision 7 with their hashes in the European 1.00.
     for (const u32 hash : {0x2d04be9fu, 0x75b5dfe2u, 0x00ef4d71u, 0x5c7533eeu, 0x878fd566u, 0x262174e9u, 0x71a55369u,
-                           0xde5cc361u, 0x8c0c9537u}) {
+                           0xde5cc361u, 0x8c0c9537u, 0x898d5278u, 0xe8ebd68fu, 0xc6ca9ba2u, 0x1d92192bu, 0x5a5761c1u,
+                           0xb1331f67u, 0x6bd822e2u, 0x4b2a26eeu}) {
         for (const size_t permutation : {size_t{0}, size_t{1}}) {
-            for (const u32 earlier : {0u, 1u, 2u, 3u, 4u, 5u, 104u, 106u, 109u, 110u, 111u, 112u}) {
+            for (const u32 earlier : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 104u, 106u, 109u, 110u, 111u, 112u, 113u}) {
                 for (const bool wave64 : {false, true}) {
                     CHECK(ShaderBinaryName(hash, permutation, SpirvRevision(shader(HwStage::Compute, true, wave64))) !=
                           ShaderBinaryName(hash, permutation, earlier));

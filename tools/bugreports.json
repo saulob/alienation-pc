@@ -693,6 +693,49 @@
           "minChecks": 5
         }
       ]
+    },
+    {
+      "name": "ParticleLoopHardening",
+      "title": "Particle spawn loops that broken records kept going: cs 0x898d5278, 0xc6ca9ba2 and 0x5a5761c1",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-particle-loop-hardening-tests",
+          "description": "cs 0x898d5278, 0xc6ca9ba2 and 0x5a5761c1, and 0x6bd822e2 with the same fault, from each prepared build: broken records kept their loops going for millions of iterations and now end with the pool, with every counter where the unchanged shader leaves it; ordinary records make the same particles in the same slots, in every order of a wave and at every subgroup width; no barrier, mask or shared memory is added and SPIR-V of the earlier revisions is refused",
+          "mutations": 21,
+          "minChecks": 28000
+        },
+        {
+          "target": "aln-bugreports01-shader-tests",
+          "description": "spawn loops with several pools, decided by their index, nested, finding no place or along a path end on broken records and keep every particle of ordinary ones, also through memory whose copy left a range out; every compute shader the six logs name in each prepared build",
+          "mutations": 28
+        },
+        {
+          "target": "aln-issue26-shader-tests",
+          "description": "particle spawn loops end with the pool or without progress, wave64 appends stay in order in the SPIR-V and give the console's group counts, uploads precede later CP DMA writes, the report's 40 compute shaders in each prepared build",
+          "mutations": 30
+        },
+        {
+          "target": "aln-spawn-loop-bound-tests",
+          "arguments": ["--bugreports01"],
+          "description": "issue #10: the spawn loops bounded before stay bounded with the same particles, slots and counters, and old cached SPIR-V is refused"
+        },
+        {
+          "target": "aln-wave64-ballot-tests",
+          "description": "the 22 shaders of the prepared builds whose masks are taken inside a branch, and 17 small programs, run as 64-lane waves and as 32-lane subgroups in several orders: a mask is left out only where no lane can read it, a complete one costs its barriers, and an incomplete one is named",
+          "mutations": 33
+        },
+        {
+          "target": "aln-wave64-lowering-tests",
+          "arguments": ["--wave64-ballot"],
+          "description": "the translation chosen for 8, 16, 32, 64 and 128-lane subgroups"
+        },
+        {
+          "target": "aln-gpu-crash-trace-tests",
+          "arguments": ["--wave64-ballot"],
+          "description": "SPIR-V of the earlier translations is refused, and a device lost report names the pending shaders with incomplete masks"
+        }
+      ]
     }
   ]
 }
