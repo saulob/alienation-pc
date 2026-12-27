@@ -383,7 +383,33 @@ add_executable(aln-integrity-recovery-tests EXCLUDE_FROM_ALL tests/integrity_rec
     src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp launcher/exit_game_script.c)
 target_include_directories(aln-integrity-recovery-tests PRIVATE src launcher tests)
 target_link_libraries(aln-integrity-recovery-tests PRIVATE aln_unx)
-foreach(target aln-integrity-released-tests aln-integrity-recovery-tests)
+# Their one recovery (tools/test.ps1 -Filter CharacterIntegrityAmnesty): the player's computer on switched copies, and the
+# whole way over the UNX connection to a loopback development lobby.
+set(INTEGRITY_AMNESTY_COPIES ${CMAKE_BINARY_DIR}/generated/integrity_amnesty)
+set(INTEGRITY_AMNESTY_SOURCES)
+foreach(source src/script_hook.cpp src/runtime_integrity.cpp src/unx/unx_integrity.cpp src/unx/unx_router.cpp)
+    get_filename_component(name ${source} NAME)
+    list(APPEND INTEGRITY_AMNESTY_SOURCES ${INTEGRITY_AMNESTY_COPIES}/${name})
+endforeach()
+add_custom_command(OUTPUT ${INTEGRITY_AMNESTY_SOURCES}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${INTEGRITY_AMNESTY_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/integrity_amnesty_mutants.cmake
+    DEPENDS tests/integrity_amnesty_mutants.cmake tests/switches.cmake tests/mutants.cmake src/script_hook.cpp
+            src/runtime_integrity.cpp src/unx/unx_integrity.cpp src/unx/unx_router.cpp
+    COMMENT "Generating the integrity amnesty counter-proofs"
+    VERBATIM)
+add_executable(aln-integrity-amnesty-tests EXCLUDE_FROM_ALL tests/integrity_amnesty_tests.cpp ${INTEGRITY_AMNESTY_SOURCES})
+add_executable(aln-integrity-amnesty-worker-tests EXCLUDE_FROM_ALL tests/integrity_amnesty_worker_tests.cpp src/script_hook.cpp
+    src/runtime_integrity.cpp src/runtime_unx.cpp src/runtime_score.cpp)
+target_compile_definitions(aln-integrity-amnesty-worker-tests PRIVATE ALN_UNX_CONNECTION)
+foreach(target aln-integrity-amnesty-tests aln-integrity-amnesty-worker-tests)
+    target_sources(${target} PRIVATE src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp
+        launcher/exit_game_script.c)
+    target_include_directories(${target} PRIVATE src launcher tests)
+    target_link_libraries(${target} PRIVATE aln_unx)
+endforeach()
+foreach(target aln-integrity-released-tests aln-integrity-recovery-tests aln-integrity-amnesty-tests
+        aln-integrity-amnesty-worker-tests)
     set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)

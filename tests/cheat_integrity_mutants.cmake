@@ -26,8 +26,15 @@ switched(mark-lost-after-restart
     "if (mark(character, cause)) save();"
     "if (mark(character, cause) && !::MutantOn(\"mark-lost-after-restart\")) save();")
 switched(mark-dropped-when-read
-    "        flags_[id] = int(flags);"
-    "        flags_[id] = ::MutantOn(\"mark-dropped-when-read\") ? 0 : int(flags);")
+    "        else flags_[id] = int(flags);"
+    "        else flags_[id] = ::MutantOn(\"mark-dropped-when-read\") ? 0 : int(flags);")
+# The history keeps the same mark, so both mistakes are made in it too.
+switched(mark-lost-after-restart
+    "    write_history(); // before the record"
+    "    if (!::MutantOn(\"mark-lost-after-restart\")) write_history(); // before the record")
+switched(mark-dropped-when-read
+    "        flags_[id] |= kIntegrityCheat;"
+    "        flags_[id] |= ::MutantOn(\"mark-dropped-when-read\") ? 0 : kIntegrityCheat;")
 write_switched(${OUTPUT_DIR}/unx_integrity.cpp)
 
 switched_source(src/runtime_integrity.cpp)

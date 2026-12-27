@@ -36,6 +36,10 @@ struct ClientFacts {
     bool statistics = true;     // the player lets other players see their statistics
     // The integrity flags (unx_integrity.h) of a character id as this PC knows them; -1 unknown.
     std::function<int(const std::string& character)> integrity;
+    // What its mark is (IntegrityStore::mark_kind), and what the Worker decided about it with an accepted login: "state"
+    // and "verified". Nothing from a Worker that recovers nobody.
+    std::function<std::string(const std::string& character)> mark;
+    std::function<void(const std::string& character, const net::Json& recovery)> recovery;
     // The game's Battles map started (true, with the world level it sent; -1 when it sent none) or stopped showing
     // online missions: startViewingOnlineMissions and stopViewingOnlineMissions, before they go to the Worker.
     std::function<void(bool viewing, int64_t world_level)> viewing;

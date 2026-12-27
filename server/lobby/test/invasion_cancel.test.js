@@ -371,7 +371,7 @@ test('a schema 18 database gains the admission column without touching its seats
   env.host.sql.run('ALTER TABLE members DROP COLUMN admission');
   env.lobby.setMeta('schema', 18);
   const earned = rows(env);
-  assert.equal(new Lobby(env.host).meta('schema'), '19');
+  assert.equal(new Lobby(env.host).meta('schema'), '20');
   assert.equal(seats(env, room).length, 2);
   assert.deepEqual(rows(env), earned);
   // A seat admitted before has no record: a cancel of it changes nothing.

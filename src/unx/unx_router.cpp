@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "unx/mission_runs.h"
+#include "unx/unx_integrity.h"
 
 namespace aln::unx {
 namespace {
@@ -183,8 +184,10 @@ std::optional<Value> Router::handle(const Value& request) {
     if (req == "submitMissionEndStats") {
         const Value* data = request.find(*name_hash("data"));
         const auto number = [&](const char* name) { return WholeNumber(data ? data->find(*name_hash(name)) : nullptr).value_or(0); };
-        mission = Missions().Identify(number("score"), number("aliens_killed"), number("retry_count"), now_ms(), character_);
+        mission = Missions().Identify(number("score"), number("aliens_killed"), number("retry_count"), now_ms(), character_,
+                                      GameMission().began());
         body.set("run", mission->run);
+        GameMission().Tell(body, mission->began);
     }
     // The lobby's socket can be a new one that saw no login, so the character is named.
     if (const std::string& own = mission ? mission->character : character_; !own.empty() && (mission || req == "updateOwnPlayerData"))
@@ -199,6 +202,10 @@ std::optional<Value> Router::handle(const Value& request) {
         const Value* id = character ? character->find(*name_hash("id")) : nullptr;
         if (id && id->tag == Tag::kString) signing_in = id->text;
         if (facts_.integrity) client.set("integrity", signing_in.empty() ? -1 : facts_.integrity(signing_in));
+        if (facts_.mark) {
+            client.set("integrity_rule", kMarkRevision);
+            if (const std::string mark = facts_.mark(signing_in); !mark.empty()) client.set("mark", mark);
+        }
     }
     body.set("client", std::move(client));
     if (body.dump().size() > kMaxForwarded) return Status("bad_req");
@@ -219,7 +226,9 @@ std::optional<Value> Router::handle(const Value& request) {
     if (status == "ok") {
         if (req == "login") {
             character_ = signing_in;
+            if (const int64_t time = answer.body["time"].as_int(-1); time >= 0) GameMission().WorkerSaid(time);
             if (facts_.signed_in) facts_.signed_in(character_);
+            if (facts_.recovery && answer.body["recovery"].is_object()) facts_.recovery(character_, answer.body["recovery"]);
         }
         if (req == "subscribeToCountryStatsReports") subscribed_ = true, report_due_ = true;
         if (req == "unsubscribeFromCountryStatsReports") subscribed_ = false;

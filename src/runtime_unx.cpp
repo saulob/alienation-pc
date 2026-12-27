@@ -80,6 +80,8 @@ std::map<int32_t, std::shared_ptr<Conn>> g_conns;
 int32_t g_next = kFirstFd;
 std::atomic<uint64_t> g_connections{0}, g_requests{0}, g_refused{0};
 std::atomic<int (*)(const std::string&)> g_integrity{nullptr};
+std::atomic<std::string (*)(const std::string&)> g_mark{nullptr};
+std::atomic<void (*)(const std::string&, const net::Json&)> g_recovery{nullptr};
 
 std::shared_ptr<Conn> Find(int32_t fd) {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -414,6 +416,12 @@ void Shutdown(const std::shared_ptr<Conn>& c) {
 
 void unx_set_integrity_source(int (*flags)(const std::string& character)) { g_integrity.store(flags); }
 
+void unx_set_integrity_recovery(std::string (*mark)(const std::string& character),
+                                void (*decided)(const std::string& character, const net::Json& recovery)) {
+    g_mark.store(mark);
+    g_recovery.store(decided);
+}
+
 void unx_mission_event(const std::string& event, const net::Json& data) {
     std::vector<std::shared_ptr<Conn>> conns;
     {
@@ -471,6 +479,8 @@ int32_t unx_connect(int32_t fd, const uint8_t* address, uint32_t size) {
     }
     facts.statistics = settings().config.unx_statistics;
     if (const auto source = g_integrity.load()) facts.integrity = source;
+    if (const auto source = g_mark.load()) facts.mark = source;
+    if (const auto decided = g_recovery.load()) facts.recovery = decided;
     facts.viewing = [](bool viewing, int64_t world_level) { runtime_invasion_map_viewing(viewing ? 1 : 0, world_level); };
     facts.missions = [](const std::string& totals) { std::printf("%s\n", totals.c_str()); };
     facts.signed_in = [](const std::string& character) {

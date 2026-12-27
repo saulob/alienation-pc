@@ -938,6 +938,133 @@
           "minChecks": 500
         }
       ]
+    },
+    {
+      "name": "CharacterIntegrityAmnesty",
+      "title": "The one recovery of characters version 0.3.0 marked as modified without a cheat",
+      "gameBuilds": [
+        "CUSA00062-1.06",
+        "CUSA00062-1.00",
+        "CUSA04430-1.00"
+      ],
+      "suites": [
+        {
+          "target": "server/lobby/test/integrity_amnesty.test.js",
+          "description": "the Worker recovers a marked character once: every combination of flags, only the Worker's own proof, no deadline from one day to ten years, several computers and a new cheat of any of them in every order, a mission that began before it or from 0 seconds to 24 hours after it over nine kinds of connection, in co-op and as an invader, the same bytes of version 0.3.0 for both, one character of one account, clients of 0.3.0 and of now, no mission, kill, score, league, tier or country total from before, invasions, any order of missions, marks, recoveries, cheats, restarts and rollbacks against a list, every write of the login and of the migration failing once, deploys and rollbacks with the Workers of 0.3.0 and before the recovery, no walk through a table",
+          "mutations": 67,
+          "minChecks": 6400
+        },
+        {
+          "target": "server/lobby/test/integrity_amnesty_cost.test.js",
+          "description": "what the recovery costs with 2,000, 50,000 and 400,000 stored missions beside the Worker from before it: the statements of logins, missions, league, scores, countries and a start do not grow, none walks through a table, a usual login takes no more than before and a league looks nothing up for each mission",
+          "mutations": 1,
+          "minChecks": 130
+        },
+        {
+          "target": "server/lobby/test/integrity_amnesty_scale.test.js",
+          "description": "leagues, countries and a score board with 2,000, 50,000 and 400,000 missions of one account to thousands, one round or three, with verified, unknown, modified and recovered characters and all of them mixed, beside figures worked out without the Worker's SQL; a league reads no mission twice, however many characters were recovered at times of their own, and no mission reads the past leagues of other players; missions, resends and refusals write what they did before the recovery",
+          "mutations": 8,
+          "minChecks": 3800
+        },
+        {
+          "target": "aln-integrity-amnesty-tests",
+          "description": "the one recovery of characters version 0.3.0 marked, on the player's computer: the old mark goes only when the Worker says so and only for its character, each of the 11 cheats marks a recovered character for good and keeps its cause, old copies of the record and another run of 0.3.0 lift nothing: one to four local players, every hook of the three builds with every cheat off, mouse aiming, failed writes, damaged, lost and later records with each of the 11 cheats, an end between two writes, every state the two files can come back in, when a mission began: paused from 1 second to 10 days, over levels, resends and slow answers, at the two places the scripts of each build begin and end one, a cheat while the Worker answers, four threads",
+          "mutations": 31,
+          "minChecks": 3500
+        },
+        {
+          "target": "aln-integrity-amnesty-worker-tests",
+          "description": "the same on its whole way in each build: the integrity record, the UNX connection and a lobby running the Worker: missions with the mark do not count, those after the update do, a cheat afterwards stays, with old records, a new installation, a second computer, clients of 0.3.0, lost answers, missions paused from 1 second to 12 hours during the recovery with their scores, the old record put back, version 0.3.0 again, and a cheat while the Worker answers",
+          "lobby": true,
+          "minChecks": 400
+        },
+        {
+          "target": "aln-integrity-released-tests",
+          "description": "version 0.3.0 on its own sources from the history of this repository: which characters it marked as modified without a cheat, by mission, menu, seat, Online play and restart, through each cheat hook of the three builds, and that its integrity record and its login are the same for such a character and for one with any of the 11 cheats",
+          "minChecks": 1400
+        },
+        {
+          "target": "aln-integrity-recovery-tests",
+          "description": "characters marked by version 0.3.0 stay marked, an unknown one is never verified by playing, and every mark made since keeps the cheat, the version and what the character was before: over restarts, failed writes, damaged records, another computer and four threads",
+          "mutations": 16,
+          "minChecks": 1200
+        },
+        {
+          "target": "aln-cheat-integrity-tests",
+          "description": "a character is marked as modified only by a cheat that changed the game: mouse aiming, installed traps and cheats switched on without an effect mark nothing, real cheats still do, per character, over restarts, imports, damaged and unreadable saves, in each build",
+          "minChecks": 1000
+        },
+        {
+          "target": "aln-unx-tests",
+          "description": "the UNX connection of the game: wire protocol, router, mission identity and character over lost links, answers of the Worker",
+          "minChecks": 370
+        },
+        {
+          "target": "server/lobby/test/integrity.test.js",
+          "description": "the Worker keeps each character's integrity: a mark stays, a clean character is taken as clean, characters and accounts stay apart",
+          "minChecks": 0,
+          "minTests": 5
+        },
+        {
+          "target": "server/lobby/test/integrity_recovery.test.js",
+          "description": "the Worker keeps no cause, time or version of a mark, no report of any client lifts one, and countries, leagues, tiers, scores, invasions and /admin follow a mark without another mission: this Worker and the one of 0.3.0, over restarts, a rollback and a failure of every write, with the clients of both",
+          "mutations": 17,
+          "minChecks": 800
+        },
+        {
+          "target": "server/lobby/test/country_totals.test.js",
+          "description": "the country statistics from kept sums are those of all missions, minute by minute as the Worker of 0.3.0 answers them: new missions, players who join, leave or are marked, missions of an older Worker, restarts, every write failing once; the queries and the rows they walk do not grow with the missions or the subscribers",
+          "mutations": 20,
+          "minChecks": 3300
+        },
+        {
+          "target": "server/lobby/test/worker_rollback.test.js",
+          "description": "the Worker of 0.3.0 and this one on one database, in turns, with the clients of both",
+          "minChecks": 500
+        },
+        {
+          "target": "server/lobby/test/compatibility.test.js",
+          "description": "clients of every earlier version and the databases of earlier Workers",
+          "minChecks": 0,
+          "minTests": 7
+        },
+        {
+          "target": "server/lobby/test/invasion.test.js",
+          "description": "invasions: who may invade, by character, squad and mode",
+          "minChecks": 0,
+          "minTests": 27
+        },
+        {
+          "target": "server/lobby/test/invasion_admission.test.js",
+          "description": "an admission that fails leaves no seat behind, on databases of earlier schemas",
+          "minChecks": 0,
+          "minTests": 10
+        },
+        {
+          "target": "server/lobby/test/invasion_cancel.test.js",
+          "description": "an invader who cancels leaves nothing behind",
+          "minChecks": 0,
+          "minTests": 21
+        },
+        {
+          "target": "server/lobby/test/invasion_encounters.test.js",
+          "description": "both sides of an invasion for the Invasion boards",
+          "minChecks": 0,
+          "minTests": 5
+        },
+        {
+          "target": "server/lobby/test/abuse.test.js",
+          "description": "the limits of each account and address",
+          "minChecks": 0,
+          "minTests": 41
+        },
+        {
+          "target": "server/lobby/test/metrics.test.js",
+          "description": "/admin and its totals",
+          "minChecks": 0,
+          "minTests": 51
+        }
+      ]
     }
   ]
 }

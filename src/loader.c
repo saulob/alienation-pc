@@ -480,7 +480,7 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
         wanted |= ALN_SCRIPT_ONLINE_STATUS;
     const int online = runtime_online_requested();
     if (cheat_stubs_size && script_hook_install(code, size, build_key, cheat_stubs, cheat_stubs_size))
-        wanted |= online ? ALN_SCRIPT_INVASION | (runtime_hosting_wanted() ? ALN_SCRIPT_HOSTING : 0) : ALN_SCRIPT_CHEATS;
+        wanted |= online ? ALN_SCRIPT_INVASION | ALN_SCRIPT_MISSION | (runtime_hosting_wanted() ? ALN_SCRIPT_HOSTING : 0) : ALN_SCRIPT_CHEATS;
     else if (online)
         printf("Invasion: unavailable: the script interpreter is not hooked; joins stay cooperative\n");
     const int ultrawide_key = !strcmp(aspect_ratio->key, "21:9") || !strcmp(aspect_ratio->key, "32:9");
@@ -494,6 +494,9 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
     aln_script_stream_install(app0, build_key, wanted, &patches);
     aim_observer_set((patches.applied & ALN_SCRIPT_AIM) != 0);
     printf("Mouse: player position %s\n", patches.applied & ALN_SCRIPT_AIM ? "read from the player script" : "unavailable");
+    if (wanted & ALN_SCRIPT_MISSION)
+        printf("Mission start and end: %s\n", patches.applied & ALN_SCRIPT_MISSION ? "read from the game's main script"
+               : "unavailable; the missions of a recovered character do not count");
     printf("Store shortcut: %s\n", patches.store_shortcut);
     printf("UNX Assignments event: %s%s\n", patches.applied & ALN_SCRIPT_UNX_EVENT ? "" : "unavailable: ", patches.unx_event);
     if (wanted & ALN_SCRIPT_ROOM_LEAVE)

@@ -10,6 +10,7 @@
 
 #include "net/crypto.h"
 #include "net/json.h"
+#include "unx/mission_clock.h"
 
 namespace aln::unx {
 
@@ -44,11 +45,13 @@ public:
         std::string run; // 32 lowercase hex digits
         int64_t number = 1;
         std::string character; // who was signed in when the mission ended
+        int64_t began = MissionClock::kNever;
     };
 
     // Two missions can wait for their resends at once, even with the same figures: a resend continues the one whose last
-    // attempt it follows, the oldest first, and stays its character's.
-    Attempt Identify(int64_t xp, int64_t kills, int64_t retry_count, int64_t now_ms, const std::string& character = {}) {
+    // attempt it follows, the oldest first, and keeps its character and when it began.
+    Attempt Identify(int64_t xp, int64_t kills, int64_t retry_count, int64_t now_ms, const std::string& character = {},
+                     int64_t began = MissionClock::kNever) {
         std::lock_guard<std::mutex> lock(mutex_);
         Mission* found = nullptr;
         const auto rank = [&](const Mission& m) { return std::pair(retry_count - m.retry != 1, m.end != End::kOpen); };
@@ -58,12 +61,12 @@ public:
         }
         if (!found) {
             if (missions_.size() == kKept) missions_.pop_front();
-            found = &missions_.emplace_back(Mission{NewId(), character, xp, kills});
+            found = &missions_.emplace_back(Mission{NewId(), character, began, xp, kills});
             ++finished_;
         }
         found->retry = std::max<int64_t>(retry_count, 0);
         found->at = now_ms;
-        return {found->run, found->retry + 1, found->character};
+        return {found->run, found->retry + 1, found->character, found->began};
     }
 
     // What the Worker answered to an attempt (`answered` false: nothing). False for one more refusal of a mission that still
@@ -103,6 +106,7 @@ private:
     enum class End { kOpen, kCounted, kApart, kLost };
     struct Mission {
         std::string run, character;
+        int64_t began = MissionClock::kNever;
         int64_t xp = 0, kills = 0, retry = 0, at = 0;
         End end = End::kOpen;
         bool failed = false;

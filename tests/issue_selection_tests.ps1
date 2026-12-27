@@ -149,7 +149,7 @@ try {
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
     $second = 'ALN-93LGF5', 'ALN-F7ALZY', 'ALN-SWWCCQ', 'ALN-DWGVBQ', 'ALN-YYXTWD'
     $third = 'ALN-NSELDD', 'ALN-C7FG6B', 'ALN-39TDJL', 'ALN-5SDHA5'
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery') + $second + $third) } | Sort-Object)
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery', 'CharacterIntegrityAmnesty') + $second + $third) } | Sort-Object)
     Check ($tickets.Count -eq 6 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
@@ -326,7 +326,16 @@ try {
         'aln-integrity-recovery-tests' = [regex]::Matches((Read-Text (Join-Path $root 'tests\integrity_recovery_mutants.cmake')), '(?m)^switched\(').Count
         'server/lobby/test/integrity_recovery.test.js' = [regex]::Matches((Read-Text (Join-Path $root 'server\lobby\test\integrity_recovery.test.js')), "(?m)^  \{ id: '").Count
     }
-    foreach ($suite in $marks.Suites[1], $marks.Suites[7]) { Check ($suite.Mutations -gt 0 -and $suite.Mutations -eq $written[$suite.Target]) "$($suite.Target) counts every changed copy: $($suite.Mutations) of $($written[$suite.Target])" }
+    $amnesty = Get-RegisteredReport $reports 'characterintegrityamnesty'
+    $names = Get-SuiteNames $amnesty.Suites
+    $targets = @('server/lobby/test/integrity_amnesty.test.js', 'server/lobby/test/integrity_amnesty_cost.test.js', 'server/lobby/test/integrity_amnesty_scale.test.js', 'aln-integrity-amnesty-tests', 'aln-integrity-amnesty-worker-tests', 'aln-integrity-released-tests', 'aln-integrity-recovery-tests', 'aln-cheat-integrity-tests', 'aln-unx-tests') +
+        @('integrity', 'integrity_recovery', 'country_totals', 'worker_rollback', 'compatibility', 'invasion', 'invasion_admission', 'invasion_cancel', 'invasion_encounters', 'abuse', 'metrics' | ForEach-Object { "server/lobby/test/$_.test.js" })
+    Check ($amnesty.Name -ceq 'CharacterIntegrityAmnesty' -and $amnesty.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "CharacterIntegrityAmnesty has exactly its suites, on both platforms: $($names -join '|')"
+    Check ((@($amnesty.Suites | Where-Object { $_.Lobby } | ForEach-Object { $_.Target } | Select-Object -Unique) -join '|') -ceq 'aln-integrity-amnesty-worker-tests') 'the one that signs in gets a lobby of its own'
+    $written['aln-integrity-amnesty-tests'] = [regex]::Matches((Read-Text (Join-Path $root 'tests\integrity_amnesty_mutants.cmake')), '(?m)^switched\(').Count
+    $written['server/lobby/test/integrity_amnesty.test.js'] = [regex]::Matches((Read-Text (Join-Path $root 'server\lobby\test\integrity_amnesty.test.js')), "(?m)^  \{ id: '").Count
+    foreach ($part in 'cost', 'scale') { $written["server/lobby/test/integrity_amnesty_$part.test.js"] = [regex]::Matches((Read-Text (Join-Path $root "server\lobby\test\integrity_amnesty_$part.test.js")), "(?m)^  \{ id: '").Count }
+    foreach ($suite in $marks.Suites[1], $marks.Suites[7], $amnesty.Suites[0], $amnesty.Suites[1], $amnesty.Suites[2], $amnesty.Suites[3]) { Check ($suite.Mutations -gt 0 -and $suite.Mutations -eq $written[$suite.Target]) "$($suite.Target) counts every changed copy: $($suite.Mutations) of $($written[$suite.Target])" }
 
     $issue = Get-RegisteredIssue $registry 8
     $names = Get-SuiteNames $issue.Suites

@@ -10,7 +10,7 @@ import { LocalHost, sqliteStore } from '../local/host.js';
 import { Lobby } from '../src/lobby.js';
 import { REACHED, expect, openFixture, proveMutants, proveProperties, same, show } from './support/counter_proofs.js';
 import { releasedWorker } from './support/released_worker.js';
-import { ask, everyMission, finish, league, leagueXp, members, named, player, runId, secondComputer, xpOf } from './support/synthetic.js';
+import { ask, everyMission, finish, league, leagueXp, members, named, player, runId, sameSchema, schemas, secondComputer, xpOf } from './support/synthetic.js';
 
 const DAY = 24 * 3600 * 1000;
 const BUILDS = ['CUSA00062-1.00', 'CUSA00062-1.06', 'CUSA04430-1.00'];
@@ -293,10 +293,11 @@ test('the clients of 0.3.0 and of now on both Workers, in every build: the same 
   same(Object.keys(seen).length, 12, 'combinations');
 });
 
-test('a mark over a deploy, a restart and a rollback on one database', () => {
+test('a mark over a deploy, a restart and a rollback on one database', (t) => {
   const file = join(fixture.path, 'turns.sqlite');
   const clock = { now: 1_700_000_000_000 };
   let env;
+  t.after(() => env?.host.sql.close());
   const open = (Worker) => {
     env?.host.sql.close();
     env = { clock, host: new LocalHost(sqliteStore(file), { now: () => clock.now, log: (text) => { throw new Error(text); } }) };
@@ -309,12 +310,12 @@ test('a mark over a deploy, a restart and a rollback on one database', () => {
   finish(marked, 1000);
   finish(clean, 2000);
   signIn(marked, 1);
-  const schema = env.host.sql.all('SELECT type, name, sql FROM sqlite_master ORDER BY type, name');
+  const schema = schemas(env.host.sql);
   for (const [i, Worker] of [Lobby, Lobby, ReleasedLobby, Lobby].entries()) {
     clock.now += 60_000;
     open(Worker);
     const where = `turn ${i + 1}`;
-    same(env.host.sql.all('SELECT type, name, sql FROM sqlite_master ORDER BY type, name'), schema, `${where}: the schema`);
+    sameSchema(env.host.sql, schema, `${where}: the schema`);
     marked = back(env, marked, i % 2 ? 0 : 1);
     clean = back(env, clean, 0);
     finish(marked, 500);
@@ -322,12 +323,11 @@ test('a mark over a deploy, a restart and a rollback on one database', () => {
     same(countries(clean), everyMission(env.host.sql), `${where}: the countries`);
   }
   same(env.host.sql.get('PRAGMA integrity_check').integrity_check, 'ok', 'the database file');
-  env.host.sql.close();
 });
 
 const MUTANTS = [
   { id: 'clean-report-lifts-a-mark', property: 'everyReport', symptom: '1, then a report of 0: 0, not 1', edits: [['const modified = (stored | reported) & 3;', `const modified = (reported ? stored | reported : ${REACHED} && 0) & 3;`]] },
-  { id: 'last-report-wins', property: 'twoComputers', symptom: 'computers that say 1 and 0', edits: [['before === null ? client.integrity : mergeIntegrity(before, client.integrity)', `${REACHED} && client.integrity`]] },
+  { id: 'last-report-wins', property: 'twoComputers', symptom: 'computers that say 1 and 0', edits: [['row ? mergeIntegrity(row.integrity, client.integrity) : client.integrity', `${REACHED} && client.integrity`]] },
   { id: 'editor-mark-dropped', property: 'everyReport', symptom: 'then a report of 2: 0, not 2', edits: [['const modified = (stored | reported) & 3;', `const modified = (stored | reported) & (${REACHED} && 1);`]] },
   { id: 'unknown-forgotten-by-a-mark', property: 'whatTheFlagsTell', symptom: 'the stored flags: [1,1,1]', edits: [['return modified | ((stored | reported) & INTEGRITY.unknown);', `return ${REACHED} && modified;`]] },
   { id: 'unknown-verified-by-a-login', property: 'unknownIsNotVerified', symptom: 'an unknown character after more logins', edits: [['return stored & reported & INTEGRITY.unknown;', `return ${REACHED} && 0;`]] },
@@ -336,7 +336,7 @@ const MUTANTS = [
   { id: 'mark-for-every-account', property: 'nobodyElse', symptom: 'the marks of the same id elsewhere', edits: [['    if (!playerId) return this.refused();\n    if (att.hero', `    if (after & 3 && ${REACHED}) this.sql.run('UPDATE unx_characters SET integrity = ? WHERE character = ?', after, id);\n    if (!playerId) return this.refused();\n    if (att.hero`]] },
   { id: 'mark-stored-apart', property: 'whicheverWriteFails', symptom: 'the mark, with the login that brought it', edits: [['    this.sql.transaction(() => {\n      let known;', `    ((work) => ${REACHED} && work())(() => {\n      let known;`]] },
   { id: 'countries-not-told', property: 'everythingFollows', symptom: 'the country after the mark: 600, not 500', edits: [['(before !== null && before !== after)', `(before !== null && !${REACHED})`]] },
-  { id: 'marked-xp-in-the-league', property: 'everythingFollows', symptom: 'who is promoted after the mark', file: 'rankings.js', edits: [['WHERE r.account = m.account AND r.round = m.round AND ${this.counted()})', `WHERE r.account = m.account AND r.round = m.round AND \${${REACHED} && 1})`]] },
+  { id: 'marked-xp-in-the-league', property: 'everythingFollows', symptom: 'who is promoted after the mark', file: 'rankings.js', edits: [['WHERE m.group_id = ? AND m.round = ? AND ${this.counted()} GROUP BY', `WHERE m.group_id = ? AND m.round = ? AND \${${REACHED} && 1} GROUP BY`]] },
   { id: 'marked-score-on-the-board', property: 'everythingFollows', symptom: 'the score board after the mark: 100, not 90', file: 'rankings.js', edits: [['WHERE s.board = ?${scope.sql} AND ${this.counted()}\n      ORDER BY', `WHERE s.board = ?\${scope.sql} AND \${${REACHED} && 1}\n      ORDER BY`]] },
   { id: 'marked-invader-admitted', property: 'everythingFollows', symptom: 'an invasion: "ok"', file: 'invasion.js', edits: [['!characters.every((c) => competitive(c.integrity))', `!characters.every((c) => ${REACHED} || competitive(c.integrity))`]] },
   { id: 'given-tier-taken-back', property: 'roundsAlreadyOver', symptom: 'the tier already given to the marked character, without its XP: [0,0], not [1,0]', file: 'rankings.js', edits: [['result.current = this.leagueView(rows, current.group_id, current.tier, round)', `result.current = this.leagueView(rows, current.group_id, ${REACHED} && this.nextTier(att.account, round), round)`]] },

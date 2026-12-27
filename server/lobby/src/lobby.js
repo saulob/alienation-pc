@@ -7,8 +7,9 @@ import { ipGroup } from './edge.js';
 import { DUMP_FRAME, INCIDENT, INCIDENT_LIMITED, IncidentDesk, isMinidump, sessionEndOf, readClaim, readClaims, readFeedback, readIncident } from './incidents.js';
 import { CAPABILITIES, Relay } from './relay.js';
 import { Unx, ONLINE_MISSION_REQUESTS, SIGN_IN_AGAIN, UNX_CAPABILITY, UNX_MIGRATION, PROFILE_MIGRATION } from './unx.js';
+import { RECOVERY_MIGRATION } from './recovery.js';
 import { OnlineMissions, ONLINE_MISSIONS_MIGRATION } from './online_missions.js';
-import { RANKINGS_MIGRATION, RUNS_MIGRATION, resolvePolicy } from './rankings.js';
+import { LEAGUE_HISTORY_MIGRATION, RANKINGS_MIGRATION, RUNS_MIGRATION, resolvePolicy } from './rankings.js';
 import { BOUNTIES_MIGRATION, BOUNTIES_CATALOGUE_MIGRATION } from './bounties.js';
 import { INVADER, INVASION_CAPABILITY, charactersOf, invaderRefusal, invasionOf, readDescription, requestedRole } from './invasion.js';
 import { DEFENDER_SIDE, INVADER_SIDE, INVASION_ENCOUNTER_MIGRATION, recordEncounter, repairEncounters,
@@ -158,6 +159,7 @@ const MIGRATIONS = [
   [settleEncounterSides],
   ONLINE_MISSIONS_MIGRATION,
   [`ALTER TABLE members ADD COLUMN admission TEXT NOT NULL DEFAULT ''`],
+  [...RECOVERY_MIGRATION, ...LEAGUE_HISTORY_MIGRATION],
 ];
 
 // {seq: the room.join, at, written: what it recorded while it can still be taken back, login: seatLogin}
@@ -167,7 +169,7 @@ const admissionOf = (member) => (member.admission ? JSON.parse(member.admission)
 const withLogin = (hero, held) => (hero ? { login: { ...hero, held } } : {});
 function seatLogin(member) {
   const login = admissionOf(member)?.login;
-  return login && login.held === (member.conn ?? member.grace_until) ? { row: login.row, since: login.since } : undefined;
+  return login && login.held === (member.conn ?? member.grace_until) ? { row: login.row, since: login.since, ...(login.unsettled && { unsettled: true }) } : undefined;
 }
 function heldBy(member, hero, held) {
   const { login, ...rest } = admissionOf(member) ?? {};
@@ -302,7 +304,7 @@ export class Lobby {
     for (let done = Number(this.meta('schema') ?? 0); done < MIGRATIONS.length; done++) {
       host.sql.transaction(() => {
         for (const step of MIGRATIONS[done]) {
-          if (typeof step === 'function') step(host.sql);
+          if (typeof step === 'function') step(host.sql, host.now());
           else host.sql.run(step);
         }
         this.setMeta('schema', done + 1);

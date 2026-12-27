@@ -205,12 +205,12 @@ std::string InterruptedWrite() {
   pc.Start();
   pc.Create(kHero);
   const std::string before = Contents(RecordOf(pc));
-  const fs::path temp = RecordOf(pc).string() + ".tmp";
-  fs::create_directories(temp / "in the way");  // no new record can be written
+  const fs::path temp = RecordOf(pc).string() + ".tmp", history = HistoryOf(pc).string() + ".tmp";
+  for (const fs::path& file : {temp, history}) fs::create_directories(file / "in the way");  // nothing can be written
   CheatIn(pc);
   if (Contents(RecordOf(pc)) != before) return "a write that failed changed the record";
   if (const std::string seen = Expect(pc, 1); !seen.empty()) return "in the same session: " + seen;
-  fs::remove_all(temp);
+  fs::remove_all(temp), fs::remove_all(history);
   std::ofstream(temp) << before.substr(0, 20);  // the rest of a write that was cut off
   pc.Commit();
   pc.Start();
@@ -240,7 +240,13 @@ std::string OtherComputersAndCopies() {
   fs::remove(RecordOf(first));
   first.Start();
   first.Play(kHero);
-  return Expect(first, -1);  // a lost record vouches for nobody
+  if (const std::string seen = Expect(first, 1); !seen.empty()) return "a lost record, its history kept: " + seen;
+  if (const std::string seen = Expect(first, -1, kOther); !seen.empty()) return "the other character of a lost record: " + seen;
+  fs::remove(RecordOf(first));
+  fs::remove(HistoryOf(first));
+  first.Start();
+  first.Play(kHero);
+  return Expect(first, -1);  // nothing left vouches for nobody
 }
 
 std::string ManyThreads() {

@@ -6,6 +6,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/mutants.cmake)
 set(JOIN "_")
 read_source(src/unx/mission_runs.h SOURCE)
 change("${SOURCE}" 1 "#pragma once\n" "" "mission_runs.h" SOURCE)
+change("${SOURCE}" 1 "namespace aln::unx {\n" "namespace aln::unx {\nusing namespace ::aln::unx;\n" "mission_runs.h" SOURCE)
 set(NAMESPACE "aln::unx")
 set(ENTRY "BugReports04::Properties<Parts_@NAME@>()")
 set(AFTER_COPY "struct Parts_@NAME@ {
@@ -54,8 +55,8 @@ mutant(older-worker-unexplained
     "if (answer[\"note\"].as_string().starts_with(start) && !::MutationReached())")
 
 mutant(resend-changes-its-character
-    "return {found->run, found->retry + 1, found->character};"
-    "return {found->run, found->retry + 1, ::MutationReached() ? character : found->character};")
+    "return {found->run, found->retry + 1, found->character, found->began};"
+    "return {found->run, found->retry + 1, ::MutationReached() ? character : found->character, found->began};")
 
 read_source(src/unx/unx_router.h HEADER)
 read_source(src/unx/unx_router.cpp SOURCE)

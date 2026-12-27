@@ -1,6 +1,7 @@
 // A computer with the game on it for the character integrity suites: the real trap handler, cheat settings, integrity
 // bookkeeping and UNX router on synthetic players and saves in a temporary folder. The machines are those of
 // script_hook_tests.cpp. ALN_RELEASED_SOURCES: built with the sources of version 0.3.0, which has no mouse aiming.
+// ALN_UNX_CONNECTION: built with runtime_unx.cpp, which then asks the integrity bookkeeping itself.
 #pragma once
 
 #define g_checks vm_checks
@@ -19,12 +20,16 @@
 #include <chrono>
 #include <functional>
 #include <iterator>
+#include <memory>
 #include <optional>
 
 #include "mutant_switch.h"
 #include "net/json.h"
 #include "runtime.h"
 #include "runtime_unx.h"
+#ifndef ALN_RELEASED_SOURCES
+#include "unx/mission_clock.h"
+#endif
 #include "unx/unx_integrity.h"
 #include "unx/unx_router.h"
 
@@ -36,16 +41,26 @@ using aln::cheats::Action;
 namespace {
 void (*g_mounted)(const char*) = nullptr;
 void (*g_committed)(const char*) = nullptr;
-int (*g_integrity_source)(const std::string&) = nullptr;
+[[maybe_unused]] int (*g_integrity_source)(const std::string&) = nullptr;
+[[maybe_unused]] std::string (*g_mark_source)(const std::string&) = nullptr;
+[[maybe_unused]] void (*g_recovery_decided)(const std::string&, const aln::net::Json&) = nullptr;
 }  // namespace
 extern "C" void runtime_savedata_set_listener(void (*mounted)(const char* host), void (*committed)(const char* host)) {
   g_mounted = mounted;
   g_committed = committed;
 }
 extern "C" void runtime_savedata_set_normalizer(int (*)(const char* dir)) {}
+#ifndef ALN_UNX_CONNECTION
 namespace aln::online {
 void unx_set_integrity_source(int (*flags)(const std::string& character)) { g_integrity_source = flags; }
+#ifndef ALN_RELEASED_SOURCES
+void unx_set_integrity_recovery(std::string (*mark)(const std::string&), void (*decided)(const std::string&, const net::Json&)) {
+  g_mark_source = mark;
+  g_recovery_decided = decided;
+}
+#endif
 }  // namespace aln::online
+#endif
 
 namespace {
 
@@ -162,12 +177,22 @@ bool RunSites(const Seat& seat, bool online = false) {
   return changed;
 }
 
+#ifndef ALN_RELEASED_SOURCES
+// Another process knows neither a mission nor the Worker's clock.
+inline void RestartMissionClock() {
+  std::destroy_at(&aln::unx::GameMission());
+  std::construct_at(&aln::unx::GameMission());
+}
+#endif
+
 // ---- a computer with the game on it ----
 struct Computer {
   fs::path dir;
   std::vector<Character> characters;
   bool online = false;
   net::Json sent;
+  std::string answer = "{\"status\":\"ok\",\"result\":{\"id\":1}}";  // the Worker's, to a login
+  std::function<void()> while_answering;
 
   explicit Computer(const char* name) {
     static int number = 0;
@@ -194,6 +219,7 @@ struct Computer {
     runtime_cheats_set_online(online ? 1 : 0);
 #ifndef ALN_RELEASED_SOURCES
     aln::aim::ForgetPlayers();
+    RestartMissionClock();
 #endif
     runtime_integrity_configure((dir / "user").string().c_str());
     g_mounted((dir / "save").string().c_str());
@@ -228,12 +254,17 @@ struct Computer {
   int LoginSays(const std::string& id) {
     aln::unx::ClientFacts facts;
     facts.integrity = g_integrity_source;
+#ifndef ALN_RELEASED_SOURCES
+    facts.mark = g_mark_source;
+    facts.recovery = g_recovery_decided;
+#endif
     aln::unx::Router router(
         [this](const net::Json& request) {
           sent = request;
           aln::unx::BackendReply reply;
-          reply.reachable = true;
-          reply.body = *net::Json::parse("{\"status\":\"ok\",\"result\":{\"id\":1}}");
+          if (while_answering) while_answering();
+          reply.reachable = !answer.empty();
+          if (reply.reachable) reply.body = *net::Json::parse(answer);
           return reply;
         },
         facts);
@@ -321,6 +352,23 @@ inline std::string Contents(const fs::path& file) {
   return {std::istreambuf_iterator<char>(in), {}};
 }
 inline fs::path RecordOf(const Computer& pc) { return pc.dir / "user" / "unx_integrity.json"; }
+inline fs::path HistoryOf(const Computer& pc) { return pc.dir / "user" / "unx_integrity_history.json"; }
+inline void Put(const fs::path& file, const std::string& text) {
+  fs::create_directories(file.parent_path());
+  std::ofstream(file, std::ios::binary | std::ios::trunc) << text;
+}
+// The record as version 0.3.0 writes it.
+inline std::string MarksOf(std::initializer_list<std::pair<std::string, int>> characters) {
+  net::Json list = net::Json::Object(), root = net::Json::Object();
+  for (const auto& [id, flags] : characters) list.set(id, flags);
+  root.set("version", 1);
+  root.set("characters", std::move(list));
+  return root.dump();
+}
+
+// The record of a computer that knows of the recovery of a character, as this version writes it, and once version 0.3.0
+// marked the character again.
+inline std::string RecoveredRecord(int flags, const std::string& id = kHero) { return MarksOf({{id, flags}, {"recovered " + id, 0}}); }
 
 // unx_integrity.json as version 0.3.0 leaves it after one mission of a character it had seen created: the same bytes whether
 // a cheat was used or not. Its own suite checks that it writes this and reads the record this version adds.

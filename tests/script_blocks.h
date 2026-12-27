@@ -44,9 +44,12 @@ inline bool PatchAll(const char* build, std::vector<uint8_t>& block, bool with_u
   block.resize(original + exit_game_script_extra(exit_site) + online_status_script_extra() + room_leave_script_extra() +
                stale_missions_script_extra());
   const unsigned cheats = script_sites_verify(block.data(), original, script, script_build_cheats(script), &why);
-  const unsigned wanted = script_build_invasion(script) | script_build_hosting(script);
-  const unsigned online = script_sites_verify(block.data(), original, script, script_build_invasion(script), &why) |
-                          script_sites_verify(block.data(), original, script, script_build_hosting(script), &why);
+  unsigned wanted = 0, online = 0;
+  for (const unsigned group : {script_build_invasion(script), script_build_hosting(script), script_build_aim(script),
+                               script_build_mission(script)}) {
+    wanted |= group;
+    online |= script_sites_verify(block.data(), original, script, group, &why);
+  }
   bool ok = cheats != 0 && ultrawide_script_patch(block.data(), original, build, &why) == 1 &&
             store_shortcut_script_patch(block.data(), original, build, &why) != STORE_SHORTCUT_FAILED;
   if (with_unx) ok = ok && unx_assignments_script_patch(block.data(), original, build, &why) == 1;
@@ -55,7 +58,7 @@ inline bool PatchAll(const char* build, std::vector<uint8_t>& block, bool with_u
   size = size ? room_leave_script_patch(block.data(), size, block.size(), &why) : 0;
   size = size ? stale_missions_script_patch(block.data(), size, block.size(), &why) : 0;
   size = size && unx_assignments_event_patch(block.data(), original, build, &why) ? size : 0;
-  // Online play traps the Invasion and Hosting groups, observers included, on the block the other patches rewrote.
+  // These groups are trapped, observers included, on the block the other patches rewrote.
   if (size) {
     std::vector<uint8_t> trapped = block;
     ok = ok && online == wanted && script_sites_apply(trapped.data(), size, script, online) == wanted;

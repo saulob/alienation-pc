@@ -126,24 +126,48 @@ int g_login_flags = kNoLogin;
 const char* InvasionBlocker() {
     if (SessionCheated()) return "a cheat took effect in this session";
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_login_flags == -1) return "the selected character is not verified (this PC did not see it created)";
+    if (g_login_flags == -1 || g_login_flags == aln::unx::kIntegrityUnknown) return "the selected character is not verified (this PC did not see it created)";
     if (g_login_flags > 0) return "the selected character was marked as modified by a cheat";
     return nullptr;
 }
 
 int FlagsOf(const std::string& character) {
     int flags;
-    std::string origin;
+    std::string origin, mark;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         flags = g_store ? g_store->flags(character) : -1;
-        if (g_store && flags > 0) origin = g_store->origin(character);
+        if (g_store) origin = g_store->origin(character), mark = g_store->mark_kind(character);
         g_login_flags = flags;
     }
-    std::string state = flags < 0 ? "unknown (this PC did not see it created)" : flags == 0 ? "verified" : "modified";
-    if (flags > 0) state += origin.empty() ? " (no cause recorded: version 0.3.0 kept none and also marked without a cheat)" : " (" + origin + ")";
+    const bool unknown = flags < 0 || flags == aln::unx::kIntegrityUnknown;
+    std::string state = unknown ? "unknown (this PC did not see it created)" : flags == 0 ? "verified" : "modified";
+    if (mark == aln::unx::kMarkCheat) state += " (" + origin + ")";
+    if (mark == aln::unx::kMarkLegacy) state += " (a mark of version 0.3.0, which also marked without a cheat; it waits for its one recovery)";
+    if (mark == aln::unx::kMarkLate) state += " (marked by version 0.3.0 again after its one recovery)";
     std::printf("Integrity: character %s is sent to the Worker as %s\n", aln::unx::short_id(character).c_str(), state.c_str());
     return flags;
+}
+
+std::string MarkOf(const std::string& character) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_store ? g_store->mark_kind(character) : std::string();
+}
+
+void RecoveryDecided(const std::string& character, const aln::net::Json& recovery) {
+    const std::string tag = "Integrity: character " + aln::unx::short_id(character), state = recovery["state"].as_string();
+    const bool verified = recovery["verified"].as_bool();
+    if (state == "recovered") {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_store || !g_store->recover(character, verified)) return;
+        g_login_flags = g_store->flags(character);
+        std::printf("%s was recovered from its mark of version 0.3.0, once, and is %s\n", tag.c_str(),
+                    g_login_flags == aln::unx::kIntegrityClean ? "verified" : g_login_flags == aln::unx::kIntegrityUnknown ? "unknown" : "still modified by an editor");
+    } else if (state == "unsettled") {
+        std::printf("%s keeps a mark of version 0.3.0 made after its recovery: its missions are not counted from this PC\n", tag.c_str());
+    } else if (state == "refused") {
+        std::printf("%s keeps its mark: the server cannot tell that it was made before the recovery began\n", tag.c_str());
+    }
 }
 
 } // namespace
@@ -157,5 +181,6 @@ extern "C" void runtime_integrity_configure(const char* user_dir) {
     runtime_savedata_set_listener(SaveMounted, SaveCommitted);
     runtime_savedata_set_normalizer(NormalizeSave);
     aln::online::unx_set_integrity_source(FlagsOf);
+    aln::online::unx_set_integrity_recovery(MarkOf, RecoveryDecided);
     if (!g_store->writable()) std::printf("Integrity: unx_integrity.json cannot be read by this version; it is left alone\n");
 }

@@ -2,8 +2,9 @@
 // the original wire protocol and forwards each supported request here as `unx.request` {req, data, client, build}; this
 // module answers {status: "ok" | "bad_req", result}. Players are the lobby's accounts: nothing here has its own identity.
 
-import { Rankings, DEFAULT_POLICY } from './rankings.js';
+import { SCORE_LIMITS, Rankings, DEFAULT_POLICY } from './rankings.js';
 import { Bounties } from './bounties.js';
+import { Recoveries, INTEGRITY_NOW, RECOVERIES, knowsCauses, reportedMark } from './recovery.js';
 
 export const UNX_VERSION = 2;
 // The original requests served here, and the score board operations of the game's NpScore library.
@@ -19,7 +20,8 @@ export const ONLINE_MISSION_REQUESTS = ['createOnlineMission', 'updateOnlineMiss
 export const UNX_CAPABILITY = { version: UNX_VERSION, requests: [...UNX_REQUESTS, ...ONLINE_MISSION_REQUESTS] };
 
 // Character integrity (docs/UNX.md): marks are only ever added, per character, and a character nobody has proved clean
-// carries UNKNOWN. Only a character with no mark at all may take part in competitive services.
+// carries UNKNOWN. Only a character with no mark at all may take part in competitive services. The marks of version 0.3.0
+// are the one exception (recovery.js).
 export const INTEGRITY = { cheat: 1, editor: 2, unknown: 4 };
 const INTEGRITY_MASK = 7;
 
@@ -79,8 +81,10 @@ export function integrityOf(reported) {
 
 // The stored flags after a login reports `reported`. Modified marks (1, 2) are only ever added; unknown (4) is only a lack
 // of knowledge, so a report of a clean character lifts it, and a clean character is not made unknown by a PC that never
-// saw it created.
+// saw it created. A stored flag this Worker does not know stays.
 export function mergeIntegrity(stored, reported) {
+  const foreign = stored & ~INTEGRITY_MASK;
+  if (foreign) return foreign | mergeIntegrity(stored & INTEGRITY_MASK, reported);
   const modified = (stored | reported) & 3;
   if (modified) return modified | ((stored | reported) & INTEGRITY.unknown);
   return stored & reported & INTEGRITY.unknown;
@@ -93,10 +97,12 @@ export function shortId(character) {
   return h.toString(16).padStart(8, '0');
 }
 
-function loginNote(id, before, after, league) {
+function loginNote(id, { before, after, state, grant }, league) {
   const tag = `character ${shortId(id)}`;
   let text;
-  if (after & 3) text = `${tag} is marked modified, so its missions are saved but not counted`;
+  if (state === 'unsettled') text = `${tag} was recovered, but this game still has a mark of version 0.3.0 for it, so its missions are not counted here`;
+  else if (grant) text = `${tag} was recovered from a mark of version 0.3.0 and is ${after === 0 ? 'verified: its missions count from now on' : after === INTEGRITY.unknown ? 'unknown, as before the mark: its missions are saved but not counted' : 'still marked modified by an editor'}`;
+  else if (after & ~INTEGRITY.unknown) text = `${tag} is marked modified, so its missions are saved but not counted`;
   else if (after & INTEGRITY.unknown) text = `${tag} is unknown (this PC did not see it created), so its missions are saved but not counted`;
   else if (before === null) text = `${tag} is verified, so its missions count`;
   else if (before & INTEGRITY.unknown) text = `${tag} became verified (it was unknown), so its missions count`;
@@ -115,6 +121,7 @@ export class Unx {
     this.now = now;
     this.seated = seated;
     this.rankings = new Rankings(sql, now, policy);
+    this.recoveries = new Recoveries(sql, mergeIntegrity, SCORE_LIMITS.boards);
     this.bounties = new Bounties(sql, now, (name, by) => this.rankings.count(name, by));
   }
 
@@ -143,7 +150,9 @@ export class Unx {
   client(msg) {
     const c = msg.client && typeof msg.client === 'object' ? msg.client : {};
     const country = typeof c.country === 'string' && COUNTRY.test(c.country.toLowerCase()) ? c.country.toLowerCase() : '';
-    return { country, statistics: c.statistics !== false, integrity: integrityOf(c.integrity) };
+    const integrity = integrityOf(c.integrity);
+    return { country, statistics: c.statistics !== false, integrity, mark: reportedMark(c, integrity),
+      updated: knowsCauses(c) };
   }
 
   login(att, msg) {
@@ -161,15 +170,18 @@ export class Unx {
     const now = this.now();
     let playerId = 0;
     let hero = 0;
-    let before = null;
-    let after = client.integrity;
     let shared = null;
+    const row = this.recoveries.find(att.account, id);
+    const ruling = this.recoveries.decide(att.account, id, row, client);
+    const { before, after, grant, unsettled } = ruling;
+    const stored = row ? mergeIntegrity(row.integrity, client.integrity) : client.integrity;
+    if (ruling.hides) this.rankings.countries.catchUp(); // what is hidden has to be summed first, whichever Worker comes next
     this.sql.transaction(() => {
       let known;
-      ({ known, shared } = this.sql.get(`SELECT COUNT(*) AS known, (SELECT statistics FROM unx_players WHERE account = ?1) AS shared
-        FROM unx_characters WHERE account = ?1`, att.account));
-      const row = this.sql.get('SELECT integrity FROM unx_characters WHERE account = ? AND character = ?', att.account, id);
-      if (!row && known >= UNX_LIMITS.charactersPerAccount) return;
+      const player = this.sql.get('SELECT player_id, statistics FROM unx_players WHERE account = ?', att.account);
+      shared = player?.statistics ?? null;
+      if (!row) ({ known } = this.sql.get('SELECT COUNT(*) AS known FROM unx_characters WHERE account = ?', att.account));
+      if (known >= UNX_LIMITS.charactersPerAccount) return;
       this.sql.run(`INSERT INTO unx_players (account, country, statistics, character, first_login, last_login, logins, build)
         VALUES (?, ?, ?, ?, ?, ?, 1, ?)
         ON CONFLICT(account) DO UPDATE SET
@@ -178,23 +190,31 @@ export class Unx {
           statistics = excluded.statistics,
           character = excluded.character, last_login = excluded.last_login, logins = logins + 1, build = excluded.build`,
       att.account, client.country, client.statistics ? 1 : 0, id, now, now, build);
-      before = row ? row.integrity : null;
-      after = before === null ? client.integrity : mergeIntegrity(before, client.integrity);
       this.sql.run(`INSERT INTO unx_characters (account, character, armor, mode, level, paragon, integrity, first_seen, last_seen)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(account, character) DO UPDATE SET armor = excluded.armor, mode = excluded.mode,
           level = excluded.level, paragon = excluded.paragon, integrity = excluded.integrity,
           last_seen = excluded.last_seen`,
-      att.account, id, armor, mode, level, paragon, after, now, now);
+      att.account, id, armor, mode, level, paragon, stored, now, now);
+      if (ruling.write) this.recoveries.store(att.account, id, ruling, now);
+      if (ruling.hides) this.rankings.countries.hide(att.account, id);
+      [playerId, hero] = [player?.player_id, row?.row];
+      if (playerId && hero) return;
       ({ playerId, hero } = this.sql.get(`SELECT p.player_id AS playerId, c.rowid AS hero FROM unx_players p
         JOIN unx_characters c ON c.account = p.account AND c.character = p.character WHERE p.account = ?`, att.account));
     });
     if (!playerId) return this.refused();
     if (att.hero?.row !== hero) att.hero = { row: hero, since: now };
+    att.hero = { row: hero, since: att.hero.since, ...(unsettled && { unsettled: true }) };
     if ((before !== null && before !== after) || (shared !== null && (shared === 1) !== client.statistics)) this.rankings.countries.changed();
     this.rankings.count('login_ok');
-    const league = after === 0 ? this.rankings.adopt(att.account, id, now) : '';
-    return { ...ok({ id: playerId }), note: loginNote(id, before, after, league) };
+    if (grant) this.rankings.count('character_recovered');
+    if (unsettled) this.rankings.count('character_unsettled');
+    const verified = after === 0 && !unsettled;
+    // Whatever a recovery hides was all it had.
+    const league = verified && client.statistics && !ruling.hides ? this.rankings.adopt(att.account, id, now, row?.runs_after ?? 0) : '';
+    return { ...ok({ id: playerId }), note: loginNote(id, ruling, league),
+      ...(client.updated && { time: now, ...(ruling.state && { recovery: { state: ruling.state, verified } }) }) };
   }
 
   // The player's stored online profile: the Worker is its only authority, a login never clears it.
@@ -264,7 +284,7 @@ export class Unx {
 
   // The integrity of one of an account's characters, for services that rank players: unknown for a character never seen.
   integrity(account, character) {
-    const row = this.sql.get('SELECT integrity FROM unx_characters WHERE account = ? AND character = ?', account, character);
+    const row = this.sql.get(`SELECT ${INTEGRITY_NOW} AS integrity FROM unx_characters c ${RECOVERIES} WHERE c.account = ? AND c.character = ?`, account, character);
     return row ? row.integrity : INTEGRITY.unknown;
   }
 }

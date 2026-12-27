@@ -20,6 +20,9 @@ constexpr uint32_t kCharacterId = 0xecad18b7; // a slot's id string
 constexpr size_t kMaxPayload = 8u << 20;
 constexpr int kMaxDepth = 24;
 constexpr int kStoreVersion = 1;
+// Before the id of a recovered character, as one more of the characters: version 0.3.0 writes those back and drops anything
+// else, so a mark beside this entry is newer than the recovery, and a copy of the record from before it has no such entry.
+constexpr std::string_view kRecovered = "recovered ";
 
 struct Cursor {
     const uint8_t* data;
@@ -117,6 +120,33 @@ std::string hex_byte(int value) {
     return text;
 }
 
+net::Json Members(const std::map<std::string, net::Json>& records) {
+    net::Json object = net::Json::Object();
+    for (const auto& [id, record] : records) object.set(id, record);
+    return object;
+}
+
+// unx_integrity_history.json beside unx_integrity.json.
+std::filesystem::path HistoryOf(const std::filesystem::path& record) {
+    return record.parent_path() / (record.stem().string() + "_history.json");
+}
+
+bool WriteWhole(const std::filesystem::path& file, const std::string& text) {
+    const std::filesystem::path temp = file.string() + ".tmp";
+    std::error_code ec;
+    std::filesystem::create_directories(file.parent_path(), ec);
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        out << text;
+        out.flush();
+        if (!out) return void(out.close()), std::filesystem::remove(temp, ec), false;
+    }
+    std::filesystem::rename(temp, file, ec);
+    if (!ec) return true;
+    std::filesystem::remove(temp, ec);
+    return false;
+}
+
 } // namespace
 
 std::optional<std::vector<SaveCharacter>> parse_save(const uint8_t* data, size_t size, std::string* why) {
@@ -167,8 +197,22 @@ std::optional<std::vector<SaveCharacter>> parse_save(const uint8_t* data, size_t
 }
 
 IntegrityStore::IntegrityStore(std::filesystem::path path) : path_(std::move(path)) {
+    if (path_.empty()) return;
+    read_history();
+    read_record();
+    // A known cheat counts whatever became of the record.
+    bool restored = false;
+    for (const auto& [id, record] : past_causes_) {
+        flags_[id] |= kIntegrityCheat;
+        restored |= causes_.emplace(id, record).second;
+    }
+    if (restored) save();
+    else write_history();
+}
+
+void IntegrityStore::read_record() {
     std::error_code ec;
-    if (path_.empty() || !std::filesystem::exists(path_, ec)) return;
+    if (!std::filesystem::exists(path_, ec)) return;
     std::ifstream in(path_, std::ios::binary);
     std::ostringstream text;
     text << in.rdbuf();
@@ -185,7 +229,8 @@ IntegrityStore::IntegrityStore(std::filesystem::path path) : path_(std::move(pat
             flags_.clear();
             return;
         }
-        flags_[id] = int(flags);
+        if (id.starts_with(kRecovered)) recovered_.insert(id.substr(kRecovered.size()));
+        else flags_[id] = int(flags);
     }
     for (const auto& [id, record] : json->operator[]("marks").members()) {
         const auto known = flags_.find(id);
@@ -193,30 +238,43 @@ IntegrityStore::IntegrityStore(std::filesystem::path path) : path_(std::move(pat
     }
 }
 
+// What version 0.3.0 loses when it writes the record again: the causes.
+void IntegrityStore::read_history() {
+    std::ifstream in(HistoryOf(path_), std::ios::binary);
+    std::ostringstream text;
+    text << in.rdbuf();
+    history_ = text.str();
+    const auto json = net::Json::parse(history_);
+    if (!json || !json->is_object()) return;
+    for (const auto& [id, record] : json->operator[]("marks").members())
+        if (record.is_object()) past_causes_[id] = record;
+}
+
+bool IntegrityStore::write_history() {
+    for (const auto& [id, record] : causes_) past_causes_[id] = record;
+    if (past_causes_.empty()) return true;
+    net::Json root = net::Json::Object();
+    root.set("version", kStoreVersion);
+    root.set("marks", Members(past_causes_));
+    const std::string text = root.dump();
+    if (text == history_) return true;
+    if (!WriteWhole(HistoryOf(path_), text)) return false;
+    history_ = text;
+    return true;
+}
+
 void IntegrityStore::save() {
-    if (!writable_ || path_.empty()) return;
+    if (path_.empty()) return;
     unsaved_ = true;
+    if (!writable_) return void(unsaved_ = !write_history());
     net::Json characters = net::Json::Object();
     for (const auto& [id, flags] : flags_) characters.set(id, flags);
+    for (const std::string& id : recovered_) characters.set(std::string(kRecovered) + id, kIntegrityClean);
     net::Json root = net::Json::Object();
     root.set("version", kStoreVersion);
     root.set("characters", std::move(characters));
-    if (!causes_.empty()) {
-        net::Json marks = net::Json::Object();
-        for (const auto& [id, record] : causes_) marks.set(id, record);
-        root.set("marks", std::move(marks));
-    }
-    std::error_code ec;
-    std::filesystem::create_directories(path_.parent_path(), ec);
-    const std::filesystem::path temp = path_.string() + ".tmp";
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        out << root.dump();
-        if (!out) return void(std::filesystem::remove(temp, ec));
-    }
-    std::filesystem::rename(temp, path_, ec);
-    if (ec) return void(std::filesystem::remove(temp, ec));
-    unsaved_ = false;
+    if (!causes_.empty()) root.set("marks", Members(causes_));
+    if (WriteWhole(path_, root.dump())) unsaved_ = !write_history();
 }
 
 void IntegrityStore::retry() {
@@ -247,6 +305,7 @@ bool IntegrityStore::mark(const std::string& character, const std::string& cause
     record.set("was", known == flags_.end() || known->second == kIntegrityUnknown ? "unknown" : known->second == kIntegrityClean ? "verified" : "modified");
     causes_[character] = std::move(record);
     flags_[character] |= kIntegrityCheat;
+    write_history(); // before the record: a cause that only the record has goes with the next run of version 0.3.0
     return true;
 }
 
@@ -263,6 +322,31 @@ std::string IntegrityStore::origin(const std::string& character) const {
     const auto kept = causes_.find(character);
     if (kept == causes_.end()) return {};
     return kept->second["cause"].as_string() + ", version " + kept->second["version"].as_string();
+}
+
+std::string IntegrityStore::kind_of(const std::string& character) const {
+    const auto known = flags_.find(character);
+    if (known == flags_.end() || !(known->second & kIntegrityCheat)) return {};
+    if (causes_.contains(character)) return kMarkCheat;
+    return recovered_.contains(character) ? kMarkLate : kMarkLegacy;
+}
+
+std::string IntegrityStore::mark_kind(const std::string& character) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return kind_of(character);
+}
+
+bool IntegrityStore::recover(const std::string& character, bool verified) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (kind_of(character) == kMarkCheat) return false;
+    const bool old_mark = kind_of(character) == kMarkLegacy;
+    if (old_mark) {
+        const int kept = flags_[character] & ~kIntegrityCheat;
+        const bool edited = (kept & ~kIntegrityUnknown) != 0;
+        flags_[character] = edited ? kept : verified ? kIntegrityClean : kIntegrityUnknown;
+    }
+    if (recovered_.insert(character).second || old_mark) save();
+    return old_mark;
 }
 
 bool IntegrityStore::observe_new(const std::string& character) {
@@ -313,7 +397,7 @@ void SessionTracker::mounted(const std::string& save, std::optional<std::vector<
         size_t clean = 0, unknown = 0, modified = 0;
         for (const SaveCharacter& c : *characters) {
             const int flags = store_.flags(c.id);
-            if (flags < 0) ++unknown;
+            if (flags < 0 || flags == kIntegrityUnknown) ++unknown;
             else if (flags == kIntegrityClean) ++clean;
             else ++modified;
         }

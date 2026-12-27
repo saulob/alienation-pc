@@ -2,8 +2,8 @@
 // description says whether invasion is allowed and how many invaders the squad has, one invader at most, Normal mode
 // only. The game's host still runs its own admission; this module keeps the lobby from seating an invader the host
 // would refuse and from seating two invaders at once.
+import { INTEGRITY_NOW, RECOVERIES, unsettledBy } from './recovery.js';
 import { competitive } from './unx.js';
-
 
 export const INVASION_CAPABILITY = { version: 1 };
 
@@ -63,8 +63,9 @@ export function invasionOf(room, members, isPublic) {
 
 // Every character a connection may be playing: the one of its own login (`hero`), or without one all of the account's.
 export function charactersOf(sql, account, hero) {
-  const columns = 'SELECT integrity, mode, level FROM unx_characters WHERE account = ?';
-  return hero ? sql.all(`${columns} AND rowid = ?`, account, hero.row) : sql.all(columns, account);
+  const columns = `SELECT ${INTEGRITY_NOW} AS integrity, c.mode, c.level, c.rowid AS row, x.unsettled FROM unx_characters c ${RECOVERIES} WHERE c.account = ?`;
+  const rows = hero ? sql.all(`${columns} AND c.rowid = ?`, account, hero.row) : sql.all(columns, account);
+  return rows.map((c) => ({ integrity: unsettledBy(hero, c) ? c.integrity | 1 : c.integrity, mode: c.mode, level: c.level }));
 }
 
 // Why the lobby refuses to seat a player as the room's invader, or null; `characters` and hostCharacters() are those each

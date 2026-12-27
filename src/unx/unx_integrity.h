@@ -1,7 +1,8 @@
 // Per-character competitive integrity (docs/UNX.md). The host never edits or judges a save: it reads the saved characters
 // after the game commits, notes which of them a cheating session touched, and keeps those marks beside the profile. Marks
-// are only ever added. A character this PC never saw being created is UNKNOWN, never clean. This is bookkeeping for
-// future competitive services, not anti-cheat: a player who edits files outside the game defeats it.
+// are only ever added; one of version 0.3.0 goes once, when the Worker says so. A character this PC never saw being
+// created is UNKNOWN, never clean. This is bookkeeping for competitive services, not anti-cheat: a player who edits files
+// outside the game defeats it.
 #pragma once
 
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -25,6 +27,10 @@ enum : int { kIntegrityClean = 0, kIntegrityCheat = 1, kIntegrityUnknown = 4 };
 inline constexpr int kMarkRevision = 2;
 // The cause of a mark that a cheating session left on every verified character, its save being unreadable.
 inline constexpr char kUnreadableSave[] = "unreadable_save";
+
+// What a login says of a mark: one with a cause, one of version 0.3.0, or one that version made after this record knew of
+// the recovery.
+inline constexpr char kMarkCheat[] = "cheat", kMarkLegacy[] = "legacy", kMarkLate[] = "late";
 
 struct SaveCharacter {
     std::string id;          // the character's id string, "<number>-<ISO time>-<online name>"
@@ -42,7 +48,7 @@ class IntegrityStore {
 public:
     // `path` is the profile's unx_integrity.json. A missing file is an empty store; an unreadable one or one from a newer
     // version is kept as it is (nothing is ever written over it): no character is called clean, and a cheat mark is
-    // still held for this process.
+    // still kept in unx_integrity_history.json beside it.
     explicit IntegrityStore(std::filesystem::path path);
 
     // -1 for a character this store holds no mark for (UNKNOWN), else its flags.
@@ -51,6 +57,12 @@ public:
     bool mark_cheat(const std::string& character, const std::string& cause);
     // The cause kept with a mark and the version that made it; empty when there is none. Never decides anything.
     std::string origin(const std::string& character) const;
+    // kMarkCheat, kMarkLegacy or kMarkLate; empty for a character without a mark.
+    std::string mark_kind(const std::string& character) const;
+    // The Worker recovered the character, now or long ago: a mark of version 0.3.0 goes, and it is verified or unknown as the
+    // Worker says, or still modified by an editor. The record keeps that it knows, in a form that version preserves.
+    // False when there was no such mark: a cheat of this session since the login keeps its own.
+    bool recover(const std::string& character, bool verified);
     // A character seen being created while this PC watched: clean until a mark says otherwise. A known one is unchanged.
     // True when the character was not known before.
     bool observe_new(const std::string& character);
@@ -63,12 +75,19 @@ public:
 
 private:
     bool mark(const std::string& character, const std::string& cause);
+    std::string kind_of(const std::string& character) const;
     void save();
+    void read_record();
+    void read_history();
+    bool write_history();
 
     std::filesystem::path path_;
     mutable std::mutex mutex_;
     std::map<std::string, int> flags_;
     std::map<std::string, net::Json> causes_;
+    std::set<std::string> recovered_;
+    std::map<std::string, net::Json> past_causes_;
+    std::string history_; // what unx_integrity_history.json has
     bool writable_ = true;
     bool unsaved_ = false;
 };

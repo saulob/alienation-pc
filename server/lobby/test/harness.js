@@ -4,8 +4,8 @@ import { LocalConn, LocalHost, sqliteStore } from '../local/host.js';
 
 let accounts = 0;
 
-export function makeLobby({ local = false, rankingPolicy, log = (text) => { throw new Error(text); } } = {}) {
-  const clock = { now: 1_700_000_000_000 };
+export function makeLobby({ local = false, rankingPolicy, now = 1_700_000_000_000, log = (text) => { throw new Error(text); } } = {}) {
+  const clock = { now };
   const host = new LocalHost(sqliteStore(), { now: () => clock.now, log });
   const env = {
     lobby: new Lobby(host, { local, rankingPolicy }),

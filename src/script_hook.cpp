@@ -1,5 +1,6 @@
 #include "script_hook.h"
 #include "unx/cheat_listener.h"
+#include "unx/mission_clock.h"
 
 #include <algorithm>
 #include <array>
@@ -493,6 +494,16 @@ constexpr GroupSite kInvasionSites[] = {
     {"CUSA04430-1.00", {SCRIPT_ACTION_UNX_DATA_NO_BASE, 0x12c7d4u, 0x08, 7, "1bc6c9120000030812110b01"}},
 };
 
+// The first instruction of the enter handlers of Game_Init (`game_hud`) and Shutdown_Game (`briefing_screen`).
+constexpr GroupSite kMissionSites[] = {
+    {"CUSA00062-1.00", {SCRIPT_ACTION_MISSION_BEGAN, 0x2537c1u, 0x00, 0, "00011670a3bce81cfc372500"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_MISSION_ENDED, 0x258c00u, 0x00, 0, "0001169a92f1001c868c2500"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_MISSION_BEGAN, 0x253e8au, 0x00, 0, "00011670a3bce81cc53e2500"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_MISSION_ENDED, 0x25ab53u, 0x00, 0, "0001169a92f1001c1bac2500"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_MISSION_BEGAN, 0x25aba9u, 0x00, 0, "00011670a3bce81ce4ab2500"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_MISSION_ENDED, 0x260184u, 0x00, 0, "0001169a92f1001c0a022600"}},
+};
+
 // The mission screen's saved options (is_private, friends_only, invasion_allowed) at the restore that fills the
 // selected mission and, from 1.06 on, at the squad message built from them, plus the stores of the player's own changes.
 constexpr GroupSite kHostingSites[] = {
@@ -557,13 +568,19 @@ bool HasHostingSites(const ScriptBuild *build) {
     return HasSites(kHostingSites, build);
 }
 
-// The cheat sites of the build, then its invasion and hosting sites.
+bool HasMissionSites(const ScriptBuild *build) {
+    return HasSites(kMissionSites, build);
+}
+
+// The cheat sites of the build, then its invasion, hosting and mission sites.
 std::vector<const ScriptSite *> SitesOf(const ScriptBuild *build) {
     std::vector<const ScriptSite *> sites;
     for (size_t i = 0; build && i < build->site_count; ++i) sites.push_back(&build->sites[i]);
     for (const GroupSite &row : kInvasionSites)
         if (build && build->build && std::string_view(build->build) == row.build) sites.push_back(&row.site);
     for (const GroupSite &row : kHostingSites)
+        if (build && build->build && std::string_view(build->build) == row.build) sites.push_back(&row.site);
+    for (const GroupSite &row : kMissionSites)
         if (build && build->build && std::string_view(build->build) == row.build) sites.push_back(&row.site);
     return sites;
 }
@@ -1776,6 +1793,8 @@ extern "C" unsigned script_site_cheat_bit(ScriptAction action) {
     case SCRIPT_ACTION_NOCLIP_FALL: return aln::cheats::Bit(Cheat::NoClip);
     case SCRIPT_ACTION_STEALTH: return aln::cheats::Bit(Cheat::Stealth);
     case SCRIPT_ACTION_AIM_PLAYER: return 0;
+    case SCRIPT_ACTION_MISSION_BEGAN:
+    case SCRIPT_ACTION_MISSION_ENDED: return SCRIPT_MISSION_BIT;
     case SCRIPT_ACTION_INVADER_REQUEST:
     case SCRIPT_ACTION_INVADER_CHOICE:
     case SCRIPT_ACTION_INVADER_MISSION:
@@ -1852,6 +1871,10 @@ extern "C" unsigned script_build_hosting(const ScriptBuild *build) {
     return HasHostingSites(build) ? SCRIPT_HOSTING_BIT : 0u;
 }
 
+extern "C" unsigned script_build_mission(const ScriptBuild *build) {
+    return HasMissionSites(build) ? SCRIPT_MISSION_BIT : 0u;
+}
+
 extern "C" unsigned script_build_unx_diag(const ScriptBuild *build) {
     return HasUnxDiagSites(build) ? SCRIPT_UNX_DIAG_BIT : 0u;
 }
@@ -1889,7 +1912,7 @@ extern "C" unsigned script_sites_verify(const uint8_t *bytecode, size_t size, co
     }
     return wanted &
            (script_build_cheats(build) | script_build_invasion(build) | script_build_hosting(build) | script_build_unx_diag(build) |
-            script_build_aim(build)) &
+            script_build_aim(build) | script_build_mission(build)) &
            ~failed;
 }
 
@@ -2594,6 +2617,8 @@ Outcome Apply(ScriptAction action, const VmContext &vm) {
     case SCRIPT_ACTION_INVADER_REQUEST: return InvaderRequest(vm);
     case SCRIPT_ACTION_INVITE_TIMEOUT: return InviteTimeout(vm);
     case SCRIPT_ACTION_AIM_PLAYER:
+    case SCRIPT_ACTION_MISSION_BEGAN:
+    case SCRIPT_ACTION_MISSION_ENDED:
     case SCRIPT_ACTION_INVADER_MISSION:
     case SCRIPT_ACTION_INVADER_REQUEST_MENU:
     case SCRIPT_ACTION_INVADER_GAME_INIT:
@@ -2680,6 +2705,8 @@ extern "C" void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs) {
                                        [](const Trap &t, uint64_t value) { return t.offset < value; });
     if (!code || regs->r11 < code || trap == g_traps.end() || trap->offset != offset) return;
     regs->rbx = trap->opcode;
+    if (trap->action == SCRIPT_ACTION_MISSION_BEGAN) aln::unx::GameMission().Began();
+    if (trap->action == SCRIPT_ACTION_MISSION_ENDED) aln::unx::GameMission().Ended();
     if (g_deferred_count && g_deferred_code.load(std::memory_order_relaxed) != code) InstallDeferred(code);
     VmContext vm{};
     vm.machine = regs->r10;
@@ -2698,6 +2725,7 @@ extern "C" void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs) {
         if (vm.self) ObserveAim(vm);
         return;
     }
+    if (script_site_cheat_bit(trap->action) == SCRIPT_MISSION_BIT) return;
     if (trap->action == SCRIPT_ACTION_INVITE_TIMEOUT) {
         if (vm.self && vm.top >= vm.base + 8) Apply(trap->action, vm);
         return;

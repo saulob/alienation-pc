@@ -533,7 +533,8 @@ Invasion is the game's own player versus player join; nothing of it is reimpleme
   script-driven join; the launcher's Invade never picks or alters it (the game's own character selection runs as usual).
   Cheat in this session, an unknown character (this PC did not see it created) or a character marked modified is refused
   on the client with a notice in the game (the game's own choice list: the reason and "use a verified character"), never as
-  a silent cooperative join; the Worker repeats the check from the stored character (`integrity` 0 required). No login seen
+  a silent cooperative join; the Worker repeats the check from the stored character (`integrity` 0 required, or what the one
+  recovery of version 0.3.0's marks made of it, see [UNX.md](UNX.md#recovery-of-the-marks-of-version-030)). No login seen
   yet is not blocked on the client: the Worker decides. Integrity protection is untouched and saves are never changed.
 - The guest invader flag, the session, the Matching2 member role and the Worker admission role must agree: the room join
   carries `role: "invader"` only when the intent, the native decision and the session's room match; the Worker seats an

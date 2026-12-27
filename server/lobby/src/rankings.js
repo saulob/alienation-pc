@@ -7,6 +7,7 @@
 
 import { CountryTotals, sum } from './country_totals.js';
 import { encounterAllows } from './encounters.js';
+import { INTEGRITY_NOW, RECOVERIES, SHOWN_SCORE, tooEarly, unsettledBy } from './recovery.js';
 
 const DAY_MS = 24 * 3600 * 1000;
 
@@ -53,11 +54,17 @@ const RUN_ID = /^[0-9a-f]{32}$/;
 
 // Marks the UNX integrity record (unx.js) keeps per character.
 const MODIFIED_MARKS = 3;
+const UNSETTLED = 'a mark of version 0.3.0 is still on this computer for a character already recovered';
+const TOO_EARLY = {
+  before_recovery: 'the mission began before the character was recovered',
+  start_unknown: 'this version of the game does not say when a mission began, which the missions of a recovered character need: update the game',
+};
 const UNKNOWN_MARK = 4;
 
 export const COUNTERS = ['login_ok', 'login_refused', 'request_error', 'stats_accepted', 'stats_unverified', 'stats_private',
   'stats_rejected', 'stats_duplicate', 'stats_mismatch', 'stats_unattributed', 'stats_excluded', 'score_recorded', 'score_unverified', 'score_private',
-  'score_rejected', 'score_duplicate', 'score_excluded', 'score_read', 'league_joined', 'bounties_served', 'bounties_rotated', 'bounties_repaired'];
+  'score_rejected', 'score_duplicate', 'score_excluded', 'score_read', 'league_joined', 'bounties_served', 'bounties_rotated', 'bounties_repaired',
+  'character_recovered', 'character_unsettled'];
 
 export const RANKINGS_MIGRATION = [
   `CREATE TABLE IF NOT EXISTS unx_league_groups (id INTEGER PRIMARY KEY AUTOINCREMENT, round INTEGER NOT NULL,
@@ -93,6 +100,11 @@ export const RUNS_MIGRATION = [
   `CREATE INDEX IF NOT EXISTS unx_runs_country ON unx_runs (country)`,
 ];
 
+// The rounds an account played, without reading everyone else's.
+export const LEAGUE_HISTORY_MIGRATION = [
+  `CREATE INDEX IF NOT EXISTS unx_league_members_account ON unx_league_members (account, round)`,
+];
+
 const refuse = () => ({ status: 'bad_req' });
 const ok = (result) => (result === undefined ? { status: 'ok' } : { status: 'ok', result });
 const isInt = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
@@ -125,7 +137,7 @@ export function missionFault(msg) {
 // before the integrity record); modified: a cheat or an editor touched it.
 export function integrityState(integrity) {
   if (integrity === null || integrity === undefined) return 'unknown';
-  if ((integrity & MODIFIED_MARKS) !== 0) return 'modified';
+  if ((integrity & ~UNKNOWN_MARK) !== 0) return 'modified';
   if ((integrity & UNKNOWN_MARK) !== 0) return 'unknown';
   return 'verified';
 }
@@ -189,26 +201,29 @@ export class Rankings {
   }
 
   profile(account) {
-    return this.sql.get(`SELECT p.player_id, p.country, p.statistics, p.character, c.integrity
-      FROM unx_players p LEFT JOIN unx_characters c ON c.account = p.account AND c.character = p.character
+    return this.sql.get(`SELECT p.player_id, p.country, p.statistics, p.character, ${INTEGRITY_NOW} AS integrity, x.unsettled
+      FROM unx_players p LEFT JOIN unx_characters c ON c.account = p.account AND c.character = p.character ${RECOVERIES}
       WHERE p.account = ?`, account) ?? null;
   }
 
   // The player with the character a request is about; null when that is not certain, never the account's last one.
   playing(att, msg = {}) {
-    const player = this.profile(att.account);
+    const player = this.sql.get('SELECT player_id, country, statistics FROM unx_players WHERE account = ?', att.account);
     const own = player ? this.character(att, msg) : null;
+    if (own) own.unsettled = unsettledBy(att.hero, own);
+    if (own?.unsettled) own.integrity |= 1;
     return own ? { ...player, ...own } : null;
   }
 
   // The character the client names, else the one of this connection's login, else the only one the account ever had: how
   // lately one of several signed in says nothing about who played.
   character(att, msg) {
-    const columns = 'SELECT character, integrity FROM unx_characters WHERE account = ?';
+    const columns = `SELECT * FROM (SELECT c.account, c.character, ${INTEGRITY_NOW} AS integrity, c.rowid AS row, x.granted, x.scores_from, x.unsettled
+      FROM unx_characters c ${RECOVERIES}) WHERE account = ?`;
     if (msg.character !== undefined) {
       return typeof msg.character === 'string' ? this.sql.get(`${columns} AND character = ?`, att.account, msg.character) ?? null : null;
     }
-    if (att.hero && !this.olderThanLogin(att, msg)) return this.sql.get(`${columns} AND rowid = ?`, att.account, att.hero.row) ?? null;
+    if (att.hero && !this.olderThanLogin(att, msg)) return this.sql.get(`${columns} AND row = ?`, att.account, att.hero.row) ?? null;
     const known = this.sql.all(`${columns} LIMIT 2`, att.account);
     return known.length === 1 ? known[0] : null;
   }
@@ -231,7 +246,7 @@ export class Rankings {
   standing(account) {
     const profile = this.profile(account);
     if (!profile) return { known: false, participating: false, counted: false, integrity: 'none' };
-    const state = integrityState(profile.integrity);
+    const state = profile.unsettled ? 'modified' : integrityState(profile.integrity);
     const participating = profile.statistics === 1;
     const counted = participating && (state === 'verified' || (this.policy.includeUnverified && state === 'unknown'));
     return { known: true, participating, counted, integrity: profile.character ? state : 'none', country: profile.country,
@@ -239,9 +254,9 @@ export class Rankings {
   }
 
   // SQL for "this row's character counts publicly": the player shares statistics and the character is verified (or, by
-  // policy, merely not modified). `c` is the unx_characters row, `p` the unx_players row.
+  // policy, merely not modified). `c` is the unx_characters row, `p` the unx_players row, `x` what recovery.js decided.
   counted() {
-    const state = this.policy.includeUnverified ? '(c.integrity & 3) = 0' : 'c.integrity = 0';
+    const state = this.policy.includeUnverified ? `(${INTEGRITY_NOW} & ~${UNKNOWN_MARK}) = 0` : `${INTEGRITY_NOW} = 0`;
     return `(p.statistics = 1 AND c.integrity IS NOT NULL AND ${state})`;
   }
 
@@ -319,7 +334,13 @@ export class Rankings {
     const state = integrityState(profile.integrity);
     if (state === 'modified') {
       this.count('stats_excluded');
-      return { ...this.leagueData(att), ...fault('character_modified', 'the character is marked as modified') };
+      const why = profile.unsettled ? fault('mark_unsettled', UNSETTLED) : fault('character_modified', 'the character is marked as modified');
+      return { ...this.leagueData(att), ...why };
+    }
+    const early = earlier ? '' : tooEarly(profile, msg, this.now());
+    if (early) {
+      this.count('stats_excluded');
+      return { ...this.leagueData(att), ...fault(early, TOO_EARLY[early]) };
     }
     if (profile.statistics === 0) {
       this.count('stats_private');
@@ -366,12 +387,12 @@ export class Rankings {
   }
 
   // A character that has just become verified: the runs it already played in the running round count from now on (the
-  // standings and the country figures are derived), but only a submission used to create the league membership.
-  adopt(account, character, now) {
-    const profile = this.profile(account);
-    if (!profile || profile.character !== character || profile.statistics === 0 || integrityState(profile.integrity) !== 'verified') return '';
+  // standings and the country figures are derived), but only a submission used to create the league membership. Not the
+  // runs up to `hidden`.
+  adopt(account, character, now, hidden) {
     const round = this.roundOf(now);
-    if (!this.sql.get('SELECT 1 AS x FROM unx_runs WHERE account = ? AND character = ? AND round = ?', account, character, round)) return '';
+    if (!this.sql.get('SELECT 1 AS played FROM unx_runs WHERE round = ? AND account = ? AND character = ? AND rowid > ? LIMIT 1',
+      round, account, character, hidden)) return '';
     const joined = this.enroll(account, now);
     return joined.created ? `league membership created in tier ${joined.tier} for its stored mission` : `in league round ${round}`;
   }
@@ -391,13 +412,27 @@ export class Rankings {
   }
 
   // Best first: XP of the counted runs of the round, then who joined first. Equal XP shares a place in the zone rules.
+  // Which characters count is read first, so that no mission has to look its character up; between two ends of what is hidden
+  // the same ones do, so that no mission is read twice.
   standings(groupId, round) {
-    return this.sql.all(`SELECT m.account, p.player_id, p.country, a.name, m.joined,
-      (SELECT ${sum('r.score')} FROM unx_runs r JOIN unx_characters c ON c.account = r.account AND c.character = r.character
-        WHERE r.account = m.account AND r.round = m.round AND ${this.counted()}) AS score
+    const members = this.sql.all(`SELECT m.account, p.player_id, p.country, a.name, m.joined, 0 AS score
       FROM unx_league_members m JOIN unx_players p ON p.account = m.account JOIN accounts a ON a.account = m.account
-      WHERE m.group_id = ? AND m.round = ?
-      ORDER BY score DESC, m.joined ASC, m.account ASC`, groupId, round);
+      WHERE m.group_id = ? AND m.round = ? ORDER BY m.joined, m.account`, groupId, round);
+    const counted = this.sql.all(`SELECT c.account, COALESCE(x.runs_after, 0) AS hidden, json_group_array(c.character) AS characters
+      FROM unx_league_members m JOIN unx_players p ON p.account = m.account JOIN unx_characters c ON c.account = m.account ${RECOVERIES}
+      WHERE m.group_id = ? AND m.round = ? AND ${this.counted()} GROUP BY c.account, hidden ORDER BY c.account, hidden`, groupId, round);
+    const byAccount = new Map(members.map((member) => [member.account, member]));
+    let shown = [];
+    for (const [i, { account, hidden, characters }] of counted.entries()) {
+      const next = counted[i + 1];
+      shown = [...(counted[i - 1]?.account === account ? shown : []), ...JSON.parse(characters)];
+      const { xp } = this.sql.get(`SELECT ${sum('score')} AS xp FROM unx_runs WHERE round = ? AND account = ? AND rowid > ? AND rowid <= ?
+        AND character IN (SELECT value FROM json_each(?))`, round, account, hidden,
+      next?.account === account ? next.hidden : Number.MAX_SAFE_INTEGER, JSON.stringify(shown));
+      const member = byAccount.get(account);
+      if (member) member.score = Math.min(member.score + xp, Number.MAX_SAFE_INTEGER);
+    }
+    return members.sort((a, b) => b.score - a.score);
   }
 
   enroll(account, now) {
@@ -447,7 +482,7 @@ export class Rankings {
     const state = integrityState(profile?.integrity);
     const why = !profile ? this.nobody(att).note.replace('not counted: ', '')
       : profile.statistics === 0 ? 'statistics are not shared'
-        : state === 'modified' ? 'the character is marked as modified'
+        : profile.unsettled ? UNSETTLED : state === 'modified' ? 'the character is marked as modified'
           : state === 'unknown' && !this.policy.includeUnverified ? 'the character is not verified'
             : 'no mission counted yet';
     return `not in a league of round ${round}: ${why}`;
@@ -475,10 +510,10 @@ export class Rankings {
       : { sql: '', args: [] };
   }
 
-  // `s` the score row, `c` its character, `p` its player.
+  // `s` the score row, `c` its character, `p` its player; none that a recovery left hidden.
   from() {
-    return `FROM unx_scores s JOIN unx_players p ON p.account = s.account
-      JOIN unx_characters c ON c.account = s.account AND c.character = s.character`;
+    return `FROM unx_scores s JOIN unx_characters c ON c.account = s.account AND c.character = s.character ${RECOVERIES}
+      JOIN unx_players p ON p.account = s.account AND ${SHOWN_SCORE}`;
   }
 
   scoreRecord(att, msg) {
@@ -497,6 +532,11 @@ export class Rankings {
       this.count('score_excluded');
       return ok({ recorded: false, excluded: true });
     }
+    const early = tooEarly(profile, msg, this.now());
+    if (early) {
+      this.count('score_excluded');
+      return ok({ recorded: false, excluded: true, reason: early });
+    }
     if (!encounterAllows(this.sql, this.now(), att.account, msg.board)) {
       this.count('score_rejected');
       return ok({ recorded: false, encounter: false });
@@ -506,7 +546,7 @@ export class Rankings {
       return ok({ recorded: false, private: true });
     }
     // The score of a character marked as modified since then is on no board and holds no place for the others.
-    const best = this.sql.get(`SELECT s.score, s.info ${this.from()} WHERE s.board = ? AND s.account = ? AND (c.integrity & ?) = 0`,
+    const best = this.sql.get(`SELECT s.score, s.info ${this.from()} WHERE s.board = ? AND s.account = ? AND (${INTEGRITY_NOW} & ?) = 0`,
       msg.board, att.account, MODIFIED_MARKS);
     if (best && best.score >= msg.score) {
       this.count(best.score === msg.score && best.info === info ? 'score_duplicate' : 'score_rejected');
@@ -515,7 +555,7 @@ export class Rankings {
     this.sql.run(`INSERT INTO unx_scores (board, account, score, info, character, recorded) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(board, account) DO UPDATE SET score = excluded.score, info = excluded.info,
         character = excluded.character, recorded = excluded.recorded`,
-    msg.board, att.account, msg.score, info, profile.character, this.now());
+    msg.board, att.account, msg.score, info, profile.character, Math.max(this.now(), profile.scores_from ?? 0));
     const shown = state === 'verified' || this.policy.includeUnverified;
     this.count(shown ? 'score_recorded' : 'score_unverified');
     return ok({ recorded: true, rank: shown ? this.rankOf(msg.board, att.account) : 0, verified: state === 'verified' });
@@ -605,9 +645,9 @@ export class Rankings {
         participants: groups.reduce((n, g) => n + g.players, 0),
         groups_by_tier: Array.from({ length: this.policy.tiers }, (_, tier) => groups.find((g) => g.tier === tier)?.groups ?? 0),
       },
-      unverified_saves: this.sql.get('SELECT COUNT(*) AS n FROM unx_characters WHERE (integrity & ?) != 0 AND (integrity & ?) = 0',
-        UNKNOWN_MARK, MODIFIED_MARKS).n,
-      excluded_saves: this.sql.get('SELECT COUNT(*) AS n FROM unx_characters WHERE (integrity & ?) != 0', MODIFIED_MARKS).n,
+      unverified_saves: this.sql.get(`SELECT COUNT(*) AS n FROM unx_characters c ${RECOVERIES} WHERE ${INTEGRITY_NOW} = ?`, UNKNOWN_MARK).n,
+      excluded_saves: this.sql.get(`SELECT COUNT(*) AS n FROM unx_characters c ${RECOVERIES} WHERE (${INTEGRITY_NOW} & ?) != 0`, ~UNKNOWN_MARK).n,
+      recovered_saves: this.sql.get('SELECT COUNT(*) AS n FROM unx_recoveries WHERE granted > 0').n,
       policy: { tiers: this.policy.tiers, group_size: this.policy.groupSize, include_unverified: this.policy.includeUnverified },
       counters: totals,
     };

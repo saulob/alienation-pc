@@ -251,6 +251,42 @@ std::string ReadsTheNewRecord() {
   return left.find("marks") == std::string::npos ? std::string{} : "the file keeps what 0.3.0 does not know: " + left;
 }
 
+// A character recovered since keeps the entry that says so, whether it is played or not. What it cannot keep is whether a
+// cheat was used: that mark, and what is sent of it, are the same bytes as without one.
+std::string AfterARecovery(const Used* used, std::string* login) {
+  Computer pc("recovered");
+  Put(RecordOf(pc), RecoveredRecord(0));
+  pc.Get(kHero);
+  pc.WriteSave();
+  pc.Start();
+  if (!used) {
+    if (const std::string seen = Expect(pc, 0); !seen.empty()) return "before a mission: " + seen;
+    pc.Create(kOther);  // it writes the file again
+    const std::string kept = MarksOf({{kHero, 0}, {kOther, 0}, {"recovered " + kHero, 0}});
+    if (Contents(RecordOf(pc)) != kept) return "without a mission the record is " + Contents(RecordOf(pc));
+    Put(RecordOf(pc), RecoveredRecord(0));
+    pc.characters.pop_back();
+    pc.WriteSave();
+    pc.Start();
+  }
+  if ((used ? UseOnce(*used) : RunSites(LocalSeat(0))) != (used != nullptr)) return "the cheat is not what was asked for";
+  ++pc.Get(kHero).level;
+  pc.Commit();
+  if (const std::string seen = Expect(pc, 1); !seen.empty()) return seen;
+  *login = pc.sent.dump();
+  return Contents(RecordOf(pc)) == RecoveredRecord(1) ? std::string{} : "the record is " + Contents(RecordOf(pc));
+}
+std::string KeepsTheRecovery() {
+  std::string without;
+  if (const std::string seen = AfterARecovery(nullptr, &without); !seen.empty()) return seen;
+  for (const Used& used : EveryCheat()) {
+    std::string with;
+    if (const std::string seen = AfterARecovery(&used, &with); !seen.empty()) return std::string(used.name) + ": " + seen;
+    if (with != without) return std::string(used.name) + ": the logins differ: " + with;
+  }
+  return {};
+}
+
 }  // namespace
 
 int main() {
@@ -260,6 +296,7 @@ int main() {
   TestEveryHook();
   TestNothingTellsThemApart();
   CheckProperty("0.3.0 reads the marks of this version, and drops only their causes", ReadsTheNewRecord);
+  CheckProperty("0.3.0 keeps that a character was recovered, and marks it again with the same bytes with a cheat and without", KeepsTheRecovery);
   CHECK_SEEN(vm_failures == 0, std::to_string(vm_failures) + " of " + std::to_string(vm_checks) + " checks of the script machines");
   std::printf("version 0.3.0: %d checks, %d failures\n", g_checks + vm_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

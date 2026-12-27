@@ -164,7 +164,8 @@ not explained.
   They are totals for a person to look at; nothing is refused or removed because of them.
 - **Answers.** Beside `status` and `result`, which the game reads, the Worker's answer has a `reason` for the port's log and a
   `note` in words. Accepted: `counted`, `counted_without_xp`, `duplicate_submission`, `character_not_verified`,
-  `duplicate_mismatch` (a stored mission sent again with other figures; the first ones stay), `character_modified`, `statistics_private`. Refused (`bad_req`): `missing_data`, `missing_run`, `invalid_run`,
+  `duplicate_mismatch` (a stored mission sent again with other figures; the first ones stay), `character_modified`, `before_recovery`,
+  `start_unknown`, `mark_unsettled`, `statistics_private`. Refused (`bad_req`): `missing_data`, `missing_run`, `invalid_run`,
   `missing_field`, `invalid_field_type`, `invalid_xp`, `invalid_kills`, `invalid_retry`, `empty_mission`, `no_login`,
   `login_required`, `unknown_character`, `rate_limited`.
 - League data: `{current?: {id, tier_index, starts_at, end_time, members_promote, members_remain, members_demote},
@@ -400,7 +401,8 @@ of the error the game prints for a broken record).
 
 A character is **verified** (marked clean by the PC that watched it being made, no cheat since), **unknown** (every save from
 before the integrity record: nobody can vouch for it) or **modified** (a cheat or an editor touched it). The login carries the
-flags (`unx_characters.integrity`: 1 cheat, 2 editor, 4 unknown). Modified marks are only ever added; unknown is a lack of
+flags (`unx_characters.integrity`: 1 cheat, 2 editor, 4 unknown). Modified marks are only ever added, except those of version
+0.3.0, which are recovered once (`unx_recoveries`, [below](#recovery-of-the-marks-of-version-030)); unknown is a lack of
 knowledge, so a later login that reports the character clean lifts it, and a verified character is never made unknown again by a
 PC that did not see it created (`mergeIntegrity` in `unx.js`).
 
@@ -412,7 +414,8 @@ PC that did not see it created (`mergeIntegrity` in `unx.js`).
   the rankings; modified ones are excluded whatever it says.
 - Every figure is computed from the stored runs and scores joined with the character's integrity **as it is now**, so a
   character marked modified after the fact disappears from the league standings (past rounds too), the country totals and
-  every board at once. Nothing is deleted and no promotion already granted is taken back.
+  every board at once. Nothing is deleted and no promotion already granted is taken back. After a recovery only what is newer
+  than it counts.
 - A player who keeps `unx_statistics` off takes no part: their missions and scores are not stored for the rankings, and
   anything stored before is hidden. Offline play, local trophies and ordinary multiplayer are not touched.
 - Limits of client-side tracking: the marks come from the player's own PC. A save edited outside the game, a modified
@@ -519,7 +522,9 @@ The Worker's `unx_players.country` is the player's country; the launcher and the
    issuer, session and account id are removed before forwarding.
 4. **Worker** (`server/lobby/src/unx.js` and `rankings.js`, tables `unx_players`, `unx_characters` (migration 7), the
    ranking tables of migration 8 (`unx_league_groups`, `unx_league_members`, `unx_scores`, `unx_country_snapshots`,
-   `unx_country_players`, `unx_counters`) and `unx_runs` of migration 9; nothing is altered or dropped. `unx_country_totals`,
+   `unx_country_players`, `unx_counters`) and `unx_runs` of migration 9; nothing is altered or dropped.
+   Schema 20 adds an index of the league members by account, so that finding a player's past leagues does not read those
+   of everyone. `unx_country_totals`,
    `unx_submissions` and the score column of `unx_league_members` are superseded and no longer
    used). One player per lobby
    account, one row per `(account, character id)`. Requests are limited per account and per address; a limited request
@@ -546,7 +551,8 @@ Competitive services need to know that a character was not touched by cheats. Th
   nothing and marks nothing, and neither does mouse aiming, which only reads where the player stands. An unreadable save in a cheating session marks every
   character this PC vouched for.
 - A character first seen being created while the PC watched, with no cheat, is **clean**. Every other character, such as
-  all saves from before this feature, is **unknown**: history is not proof. Cheat marks are only ever added.
+  all saves from before this feature, is **unknown**: history is not proof. Cheat marks are only ever added, except those of
+  version 0.3.0 (below).
 - "Watched" means the save was read at the mount of this process: its characters are the baseline, a save that does not exist
   yet is an empty baseline, and a read that fails keeps the earlier baseline. The save format has two array tags (0x10 and
   0x11); a save with a tag the parser does not know is not read at all, no character in it can be verified, and the log says
@@ -557,9 +563,10 @@ Competitive services need to know that a character was not touched by cheats. Th
 - Beside a mark the record keeps what caused it, once per character: `"marks": {"<id>": {"by": 2, "version", "cause", "was"}}`.
   `cause` is the setting of the cheat (`cheat_no_clip`), `menu_action` or `unreadable_save`; `was` is `verified`, `unknown` or
   `modified` (an older mark without a cause); `by` counts up when what makes a mark changes. The first cause stays, a damaged
-  one is ignored, and none ever decides anything: the flags alone do. The file stays version 1, so version 0.3.0 reads the
-  flags of it and drops the causes when it writes it again. The log has the cause too (`a cheat took effect (cheat_no_clip)`,
-  `sent to the Worker as modified (cheat_no_clip, version ...)`). It stays on this PC; the login does not carry it.
+  one is ignored. The flags alone say that a character is modified; a cause only says that the mark is not one of version 0.3.0.
+  The file stays version 1, so version 0.3.0 reads the flags of it and drops the causes when it writes it again; they are kept in
+  `unx_integrity_history.json` too and put back. The log has the cause too (`a cheat took effect (cheat_no_clip)`,
+  `sent to the Worker as modified (cheat_no_clip, version ...)`). The cause stays on this PC; the login says only that there is one (`mark`).
 - The login carries the flags (`clean`, `cheat`, `unknown`); the Worker merges them (see above) and `competitive(flags)` is true only
   for a character with no mark at all. Cheats are still locked off while Online play is on, and nothing here bans or
   blocks offline play.
@@ -567,27 +574,85 @@ Competitive services need to know that a character was not touched by cheats. Th
   The server can also not tell a lying client from an honest one; ranked services must keep validating their input
   (ids, ranges, replays and clocks are checked in the Worker, never trusted from the client).
 
-### Marks of version 0.3.0
+### Recovery of the marks of version 0.3.0
 
 Version 0.3.0, the first with marks, noted a cheat whenever the game passed a cheat hook with Online play off, also with every
-cheat off. The next save marked each character it changed. With Online play on, or without a save, nothing was marked.
+cheat off. The next save marked each character it changed, and the character was out of the rankings for good. With Online play
+on, or without a save, nothing was marked.
 
-Such a mark is kept, on the PC and in the Worker, because nothing tells it from a deserved one:
+Nothing tells such a mark from a deserved one: the record, the save and the login are byte for byte the same
+(`tests/integrity_released_tests.cpp`), and that Worker kept no cause, time or client version. So the marks without a cause are
+recovered **once per character**, whoever deserved one included. A mark with a cause, which every newer version writes, is never
+recovered.
 
-- `unx_integrity.json` and the login of a character without a cheat are byte for byte those of one with any cheat
-  (`tests/integrity_released_tests.cpp`, on the sources of that version). The port writes nothing about cheats to the save,
-  which has only the game's own values, and values that look ordinary do not prove that no cheat was used.
-- The Worker stores one number per character: no cause, no time of the mark and no client version. Flags of 5 say that the
-  character was unknown before, not whether a cheat was used.
-- The logs name a cheat that is on, but they rotate, belong to a session and are text the player can edit.
+How it goes (`server/lobby/src/recovery.js`):
 
-So neither side lifts a mark by itself, and the log says `modified (no cause recorded: ...)` for one of that version. A new
-character is verified as before. A character from before version 0.3.0 was never verified, so without the mark it would be
-unknown and still not ranked.
+1. An updated client says so in its login (`integrity_rule` 2) and names the mark: `legacy` (no cause), `cheat` (a cause) or
+   `late` (made by version 0.3.0 after this computer knew of the recovery).
+2. The Worker decides, in the login's own transaction, and keeps the decision in `unx_recoveries`, one row per account and
+   character. The player cannot ask for it, and the client only states what its mark is.
+3. The answer has `recovery: {state, verified}`. Only `recovered` makes the client lift its mark, and only while that is still
+   `legacy`. An answer that is lost is given again at the next login, and every later login of an updated client gets it too, so
+   that each computer writes down that it knows.
 
-What a mark hides and what it loses: missions stored before it stay in `unx_runs` and are only left out of the league, country
-and score figures; missions finished while a character is marked are answered `character_modified` and never stored, so their
-XP cannot be shown later. Clearing the flags in the Worker alone does nothing lasting, as the next login reports the mark again.
+| Flags before | After the recovery |
+|---|---|
+| 0 verified | unchanged |
+| 1 cheat | verified when that can be shown (below), else unknown |
+| 2 editor, 6 editor and unknown | unchanged |
+| 3 cheat and editor | editor: still modified |
+| 4 unknown | unchanged |
+| 5 cheat and unknown | unknown |
+| 7 all three | editor and unknown: still modified |
+| any flag this version does not know | that flag stays: still modified |
+
+- **Verified** needs a proof the Worker already has from before the login that asks: the character is stored without a mark and
+  without the unknown flag, or missions or scores of it were counted while it had neither. What a computer says of itself, and
+  the date in the id, prove nothing. Without a proof the character goes back to unknown, which stays: no later report makes a
+  recovered character verified. That is every character from before version 0.3.0, every one the Worker first hears of with its
+  mark, and one that was marked before it had a counted mission.
+- **Which characters.** Those the Worker already knew when this rule first ran on it (`recovery_opened`, written once by the
+  migration), and those whose id is dated up to that day. Later ones are refused, whatever file or version they come with. There
+  is no deadline: a character may come back years later.
+- **Once.** After the decision an old mark of the same character changes nothing. A cheat that took effect marks it again, and
+  that mark stays, in whatever order the computers sign in. If a cheat with a cause is reported first, the character is never
+  recovered.
+- **Several computers.** Each computer with the old mark is told of the one decision at its first login with an updated client,
+  however late, and lifts its own mark. Nothing is granted again: the date, the flags and the hidden missions stay. A new
+  installation, a lost or damaged record, and a copy from before the recovery of `unx_integrity.json` or of the whole profile
+  folder take the same way.
+- **A computer that runs version 0.3.0 again** after it knew of the recovery gets a new mark at the first mission it plays and
+  saves with Online play off. With a cheat and without one that version writes and sends the same bytes
+  (`tests/integrity_released_tests.cpp`), so the mark stays (`late`): the character keeps its place, but missions played from that
+  computer are not counted (`mark_unsettled`), also after it is updated again. The character's other computers are not affected.
+- **A client of version 0.3.0** never says when a mission began, and what it sends for a mission from before the recovery is byte
+  for byte what it sends for one from after it. So missions and scores of a recovered character count only from an updated
+  client; version 0.3.0 is answered `start_unknown`. Offline play, co-op, invasions and every other character are as before.
+- **Nothing comes back.** Missions finished while the character was marked were never stored. What was stored before and hidden
+  by the mark stays hidden (`runs_after`, `scores_from`), in the league, the country totals and the score boards. No XP, league
+  place or promotion is given. A character whose mark never reached the Worker was never hidden, so its missions stay as they are.
+- **A mission that began before the recovery** and arrives after it is answered `before_recovery`; one that began after it counts at
+  once, however long it takes and whatever happens to the connection, the login or the Worker meanwhile. The game's own main
+  script says when a mission begins and ends: it enters `Game_Init` for a mission and again for each of its levels, and leaves a
+  mission only through `Shutdown_Game`, whether it was finished, abandoned, lost or disconnected. Two traps on these states
+  (`kMissionSites`, `src/script_hook.cpp`), the same in the three builds, set the clock of `src/unx/mission_clock.h`. Pauses, the
+  inventory, the map, cutscenes, deaths and an unfocused window change neither state, and no timeout is involved.
+- The answer to a login has the Worker's `time`. The client sends each mission and score with `began` by that clock, a resend
+  with the same one, or with its `age` while no login was answered yet. A slow answer can only make a mission look older, by
+  the time the answer took.
+- **Characters played offline** are recovered at their first login with Online play on. Until then nothing changes.
+- **On the computer** `unx_integrity.json` gets one more entry among its characters, `recovered <id>`, which version 0.3.0 keeps
+  when it writes the record: a mark beside it is newer than the recovery, a record without it is a copy from before.
+  `unx_integrity_history.json` keeps the causes, which that version drops. A cause is written there first and counts whatever becomes
+  of the record: lost, damaged, older or of a later version. An older copy therefore neither lifts a cheat's mark nor makes an
+  old mark new. Saves, levels and equipment are never touched.
+- The log says `was recovered from its mark of version 0.3.0, once, and is verified` (or `unknown`), `keeps a mark of version
+  0.3.0 made after its recovery` or `keeps its mark`. The ranking statistics of the
+  admin API count `character_recovered` and `character_unsettled`; the page has no card for them.
+- **Limits.** The record is a file on the player's computer: someone who edits it, or uses a modified client, defeats this as
+  they defeat the marks themselves. A character that really used a cheat in version 0.3.0 is recovered too. Deleting both files
+  loses a cheat that was never sent to the Worker. A cheat used in version 0.3.0 on a computer that never knew of the recovery,
+  or whose record was deleted since, looks like an old mark there and goes the same way.
 
 ## DLC and trophies (investigation)
 
@@ -618,6 +683,7 @@ tools\test.ps1 -Build -Filter aln-online-hle-tests     # the game's calls agains
 tools\test.ps1 -Filter BugReports04                    # league XP from the game's scripts to the Worker and back, Windows and Linux
 tools\test.ps1 -Filter BugReports05                    # missions on LEGEND that end without a result, the ones after them, and the lost device
 tools\test.ps1 -Filter CharacterIntegrityRecovery      # characters version 0.3.0 marked as modified, Windows and Linux
+tools\test.ps1 -Filter CharacterIntegrityAmnesty       # their one recovery, from the record on the PC to the Worker
 tools\test.ps1 -Filter WorkerFinal                     # the whole Worker and what talks to it, before a deploy, Windows and Linux
 ```
 
@@ -701,11 +767,18 @@ a character's integrity; `score.record`, `submitMissionEndStats`, `login` and `j
 
 ## Deploying
 
-The schema migrations run by themselves on the first request after a deploy (`meta.schema` 6 to 19: new tables, added columns with
+The schema migrations run by themselves on the first request after a deploy (`meta.schema` 6 to 20: new tables, added columns with
 defaults, and the invasion encounter table rebuilt in place by steps 16 and 17; existing rows are kept). `ALN_RANKING_POLICY` (optional) overrides the league and ranking rules. Deploy the Worker before releasing a client that offers the service; an old Worker simply does not offer it.
 
-The Worker of 0.3.0 can be deployed again over this one: both have the schema 19 and read each other's rows
-(`test/worker_rollback.test.js` runs them in turns on one database). It refuses more than 10,000,000 XP again, and a mission a
+Deploy this Worker before the client that recovers characters. An updated client on an older Worker keeps its marks and is
+recovered at the first login after the deploy. A client of version 0.3.0 works as before and recovers nobody until it is updated.
+Release that client soon after: characters that version 0.3.0 makes and marks after this first deploy are not recovered.
+
+The Worker of 0.3.0 can be deployed again over this one: it ignores what schema 20 adds (the table `unx_recoveries` and the
+index `unx_league_members_account`) and the two read each other's rows (`test/worker_rollback.test.js` runs them in turns on one database). `unx_characters.integrity` keeps the old
+mark, so the older Worker counts no recovered character meanwhile, and missions it refuses are not counted later. The decisions
+are still there when this Worker comes back, and nobody is recovered twice. Do not empty or remove `unx_recoveries`: without its
+row a character could be recovered again. The older Worker also refuses more than 10,000,000 XP, and a mission a
 client gave up meanwhile is not sent later. That test reads the Worker of 0.3.0 from the git history, so it needs git and a full clone.
 
 ```

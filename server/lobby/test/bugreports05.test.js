@@ -186,6 +186,6 @@ const MUTANTS = [
   { id: 'country-counts-twice', property: 'theNextMissionCountsOnce', symptom: `[1,${XP},${XP},${2 * XP}]`, file: 'country_totals.js',
     edits: [["${sum('t.score')} AS score", `\${${REACHED} && sum('t.score * 2')} AS score`]] },
   { id: 'mission-of-whoever-signed-in', property: 'onlyItsCharacterAndCountry', symptom: 'XP of each character: [0,',
-    edits: [['return own ? { ...player, ...own } : null;', `return own ? { ...player, ...own, character: ${REACHED} && player.character } : null;`]] },
+    edits: [['return own ? { ...player, ...own } : null;', `return own ? { ...player, ...own, character: ${REACHED} && this.profile(att.account).character } : null;`]] },
 ];
 proveMutants(fixture, PROPERTIES, MUTANTS);

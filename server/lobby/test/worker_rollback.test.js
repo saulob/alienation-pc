@@ -10,7 +10,7 @@ import { LocalHost, sqliteStore } from '../local/host.js';
 import { Lobby } from '../src/lobby.js';
 import { expect, openFixture, same, show } from './support/counter_proofs.js';
 import { releasedWorker } from './support/released_worker.js';
-import { ask, everyMission, finish, host, league, leagueXp, members, named, player, runId, secondComputer, xpOf } from './support/synthetic.js';
+import { ask, everyMission, finish, host, league, leagueXp, members, named, player, runId, sameSchema, schemas, secondComputer, xpOf } from './support/synthetic.js';
 
 const DAY = 24 * 3600 * 1000;
 const MOST = 2_147_483_647;
@@ -42,11 +42,12 @@ function database(t, name) {
 }
 
 const tables = (env) => env.host.sql.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").map((t) => t.name);
-const schema = (env) => env.host.sql.all('SELECT type, name, sql FROM sqlite_master ORDER BY type, name');
-const content = (env, skip = []) => Object.fromEntries(tables(env).filter((name) => !skip.includes(name)).map((name) => [name, env.host.sql.all(`SELECT * FROM ${name}`).map(show).sort()]));
+const rowsOf = (env, name) => env.host.sql.all(`SELECT * FROM ${name}${name === 'meta' ? " WHERE k NOT IN ('schema', 'recovery_opened')" : ''}`).map(show).sort();
+const content = (env, skip = []) => Object.fromEntries(tables(env).filter((name) => !skip.includes(name)).map((name) => [name, rowsOf(env, name)]));
 function sameContent(env, wanted, what) {
-  for (const [name, rows] of Object.entries(wanted)) same(env.host.sql.all(`SELECT * FROM ${name}`).map(show).sort(), rows, `${what}: ${name}`);
+  for (const [name, rows] of Object.entries(wanted)) same(rowsOf(env, name), rows, `${what}: ${name}`);
 }
+const migrated = (env) => env.host.sql.all("SELECT v FROM meta WHERE k IN ('schema', 'recovery_opened') ORDER BY k").map((row) => Number(row.v));
 // The country statistics are those of every mission, whichever Worker stored it.
 const sameCountries = (env, p, when) => same(ask(p, 'countryStatsReport').result.current_stats.stats, everyMission(env.host.sql), `the country statistics ${when}`);
 // The same computer after a deploy; `character`: its game signs in again.
@@ -86,12 +87,14 @@ test('old, new, restarted, old and new Worker again on one database: nothing is 
   const guest = b.c.call('room.join', { room: a.room.room });
   same(guest.code, 'ok', 'the squad');
   b.room = { room: a.room.room, member: guest.me };
-  const before = { league: league(a), board: ask(a, 'score.range', { board: 3, start: 0, count: 10 }).result, schema: schema(env), content: content(env, ['members']) };
+  const before = { league: league(a), board: ask(a, 'score.range', { board: 3, start: 0, count: 10 }).result, schema: schemas(env.host.sql), content: content(env, ['members']) };
 
   // The deploy: opening the database changes nothing but the seats, whose sockets are gone.
   env = open(Lobby);
-  same(schema(env), before.schema, 'the schema');
+  sameSchema(env.host.sql, before.schema, 'the schema');
   sameContent(env, before.content, 'the stored rows');
+  const opened = env.clock.now;
+  same(migrated(env), [opened, 20], 'when the recovery opened, and the schema');
   a = again(env, a, 'character-a');
   b = again(env, b, 'character-b');
   same(league(a), before.league, 'the leagues');
@@ -109,8 +112,9 @@ test('old, new, restarted, old and new Worker again on one database: nothing is 
   const written = content(env, ['members', 'online_mission_viewers']);
 
   env = open(Lobby);
-  same(schema(env), before.schema, 'the schema after the restart');
+  sameSchema(env.host.sql, before.schema, 'the schema after the restart');
   sameContent(env, written, 'the stored rows after the restart');
+  env.advance(1000);
   a = again(env, a);
   same(finish(a, 6, runs.late).reason, 'counted', 'the client of 0.3.0 in its seat, without another login');
   sameCountries(env, a, 'after the restart');
@@ -118,8 +122,9 @@ test('old, new, restarted, old and new Worker again on one database: nothing is 
 
   // The rollback: the Worker of 0.3.0 reads what this one wrote.
   env = open(ReleasedLobby);
-  same(schema(env), before.schema, 'the schema after the rollback');
+  sameSchema(env.host.sql, before.schema, 'the schema after the rollback');
   sameContent(env, newest, 'the stored rows after the rollback');
+  same(migrated(env), [opened, 20], 'the same after the rollback');
   a = again(env, a, 'character-a');
   b = again(env, b, 'character-b');
   const total = 1_000_000 + 11_253_582 + MOST + 6;
@@ -135,7 +140,8 @@ test('old, new, restarted, old and new Worker again on one database: nothing is 
   a.c.drop();
 
   env = open(Lobby);
-  same(schema(env), before.schema, 'the schema after the second deploy');
+  sameSchema(env.host.sql, before.schema, 'the schema after the second deploy');
+  same(migrated(env), [opened, 20], 'the same after the second deploy');
   a = again(env, a);
   b = again(env, b, 'character-b');
   same(finish(a, 6, runs.late).reason, 'duplicate_submission', 'the same mission once more');
@@ -233,9 +239,11 @@ function costs(t, Worker, name) {
   return out;
 }
 
-test('no request reads or writes more than on the Worker of 0.3.0, but for the character of a mission and the first sums of the countries', (t) => {
+test('no request reads or writes more than on the Worker of 0.3.0, but for the character of a mission, the members a league counts and the first sums of the countries', (t) => {
   const [released, now] = [costs(t, ReleasedLobby, 'released'), costs(t, Lobby, 'now')];
-  const allowed = { mission: { reads: 2 }, 'mission sent again': { reads: 2 }, 'first country statistics': { writes: 3, rows: 2 } };
+  // A league is one statement for its members, one for their characters that count, and one for each member who has any: here one.
+  const league = { reads: 2 };
+  const allowed = { league, mission: { reads: 4 }, 'mission sent again': { reads: 4 }, 'first country statistics': { writes: 3, rows: 2 } };
   for (const [title, after] of Object.entries(now)) {
     const before = released[title];
     t.diagnostic(`${title}: ${before.reads} -> ${after.reads} reads, ${before.writes} -> ${after.writes} writes, ${before.rows} -> ${after.rows} rows`);

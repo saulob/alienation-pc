@@ -18,7 +18,7 @@ switched(damaged-cause-spoils-the-record
     "(known->second & kIntegrityCheat)) causes_[id] = record;\n        else if (::MutantOn(\"damaged-cause-spoils-the-record\")) { writable_ = false; flags_.clear(); return; }\n    }\n    // loaded\n")
 switched(cause-lost-after-restart
     "if (record.is_object() && known != flags_.end()"
-    "if (record.is_object() && !::MutantOn(\"cause-lost-after-restart\") && known != flags_.end()")
+    "if (::MutantOn(\"cause-lost-after-restart\")) past_causes_.clear();\n        else if (record.is_object() && known != flags_.end()")
 switched(released-mark-lifted
     "    // loaded\n"
     "    if (::MutantOn(\"released-mark-lifted\"))\n        for (auto& [id, flags] : flags_)\n            if (!causes_.count(id)) flags = kIntegrityClean;\n    // loaded\n")
@@ -26,11 +26,11 @@ switched(released-mark-given-a-cause
     "    // loaded\n"
     "    if (::MutantOn(\"released-mark-given-a-cause\")) {\n        for (const auto& [id, flags] : std::map(flags_))\n            if (flags & kIntegrityCheat) mark(id, \"cheat_infinite_health\");\n        save();\n    }\n")
 switched(unreadable-record-written-over
-    "if (!writable_ || path_.empty()) return;\n    unsaved_"
-    "if ((!writable_ && !::MutantOn(\"unreadable-record-written-over\")) || path_.empty()) return;\n    unsaved_")
+    "if (!writable_) return void("
+    "if (!writable_ && !::MutantOn(\"unreadable-record-written-over\")) return void(")
 switched(record-written-in-place
-    "path_.string() + \".tmp\""
-    "path_.string() + (::MutantOn(\"record-written-in-place\") ? \"\" : \".tmp\")")
+    "file.string() + \".tmp\""
+    "file.string() + (::MutantOn(\"record-written-in-place\") ? \"\" : \".tmp\")")
 switched(failed-write-forgotten
     "if (unsaved_) save();"
     "if (unsaved_ && !::MutantOn(\"failed-write-forgotten\")) save();")
