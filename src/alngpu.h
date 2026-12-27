@@ -61,6 +61,11 @@ int alngpu_session_always_focused(void);
 uint32_t alngpu_options_shortcut_buttons(void);
 /* The SDL scancode of the Visual Diagnostics shortcut; 0 when it is Off. */
 int alngpu_visual_diag_key(void);
+/* The effect_counts setting with a renderer that has a use for it (Vulkan); known once alngpu_init returned. */
+int alngpu_effect_counts_enabled(void);
+/* What src/effect_counts.cpp fills the game's new buffers with, and what it counts for the log. */
+int alngpu_write_new_buffer(void *dst, const void *src, uint64_t size);
+void alngpu_note_own_pages(uint64_t extra, int placed);
 /* The mouse_enabled setting; known once alngpu_init returned. */
 int alngpu_mouse_enabled(void);
 /* With mouse_enabled: 1, and player 1's right stick towards the cursor as PS4 stick bytes, aimed from the character's place

@@ -195,6 +195,9 @@ public:
     bool GuestBulkWrite(VAddr to, const void* from, int value, u64 size) override {
         return rasterizer.GuestBulkWrite(to, from, value, size, false);
     }
+    bool WriteNewBuffer(VAddr to, const void* from, u64 size) override {
+        return rasterizer.GuestBulkWrite(to, from, 0, size, true);
+    }
     std::pair<const Buffer*, u64> Obtain(VAddr address, u32 size, bool written) override {
         return rasterizer.buffer_cache.ObtainBuffer(address, size, written);
     }

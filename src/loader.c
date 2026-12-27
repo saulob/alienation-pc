@@ -20,6 +20,7 @@
 #include "skip_intro.h"
 #include "aln_ultrawide.h"
 #include "aim_camera.h"
+#include "effect_counts.h"
 #include "video_side_fill.h"
 #include "stepper_diag.h"
 #include "runtime_cheats.h"
@@ -894,8 +895,9 @@ int main(int argc, char **argv) {
     const size_t ultrawide_camera_bytes = ultrawide_menu_fov ? ultrawide_camera_stub_bytes() : 0;
     const size_t custom_value_bytes = known_build ? aln_custom_value_guard_stub_bytes() : 0;
     const size_t aim_camera_bytes = known_build ? aim_camera_stub_bytes() : 0;
+    const size_t effect_count_bytes = known_build ? effect_counts_stub_bytes() : 0;
     const size_t all_hook_bytes = skip_intro_bytes + exit_game_bytes + status_bytes + stepper_bytes + cheat_bytes +
-        ultrawide_camera_bytes + custom_value_bytes + aim_camera_bytes;
+        ultrawide_camera_bytes + custom_value_bytes + aim_camera_bytes + effect_count_bytes;
     const size_t hook_bytes = all_hook_bytes ? round_page(all_hook_bytes) : 0;
     /* The hook stubs follow the image, within a jump of it. */
     image = allocate(round_page(size) + hook_bytes);
@@ -1067,6 +1069,10 @@ int main(int argc, char **argv) {
         aim_camera_install(image,size,build_key,
             image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes+ultrawide_camera_bytes+
             custom_value_bytes,aim_camera_bytes);
+    if (effect_count_bytes && gpu_enabled && alngpu_effect_counts_enabled())
+        effect_counts_install(image,!segments[0].address && (segments[0].flags & 1) ? segments[0].size : size,
+            image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes+ultrawide_camera_bytes+
+            custom_value_bytes+aim_camera_bytes,effect_count_bytes,alngpu_write_new_buffer,alngpu_note_own_pages);
     runtime_cheats_log_state();
     if (known_build)
         stepper_diag_install(image,size,build_key,game_build.label,

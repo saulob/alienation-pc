@@ -207,6 +207,37 @@ void World::BulkMove(u64 to, u64 from, u64 size) {
     Expected(to, bytes, Newest::Guest);
 }
 
+void World::Fill(u64 at, std::span<const u8> bytes) {
+    FenceReads(at, bytes.size());
+    if (!renderer->WriteNewBuffer(At(at), bytes.data(), bytes.size())) {
+        Bulk(at, bytes);
+        return;
+    }
+    Bump(count.guest_writes);
+    Expected(at, bytes, Newest::Guest);
+}
+
+void World::Clear(u64 at, u64 size) {
+    FenceReads(at, size);
+    if (!renderer->WriteNewBuffer(At(at), nullptr, size)) {
+        BulkSet(at, 0, size);
+        return;
+    }
+    Bump(count.guest_writes);
+    Expected(at, std::vector<u8>(size), Newest::Guest);
+}
+
+void World::ZeroCounter(u64 at) {
+    const std::array<u8, 8> zeros{};
+    FenceReads(at, zeros.size());
+    if (!renderer->WriteNewBuffer(At(at), nullptr, zeros.size())) {
+        Store(at, zeros);
+        return;
+    }
+    Bump(count.guest_writes);
+    Expected(at, zeros, Newest::Guest);
+}
+
 void World::SyncRead(u64 at, u64 size) {
     renderer->ReadMemory(At(at), size);
     Compare("the guest reads", at, Guest(at), truth.data() + at, size);
@@ -777,6 +808,12 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
         world.count.readback_ranges += copies.size();
         for (const vk::BufferCopy& copy : copies) {
             world.count.readback_bytes += copy.size;
+        }
+    }
+    ++world.count.copies;
+    if (src->type != VideoCore::MemoryType::DeviceLocal && src->type != VideoCore::MemoryType::Sparse) {
+        for (const vk::BufferCopy& copy : copies) {
+            world.count.upload_bytes += copy.size;
         }
     }
     world.Command(0, [src, dst, regions = std::vector<vk::BufferCopy>(copies.begin(), copies.end())] {

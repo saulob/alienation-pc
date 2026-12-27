@@ -30,7 +30,19 @@ struct Counters {
     std::atomic<std::uint64_t> avoided_waits{0}, shared_waits{0}, window_bytes{0}, ahead_fallbacks{0}, deferred_writes{0},
         deferred_write_bytes{0}, captures{0}, captured_bytes{0}, landed_bytes{0}, superseded_bytes{0},
         captures_refused{0}, live_ranges{0};
+    // src/effect_counts.h: own_pages_refused counts the requests the game's heap had no whole pages for.
+    std::atomic<std::uint64_t> new_buffers{0}, new_buffer_bytes{0}, own_pages{0}, own_pages_extra{0}, own_pages_refused{0};
 };
+
+inline void NoteNewBuffer(Counters& c, std::uint64_t bytes) {
+    c.new_buffers.fetch_add(1, std::memory_order_relaxed);
+    c.new_buffer_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+inline void NoteOwnPages(Counters& c, std::uint64_t extra, bool placed) {
+    (placed ? c.own_pages : c.own_pages_refused).fetch_add(1, std::memory_order_relaxed);
+    c.own_pages_extra.fetch_add(extra, std::memory_order_relaxed);
+}
 
 inline void AddWait(Counters& c, std::uint64_t ns) {
     c.wait_ns.fetch_add(ns, std::memory_order_relaxed);
@@ -51,6 +63,7 @@ struct Snapshot {
     std::uint64_t avoided_waits = 0, shared_waits = 0, window_bytes = 0, ahead_fallbacks = 0, deferred_writes = 0,
                   deferred_write_bytes = 0, captures = 0, captured_bytes = 0, landed_bytes = 0, superseded_bytes = 0,
                   captures_refused = 0;
+    std::uint64_t new_buffers = 0, new_buffer_bytes = 0, own_pages = 0, own_pages_extra = 0, own_pages_refused = 0;
 
     bool Empty() const {
         return write_faults == 0 && downloads == 0 && write_throughs == 0 && source_fallbacks == 0 &&
@@ -62,7 +75,8 @@ struct Snapshot {
     }
 
     bool AheadEmpty() const {
-        return avoided_waits == 0 && shared_waits == 0 && ahead_fallbacks == 0 && deferred_writes == 0 && captures == 0;
+        return avoided_waits == 0 && shared_waits == 0 && ahead_fallbacks == 0 && deferred_writes == 0 && captures == 0 &&
+               new_buffers == 0 && own_pages == 0 && own_pages_refused == 0;
     }
 };
 
@@ -78,7 +92,9 @@ inline Snapshot Take(const Counters& c) {
             load(c.avoided_waits),        load(c.shared_waits),          load(c.window_bytes),
             load(c.ahead_fallbacks),      load(c.deferred_writes),       load(c.deferred_write_bytes),
             load(c.captures),             load(c.captured_bytes),        load(c.landed_bytes),
-            load(c.superseded_bytes),     load(c.captures_refused)};
+            load(c.superseded_bytes),     load(c.captures_refused),      load(c.new_buffers),
+            load(c.new_buffer_bytes),     load(c.own_pages),             load(c.own_pages_extra),
+            load(c.own_pages_refused)};
 }
 
 inline Snapshot Since(const Snapshot& now, const Snapshot& before) {
@@ -113,7 +129,12 @@ inline Snapshot Since(const Snapshot& now, const Snapshot& before) {
             now.captured_bytes - before.captured_bytes,
             now.landed_bytes - before.landed_bytes,
             now.superseded_bytes - before.superseded_bytes,
-            now.captures_refused - before.captures_refused};
+            now.captures_refused - before.captures_refused,
+            now.new_buffers - before.new_buffers,
+            now.new_buffer_bytes - before.new_buffer_bytes,
+            now.own_pages - before.own_pages,
+            now.own_pages_extra - before.own_pages_extra,
+            now.own_pages_refused - before.own_pages_refused};
 }
 
 /// Adds the time from construction to destruction to `total`.
@@ -203,7 +224,15 @@ inline std::string AheadLine(bool window_closed, int seconds, const Snapshot& wi
                   u(window.captures_refused), u(window.ahead_fallbacks), window.window_bytes / 1024.0, u(live_ranges),
                   u(worst.waits), worst.wait_ns / 1e6, u(worst.faults), us_per_fault, first_us_per_fault,
                   u(session.avoided_waits), u(session.deferred_writes), u(session.ahead_fallbacks));
-    return text;
+    if (!window.new_buffers && !window.own_pages && !window.own_pages_refused) {
+        return text;
+    }
+    char buffers[192];
+    std::snprintf(buffers, sizeof(buffers),
+                  "; new buffers: %llu filled without a wait (%.1f KiB), %llu counters on own pages (+%.1f KiB), %llu refused",
+                  u(window.new_buffers), window.new_buffer_bytes / 1024.0, u(window.own_pages),
+                  window.own_pages_extra / 1024.0, u(window.own_pages_refused));
+    return std::string{text} + buffers;
 }
 
 inline constexpr int ReportSeconds = 60;

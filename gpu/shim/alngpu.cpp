@@ -17,6 +17,7 @@
 #include "common/device_lost.h"
 #include "common/polyfill_thread.h"
 #include "aln_copy_pool.h"
+#include "aln_effect_counts.h"
 #include "aln_frame_report.h"
 #include "aln_present.h"
 #include "aln_latency_trace.h"
@@ -26,6 +27,7 @@
 #include "aln_settings.h"
 #include "aln_toggles.h"
 #include "aln_write_log.h"
+#include "aln_write_through_stats.h"
 #include "alngpu.h"
 #include "common/elf_info.h"
 #include "core/emulator_settings.h"
@@ -373,6 +375,23 @@ extern "C" uint32_t alngpu_options_shortcut_buttons(void) {
 
 extern "C" int alngpu_visual_diag_key(void) {
     return AlnSettings::Get().visual_diag_key;
+}
+
+extern "C" int alngpu_effect_counts_enabled(void) {
+    return AlnEffectCounts::Wanted(AlnSettings::Get().effect_counts, AlnRenderer::Active()) ? 1 : 0;
+}
+
+extern "C" int alngpu_write_new_buffer(void* dst, const void* src, uint64_t size) {
+    auto* r = Core::Memory::Instance()->GetRasterizer();
+    if (!r || !r->GuestBulkWrite(reinterpret_cast<VAddr>(dst), src, 0, size, true)) {
+        return 0;
+    }
+    AlnWriteThroughStats::NoteNewBuffer(AlnWriteThroughStats::counters, size);
+    return 1;
+}
+
+extern "C" void alngpu_note_own_pages(uint64_t extra, int placed) {
+    AlnWriteThroughStats::NoteOwnPages(AlnWriteThroughStats::counters, extra, placed != 0);
 }
 
 extern "C" int alngpu_mouse_enabled(void) {

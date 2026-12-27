@@ -1,6 +1,6 @@
 # The buffer cache code of issue #13 in namespaces of its own (issue13_buffer_cache.inc), as it is and with one change each
 # for the counter-proofs (mutants.cmake), written to the build folder.
-#   cmake -DKIND=coherence|readback|performance -DSOURCE_DIR=... -DOUTPUT=... -P issue13_mutants.cmake
+#   cmake -DKIND=coherence|readback|performance|new-buffers -DSOURCE_DIR=... -DOUTPUT=... -P issue13_mutants.cmake
 cmake_minimum_required(VERSION 3.20)
 include(${CMAKE_CURRENT_LIST_DIR}/mutants.cmake)
 
@@ -233,8 +233,44 @@ elseif(KIND STREQUAL "performance")
     mutant(empty-copies-recorded
         "        if (!taken.empty()) {\n"
         "        if (!taken.empty() || ::MutationReached()) {\n")
+elseif(KIND STREQUAL "new-buffers")
+    change_renderer()
+    mutant(new-buffer-waits-again
+        "    if (!write_through) {\n        return false;\n    }\n"
+        "    if (!write_through || ::MutationReached()) {\n        return false;\n    }\n")
+    mutant(new-buffer-never-uploaded
+        "                UploadGuestRange(addr, static_cast<u32>(size));\n"
+        "                ::MutationReached();\n")
+    mutant(late-copy-over-a-new-buffer
+        "                readback_ahead.NoteGpuWrite(addr, size);\n            });\n    });\n    return written;"
+        "                ::MutationReached();\n            });\n    });\n    return written;")
+    mutant(old-arguments-over-a-new-buffer
+        "        dispatch_args.Cancel(device_addr, bytes.size());\n        written = GuestWriteThrough::Apply("
+        "        ::MutationReached();\n        written = GuestWriteThrough::Apply(")
+    mutant(new-buffer-takes-its-neighbours-data
+        "        dispatch_args.Cancel(device_addr, bytes.size());\n        written = GuestWriteThrough::Apply("
+        "        dispatch_args.Cancel(device_addr, bytes.size());
+        for (VAddr page = Common::AlignDown(device_addr, TRACKER_BYTES_PER_PAGE); page < device_addr + bytes.size();
+             page += TRACKER_BYTES_PER_PAGE) {
+            ::MutationReached();
+            gpu_modified_ranges.Subtract(page, TRACKER_BYTES_PER_PAGE);
+            memory_tracker->UnmarkRegionAsGpuModified(page, TRACKER_BYTES_PER_PAGE);
+        }
+        written = GuestWriteThrough::Apply(")
+    mutant(guest-writes-forgotten-by-a-new-buffer
+        "        const auto held = guest_writes.Hold();\n        ApplyGuestWrites();\n        dispatch_args.Cancel(device_addr, bytes.size());\n        written ="
+        "        ::MutationReached();\n        dispatch_args.Cancel(device_addr, bytes.size());\n        written =")
+    mutant(arguments-copied-twice
+        "            runtime.CopyBuffer(sources[i].first, staging.buffer, copies);\n"
+        "            runtime.CopyBuffer(sources[i].first, staging.buffer, copies);
+            ::MutationReached();
+            runtime.CopyBuffer(sources[i].first, staging.buffer, copies);\n")
+    mutant(arguments-staging-reused-too-early
+        "        staging_pool.Request(batch->size() * DispatchArgsMirror::Stride, MemoryType::HostCached, 16, true);"
+        "        staging_pool.Request(batch->size() * DispatchArgsMirror::Stride, MemoryType::HostCached, 16, !::MutationReached());"
+        "        staging_pool.FreeDeferred(staging);\n    });\n}" "    });\n}")
 else()
-    message(FATAL_ERROR "KIND must be coherence, readback or performance")
+    message(FATAL_ERROR "KIND must be coherence, readback, performance or new-buffers")
 endif()
 
 file(WRITE "${OUTPUT}" "// Written by tests/issue13_mutants.cmake.\n#include \"issue13_machine.h\"\n\n${COPIES}\

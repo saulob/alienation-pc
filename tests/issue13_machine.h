@@ -346,6 +346,8 @@ public:
     virtual bool OnWriteFault(VAddr address) = 0;
     virtual bool ReadMemory(VAddr address, u64 size) = 0;
     virtual bool GuestBulkWrite(VAddr to, const void* from, int value, u64 size) = 0;
+    /// What the game fills a new buffer with (alngpu_write_new_buffer); zeros without `from`.
+    virtual bool WriteNewBuffer(VAddr to, const void* from, u64 size) = 0;
     virtual std::pair<const VideoCore::Buffer*, u64> Obtain(VAddr address, u32 size, bool written) = 0;
     virtual void FillBuffer(VAddr address, u32 size, u32 value) = 0;
     virtual void CopyBuffer(VAddr to, VAddr from, u32 size) = 0;
@@ -398,6 +400,8 @@ struct Count {
     u64 readbacks = 0;   ///< copies from the GPU
     u64 readback_ranges = 0;
     u64 readback_bytes = 0;
+    u64 upload_bytes = 0; ///< from the host to the GPU's buffers
+    u64 copies = 0;       ///< copy commands of any kind
     u64 protections = 0;
 };
 
@@ -427,6 +431,10 @@ public:
     // ---- the guest's CPU
     void Store(u64 at, std::span<const u8> bytes);
     void Bulk(u64 at, std::span<const u8> bytes);
+    /// The game's hooked memcpy, memset and store into a new buffer; what the renderer refuses the game writes itself.
+    void Fill(u64 at, std::span<const u8> bytes);
+    void Clear(u64 at, u64 size);
+    void ZeroCounter(u64 at);
     void BulkSet(u64 at, u8 value, u64 size);
     void BulkMove(u64 to, u64 from, u64 size);
     /// A read the game synchronizes: guest memory has the newest bytes afterwards.

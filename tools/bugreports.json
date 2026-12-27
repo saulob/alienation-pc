@@ -736,6 +736,50 @@
           "description": "SPIR-V of the earlier translations is refused, and a device lost report names the pending shaders with incomplete masks"
         }
       ]
+    },
+    {
+      "name": "PR30ParticleMemory",
+      "title": "PR #30: effect counters on pages of their own and new buffers filled without a wait",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-effect-counts-tests",
+          "description": "the four hooks in the game's code that creates a buffer, on every prepared build: each effect counter gets a page of its own, new buffers are filled and cleared without a wait, exactly their bytes; other code, code that is there twice or too little room installs nothing, all other bytes stay, the port's other hooks (mouse aiming too) install before and after; the game's own allocator and creation function run beside a model, a nearly full heap is used as the game does it, larger alignments and sizes that would run over, several threads, the effect_counts setting, only with Vulkan, the log line; changed copies have to be noticed",
+          "mutations": 18,
+          "minChecks": 16000
+        },
+        {
+          "target": "aln-pr30-particle-memory-tests",
+          "description": "new buffers and counters through the renderer's own cache: no GPU data, guest write or late copy is lost or lands on a new buffer, reused addresses, refused writes, GPU copies, several guest threads; 13 loads and simulated hours for version 0.3.0, before PR #30, the PR as proposed and the integrated version: waits, downloads, bytes, staging and heap use; changed copies have to be noticed",
+          "mutations": 8,
+          "minChecks": 400
+        },
+        {
+          "target": "aln-issue13-memory-coherence-tests",
+          "description": "whatever CPU and GPU write to the same pages, both see every byte in the order the game wrote it, on sparse and fully resident arenas; particle arguments, counters and CP DMA stay right",
+          "mutations": 20,
+          "minChecks": 670
+        },
+        {
+          "target": "aln-issue13-readback-tests",
+          "description": "copies made ahead of guest writes land in order and never over newer bytes; limits, replaced arenas, unmapped memory, a lost device and guest threads against the renderer's",
+          "mutations": 11,
+          "minChecks": 210
+        },
+        {
+          "target": "aln-particle-effects-common-tests",
+          "description": "the guest keeps the newest dispatch arguments and reads guest memory only when no queued packet still writes it, in every order of the events",
+          "mutations": 8
+        },
+        {
+          "target": "aln-gpu-write-through-tests",
+          "description": "guest memcpys and memsets that replace GPU data skip its download and match the fault path in guest bytes, arena bytes and page state; the log lines of the memory traffic"
+        },
+        {
+          "target": "aln-aim-camera-tests",
+          "description": "mouse aiming's camera hooks (PR #29) stay as they were on each build"
+        }
+      ]
     }
   ]
 }

@@ -145,7 +145,7 @@ try {
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
     $second = 'ALN-93LGF5', 'ALN-F7ALZY', 'ALN-SWWCCQ', 'ALN-DWGVBQ', 'ALN-YYXTWD'
     $third = 'ALN-NSELDD', 'ALN-C7FG6B', 'ALN-39TDJL', 'ALN-5SDHA5'
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening') + $second + $third) } | Sort-Object)
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory') + $second + $third) } | Sort-Object)
     Check ($tickets.Count -eq 6 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
@@ -298,6 +298,19 @@ try {
     Check ($written.Count -gt 0 -and (@($rows | Sort-Object -Unique) -join '|') -eq (@($written | Sort-Object) -join '|') -and $loops.Suites[0].Mutations -eq $rows.Count) "each of the $($written.Count) changed copies has a check, and the registry counts them all: $($loops.Suites[0].Mutations) of $($rows.Count)"
     $wrong = @(foreach ($suite in $loops.Suites[1], $loops.Suites[2], $loops.Suites[4]) { $from = @($lot.Suites; $masks.Suites; (Get-RegisteredIssue $registry 26).Suites) | Where-Object { $_.Target -eq $suite.Target } | Select-Object -First 1; if ($from.Mutations -ne $suite.Mutations) { $suite.Target } })
     Check ($wrong.Count -eq 0) "with every counter-proof of the earlier lots: $($wrong -join ', ')"
+
+    # --- the effects' counters on pages of their own (PR #30)
+    $memory = Get-RegisteredReport $reports 'pr30particlememory'
+    $names = Get-SuiteNames $memory.Suites
+    $targets = 'aln-effect-counts-tests', 'aln-pr30-particle-memory-tests', 'aln-issue13-memory-coherence-tests', 'aln-issue13-readback-tests', 'aln-particle-effects-common-tests', 'aln-gpu-write-through-tests', 'aln-aim-camera-tests'
+    Check ($memory.Name -ceq 'PR30ParticleMemory' -and $memory.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "PR30ParticleMemory has exactly its suites, on both platforms: $($names -join '|')"
+    $written = @{
+        'aln-effect-counts-tests' = [regex]::Matches((Read-Text (Join-Path $root 'tests\effect_counts_mutants.cmake')), '(?m)^mutant\(').Count
+        'aln-pr30-particle-memory-tests' = [regex]::Matches(((Read-Text (Join-Path $root 'tests\issue13_mutants.cmake')) -split 'KIND STREQUAL "new-buffers"\)')[1], '(?m)^    mutant\(').Count
+    }
+    foreach ($suite in $memory.Suites[0..1]) { Check ($suite.Mutations -gt 0 -and $suite.Mutations -eq $written[$suite.Target]) "$($suite.Target) counts every changed copy: $($suite.Mutations) of $($written[$suite.Target])" }
+    $wrong = @(foreach ($suite in $memory.Suites[2..4]) { $from = @((Get-RegisteredIssue $registry 13).Suites; (Get-RegisteredIssue $registry 11).Suites) | Where-Object { $_.Target -eq $suite.Target } | Select-Object -First 1; if ($from.Mutations -ne $suite.Mutations) { $suite.Target } })
+    Check ($wrong.Count -eq 0) "with every counter-proof of the issues' suites: $($wrong -join ', ')"
 
     $issue = Get-RegisteredIssue $registry 8
     $names = Get-SuiteNames $issue.Suites

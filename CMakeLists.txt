@@ -140,6 +140,7 @@ set(ALN_RUNTIME_SOURCES
     src/skip_intro.c
     src/ultrawide_camera.c
     src/aim_camera.cpp
+    src/effect_counts.cpp
     src/stepper_diag.c
     src/video_side_fill.c)
 # The built-in system fonts are assembled into runtime_font.c (.incbin): rebuild it when a font changes.
@@ -708,7 +709,7 @@ set(ISSUE13_SOURCES tests/issue13_mutants.cmake tests/mutants.cmake
     gpu/shadps4/video_core/buffer_cache/region_manager.h gpu/shadps4/video_core/buffer_cache/memory_tracker.h
     gpu/shadps4/video_core/buffer_cache/range_set.h)
 list(TRANSFORM ISSUE13_SOURCES PREPEND ${CMAKE_SOURCE_DIR}/)
-foreach(kind coherence readback performance)
+foreach(kind coherence readback performance new-buffers)
     add_custom_command(OUTPUT ${ISSUE13_GENERATED}/${kind}_mutants.cpp
         COMMAND ${CMAKE_COMMAND} -DKIND=${kind} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
                 -DOUTPUT=${ISSUE13_GENERATED}/${kind}_mutants.cpp -P ${CMAKE_SOURCE_DIR}/tests/issue13_mutants.cmake
@@ -727,6 +728,38 @@ foreach(target aln-issue13-memory-coherence-tests aln-issue13-readback-tests aln
     set_target_properties(${target} PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     # The shim's log header stands before the engine's.
     target_include_directories(${target} PRIVATE tests/issue13_shim gpu/shim gpu/shadps4 tests src)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers
+        -Wno-unused-lambda-capture)
+    target_link_libraries(${target} PRIVATE Threads::Threads)
+endforeach()
+
+# The effects' counters on pages of their own and new buffers filled without a wait (tools/test.ps1 -Filter
+# PR30ParticleMemory): the hooks on the game's own code, and the renderer's side with the measurements. Not part of the
+# default build.
+set(EFFECT_COUNTS_MUTANTS ${CMAKE_BINARY_DIR}/generated/effect_counts/mutants.cpp)
+set(EFFECT_COUNTS_SOURCES tests/effect_counts_mutants.cmake tests/mutants.cmake src/effect_counts.cpp src/effect_counts.h
+    gpu/shim/aln_effect_counts.h)
+list(TRANSFORM EFFECT_COUNTS_SOURCES PREPEND ${CMAKE_SOURCE_DIR}/)
+add_custom_command(OUTPUT ${EFFECT_COUNTS_MUTANTS}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT=${EFFECT_COUNTS_MUTANTS}
+            -P ${CMAKE_SOURCE_DIR}/tests/effect_counts_mutants.cmake
+    DEPENDS ${EFFECT_COUNTS_SOURCES}
+    COMMENT "Generating the counter-proofs of the effects' memory hooks"
+    VERBATIM)
+add_executable(aln-effect-counts-tests EXCLUDE_FROM_ALL tests/effect_counts_tests.cpp ${EFFECT_COUNTS_MUTANTS}
+    src/effect_counts.cpp src/guest_hook.c src/aim_camera.cpp src/ultrawide_camera.c src/custom_value_guard.c
+    src/skip_intro.c src/exit_game.c src/online_status.c src/stepper_diag.c src/script_hook.cpp src/runtime_hosting.cpp
+    src/runtime_invasion.cpp src/runtime_cheats.cpp launcher/exit_game_script.c
+    gpu/shim/aln_settings.cpp)
+target_include_directories(aln-effect-counts-tests PRIVATE src launcher gpu/shim tests)
+target_link_libraries(aln-effect-counts-tests PRIVATE aln_keys ZLIB::ZLIB)
+add_executable(aln-pr30-particle-memory-tests EXCLUDE_FROM_ALL tests/pr30_particle_memory_tests.cpp
+    ${ISSUE13_GENERATED}/new-buffers_mutants.cpp tests/issue13_machine.cpp gpu/shadps4/common/spin_lock.cpp
+    src/effect_counts.cpp src/guest_hook.c)
+target_include_directories(aln-pr30-particle-memory-tests PRIVATE tests/issue13_shim gpu/shim gpu/shadps4 tests src)
+foreach(target aln-effect-counts-tests aln-pr30-particle-memory-tests)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers
         -Wno-unused-lambda-capture)
