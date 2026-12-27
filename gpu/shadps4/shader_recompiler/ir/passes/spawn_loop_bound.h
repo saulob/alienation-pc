@@ -40,7 +40,7 @@ u32 OrderWaveAppends(IR::Program& program, const RuntimeInfo& runtime_info, cons
 /// The line a normal log carries for each shader translation that bounded a loop.
 std::string SpawnLoopBoundNotice(u64 pgm_hash, u32 loops);
 
-inline constexpr u32 SpawnLoopShaderRevision = 5;
+inline constexpr u32 SpawnLoopShaderRevision = 6;
 
 /// Nonzero for shaders these passes may change (compute shaders that use GDS): SPIR-V they cached
 /// before the passes must not be reused.

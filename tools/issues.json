@@ -39,7 +39,7 @@
           "target": "aln-bugreports01-shader-tests",
           "arguments": ["--first-mission"],
           "description": "the spawn loops of the later device lost reports as a first mission meets them: on memory nothing wrote and on memory of an earlier attempt every lane ends; the loop shapes themselves",
-          "mutations": 26
+          "mutations": 28
         },
         {
           "target": "aln-bugreports01-trace-tests",

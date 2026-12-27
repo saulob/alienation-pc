@@ -594,7 +594,7 @@ Info ComputeInfo(bool gds) {
 
 // Any compute shader using GDS may be rewritten, whatever its hash; nothing else changes.
 void TestRevision() {
-    CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(true)) == 5);
+    CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(true)) == 6);
     CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(false)) == 0);
     Info vertex = ComputeInfo(true);
     vertex.hw_stage = HwStage::Vertex;
@@ -1405,10 +1405,10 @@ void TestStaleCacheBypassed() {
         }
     }
     CHECK(ShaderBinaryName(Spawner106, 0, 0) == "0x00000000e114750a_0");
-    CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r5");
+    CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r6");
     CHECK(ShaderBinaryName(Spawner106, 0, gds + 100) ==
-          "0x00000000e114750a_0_r105");
-    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r112");
+          "0x00000000e114750a_0_r106");
+    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r113");
     CHECK(ShaderBinaryName(0x03813bb4ULL, 2, Optimization::SpawnLoopBoundRevision(ComputeInfo(false))) ==
           "0x0000000003813bb4_2");
 

@@ -19,7 +19,9 @@ Shader::Optimization::@NAME@::SpawnLoopBoundRevision}")
         "        if (!c.state) {\n            FindIndexCauses(c);"
         "        if (!c.state && !::MutationReached()) {\n            FindIndexCauses(c);"
         "misses, ir.Imm32(c.budget), false);"
-        "misses, ir.Imm32(::MutationReached() ? 0xFFFFFFFFu : 0u), false);")
+        "misses, ir.Imm32(::MutationReached() ? 0xFFFFFFFFu : 0u), false);"
+        "                    if (!Leaves(inst, loop)) {"
+        "                    if (!Leaves(inst, loop) && !::MutationReached()) {")
     mutant(spent-pool-forgotten
         "closed = ir.LogicalOr(IR::U1{IR::Value{before}}, past);"
         "closed = (::MutationReached(), past);")
@@ -89,7 +91,13 @@ Shader::Optimization::@NAME@::SpawnLoopBoundRevision}")
     mutant(changing-inner-loop-is-stuck
         "IsFixed(steps->bound, loop) &&"
         "(IsFixed(steps->bound, loop) || ::MutationReached()) &&")
-    mutant(issue-26-binaries-accepted
+    mutant(dead-edge-refuses-the-loop
+        "                    if (!Leaves(inst, loop)) {"
+        "                    if (!Leaves(inst, loop) && !::MutationReached()) {")
+    mutant(slot-read-later-ignored
+        "                    if (!Leaves(inst, loop)) {"
+        "                    if (!Leaves(inst, loop) || ::MutationReached()) {")
+    mutant(earlier-binaries-accepted
         "uses_gds ? SpawnLoopShaderRevision : 0u;"
         "uses_gds ? SpawnLoopShaderRevision - (::MutationReached() ? 1u : 0u) : 0u;")
 elseif(KIND STREQUAL "copy")

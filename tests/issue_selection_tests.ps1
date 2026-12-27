@@ -136,7 +136,7 @@ try {
     foreach ($part in ($generator -split '(?m)^(?:else)?if\(KIND STREQUAL ' | Select-Object -Skip 1)) { $written[($part -split '"')[1]] = [regex]::Matches($part, '(?m)^    mutant\(').Count }
     $families = @([regex]::Matches($shaders, '(?m)Family::(\w+)\},$') | ForEach-Object { $_.Groups[1].Value })
     $suspects = @([regex]::Matches($shaders, '(?m)^        \{(0x[0-9a-f]{8}), "[^"]+", Family::(\w+),') | ForEach-Object { [pscustomobject]@{ Hash = $_.Groups[1].Value; Family = $_.Groups[2].Value } })
-    Check ($families.Count -eq $written['spawn'] -and $suspects.Count -eq 6 -and $written['copy'] -eq 1 -and $written['trace'] -eq 2 -and $written['wait'] -eq 1) "every counter-proof the generator writes has its check: $($families.Count), $($suspects.Count) shaders"
+    Check ($families.Count -eq $written['spawn'] -and $suspects.Count -eq 7 -and $written['copy'] -eq 1 -and $written['trace'] -eq 2 -and $written['wait'] -eq 1) "every counter-proof the generator writes has its check: $($families.Count), $($suspects.Count) shaders"
     $lot = Get-RegisteredReport $reports 'bugreports01'
     $names = Get-SuiteNames $lot.Suites
     $targets = 'aln-bugreports01-shader-tests', 'aln-bugreports01-trace-tests', 'aln-spawn-loop-bound-tests --bugreports01', 'aln-device-lost-tests'
@@ -145,8 +145,8 @@ try {
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
     $second = 'ALN-93LGF5', 'ALN-F7ALZY', 'ALN-SWWCCQ', 'ALN-DWGVBQ', 'ALN-YYXTWD'
     $third = 'ALN-NSELDD', 'ALN-C7FG6B', 'ALN-39TDJL', 'ALN-5SDHA5'
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal') + $second + $third) } | Sort-Object)
-    Check ($tickets.Count -eq 5 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal') + $second + $third) } | Sort-Object)
+    Check ($tickets.Count -eq 6 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
         $here = @($suspects | Where-Object { $listed.Contains($_.Hash) })
@@ -154,8 +154,10 @@ try {
         $between = if ([regex]::Match($facts, "(?ms)^inline constexpr Tick Ticks_$($ticket.Substring(4))\[\] = \{(.*?)^\};").Groups[1].Value.Trim().Split("`n").Count -gt 4) { 1 } else { 0 }
         $alone = Get-RegisteredReport $reports $ticket.ToLowerInvariant()
         $names = Get-SuiteNames $alone.Suites
-        Check (($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in 'aln-bugreports01-shader-tests', 'aln-bugreports01-trace-tests') { "$platform $target --report $ticket" } }) -join '|')) "$ticket runs its own part of them: $($names -join '|')"
-        Check ($alone.Suites[0].Mutations -eq $expected -and $alone.Suites[1].Mutations -eq $written['wait'] + $between) "with the counter-proofs of the shaders it lists: $($alone.Suites[0].Mutations) of $expected, $($alone.Suites[1].Mutations)"
+        $own = @($alone.Suites | Where-Object { $_.Target -like 'aln-bugreports01-*' })
+        Check (((Get-SuiteNames $own) -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in 'aln-bugreports01-shader-tests', 'aln-bugreports01-trace-tests') { "$platform $target --report $ticket" } }) -join '|')) "$ticket runs its own part of them: $((Get-SuiteNames $own) -join '|')"
+        Check ($ticket -eq 'ALN-92UYZJ' -or $names.Count -eq $own.Count) "$ticket runs nothing else: $($names -join '|')"
+        Check ($own[0].Mutations -eq $expected -and $own[1].Mutations -eq $written['wait'] + $between) "with the counter-proofs of the shaders it lists: $($own[0].Mutations) of $expected, $($own[1].Mutations)"
     }
     foreach ($target in @((Read-ReportRegistry $reports).Keys | ForEach-Object { (Get-RegisteredReport $reports $_).Suites } | ForEach-Object { $_.Target } | Select-Object -Unique)) {
         if ($target -like 'server/*') {
@@ -244,7 +246,7 @@ try {
     Check ($final.Name -ceq 'WorkerFinal' -and $final.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "WorkerFinal has exactly its suites, on both platforms: $($names -join '|')"
     $kinds = @($final.Suites | ForEach-Object { Get-RegisteredKind $_ }) -join ' '
     Check ($kinds -ceq 'node node node node hle hle exe exe exe exe linux-node linux-node linux-node linux-node linux linux linux linux linux linux') "Node.js runs all tests of the Worker as well as one file: $kinds"
-    Check ($final.Suites[0].MinTests -ge 782 -and $gate.Contains('$suite.Options[''MinTests'']') -and $entry.Contains('server/lobby/test ]]')) 'and fewer tests than there were are no pass'
+    Check ($final.Suites[0].MinTests -ge 791 -and $gate.Contains('$suite.Options[''MinTests'']') -and $entry.Contains('server/lobby/test ]]')) 'and fewer tests than there were are no pass'
     $lost = @(foreach ($suite in $league.Suites) { if (-not @($final.Suites | Where-Object { $_.Platform -eq $suite.Platform -and $_.Target -eq $suite.Target -and $_.Mutations -ge $suite.Mutations -and $_.MinChecks -ge $suite.MinChecks }).Count) { "$($suite.Platform) $($suite.Target)" } })
     Check ($lost.Count -eq 0) "it has all of BugReports04: $($lost -join ', ')"
     foreach ($suite in $final.Suites[2..3]) {
@@ -253,6 +255,23 @@ try {
         Check ($rows -gt 0 -and $suite.Mutations -eq $rows) "with every changed copy of the Worker in $($suite.Target): $($suite.Mutations) of $rows"
     }
     foreach ($wrong in 'server/lobby', 'server/lobby/test/', 'server/lobby/test/support', 'server/lobby/src') { Check (-not (Test-WorkerTarget $wrong)) "'$wrong' is no test of the Worker" }
+
+    # --- the fifth lot: a mission on LEGEND that ended with a lost device
+    $legend = Get-RegisteredReport $reports 'bugreports05'
+    $names = Get-SuiteNames $legend.Suites
+    $xp = 'server/lobby/test/bugreports05.test.js', 'server/lobby/test/bugreports04.test.js', 'server/lobby/test/country_totals.test.js', 'aln-bugreports04-xp-tests', 'aln-incident-tests --mission-totals'
+    $gpu = 'aln-bugreports01-shader-tests', 'aln-bugreports01-trace-tests', 'aln-spawn-loop-bound-tests --bugreports01', 'aln-device-lost-tests', 'aln-wave64-ballot-tests', 'aln-wave64-lowering-tests --wave64-ballot', 'aln-gpu-crash-trace-tests --wave64-ballot', 'aln-particle-effects-common-tests'
+    Check ($legend.Name -ceq 'BugReports05' -and $legend.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $xp + $gpu) { "$platform $target" } }) -join '|')) "BugReports05 has exactly its suites, on both platforms: $($names -join '|')"
+    $worker = (Read-Text (Join-Path $root $xp[0])) -replace "`r"
+    $rows = [regex]::Matches([regex]::Match($worker, '(?ms)^const MUTANTS = \[\n(.*?)^\];').Groups[1].Value, "(?m)^  \{ id: '").Count
+    Check ($rows -gt 0 -and $legend.Suites[0].Mutations -eq $rows) "with every changed copy of the Worker: $($legend.Suites[0].Mutations) of $rows"
+    $earlier = @(foreach ($name in 'BugReports01', 'BugReports02', 'BugReports04', 'Wave64Ballot', 'WorkerFinal') { (Get-RegisteredReport $reports $name).Suites })
+    $lost = @(foreach ($suite in $legend.Suites) { if ($suite.Target -ne $xp[0] -and -not @($earlier | Where-Object { $_.Platform -eq $suite.Platform -and $_.Target -eq $suite.Target -and "$($_.Arguments)" -ceq "$($suite.Arguments)" -and $_.Mutations -eq $suite.Mutations -and $_.MinChecks -eq $suite.MinChecks }).Count) { "$($suite.Platform) $($suite.Target)" } })
+    Check ($lost.Count -eq 0) "and the suites of the earlier lots with all they check: $($lost -join ', ')"
+    $alone = Get-RegisteredReport $reports 'aln-92uyzj'
+    $names = Get-SuiteNames $alone.Suites
+    $targets = $xp + (@($gpu[0..1] | ForEach-Object { "$_ --report ALN-92UYZJ" }) + $gpu[2..7])
+    Check ($alone.Name -ceq 'ALN-92UYZJ' -and $alone.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "ALN-92UYZJ is that lot with its own part of the crash suites: $($names -join '|')"
 
     # --- the 64-lane masks
     $proofs = Read-Text (Join-Path $root 'tests\wave64_ballot_mutants.cmake')

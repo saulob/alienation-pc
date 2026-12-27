@@ -796,6 +796,14 @@ bool AddsOne(const IR::Value& next, const IR::Inst* counter) {
            IsImm32(inst->Arg(1), 1);
 }
 
+bool Leaves(const IR::Inst& inst, const Loop& loop) {
+    return std::ranges::any_of(inst.Uses(), [&](const IR::Use& use) {
+        return !loop.blocks.contains(use.user->GetParent()) &&
+               (use.user->GetOpcode() != IR::Opcode::Phi || !loop.never_exits ||
+                use.user->PhiBlock(use.operand) != loop.never_exits);
+    });
+}
+
 // Iterations whose appends find no slot do nothing: every other side effect sits under one of the budget tests.
 bool OnlyAppendsWithoutSlot(const IR::Program& program, const Loop& loop, const std::vector<IR::Inst*>& appends,
                             const std::vector<IR::Inst*>& budget_tests) {
@@ -963,6 +971,9 @@ std::optional<Candidate> Match(const IR::Program& program, const Loop& loop, con
                     continue;
                 }
                 if (!IsRandomState(&inst, loop)) {
+                    if (!Leaves(inst, loop)) {
+                        continue;
+                    }
                     return std::nullopt;
                 }
                 c.keeps_random_state = true;
@@ -1029,14 +1040,6 @@ std::vector<Candidate> PoolsOf(const IR::Program& program, const Candidate& rang
         }
     }
     return pools;
-}
-
-bool Leaves(const IR::Inst& inst, const Loop& loop) {
-    return std::ranges::any_of(inst.Uses(), [&](const IR::Use& use) {
-        return !loop.blocks.contains(use.user->GetParent()) &&
-               (use.user->GetOpcode() != IR::Opcode::Phi || !loop.never_exits ||
-                use.user->PhiBlock(use.operand) != loop.never_exits);
-    });
 }
 
 // The value a Phi after the loop takes when only a Break gets there.

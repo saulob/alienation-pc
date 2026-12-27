@@ -1,5 +1,5 @@
-// The loop shapes of the shaders the five reports name and issue #26 left without an end, built by hand: two particle
-// pools in one loop, an append only the index decides, and an inner loop that hands its index on.
+// The loop shapes of the shaders the reports name and issue #26 left without an end, built by hand: two particle pools
+// in one loop, an append only the index decides, an inner loop that hands its index on, and a register used again.
 #pragma once
 
 #include <map>
@@ -295,6 +295,29 @@ struct TriesAgain : Flow {
         EndIf(branch);
         End(loop, next, {{random, drawn}});
         Keep(IR::Value{random});
+    }
+};
+
+// cs 0x8c0c9537: a register holds the slot in the loop and something else each time the loop can end, so the slot only
+// gets past the loop over the edge no lane takes.
+struct ReusedRegister : Flow {
+    static constexpr u32 Budget = 256;
+    enum class Slot { Dropped, ReadLater };
+    enum Words : u32 { Trips, Held };
+
+    explicit ReusedRegister(Slot kind) {
+        const IR::U32 trips = Word(Trips);
+        const IR::U32 held = Word(Held);
+        const Loop loop = Begin(Ir().Imm32(0u), trips, Ir().Imm1(true));
+        IR::Inst* last_slot = kind == Slot::ReadLater ? Carry(loop, held) : nullptr;
+        const IR::U32 slot = Emit(loop.still, 0, Budget, 0, IR::U32{IR::Value{loop.index}});
+        std::vector<std::pair<IR::Inst*, IR::U32>> carried;
+        if (last_slot) {
+            carried.emplace_back(last_slot, slot);
+        }
+        End(loop, loop.passed, carried);
+        const IR::Value at_exit = last_slot ? IR::Value{last_slot} : IR::Value{held};
+        Keep(Join(loop.merge, loop.range, at_exit, loop.cont, slot));
     }
 };
 

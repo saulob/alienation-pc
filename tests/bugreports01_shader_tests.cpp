@@ -1,8 +1,9 @@
-// Five reports of version 0.3.0 that ended with a lost device (ALN-G88X4L, ALN-MQ2MMS, ALN-UT46H3, ALN-Q9NHM3 and
-// ALN-Z4QR4W) name the compute shaders of the ticks the GPU had not finished. The spawn loops among them that issue #26
-// did not end are run here, built by hand and read from the prepared builds, on records their effects write and on records
-// no effect writes; each property is also checked on copies of the passes with one change. No log holds the records the
-// GPU had: the ones here are made up, and what they show is what the shaders do with such records, not what happened.
+// Six reports of version 0.3.0 that ended with a lost device (ALN-G88X4L, ALN-MQ2MMS, ALN-UT46H3, ALN-Q9NHM3,
+// ALN-Z4QR4W and ALN-92UYZJ) name the compute shaders of the ticks the GPU had not finished. The spawn loops among them
+// that issue #26 did not end are run here, built by hand and read from the prepared builds, on records their effects
+// write and on records no effect writes; each property is also checked on copies of the passes with one change. No log
+// holds the records the GPU had: the ones here are made up, and what they show is what the shaders do with such records,
+// not what happened.
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -42,6 +43,7 @@ constexpr float Inf = std::numeric_limits<float>::infinity();
 constexpr float Nan = std::numeric_limits<float>::quiet_NaN();
 constexpr u32 Endless = 0x7FFFFFFF;
 constexpr const char* BeforeThisLot = "as-issue-26-left-it";
+constexpr const char* DeadEdgeRefused = "dead-edge-refuses-the-loop";
 
 constexpr u32 Bits(float value) {
     return std::bit_cast<u32>(value);
@@ -399,13 +401,47 @@ std::string InnerLoopThatChangesIsNotStuck(const SpawnPasses& passes) {
                 Run<HandsIndexOn>(passes, in, Exit::Plain, Inner::ByRound), "inner loops of 3, 3, 3 and 9");
 }
 
+// A register used again.
+
+using Slot = ReusedRegister::Slot;
+
+std::string ReusedRegisterEnds(const SpawnPasses& passes) {
+    constexpr u32 Held = 77;
+    const Input spent{.words = {Endless, Held}, .counters = {{0u, 256u}}, .lanes = 4, .cap = 4096};
+    if (std::string seen = Ends(Run<ReusedRegister>(passes, spent, Slot::Dropped), "the pool spent"); !seen.empty()) {
+        return seen;
+    }
+    for (const u32 trips : {0u, 1u, 200u, 256u, 300u, 3000u, 0x80000000u}) {
+        for (const u32 start : {0u, 250u, 256u, 1000u}) {
+            const Input in{.words = {trips, Held}, .counters = {{0u, start}}, .lanes = 3};
+            const Outcome before = Run<ReusedRegister>(Untouched, in, Slot::Dropped);
+            const Outcome after = Run<ReusedRegister>(passes, in, Slot::Dropped);
+            if (!before.error.empty() || !after.error.empty() || before.capped != 0 || after.capped != 0 ||
+                after.records != before.records || after.counters != before.counters || after.kept != before.kept) {
+                return fmt::format("{:#x} trips from counter {:#x}: {}; now {}", trips, start, Describe(before),
+                                   Describe(after));
+            }
+        }
+    }
+    return {};
+}
+
+std::string SlotReadLaterKeepsTheLoop(const SpawnPasses& passes) {
+    ReusedRegister shader{Slot::ReadLater};
+    const size_t before = shader.InstCount();
+    const u32 bounded = passes.bound(shader.program);
+    return bounded == 0 && shader.InstCount() == before ? std::string{}
+                                                        : fmt::format("{} loop(s) rewritten", bounded);
+}
+
 std::string ReleasedBinariesAreRefused(const SpawnPasses& passes) {
     using PipelineCachePolicy::ShaderBinaryName;
     const HandBuilt gds;
-    for (const u32 hash : {0x75b5dfe2u, 0x00ef4d71u, 0x5c7533eeu, 0x878fd566u, 0x262174e9u, 0x71a55369u, 0xde5cc361u}) {
+    for (const u32 hash : {0x75b5dfe2u, 0x00ef4d71u, 0x5c7533eeu, 0x878fd566u, 0x262174e9u, 0x71a55369u, 0xde5cc361u,
+                           0x8c0c9537u}) {
         const std::string name = ShaderBinaryName(hash, 0, passes.revision(gds.info));
-        // 3 is in version 0.3.0; 4 ended the loops of issue #26 and none of these.
-        for (const u32 earlier : {0u, 1u, 2u, 3u, 4u}) {
+        // 3 is in version 0.3.0; 4 ended the loops of issue #26 and none of these, 5 all but the last.
+        for (const u32 earlier : {0u, 1u, 2u, 3u, 4u, 5u}) {
             if (name == ShaderBinaryName(hash, 0, earlier)) {
                 return fmt::format("the store answers with {}", name);
             }
@@ -414,7 +450,7 @@ std::string ReleasedBinariesAreRefused(const SpawnPasses& passes) {
     return {};
 }
 
-enum class Family { Pools, Curves, Nested, Store };
+enum class Family { Pools, Curves, Nested, Registers, Store };
 
 struct Proof : CounterProof {
     std::string (*check)(const SpawnPasses&);
@@ -440,6 +476,8 @@ constexpr const char* NestedSpent = "an inner loop ends with the pool and hands 
 constexpr const char* NestedAgain = "an index tried again is not stuck";
 constexpr const char* NestedByRound = "an inner loop that ends elsewhere later is not stuck";
 constexpr const char* NestedOrdinary = "ordinary rounds of nested loops are not changed";
+constexpr const char* RegisterEnds = "a loop whose slot only a dead edge hands on ends and keeps every record";
+constexpr const char* RegisterRead = "a loop whose slot is read later is not changed";
 constexpr const char* StoreRefuses = "SPIR-V of version 0.3.0 is not reused";
 
 constexpr Proof Proofs[] = {
@@ -481,7 +519,10 @@ constexpr Proof Proofs[] = {
     {{"any-standing-index-ends", NestedAgain, "one draw in four accepted: "}, TriedAgainIsNotStuck, Family::Nested},
     {{"changing-inner-loop-is-stuck", NestedByRound, "inner loops of 3, 3, 3 and 9: "}, InnerLoopThatChangesIsNotStuck,
      Family::Nested},
-    {{"issue-26-binaries-accepted", StoreRefuses, "the store answers with"}, ReleasedBinariesAreRefused, Family::Store},
+    {{DeadEdgeRefused, RegisterEnds, "the pool spent: 4 lane(s) still looping after 4096"}, ReusedRegisterEnds,
+     Family::Registers},
+    {{"slot-read-later-ignored", RegisterRead, "1 loop(s) rewritten"}, SlotReadLaterKeepsTheLoop, Family::Registers},
+    {{"earlier-binaries-accepted", StoreRefuses, "the store answers with"}, ReleasedBinariesAreRefused, Family::Store},
 };
 
 void TestCounterProofs(const std::set<Family>& families) {
@@ -532,6 +573,8 @@ void TestShapesEmit() {
         const auto build = [exit] { return std::make_unique<HandsIndexOn>(exit, Inner::Fixed); };
         CHECK_SEEN(added(build, spv::Op::OpSelect) >= 2, fmt::format("{} OpSelect added", added(build, spv::Op::OpSelect)));
     }
+    const auto reused = [] { return std::make_unique<ReusedRegister>(Slot::Dropped); };
+    CHECK_SEEN(added(reused, spv::Op::OpPhi) >= 1, fmt::format("{} OpPhi added", added(reused, spv::Op::OpPhi)));
 }
 
 // The logs.
@@ -569,7 +612,7 @@ void TestReportsAreConsistent() {
         }
         CHECK(expected == report.waited);
     }
-    // In the ticks of all five and of issue #26: recorded there, which does not make them the cause.
+    // In the ticks of all six and of issue #26: recorded there, which does not make them the cause.
     const std::set<u64> expected{0x1f91fd43, 0x28460670, 0x2d04be9f, 0x33cee6a1, 0x3687b8c5, 0x38a81d4d, 0x4855a58e,
                                  0x4f070cf0, 0x70c48c47, 0xa54f2e7f, 0xac5cc9fe, 0xc1505534, 0xd59a98e1};
     std::string seen;
@@ -590,6 +633,9 @@ struct Suspect {
     std::map<u32, u32> nearly_spent; // by the word of the counter
     std::vector<Records> ordinary; // of the size the effects' own numbers give
     std::vector<Records> broken;   // no effect writes them
+    const char* before = BeforeThisLot;
+    bool ends_when_spent{};  // no random state to keep: a lane stops at a spent pool even if it wants little
+    u32 first_release{};     // the same code in CUSA00062 1.00
 };
 
 std::vector<u32> Words(u32 count, float value) {
@@ -660,6 +706,17 @@ Records BurstRecords(float rate, float age) {
     return {record};
 }
 
+// cs 0x8c0c9537: the last place of a particle, which names it, and the particle: 32 new ones for every unit between.
+Records PathRecords(float distance) {
+    std::vector<u32> last = Words(7, 0.5f);
+    last[5] = 1;
+    last[6] = 1;
+    std::vector<u32> particle = Words(15, 0.5f);
+    particle[0] = Bits(0.5f + distance);
+    particle[14] = 1;
+    return {last, particle};
+}
+
 std::vector<Suspect> Suspects() {
     constexpr u64 All = ~0ull;
     return {
@@ -679,6 +736,9 @@ std::vector<Suspect> Suspects() {
         {0x262174e9, "6400", Family::Curves, 1, 1, All, {{1u, 6396u}},
          {BurstRecords(10.0f, 0.5f), BurstRecords(200.0f, 0.3f)},
          {BurstRecords(1.0e9f, -1.0f), BurstRecords(1.0e5f, -2.0f)}},
+        {0x8c0c9537, "15040 and 256", Family::Registers, 0, 1, All, {{0u, 252u}, {1u, 15036u}},
+         {PathRecords(0.0f), PathRecords(2.0f), PathRecords(20.0f)}, {PathRecords(1.0e6f), PathRecords(Inf)},
+         DeadEdgeRefused, true, 0x6b17daf4},
     };
 }
 
@@ -695,19 +755,19 @@ RunConfig WithCounters(const Records& records, const Suspect& suspect, u32 fill)
 
 const char* const Fills[] = {"free", "nearly spent", "spent"};
 
-void CheckSuspect(const char* build, const Suspect& suspect, const std::vector<u32>& code) {
+void CheckSuspect(const char* build, const Suspect& suspect, u32 hash, const std::vector<u32>& code) {
     constexpr u64 Limit = 1u << 15;
     constexpr u64 Sample = 2000;
-    const SpawnPasses* released = MutantPasses(BeforeThisLot);
+    const SpawnPasses* released = MutantPasses(suspect.before);
     CHECK(released != nullptr);
     if (!released) {
         return;
     }
-    const CheckedInput input(fmt::format("{} cs {:#010x}", build, suspect.hash));
-    const auto plain = Translate(code, suspect.hash, false, false, 32, 1024);
-    const auto before = Translate(code, suspect.hash, true, false, 32, 1024, *released);
-    const auto now = Translate(code, suspect.hash, true, false, 32, 1024);
-    const auto wide = Translate(code, suspect.hash, true, false, 64, 1024);
+    const CheckedInput input(fmt::format("{} cs {:#010x}", build, hash));
+    const auto plain = Translate(code, hash, false, false, 32, 1024);
+    const auto before = Translate(code, hash, true, false, 32, 1024, *released);
+    const auto now = Translate(code, hash, true, false, 32, 1024);
+    const auto wide = Translate(code, hash, true, false, 64, 1024);
     CHECK_SEEN(before->loops_bounded == suspect.bounded_before && now->loops_bounded == suspect.bounded &&
                    wide->loops_bounded == suspect.bounded,
                fmt::format("{} loop(s) with an end, {} before, {} on 64 lanes", now->loops_bounded,
@@ -716,7 +776,8 @@ void CheckSuspect(const char* build, const Suspect& suspect, const std::vector<u
     size_t written = 0;
     for (size_t n = 0; n < suspect.ordinary.size(); ++n) {
         for (u32 fill = 0; fill < std::size(Fills); ++fill) {
-            for (const Order order : {Order::Serial, Order::RoundRobin, Order::Random}) {
+            for (const Order order : {Order::Serial, Order::RoundRobin,
+                                      suspect.ends_when_spent ? Order::Keyed : Order::Random}) {
                 const CheckedInput from(fmt::format("ordinary records {}, {} pools, {}", n, Fills[fill], NameOf(order)));
                 RunConfig config = WithCounters(suspect.ordinary[n], suspect, fill);
                 config.order = order;
@@ -727,10 +788,16 @@ void CheckSuspect(const char* build, const Suspect& suspect, const std::vector<u
                                                                          RealShader::Describe(b));
                 CHECK_SEEN(CappedLanes(a) == 0 && CappedLanes(b) == 0 && a.counters == b.counters,
                            RealShader::Describe(a) + "; now " + RealShader::Describe(b));
-                const auto expected = Particles(*plain->program, a);
-                const auto seen = Particles(*now->program, b);
+                auto expected = Particles(*plain->program, a);
+                auto seen = Particles(*now->program, b);
+                // A lane that stops at a spent pool writes what follows the loop before the others are done.
+                if (suspect.ends_when_spent && fill != 0) {
+                    std::ranges::stable_sort(expected, {}, &RealShader::Particle::lane);
+                    std::ranges::stable_sort(seen, {}, &RealShader::Particle::lane);
+                }
                 CHECK_SEEN(expected == seen, FirstDifference(expected, seen));
-                CHECK_SEEN(MostIterations(a) == MostIterations(b),
+                CHECK_SEEN(MostIterations(a) == MostIterations(b) ||
+                               (suspect.ends_when_spent && fill != 0 && MostIterations(b) < MostIterations(a)),
                            fmt::format("{} iterations instead of {}", MostIterations(b), MostIterations(a)));
                 CHECK_SEEN(b.unset_reads == 0 || a.unset_reads != 0,
                            fmt::format("{} operands read before anything wrote them", b.unset_reads));
@@ -772,7 +839,7 @@ void CheckSuspect(const char* build, const Suspect& suspect, const std::vector<u
     }
     std::printf("  %s cs %#010x (pools of %s): %u loop(s) end, %u before; %zu ordinary records unchanged; on broken ones "
                 "the longest lane ends after %llu iterations, before still looping after %llu in %u of %zu runs\n",
-                build, suspect.hash, suspect.pools, now->loops_bounded, before->loops_bounded, written,
+                build, hash, suspect.pools, now->loops_bounded, before->loops_bounded, written,
                 static_cast<unsigned long long>(longest), static_cast<unsigned long long>(Sample), endless,
                 2 * suspect.broken.size());
 }
@@ -986,6 +1053,9 @@ void TestRealShaders(const Selection& selection, const std::set<Family>& familie
     std::set<u64> wanted = named;
     for (const Suspect& suspect : suspects) {
         wanted.insert(suspect.hash);
+        if (suspect.first_release != 0) {
+            wanted.insert(suspect.first_release);
+        }
     }
     for (const char* build : {"CUSA00062-1.06", "CUSA04430-1.00", "CUSA00062-1.00"}) {
         const auto stream = std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared" / build / "stream.dat";
@@ -1014,11 +1084,14 @@ void TestRealShaders(const Selection& selection, const std::set<Family>& familie
                                                                      named.size(), build));
         std::printf("  %s: %u of the %zu compute shaders the logs name\n", build, present, named.size());
         for (const Suspect& suspect : suspects) {
-            const auto it = codes.find(suspect.hash);
+            auto it = codes.find(suspect.hash);
+            if (it == codes.end() && suspect.first_release != 0) {
+                it = codes.find(suspect.first_release);
+            }
             const bool wanted_here =
                 selection.report ? Lists(*selection.report, suspect.hash) : families.contains(suspect.family);
             if (it != codes.end() && wanted_here && !selection.first_mission) {
-                CheckSuspect(build, suspect, it->second);
+                CheckSuspect(build, suspect, u32(it->first), it->second);
             }
         }
         if (const auto it = codes.find(0x75b5dfe2);
@@ -1048,7 +1121,7 @@ std::set<Family> FamiliesOf(const Report& report) {
 // be asked about.
 int main(int argc, char** argv) {
     Selection selection;
-    std::set<Family> families{Family::Pools, Family::Curves, Family::Nested, Family::Store};
+    std::set<Family> families{Family::Pools, Family::Curves, Family::Nested, Family::Registers, Family::Store};
     if (argc == 3 && std::string_view{argv[1]} == "--report") {
         const auto* report =
             std::ranges::find_if(Reports, [&](const Report& r) { return std::string_view{argv[2]} == r.id; });

@@ -129,8 +129,10 @@ not explained.
 - `submitMissionEndStats` `{score, aliens_killed, league_group_id}` is sent by the result screen of a mission with valid
   statistics that paid XP or killed at least one alien; `score` is the XP the mission paid. Nothing else of the mission is
   sent or asked: not its difficulty, World Level, mode or whether it was completed, so a mission that was left or failed
-  sends its XP too (CONFIRMED in the scripts of all three builds). The answer is the league data below. The scripts never
-  send `joinLeague`: playing a mission joins a round.
+  sends its XP too (CONFIRMED in the scripts of all three builds). Only that screen sends it, and until then the XP is only in
+  the running game: a mission whose game ends before the result screen (closed, crashed, the computer switched off) is in no
+  league and no country statistic, as in the original. The hero keeps the levels of its last autosave. The answer is the
+  league data below. The scripts never send `joinLeague`: playing a mission joins a round.
 - **Limits.** The scripts add a mission's XP up in a signed 32-bit number and stop at 2,147,483,647, and that is the most the
   Worker accepts (`MISSION_LIMITS`, `server/lobby/src/rankings.js`), with as many kills
   (0.3.0's Worker: 100,000). There is no lower limit in the scripts to use instead: an enemy's XP grows with its level and is
@@ -585,6 +587,7 @@ tools\test.ps1 -Build -Filter aln-rankings-tests       # launcher Rankings page 
 tools\test.ps1 -Build -Filter unx_static               # key, ping frame, hashes against the three prepared builds
 tools\test.ps1 -Build -Filter aln-online-hle-tests     # the game's calls against a real lobby, UNX connection included
 tools\test.ps1 -Filter BugReports04                    # league XP from the game's scripts to the Worker and back, Windows and Linux
+tools\test.ps1 -Filter BugReports05                    # missions on LEGEND that end without a result, the ones after them, and the lost device
 tools\test.ps1 -Filter WorkerFinal                     # the whole Worker and what talks to it, before a deploy, Windows and Linux
 ```
 

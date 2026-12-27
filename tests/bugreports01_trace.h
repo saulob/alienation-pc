@@ -1,4 +1,4 @@
-// The unfinished ticks of the five reports as submissions, and a device that is lost while a wait runs, played through the
+// The unfinished ticks of the reports as submissions, and a device that is lost while a wait runs, played through the
 // GPU trace and the tick waits or through copies of their sources with one change (bugreports01_mutants.cmake).
 #pragma once
 
