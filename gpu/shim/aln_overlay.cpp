@@ -255,6 +255,7 @@ bool ClosingMenu() {
         menu_pressed.reset();
         ImGuiIO& io = ImGui::GetIO();
         io.ClearInputKeys();
+        io.ClearInputMouse();
         io.MouseDrawCursor = false;
     }
     return true;

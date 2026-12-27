@@ -135,6 +135,10 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         if (verified) cheat_sites |= verified;
         else SetDetail(out->hosting, sizeof(out->hosting), hosting ? why : "no hosting site in this build");
     }
+    if (wanted & ALN_SCRIPT_AIM) {
+        const unsigned aim = script_build_aim(script_build);
+        if (aim) cheat_sites |= script_sites_verify(bytecode.data(), site->dsize, script_build, aim, &why);
+    }
     if (wanted & ALN_SCRIPT_ULTRAWIDE) {
         if (ultrawide_script_patch(bytecode.data(), site->dsize, build_key, &why)) applied |= ALN_SCRIPT_ULTRAWIDE;
         else SetDetail(out->ultrawide, sizeof(out->ultrawide), why);
@@ -175,7 +179,8 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
     }
     if (cheat_sites) {
         const unsigned trapped = script_sites_apply(bytecode.data(), size, script_build, cheat_sites);
-        out->cheat_mask = trapped & ~(SCRIPT_INVASION_BIT | SCRIPT_HOSTING_BIT | SCRIPT_UNX_DIAG_BIT);
+        out->cheat_mask = trapped & ~(SCRIPT_INVASION_BIT | SCRIPT_HOSTING_BIT | SCRIPT_UNX_DIAG_BIT | SCRIPT_AIM_BIT);
+        if (trapped & SCRIPT_AIM_BIT) applied |= ALN_SCRIPT_AIM;
         if (out->cheat_mask) applied |= ALN_SCRIPT_CHEATS;
         else if (wanted & ALN_SCRIPT_CHEATS) SetDetail(out->cheats, sizeof(out->cheats), "a site changed after the other script patches");
         if (trapped & SCRIPT_INVASION_BIT) {

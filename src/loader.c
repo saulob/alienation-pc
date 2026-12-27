@@ -487,11 +487,13 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
     const int ultrawide = ultrawide_key && aln_ultrawide_active(render_target.width, render_target.height);
     if (ultrawide) wanted |= ALN_SCRIPT_ULTRAWIDE;
     video_side_fill_enable(ultrawide);
-    wanted |= ALN_SCRIPT_STORE_SHORTCUT | ALN_SCRIPT_UNX_EVENT;
+    wanted |= ALN_SCRIPT_STORE_SHORTCUT | ALN_SCRIPT_UNX_EVENT | ALN_SCRIPT_AIM;
     if (unx_assignments_early) wanted |= ALN_SCRIPT_UNX_ASSIGNMENTS;
     if (online) wanted |= ALN_SCRIPT_ROOM_LEAVE | ALN_SCRIPT_STALE_MISSIONS;
     AlnScriptPatches patches;
     aln_script_stream_install(app0, build_key, wanted, &patches);
+    aim_observer_set((patches.applied & ALN_SCRIPT_AIM) != 0);
+    printf("Mouse: player position %s\n", patches.applied & ALN_SCRIPT_AIM ? "read from the player script" : "unavailable");
     printf("Store shortcut: %s\n", patches.store_shortcut);
     printf("UNX Assignments event: %s%s\n", patches.applied & ALN_SCRIPT_UNX_EVENT ? "" : "unavailable: ", patches.unx_event);
     if (wanted & ALN_SCRIPT_ROOM_LEAVE)
@@ -1065,7 +1067,7 @@ int main(int argc, char **argv) {
         aln_custom_value_guard_install(image,size,build_key,
             image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes+ultrawide_camera_bytes,
             custom_value_bytes);
-    if (aim_camera_bytes && alngpu_mouse_enabled())
+    if (aim_camera_bytes && gpu_enabled)
         aim_camera_install(image,size,build_key,
             image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes+ultrawide_camera_bytes+
             custom_value_bytes,aim_camera_bytes);

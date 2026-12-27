@@ -46,6 +46,7 @@ constexpr uint32_t kReloadPhaseHash = 0xc5ed1f72u;
 constexpr char kAbilityCharging[] = "charging";
 constexpr uint32_t kLocalPlayerHash = 0x66a45c0fu;
 constexpr uint32_t kPlayerIdxHash = 0x3e8d78ddu;
+constexpr uint32_t kControllerIdxHash = 0x0bc797e8u;
 constexpr uint32_t kInvisibleHash = 0x5651b35fu;
 constexpr uint32_t kArmorHash = 0xbe6dbdf4u;
 constexpr uint32_t kUpgradeLevelHash = 0xe0b744b0u;
@@ -190,6 +191,7 @@ constexpr ScriptSite kEu100Sites[] = {
     {SCRIPT_ACTION_NOCLIP_GROUND, 0x19c753u, 0x1c, 7, "0b00114e5e35421c59c71900"},
     {SCRIPT_ACTION_NOCLIP_ENTRY, 0x19c6d5u, 0x1c, 9, "0002171f66beeb042c1cdbc61900"},
     {SCRIPT_ACTION_NOCLIP_RESUME, 0x19c6ccu, 0x00, 0, "0002171f66beeb042c1cdbc61900"},
+    {SCRIPT_ACTION_AIM_PLAYER, 0x187b5du, 0x00, 0, "00020b00117bb2edc71fc1001932f7eee217dd788d3e"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x19c6ceu, 0x17, 2, "0002171f66beeb042c1cdbc61900"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x19c6d3u, 0x04, 7, "0002171f66beeb042c1cdbc61900"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x19c6d4u, 0x2c, 8, "0002171f66beeb042c1cdbc61900"},
@@ -248,6 +250,7 @@ constexpr ScriptSite kEu106Sites[] = {
     {SCRIPT_ACTION_NOCLIP_GROUND, 0x1dad2du, 0x1c, 7, "0b00114e5e35421c41ad1d00"},
     {SCRIPT_ACTION_NOCLIP_ENTRY, 0x1dac87u, 0x1c, 9, "0002171f66beeb042c1cb5ac1d00"},
     {SCRIPT_ACTION_NOCLIP_RESUME, 0x1dac7eu, 0x00, 0, "0002171f66beeb042c1cb5ac1d00"},
+    {SCRIPT_ACTION_AIM_PLAYER, 0x1c4ff7u, 0x00, 0, "00020b00117bb2edc71fc2001932f7eee217dd788d3e"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1dac80u, 0x17, 2, "0002171f66beeb042c1cb5ac1d00"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1dac85u, 0x04, 7, "0002171f66beeb042c1cb5ac1d00"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1dac86u, 0x2c, 8, "0002171f66beeb042c1cb5ac1d00"},
@@ -307,6 +310,7 @@ constexpr ScriptSite kKr100Sites[] = {
     {SCRIPT_ACTION_NOCLIP_GROUND, 0x1a74f7u, 0x1c, 7, "0b00114e5e35421c0b751a00"},
     {SCRIPT_ACTION_NOCLIP_ENTRY, 0x1a7451u, 0x1c, 9, "0002171f66beeb042c1c7f741a00"},
     {SCRIPT_ACTION_NOCLIP_RESUME, 0x1a7448u, 0x00, 0, "0002171f66beeb042c1c7f741a00"},
+    {SCRIPT_ACTION_AIM_PLAYER, 0x1924cbu, 0x00, 0, "00020b00117bb2edc71fc2001932f7eee217dd788d3e"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1a744au, 0x17, 2, "0002171f66beeb042c1c7f741a00"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1a744fu, 0x04, 7, "0002171f66beeb042c1c7f741a00"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1a7450u, 0x2c, 8, "0002171f66beeb042c1c7f741a00"},
@@ -1197,8 +1201,8 @@ Outcome XpTick(const VmContext &vm) {
         outcome = Outcome::Applied;
     }
     const int xp = int(aln::cheats::Action::AddXpMultiplier);
-    if (runtime_cheat_action_pending_slot(xp, slot) && RaiseXpMultiplier(vm) ==Outcome::Applied &&
-        runtime_cheat_take_action_slot(xp, slot)) {
+    if (runtime_cheat_action_pending_slot(xp, slot) && RaiseXpMultiplier(vm) == Outcome::Applied) {
+        runtime_cheat_take_action_slot(xp, slot);
         outcome = Outcome::Applied;
     }
     const uint64_t credit = Load<uint64_t>(vm.top - 8);
@@ -1464,7 +1468,6 @@ aln::noclip::Frame ObserveNoClip(const VmContext &vm, bool wanted) {
     f.scripted = !FlagSet(vm.self, kAliveHash);
     for (const uint32_t flag : kScriptedFlags) f.scripted = f.scripted || FlagSet(vm.self, flag);
     f.has_pos = VecField(vm.self, kPosHash, &f.pos);
-    if (f.has_pos && aln::noclip::Usable(f.pos)) aln::aim::NotePlayer(f.pos.x, f.pos.y, f.pos.z);
     f.has_marker = VecField(vm.self, kWallhackMarkerHash, &f.marker);
     const float speed = NumberField(vm.self, kMoveSpeedHash);
     f.move_speed = std::isfinite(speed) ? speed : 0.0f;
@@ -1488,6 +1491,15 @@ void LearnWalk(const aln::noclip::Frame &f) {
 // The walking speed per unit of stick now: the measured base at the game's current factor, 0 when not measured.
 float WalkRateNow() {
     return g_noclip.walk.rate() * GameSpeedFactor(aln::noclip::kSlot);
+}
+
+// Where a player this computer controls stands, online and with every cheat off. Nothing is changed. A build without
+// controller numbers has one such player.
+void ObserveAim(const VmContext &vm) {
+    const Seat seat = SelfSeat(vm);
+    aln::noclip::Vec3 pos;
+    if (seat.kind == aln::cheats::UnitKind::LocalHuman && VecField(vm.self, kPosHash, &pos) && aln::noclip::Usable(pos))
+        aln::aim::NotePlayer(true, int(IntField(vm.self, kControllerIdxHash, 0)), seat.slot, pos.x, pos.y, pos.z);
 }
 
 bool PlayerOne(const VmContext &vm) {
@@ -1763,6 +1775,7 @@ extern "C" unsigned script_site_cheat_bit(ScriptAction action) {
     case SCRIPT_ACTION_NOCLIP_STEP:
     case SCRIPT_ACTION_NOCLIP_FALL: return aln::cheats::Bit(Cheat::NoClip);
     case SCRIPT_ACTION_STEALTH: return aln::cheats::Bit(Cheat::Stealth);
+    case SCRIPT_ACTION_AIM_PLAYER: return 0;
     case SCRIPT_ACTION_INVADER_REQUEST:
     case SCRIPT_ACTION_INVADER_CHOICE:
     case SCRIPT_ACTION_INVADER_MISSION:
@@ -1814,6 +1827,17 @@ extern "C" unsigned script_site_cheat_bit(ScriptAction action) {
     return 0;
 }
 
+// The mask bit that asks for a site.
+static unsigned SiteBits(const ScriptSite &site) {
+    return site.action == SCRIPT_ACTION_AIM_PLAYER ? SCRIPT_AIM_BIT : script_site_cheat_bit(site.action);
+}
+
+extern "C" unsigned script_build_aim(const ScriptBuild *build) {
+    for (size_t i = 0; build && i < build->site_count; ++i)
+        if (build->sites[i].action == SCRIPT_ACTION_AIM_PLAYER) return SCRIPT_AIM_BIT;
+    return 0;
+}
+
 extern "C" unsigned script_build_cheats(const ScriptBuild *build) {
     unsigned cheats = 0;
     for (size_t i = 0; build && i < build->site_count; ++i) cheats |= script_site_cheat_bit(build->sites[i].action);
@@ -1851,7 +1875,7 @@ extern "C" unsigned script_sites_verify(const uint8_t *bytecode, size_t size, co
     std::vector<uint32_t> offsets;
     for (const ScriptSite *each : SitesOf(build)) {
         const ScriptSite &site = *each;
-        const unsigned bit = script_site_cheat_bit(site.action);
+        const unsigned bit = SiteBits(site);
         if (!(wanted & bit)) continue;
         std::vector<uint8_t> window;
         const bool exact = site.offset < build->code_size && starts[site.offset] && SiteWindow(code, build->code_size, site, window);
@@ -1864,7 +1888,8 @@ extern "C" unsigned script_sites_verify(const uint8_t *bytecode, size_t size, co
         offsets.push_back(site.offset);
     }
     return wanted &
-           (script_build_cheats(build) | script_build_invasion(build) | script_build_hosting(build) | script_build_unx_diag(build)) &
+           (script_build_cheats(build) | script_build_invasion(build) | script_build_hosting(build) | script_build_unx_diag(build) |
+            script_build_aim(build)) &
            ~failed;
 }
 
@@ -1875,11 +1900,11 @@ extern "C" unsigned script_sites_apply(uint8_t *bytecode, size_t size, const Scr
     const std::vector<const ScriptSite *> sites = SitesOf(build);
     for (const ScriptSite *site : sites) {
         std::vector<uint8_t> window;
-        if ((cheats & script_site_cheat_bit(site->action)) && !SiteWindow(code, build->code_size, *site, window))
-            cheats &= ~script_site_cheat_bit(site->action);
+        if ((cheats & SiteBits(*site)) && !SiteWindow(code, build->code_size, *site, window))
+            cheats &= ~SiteBits(*site);
     }
     for (const ScriptSite *site : sites)
-        if (cheats & script_site_cheat_bit(site->action)) g_traps.push_back({site->offset, site->opcode, site->action, false});
+        if (cheats & SiteBits(*site)) g_traps.push_back({site->offset, site->opcode, site->action, false});
     std::sort(g_traps.begin(), g_traps.end(), [](const Trap &a, const Trap &b) { return a.offset < b.offset; });
     // A trap the loader's walk would read differently waits for the live code; the others go into the stream.
     const std::vector<uint8_t> original(code, code + build->code_size);
@@ -2568,6 +2593,7 @@ Outcome Apply(ScriptAction action, const VmContext &vm) {
     case SCRIPT_ACTION_INVADER_CHOICE: return InvaderChoice(vm);
     case SCRIPT_ACTION_INVADER_REQUEST: return InvaderRequest(vm);
     case SCRIPT_ACTION_INVITE_TIMEOUT: return InviteTimeout(vm);
+    case SCRIPT_ACTION_AIM_PLAYER:
     case SCRIPT_ACTION_INVADER_MISSION:
     case SCRIPT_ACTION_INVADER_REQUEST_MENU:
     case SCRIPT_ACTION_INVADER_GAME_INIT:
@@ -2668,6 +2694,10 @@ extern "C" void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs) {
         if (vm.top >= vm.base + 16) Apply(trap->action, vm);
         return;
     }
+    if (trap->action == SCRIPT_ACTION_AIM_PLAYER) {
+        if (vm.self) ObserveAim(vm);
+        return;
+    }
     if (trap->action == SCRIPT_ACTION_INVITE_TIMEOUT) {
         if (vm.self && vm.top >= vm.base + 8) Apply(trap->action, vm);
         return;
@@ -2693,8 +2723,7 @@ extern "C" void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs) {
         if (vm.top >= vm.base + 16) Apply(trap->action, vm);
         return;
     }
-    if (!runtime_cheats_online_locked() && vm.self && vm.top >= vm.base) {
-        Apply(trap->action, vm);
+    // The traps are in place with every cheat off; only one that changed the game counts as a cheat used.
+    if (!runtime_cheats_online_locked() && vm.self && vm.top >= vm.base && Apply(trap->action, vm) == Outcome::Applied)
         aln::unx::note_cheat_applied();
-    }
 }

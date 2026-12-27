@@ -14,9 +14,14 @@
 extern "C" {
 #endif
 
-/* 1 with the camera's last matrix and player 1's position; 0, *out unchanged, without a mission camera or when the player
- * has not been seen for a moment (menus, loading, Online Play). Callable from any thread. */
+/* 1 with the camera's last matrix and the local player's position; 0, *out unchanged, without a mission camera or when the
+ * player has not been seen for a moment (menus, loading). Callable from any thread. */
 int aim_world_read(AlnAimWorld *out);
+
+/* 0 while no local player is in play; always 1 when this session cannot tell. */
+int aim_in_play(void);
+/* Whether the game's script reports positions; forgets the ones it reported. */
+void aim_observer_set(int observed);
 
 /* 0 with *why naming the failed check when the build's code is not the known one. */
 int aim_camera_verify(const uint8_t *image, uint64_t size, const char *build, const char **why);

@@ -36,6 +36,8 @@ typedef enum {
     SCRIPT_ACTION_NOCLIP_STEP,      /* the instructions between it and the block's test: counted, never changed */
     SCRIPT_ACTION_NOCLIP_FALL,      /* free movement's fall_through branch (1.06, KR): its drop skipped while No Clip moves */
     SCRIPT_ACTION_STEALTH,          /* the player's stealth `invisible` store: enemies skip local humans */
+    SCRIPT_ACTION_AIM_PLAYER,       /* the player's script takes this frame's controls, which it does not while a menu of the
+                                       game is open: observed for mouse aiming; not a cheat */
     SCRIPT_ACTION_INVADER_REQUEST,  /* setf is_invader of the Join_Invite client_join_game_request: Invasion, online only */
     SCRIPT_ACTION_INVADER_CHOICE,   /* setf join_invader of the stop_scan a mission screen sends: the player's role
                                        (runtime_invasion.h); not a cheat */
@@ -97,6 +99,8 @@ typedef enum {
 /* The bit of the observe-only UNX online-mission sites: verified and trapped on their own, so a failed one never
  * withholds the invasion sites. */
 #define SCRIPT_UNX_DIAG_BIT (1u << 28)
+/* The player's position for mouse aiming; no aln_cheats.h bit, and read online too. */
+#define SCRIPT_AIM_BIT (1u << 27)
 
 typedef struct {
     ScriptAction action;
@@ -145,6 +149,8 @@ unsigned script_build_invasion(const ScriptBuild *build);
 unsigned script_build_hosting(const ScriptBuild *build);
 /* SCRIPT_UNX_DIAG_BIT when the build has UNX online-mission observer sites, else 0. */
 unsigned script_build_unx_diag(const ScriptBuild *build);
+/* SCRIPT_AIM_BIT when the build has the site mouse aiming reads the player's position at. */
+unsigned script_build_aim(const ScriptBuild *build);
 
 /* Checks the inflated bytecode: header, names, an instruction sweep (every site on an instruction boundary, the trap
  * opcode never emitted), each window exact and unique, sites distinct. Returns the cheats of `wanted` whose every site

@@ -178,6 +178,7 @@ void WindowSDL::ApplyDisplayMode(int mode) {
 
 WindowSDL::~WindowSDL() {
     SDL_ShowCursor();
+    SDL_DestroyCursor(crosshair);
     SDL_DestroyWindow(window);
 }
 
@@ -263,14 +264,27 @@ void WindowSDL::ToggleBorderless() {
 }
 
 // Window thread. Visible while an overlay needs the mouse or focus is away; otherwise the last
-// gameplay input device decides, in Windowed and Borderless alike.
+// gameplay input device decides, in Windowed and Borderless alike. While the mouse aims in play it is a crosshair.
 void WindowSDL::UpdateCursor() {
-    if (AlnSettings::Get().mouse_enabled) {
-        return; // the cursor is the crosshair: never hidden
-    }
     const bool focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
-    if (const auto visible = cursor.Update(true, focused, AlnOverlay::CapturesInput())) {
-        if (*visible) {
+    const bool overlay = AlnOverlay::CapturesInput();
+    cursor.Update(true, focused, overlay);
+    auto shape = AlnMouseInput::Shape::Policy;
+    if (AlnSettings::Get().mouse_enabled) {
+        shape = AlnMouseInput::CursorShape(mouse_input.Current(), mouse_input.InPlay(SDL_GetTicks()), overlay, focused);
+    }
+    if (const bool aiming = shape == AlnMouseInput::Shape::Crosshair; aiming != crosshair_shown) {
+        crosshair_shown = aiming;
+        if (aiming && !crosshair) {
+            crosshair = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_CROSSHAIR);
+        }
+        SDL_SetCursor(aiming && crosshair ? crosshair : SDL_GetDefaultCursor());
+    }
+    const bool visible = shape == AlnMouseInput::Shape::Crosshair ||
+                         (shape == AlnMouseInput::Shape::Policy && cursor.Visible());
+    if (visible != cursor_shown) {
+        cursor_shown = visible;
+        if (visible) {
             SDL_ShowCursor();
         } else {
             SDL_HideCursor();
@@ -278,28 +292,107 @@ void WindowSDL::UpdateCursor() {
     }
 }
 
+// Window thread. Another window, the F1 menu or a dialog owns the mouse.
+bool WindowSDL::MouseBlocked() const {
+    return text_active || AlnOverlay::CapturesInput() ||
+           ((SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) == 0 && !AlnPresent::SessionAlwaysFocused());
+}
+
+// Window thread. Sees every event before an overlay can consume it, so no release is lost.
+void WindowSDL::FeedMouse(const SDL_Event& event) {
+    const u64 now = SDL_GetTicks();
+    switch (event.type) {
+    case SDL_EVENT_MOUSE_MOTION:
+        if (event.motion.which != SDL_TOUCH_MOUSEID && event.motion.which != SDL_PEN_MOUSEID) {
+            mouse_input.Motion(event.motion.x, event.motion.y);
+        }
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP: {
+        const bool down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+        if (event.button.which == SDL_TOUCH_MOUSEID || event.button.which == SDL_PEN_MOUSEID) {
+            break;
+        }
+        int input = -1;
+        switch (event.button.button) {
+        case SDL_BUTTON_LEFT: input = ALN_MOUSE_LEFT; break;
+        case SDL_BUTTON_RIGHT: input = ALN_MOUSE_RIGHT; break;
+        case SDL_BUTTON_MIDDLE: input = ALN_MOUSE_MIDDLE; break;
+        case SDL_BUTTON_X1: input = ALN_MOUSE_X1; break;
+        case SDL_BUTTON_X2: input = ALN_MOUSE_X2; break;
+        default: break;
+        }
+        mouse_input.Button(input, down, now);
+        break;
+    }
+    case SDL_EVENT_MOUSE_WHEEL: {
+        wheel_travel += event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.y : event.wheel.y;
+        const int notches = static_cast<int>(wheel_travel);
+        if (notches != 0) {
+            wheel_travel -= static_cast<float>(notches);
+            mouse_input.Wheel(notches > 0, std::abs(notches), now);
+        }
+        break;
+    }
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_MOVED:
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+    case SDL_EVENT_WINDOW_MOUSE_ENTER:
+    case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+    case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+        mouse_input.Forget();
+        break;
+    default:
+        break;
+    }
+}
+
 // Window thread. The cursor's place is worked out on every pass, so a resize or a new image size needs no mouse event.
 void WindowSDL::UpdateMouse() {
     const auto& settings = AlnSettings::Get();
     if (!settings.mouse_enabled) {
+        mouse_input.Reset();
+        std::scoped_lock lock{mouse_mutex};
+        mouse_spot.reset();
         return;
     }
+    mouse_input.Block(MouseBlocked());
     AlnMouseAim::View view{.image_width = settings.image_width,
                            .image_height = settings.image_height,
                            .stretch = settings.presentation == AlnGraphics::Stretch};
-    mouse_buttons.store(SDL_GetMouseState(&view.cursor_x, &view.cursor_y), std::memory_order_relaxed);
-    SDL_GetWindowSize(window, &view.window_width, &view.window_height);
+    SDL_GetMouseState(&view.cursor_x, &view.cursor_y);
+    view.density = SDL_GetWindowPixelDensity(window);
+    SDL_GetWindowSizeInPixels(window, &view.window_width, &view.window_height);
     const auto spot = AlnMouseAim::OnImage(view);
     std::scoped_lock lock{mouse_mutex};
     mouse_spot = spot;
 }
 
-bool WindowSDL::MouseAimStick(const AlnAimWorld* world, u8& x, u8& y) {
+u32 WindowSDL::MouseButtons(bool in_play) {
+    const auto& settings = AlnSettings::Get();
+    if (!settings.mouse_enabled) {
+        return 0;
+    }
+    const u32 down = mouse_input.Sample(in_play, SDL_GetTicks());
+    u32 actions = 0;
+    for (int input = 0; input < ALN_MOUSE_INPUTS; ++input) {
+        if (const int action = settings.mouse_bind[input]; (down & (1u << input)) && action != ALN_MOUSE_NONE) {
+            actions |= 1u << action;
+        }
+    }
+    return actions;
+}
+
+bool WindowSDL::MouseAimStick(const AlnAimWorld* world, bool in_play, bool keys, u8& x, u8& y) {
+    const auto& settings = AlnSettings::Get();
+    if (!settings.mouse_enabled || !mouse_input.Aim(x, y, keys, in_play, SDL_GetTicks())) {
+        return false;
+    }
     std::scoped_lock lock{mouse_mutex};
     if (!mouse_spot) {
         return false;
     }
-    const auto& settings = AlnSettings::Get();
     AlnMouseAim::WorldAim aim;
     if (world) {
         aim = AlnMouseAim::StickInWorld(*mouse_spot, *world, static_cast<float>(settings.mouse_aim_height) / 100.0f);
@@ -312,7 +405,8 @@ bool WindowSDL::MouseAimStick(const AlnAimWorld* world, u8& x, u8& y) {
                                                          .vertical_scale = settings.mouse_aim_vertical_scale});
     }
     if (!aim.stick) {
-        return false;
+        x = y = 128; // the cursor is on the character: the mouse still owns the stick
+        return true;
     }
     x = aim.stick->x;
     y = aim.stick->y;
@@ -400,6 +494,10 @@ bool WindowSDL::PollEvents() {
             TracePress(event);
         }
         const bool ui = AlnOverlay::CapturesInput();
+        if (AlnSettings::Get().mouse_enabled) {
+            mouse_input.Block(MouseBlocked());
+            FeedMouse(event);
+        }
         const bool controller_activity = TrackControllerEvent(event);
         if (text_active && (event.type == SDL_EVENT_TEXT_INPUT || event.type == SDL_EVENT_KEY_DOWN)) {
             std::scoped_lock lock{text_mutex};
@@ -491,8 +589,8 @@ bool WindowSDL::PollEvents() {
             break;
         }
     }
-    UpdateCursor();
     UpdateMouse();
+    UpdateCursor();
     return is_open;
 }
 

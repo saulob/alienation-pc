@@ -18,6 +18,7 @@
 
 #include "aim_camera.h"
 #include "aim_player.h"
+#include "effect_counts.h"
 #include "ultrawide_camera.h"
 
 namespace {
@@ -67,7 +68,7 @@ bool Reads(float first) {
 
 void TestWhichCamera() {
     aim_camera_reset();
-    aln::aim::NotePlayer(1.0f, 2.0f, 3.0f);
+    aln::aim::NotePlayer(true, 0, 0, 1.0f, 2.0f, 3.0f);
     const Camera game(100.0f), menu(200.0f), next(300.0f);
     AlnAimWorld world;
     std::memset(&world, 0x5a, sizeof(world));
@@ -106,17 +107,68 @@ void TestWhichCamera() {
     CHECK(Reads(100.0f));
 }
 
-// The player's script stops in menus and loading screens; the last place counts only for a moment.
+// The player's script stops taking controls in menus and loading screens; the last place counts only for a moment, and with
+// it only a camera that has moved since the character came into play.
 void TestPlayerFreshness() {
+    const Camera game(100.0f);
+    Note(game, "game_camera");
+    aim_camera_moved(game.at(), game.clip());
     AlnAimWorld world;
-    aln::aim::NotePlayer(4.0f, 5.0f, 6.0f);
+    aln::aim::NotePlayer(true, 0, 0, 4.0f, 5.0f, 6.0f);
     CHECK(aim_world_read(&world) == 1 && world.player[0] == 4.0f);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     CHECK(aim_world_read(&world) == 0);
-    aln::aim::NotePlayer(7.0f, 8.0f, 9.0f);
+    aln::aim::NotePlayer(true, 0, 0, 7.0f, 8.0f, 9.0f);
+    CHECK(aim_world_read(&world) == 0);
+    aim_camera_moved(game.at(), game.clip());
     CHECK(aim_world_read(&world) == 1 && world.player[2] == 9.0f);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    aln::aim::NotePlayer(true, 0, 0, 7.0f, 8.0f, 9.0f);
+    CHECK(aim_world_read(&world) == 0);
+    aim_camera_moved(game.at(), game.clip());
+    CHECK(aim_world_read(&world) == 1);
     aim_camera_reset();
     CHECK(aim_world_read(&world) == 0);
+}
+
+// The mouse aims for the player with this computer's first controller, in whichever seat.
+void TestWhichPlayer() {
+    using aln::aim::NotePlayer;
+    using aln::aim::ReadPlayer;
+    using namespace std::chrono_literals;
+    const auto start = std::chrono::steady_clock::now();
+    float at[3] = {};
+    aln::aim::ForgetPlayers();
+    CHECK(!ReadPlayer(at, start));
+    for (int controller : {-1, 1, 2, 3}) NotePlayer(true, controller, 0, 1.0f, 0.0f, 0.0f, start);
+    for (int seat = 0; seat < 4; ++seat) NotePlayer(false, 0, seat, 1.0f, 0.0f, 0.0f, start);
+    CHECK(!ReadPlayer(at, start));
+    for (int seat = 0; seat < 4; ++seat) {
+        aln::aim::ForgetPlayers();
+        std::chrono::steady_clock::time_point appeared;
+        NotePlayer(true, 0, seat, float(seat), 5.0f, 6.0f, start);
+        NotePlayer(true, 0, seat, float(seat) + 0.5f, 5.0f, 6.0f, start + 200ms);
+        CHECK(ReadPlayer(at, start + 201ms, &appeared) && at[0] == float(seat) + 0.5f && at[2] == 6.0f && appeared == start);
+        CHECK(ReadPlayer(at, start + 450ms) && !ReadPlayer(at, start + 451ms));
+        NotePlayer(true, 0, seat, 9.0f, 5.0f, 6.0f, start + 600ms);
+        CHECK(ReadPlayer(at, start + 600ms, &appeared) && at[0] == 9.0f && appeared == start + 600ms);
+    }
+    aln::aim::ForgetPlayers();
+    NotePlayer(true, 0, 3, 30.0f, 0.0f, 0.0f, start);
+    NotePlayer(true, 0, 1, 10.0f, 0.0f, 0.0f, start + 16ms); // a new session, in another seat
+    NotePlayer(true, 0, 3, 31.0f, 0.0f, 0.0f, start + 17ms); // the old character's last frames
+    CHECK(ReadPlayer(at, start + 17ms) && at[0] == 10.0f);
+    NotePlayer(true, 0, 3, 32.0f, 0.0f, 0.0f, start + 600ms); // that seat again, later
+    CHECK(ReadPlayer(at, start + 600ms) && at[0] == 32.0f);
+
+    aim_observer_set(0);
+    CHECK(aim_in_play() == 1); // a build whose script cannot tell
+    aim_observer_set(1);
+    CHECK(aim_in_play() == 0);
+    NotePlayer(true, 0, 0, 1.0f, 2.0f, 3.0f);
+    CHECK(aim_in_play() == 1);
+    aim_observer_set(0);
+    aln::aim::ForgetPlayers();
 }
 
 struct Executable {
@@ -195,7 +247,7 @@ void TestInstalled(const std::vector<uint8_t> &image, const char *build) {
     uint8_t *created = memory.at + camera_new + kNewSite, *moved = memory.at + camera_new - kMovedSite;
     created[7] = 0xc3; // return where the game's code would go on
     moved[7] = 0xc3;
-    aln::aim::NotePlayer(1.0f, 2.0f, 3.0f);
+    aln::aim::NotePlayer(true, 0, 0, 1.0f, 2.0f, 3.0f);
     const Camera game(1000.0f), hud(2000.0f);
     const ScriptString game_name("game_camera"), hud_name("hud_camera");
     uint64_t result = 0, frame[7] = {};
@@ -244,6 +296,9 @@ std::vector<uint8_t> ReadImage(const std::filesystem::path &folder, const char *
     return file ? image : std::vector<uint8_t>{};
 }
 
+int NewBuffer(void *, const void *, uint64_t) { return 0; }
+void OwnPages(uint64_t, int) {}
+
 void TestRealImages(const std::filesystem::path &folder) {
     for (const char *build : kBuilds) {
         const std::vector<uint8_t> image = ReadImage(folder, build);
@@ -258,6 +313,12 @@ void TestRealImages(const std::filesystem::path &folder) {
         uint8_t *stubs = both.data() + image.size();
         CHECK(ultrawide_camera_install(both.data(), image.size(), build, 1.1, stubs, ultrawide_camera_stub_bytes()) == 1);
         CHECK(aim_camera_install(both.data(), image.size(), build, stubs + ultrawide_camera_stub_bytes(), aim_camera_stub_bytes()) == 1);
+        // So do the particle memory hooks of PR #30, on other instructions.
+        std::vector<uint8_t> particles = image;
+        particles.resize(image.size() + effect_counts_stub_bytes() + aim_camera_stub_bytes());
+        stubs = particles.data() + image.size();
+        CHECK(effect_counts_install(particles.data(), image.size(), stubs, effect_counts_stub_bytes(), NewBuffer, OwnPages) == 1);
+        CHECK(aim_camera_install(particles.data(), image.size(), build, stubs + effect_counts_stub_bytes(), aim_camera_stub_bytes()) == 1);
         std::printf("%s: camera hooks verified, installed and run\n", build);
     }
 }
@@ -267,6 +328,7 @@ void TestRealImages(const std::filesystem::path &folder) {
 int main(int argc, char **argv) {
     TestWhichCamera();
     TestPlayerFreshness();
+    TestWhichPlayer();
     TestSynthetic();
     TestRealImages(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path(ALN_SOURCE_DIR) / "build" / "image");
     std::printf("%d checks, %d failed\n", g_checks, g_failures);

@@ -541,8 +541,9 @@ Competitive services need to know that a character was not touched by cheats. Th
 - A character is identified by the id string the game stores in its save slot (`<number>-<ISO time>-<online name>`),
   never by the save as a whole, so one modified character does not invalidate the others.
 - After every save commit the host reads the save (CRC checked; anything it does not fully understand is refused) and
-  fingerprints each character slot. A cheat that took effect (the cheat hook fired) marks the characters whose slot
-  changed in that save, and characters created in that session. An unreadable save in a cheating session marks every
+  fingerprints each character slot. A cheat that took effect (a cheat hook that changed the game) marks the characters whose
+  slot changed in that save, and characters created in that session. Passing a cheat hook with the cheats off changes
+  nothing and marks nothing, and neither does mouse aiming, which only reads where the player stands. An unreadable save in a cheating session marks every
   character this PC vouched for.
 - A character first seen being created while the PC watched, with no cheat, is **clean**. Every other character, such as
   all saves from before this feature, is **unknown**: history is not proof. Cheat marks are only ever added.

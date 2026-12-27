@@ -11,6 +11,7 @@
 
 #include <SDL3/SDL_scancode.h>
 
+#include "aln_mouse_binds.h"
 #include "aln_visual_diag_key.h"
 #include "aln_options_shortcut.h"
 
@@ -61,9 +62,10 @@ struct Values {
     std::atomic<int> visual_diag_key{SDL_SCANCODE_F3};
     // Read once at start: the Options menu's controller shortcut (aln_options_shortcut.h).
     std::atomic<int> options_shortcut{ALN_OPTIONS_SHORTCUT_DEFAULT};
-    // Read once at start: the mouse aims (aln_mouse_aim.h) and its buttons act, whatever else is in use; the aim's tuning
-    // in percent.
+    // Live: the mouse aims (aln_mouse_aim.h) and its buttons act as bound (aln_mouse_binds.h).
     std::atomic<bool> mouse_enabled{false};
+    std::atomic<int> mouse_bind[ALN_MOUSE_INPUTS]{ALN_MOUSE_R2, ALN_MOUSE_R1};
+    // Read once at start: the aim's tuning in percent.
     std::atomic<int> mouse_aim_origin_x{50}, mouse_aim_origin_y{50}, mouse_aim_vertical_scale{100};
     // Read once at start: how far above the character's feet the weapon is, in centimetres, where the camera is known.
     std::atomic<int> mouse_aim_height{110};

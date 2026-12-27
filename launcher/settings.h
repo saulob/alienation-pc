@@ -63,6 +63,7 @@ inline constexpr char kSkipIntroKey[] = "skip_intro";
 inline constexpr char kUnlockUnxAssignmentsEarlyKey[] = "unlock_unx_assignments_early";
 // On: Circle confirms and Cross cancels in the menus, as in the Asian release (launcher/aln_menu_buttons.h).
 inline constexpr char kAsianMenuButtonsKey[] = "asian_menu_buttons";
+inline constexpr char kMouseEnabledKey[] = "mouse_enabled";
 // The controller shortcut of the in-game Options menu (src/aln_options_shortcut.h). Read when the game starts.
 inline constexpr char kControllerOptionsMenuKey[] = ALN_OPTIONS_SHORTCUT_KEY;
 // The key that turns Visual Diagnostics On and Off in game (src/aln_visual_diag_key.h). Read when the game starts.

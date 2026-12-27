@@ -10,9 +10,11 @@
 #include "aln_cursor.h"
 #include "aln_frame_report.h"
 #include "aln_mouse_aim.h"
+#include "aln_mouse_input.h"
 #include "aln_renderer.h"
 
 struct SDL_Window;
+struct SDL_Cursor;
 union SDL_Event;
 
 namespace Frontend {
@@ -57,11 +59,12 @@ public:
     void BeginTextInput(const std::string& initial, const std::string& prompt);
     /// 0 while typing, 1 confirmed (Enter), 2 cancelled (Escape); text is UTF-8.
     int PollTextInput(std::string& text);
-    /// Player 1's right stick towards the cursor, from the character's place in `world` or, without one, from the fixed
-    /// origin; false (no mouse_enabled, or no direction) leaves both bytes alone. Callable from any thread.
-    bool MouseAimStick(const AlnAimWorld* world, u8& x, u8& y);
-    /// The mouse buttons held (SDL button mask); none without mouse_enabled. Callable from any thread.
-    u32 MouseButtons() const { return mouse_buttons.load(std::memory_order_relaxed); }
+    /// Player 1's right stick towards the cursor while the mouse aims and a character is in play, from the character's
+    /// place in `world` or, without one, from the fixed origin; otherwise both bytes stay. `keys`: a right stick key is
+    /// held. Callable from any thread.
+    bool MouseAimStick(const AlnAimWorld* world, bool in_play, bool keys, u8& x, u8& y);
+    /// The actions the mouse holds, one bit per AlnMouseActionId; none without mouse_enabled. Callable from any thread.
+    u32 MouseButtons(bool in_play);
 
 private:
     std::atomic<s32> width, height;
@@ -80,6 +83,12 @@ private:
     void UpdateDisplayRefresh();
     void UpdateCursor();
     void UpdateMouse();
+    void FeedMouse(const SDL_Event& event);
+    bool MouseBlocked() const;
+    AlnMouseInput::State mouse_input;
+    SDL_Cursor* crosshair{};                               ///< window thread, like the three below
+    bool crosshair_shown{}, cursor_shown{true};
+    float wheel_travel{};
     bool TrackControllerEvent(const SDL_Event& event);
     std::unordered_map<u32, PadActivity> pad_activity; ///< window thread
     AlnCursor::State cursor; ///< window thread
@@ -88,7 +97,6 @@ private:
     std::optional<AlnMouseAim::Spot> mouse_spot;           ///< the cursor on the game's image
     std::optional<AlnMouseAim::Spot> mouse_origin_logged;  ///< the last place of the character in the log
     int mouse_origin_lines{};
-    std::atomic<u32> mouse_buttons{0}; ///< SDL button mask
     void RefreshTitle();
     std::chrono::steady_clock::time_point fps_started{};
     AlnFrameReport::Counters fps_counters{};

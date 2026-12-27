@@ -1,3 +1,4 @@
+#include "aln_mouse_binds.h"
 #include "aln_launcher.h"
 #include "startup_phase.h"
 
@@ -1708,6 +1709,29 @@ private:
         }
     }
 
+    void MouseRows(trg::Ui& ui) {
+        ui.Toggle("Mouse Aiming", "Aim with the mouse cursor while playing with keyboard and mouse.", kMouseEnabledKey,
+                  false, "Off", "On");
+        if (settings_.Get(kMouseEnabledKey, "0") != "1") {
+            return;
+        }
+        std::vector<trg::Option> actions;
+        for (int action = 0; action < ALN_MOUSE_ACTIONS; ++action) {
+            actions.push_back({aln_mouse_action_names[action], aln_mouse_action_labels[action]});
+        }
+        for (int input = 0; input < ALN_MOUSE_INPUTS; ++input) {
+            ui.Combo(aln_mouse_input_labels[input], "The controller button this mouse input presses.",
+                     aln_mouse_input_keys[input], aln_mouse_action_names[aln_mouse_input_defaults[input]], actions);
+        }
+        if (ui.ConfirmRow("Mouse defaults", "Left button shoots (R2), right button is melee (R1), the rest do nothing.",
+                          "Reset to defaults", "Put every mouse button back to its default?", "Reset")) {
+            for (int input = 0; input < ALN_MOUSE_INPUTS; ++input) {
+                settings_.Set(aln_mouse_input_keys[input], aln_mouse_action_names[aln_mouse_input_defaults[input]]);
+            }
+            ui.SetStatus("Mouse buttons reset to defaults.");
+        }
+    }
+
     void PageControls(trg::Ui& ui) {
         ui.Combo("Controller prompts", kControllerPromptsHelp, kControllerPromptsKey, kDefaultControllerPrompts,
                  {{kPromptsPlayStation, "PlayStation (Original)"}, {kPromptsXbox, "Xbox"}});
@@ -1723,6 +1747,9 @@ private:
                           "Reset to defaults", "Put every key back to its default?", "Reset")) {
             ResetKeys(settings_);
             ui.SetStatus("Keys reset to defaults.");
+        }
+        if (ui.Section("Mouse", true)) {
+            MouseRows(ui);
         }
         if (ui.Section("Keyboard controls", true)) {
             ui.Help("Click a key, then press the new one. Esc cancels. A key can be used for more than one control.");

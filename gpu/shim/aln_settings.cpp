@@ -113,6 +113,11 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.effect_counts = ParseBool(value, v.effect_counts);
     } else if (key == "mouse_enabled") {
         v.mouse_enabled = ParseBool(value, v.mouse_enabled);
+    } else if (const auto input = std::find(std::begin(aln_mouse_input_keys), std::end(aln_mouse_input_keys), key);
+               input != std::end(aln_mouse_input_keys)) {
+        if (const int action = aln_mouse_action_from_name(value.c_str()); action >= 0) {
+            v.mouse_bind[input - std::begin(aln_mouse_input_keys)] = action;
+        }
     } else if (key == "mouse_aim_origin_x") {
         v.mouse_aim_origin_x = std::clamp(ParseInt(value, 50), 0, 100);
     } else if (key == "mouse_aim_origin_y") {

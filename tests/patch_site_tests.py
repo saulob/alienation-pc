@@ -342,7 +342,7 @@ SCRIPT_TRAP = 0x44
 SCRIPT_SITE_COUNTS = {'HEALTH_FLOOR': 4, 'RUSH_KEEP': 4, 'MAGAZINE_KEEP': 4, 'MOVE_SPEED': 1, 'COOLDOWN_GRENADE': 1,
                       'COOLDOWN_ABILITY': 1, 'LEVEL_CHECK': 1, 'XP_TICK': 1, 'POINTS_PLAYER': 1, 'POINTS_MENU': 1,
                       'DAMAGE_SCALE': 27, 'NOCLIP_TOGGLE': 2, 'NOCLIP_PLACE': 1, 'NOCLIP_GROUND': 1, 'NOCLIP_ENTRY': 1, 'NOCLIP_RESUME': 1, 'NOCLIP_STEP': 3,
-                      'STEALTH': 1}
+                      'STEALTH': 1, 'AIM_PLAYER': 1}
 # Free movement's own fall_through branch exists in 1.06 and KR only (EU 1.00 just returns after the placement).
 NOCLIP_FALL_BUILDS = ('CUSA00062-1.06', 'CUSA04430-1.00')
 # The player stealth update's `_stealth.invisible` store and the instruction that follows it.

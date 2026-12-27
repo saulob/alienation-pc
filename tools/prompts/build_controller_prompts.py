@@ -312,26 +312,27 @@ def draw_accept() -> Image.Image:
     return img.resize((128, 128), Image.LANCZOS)
 
 
+# Which button does what is the game's own controls table (tests/game_buttons.h).
 LABELS = {
     "saboteur": {
-        "lt": ["Rush (HOLD: Vault)"],
-        "lb": ["Throw Grenade", "(TAP AGAIN: Detonate)"],
-        "rt": ["Melee"],
-        "rb": ["Shoot", "(HOLD: Power Shot)"],
+        "lt": ["Throw Grenade", "(TAP AGAIN: Detonate)"],
+        "lb": ["Rush (HOLD: Vault)"],
+        "rt": ["Shoot", "(HOLD: Power Shot)"],
+        "rb": ["Melee"],
         "b": ["Heal"],
     },
     "bio": {
-        "lt": ["Warp (HOLD: Vault)"],
-        "lb": ["Throw Grenade", "(TAP AGAIN: Detonate)"],
-        "rt": ["Melee"],
-        "rb": ["Shoot", "(HOLD: Power Shot)"],
+        "lt": ["Throw Grenade", "(TAP AGAIN: Detonate)"],
+        "lb": ["Warp (HOLD: Vault)"],
+        "rt": ["Shoot", "(HOLD: Power Shot)"],
+        "rb": ["Melee"],
         "b": ["??????"],
     },
     "tank": {
-        "lt": ["Power Rush (HOLD)"],
-        "lb": ["Throw Grenade", "(TAP AGAIN: Detonate)"],
-        "rt": ["Melee", "(HOLD: Power Melee)"],
-        "rb": ["Shoot", "(HOLD: Power Shot)"],
+        "lt": ["Throw Grenade", "(TAP AGAIN: Detonate)"],
+        "lb": ["Power Rush (HOLD)"],
+        "rt": ["Shoot", "(HOLD: Power Shot)"],
+        "rb": ["Melee", "(HOLD: Power Melee)"],
         "b": ["Shield"],
     },
 }

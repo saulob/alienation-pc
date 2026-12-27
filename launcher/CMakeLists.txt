@@ -315,3 +315,58 @@ target_include_directories(aln-trophy-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/sh
 target_compile_definitions(aln-trophy-tests PRIVATE ALN_TROPHY_SOURCE_DIR="${PROJECT_SOURCE_DIR}/src/trophies")
 set_target_properties(aln-trophy-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-trophy-tests PRIVATE -Wall -Wextra)
+
+# Mouse aiming (PR #29, issue #24): aim accuracy, input, F1 rows, saved settings and counter-proofs; no window, no game.
+# The window-side files and the launcher page are compiled with it (tools/test.ps1).
+set(MOUSE_AIM_GENERATED ${CMAKE_BINARY_DIR}/generated/mouse_aim)
+set(MOUSE_AIM_SOURCES tests/mouse_aim_mutants.cmake tests/mutants.cmake gpu/shim/aln_mouse_aim.h
+    gpu/shim/aln_mouse_input.h gpu/shim/aln_options_menu.h src/aim_player.h src/aim_camera_sites.h)
+list(TRANSFORM MOUSE_AIM_SOURCES PREPEND ${PROJECT_SOURCE_DIR}/)
+add_custom_command(OUTPUT ${MOUSE_AIM_GENERATED}/mouse_aim_mutants.inc
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${PROJECT_SOURCE_DIR} -DOUTPUT=${MOUSE_AIM_GENERATED}/mouse_aim_mutants.inc
+            -P ${PROJECT_SOURCE_DIR}/tests/mouse_aim_mutants.cmake
+    DEPENDS ${MOUSE_AIM_SOURCES}
+    COMMENT "Generating the mouse aiming counter-proofs"
+    VERBATIM)
+add_executable(aln-mouse-aim-tests EXCLUDE_FROM_ALL ../tests/mouse_aim_tests.cpp ${PROJECT_SOURCE_DIR}/gpu/shim/aln_settings.cpp
+    ${PROJECT_SOURCE_DIR}/src/effect_counts.cpp ${PROJECT_SOURCE_DIR}/src/guest_hook.c
+    ${PROJECT_SOURCE_DIR}/src/ultrawide_camera.c ${MOUSE_AIM_GENERATED}/mouse_aim_mutants.inc)
+target_include_directories(aln-mouse-aim-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/shim ${PROJECT_SOURCE_DIR}/tests
+    ${MOUSE_AIM_GENERATED})
+target_compile_definitions(aln-mouse-aim-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(aln-mouse-aim-tests PRIVATE aln_launcher_core)
+set_target_properties(aln-mouse-aim-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-mouse-aim-tests PRIVATE -Wall -Wextra -Werror)
+add_library(aln-mouse-aim-launcher-unit OBJECT EXCLUDE_FROM_ALL launcher.cpp)
+foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES CXX_STANDARD
+        CXX_STANDARD_REQUIRED CXX_EXTENSIONS)
+    get_target_property(value aln_launcher ${property})
+    if(NOT value STREQUAL "value-NOTFOUND")
+        set_property(TARGET aln-mouse-aim-launcher-unit PROPERTY ${property} "${value}")
+    endif()
+endforeach()
+add_dependencies(aln-mouse-aim-tests aln-mouse-aim-launcher-unit)
+
+# The launcher's own Controls page with the Mouse section, drawn without a window: a switched copy of launcher.cpp with the
+# pages and the updater it links, and a window and a lobby link that do nothing (tools/test.ps1).
+set(MOUSE_LAUNCHER_COPIES ${CMAKE_BINARY_DIR}/generated/mouse_launcher)
+add_custom_command(OUTPUT ${MOUSE_LAUNCHER_COPIES}/launcher.cpp
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${PROJECT_SOURCE_DIR} -DOUTPUT_DIR=${MOUSE_LAUNCHER_COPIES}
+            -P ${PROJECT_SOURCE_DIR}/tests/mouse_launcher_mutants.cmake
+    DEPENDS ${PROJECT_SOURCE_DIR}/tests/mouse_launcher_mutants.cmake ${PROJECT_SOURCE_DIR}/tests/switches.cmake
+            ${PROJECT_SOURCE_DIR}/tests/mutants.cmake launcher.cpp
+    COMMENT "Generating the mouse launcher counter-proofs"
+    VERBATIM)
+set_source_files_properties(${MOUSE_LAUNCHER_COPIES}/launcher.cpp PROPERTIES HEADER_FILE_ONLY ON)
+get_target_property(MOUSE_LAUNCHER_SOURCES aln_launcher SOURCES)
+list(REMOVE_ITEM MOUSE_LAUNCHER_SOURCES host.cpp launcher.cpp online_page.cpp)
+add_executable(aln-mouse-launcher-tests EXCLUDE_FROM_ALL ../tests/mouse_launcher_tests.cpp ${MOUSE_LAUNCHER_COPIES}/launcher.cpp
+    ${MOUSE_LAUNCHER_SOURCES} ${TRG_DIR}/src/headers.cpp ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp
+    ${PROJECT_SOURCE_DIR}/gpu/shim/aln_settings.cpp ${PROJECT_SOURCE_DIR}/gpu/shim/aln_png.cpp)
+target_include_directories(aln-mouse-launcher-tests PRIVATE ${MOUSE_LAUNCHER_COPIES} ${PROJECT_SOURCE_DIR}/gpu/shim
+    ${PROJECT_SOURCE_DIR}/tests)
+target_compile_definitions(aln-mouse-launcher-tests PRIVATE ALN_PORT_VERSION="${PROJECT_VERSION}"
+    ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(aln-mouse-launcher-tests PRIVATE aln_launcher_core trg_launcher_headless PNG::PNG ${CMAKE_DL_LIBS})
+set_target_properties(aln-mouse-launcher-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-mouse-launcher-tests PRIVATE -Wall -Wextra)

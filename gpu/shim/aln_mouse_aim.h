@@ -21,9 +21,10 @@ struct Stick {
 
 struct View {
     float cursor_x = 0.0f, cursor_y = 0.0f;   ///< in the window's own units, as SDL reports them
-    int window_width = 0, window_height = 0;  ///< in the same units
+    int window_width = 0, window_height = 0;  ///< in pixels, as the image is placed
     int image_width = 0, image_height = 0;    ///< the game's image; 0 until its first frame
     bool stretch = false;                     ///< the image fills the window instead of keeping its shape
+    float density = 1.0f;                     ///< pixels for each of the cursor's units; the window is in pixels
 };
 
 /// A point of the game's image: 0..1 from its top left corner, outside that beside the image.
@@ -56,8 +57,10 @@ inline std::optional<Spot> OnImage(const View& view) {
     if (width <= 0.0f || height <= 0.0f) {
         return std::nullopt;
     }
+    const float density = view.density > 0.0f ? view.density : 1.0f;
     // The image's own shape, so a stretched image still gives the direction the game drew.
-    return Spot{(view.cursor_x - static_cast<float>(shown.x0)) / width, (view.cursor_y - static_cast<float>(shown.y0)) / height,
+    return Spot{(view.cursor_x * density - static_cast<float>(shown.x0)) / width,
+                (view.cursor_y * density - static_cast<float>(shown.y0)) / height,
                 known ? static_cast<float>(view.image_width) / static_cast<float>(view.image_height) : width / height};
 }
 

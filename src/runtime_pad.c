@@ -7,6 +7,7 @@
 #include "runtime.h"
 #include "alngpu.h"
 #include "aim_camera.h"
+#include "aln_mouse_binds.h"
 #include "aln_keys.h"
 #include "aln_noclip_input.h"
 #include "aln_options_shortcut.h"
@@ -245,11 +246,13 @@ static const struct { AlnKeyAction action; uint32_t ps; } key_buttons[]={
     {ALN_KEY_L3,BTN_L3}, {ALN_KEY_R3,BTN_R3}, {ALN_KEY_OPTIONS,BTN_OPTIONS},
     {ALN_KEY_DPAD_UP,BTN_UP}, {ALN_KEY_DPAD_DOWN,BTN_DOWN}, {ALN_KEY_DPAD_LEFT,BTN_LEFT}, {ALN_KEY_DPAD_RIGHT,BTN_RIGHT},
 };
-/* Left shoots (R2), right is melee (R1), confirmed in the running game, whose HUD also has the grenade on L2. LABELS in
- * tools/prompts/build_controller_prompts.py has the shoulder buttons and the triggers the other way round. */
-static uint32_t mouse_buttons(void) {
-    const uint32_t held=alngpu_mouse_buttons();
-    return (held & SDL_BUTTON_LMASK ? BTN_R2 : 0u)|(held & SDL_BUTTON_RMASK ? BTN_R1 : 0u);
+/* The mouse's bound actions (aln_mouse_binds.h) as buttons; the right half of the touch pad is a click, not a button. */
+static const uint32_t mouse_ps[ALN_MOUSE_ACTIONS]={0,BTN_CROSS,BTN_CIRCLE,BTN_SQUARE,BTN_TRIANGLE,BTN_L1,BTN_R1,BTN_L2,
+    BTN_R2,BTN_L3,BTN_R3,BTN_OPTIONS,BTN_TOUCHPAD,0,BTN_UP,BTN_DOWN,BTN_LEFT,BTN_RIGHT};
+static uint32_t mouse_buttons(uint32_t held) {
+    uint32_t buttons=0;
+    for (int action=0;action<ALN_MOUSE_ACTIONS;++action) if (held & (1u<<action)) buttons|=mouse_ps[action];
+    return buttons;
 }
 static void load_key_map(void) {
     aln_keys_load(keys_file,&keys);
@@ -396,21 +399,27 @@ static void sample_host(int slot, PadData *d, bool away) {
      * follows the keys only while one of them is held. */
     if (!k) return;
     for (size_t i=0;i<key_map.count;++i) if (k[key_map.entries[i].source]) slots[slot].key_buttons|=key_map.entries[i].ps;
-    slots[slot].key_buttons|=mouse_buttons();
+    const bool mouse_on=alngpu_mouse_enabled()!=0;
+    const int in_play=mouse_on && aim_in_play();
+    const uint32_t mouse=alngpu_mouse_buttons(in_play);
+    slots[slot].key_buttons|=mouse_buttons(mouse);
     d->buttons|=slots[slot].key_buttons;
     if (k[keys.scancode[ALN_KEY_TOUCHPAD_LEFT]]) touch_click(d,0);
     if ((d->buttons & BTN_TOUCHPAD) && !d->touch_count) touch_click(d,0); /* a remapped touchpad key */
-    if (k[keys.scancode[ALN_KEY_TOUCHPAD_RIGHT]]) touch_click(d,1);
+    if (k[keys.scancode[ALN_KEY_TOUCHPAD_RIGHT]] || (mouse & (1u<<ALN_MOUSE_TOUCHPAD_RIGHT))) touch_click(d,1);
     if (d->buttons & BTN_L2) d->l2=255;
     if (d->buttons & BTN_R2) d->r2=255;
     aln_key_axis(&d->left_x,k[keys.scancode[ALN_KEY_LEFT_STICK_LEFT]],k[keys.scancode[ALN_KEY_LEFT_STICK_RIGHT]]);
     aln_key_axis(&d->left_y,k[keys.scancode[ALN_KEY_LEFT_STICK_UP]],k[keys.scancode[ALN_KEY_LEFT_STICK_DOWN]]);
     aln_key_axis(&d->right_x,k[keys.scancode[ALN_KEY_RIGHT_STICK_LEFT]],k[keys.scancode[ALN_KEY_RIGHT_STICK_RIGHT]]);
     aln_key_axis(&d->right_y,k[keys.scancode[ALN_KEY_RIGHT_STICK_UP]],k[keys.scancode[ALN_KEY_RIGHT_STICK_DOWN]]);
-    /* The mouse aims only while the gamepad and the keys leave the right stick centred. */
-    if (d->right_x==128 && d->right_y==128) {
+    /* The mouse or the right stick aims, whichever moved last; the right stick keys always win while held. */
+    const bool aim_keys=k[keys.scancode[ALN_KEY_RIGHT_STICK_LEFT]] || k[keys.scancode[ALN_KEY_RIGHT_STICK_RIGHT]] ||
+                        k[keys.scancode[ALN_KEY_RIGHT_STICK_UP]] || k[keys.scancode[ALN_KEY_RIGHT_STICK_DOWN]];
+    if (mouse_on) {
         AlnAimWorld world;
-        alngpu_mouse_aim_stick(aim_world_read(&world) ? &world : NULL,&d->right_x,&d->right_y);
+        const int seen=aim_world_read(&world);
+        alngpu_mouse_aim_stick(seen ? &world : NULL,in_play,aim_keys,&d->right_x,&d->right_y);
     }
 }
 

@@ -205,6 +205,9 @@ def main(argv):
         table = site_tables[table_rows[build]]
         mapped = set()
         for action in table:
+            if action == 'AIM_PLAYER':  # mouse aiming reads a place there; it is no cheat
+                check(action in site_map and not site_map[action], f'{build}: mouse aiming counts as a cheat')
+                continue
             check(action in site_map and site_map[action], f'{build}: site action {action} has no cheat mapping')
             mapped |= site_map.get(action, set())
         missing = (set(cheat_names) | set(action_names)) - mapped

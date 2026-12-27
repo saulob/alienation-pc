@@ -780,6 +780,98 @@
           "description": "mouse aiming's camera hooks (PR #29) stay as they were on each build"
         }
       ]
+    },
+    {
+      "name": "PR29MouseAiming",
+      "title": "Mouse aiming (issue #24, PR #29 by pekostu78): native mouse and keyboard aim, offline and online",
+      "gameBuilds": [
+        "CUSA00062-1.06",
+        "CUSA00062-1.00",
+        "CUSA04430-1.00"
+      ],
+      "suites": [
+        {
+          "target": "aln-mouse-aim-tests",
+          "description": "the aim against an independent camera over window shapes, render resolutions and 100, 150 and 225 percent display scales, which device aims, clicks and wheel, whose position counts, the F1 rows, the saved settings in the launcher and the game, the camera hooks beside the particle memory hooks, the cost per sample; the window, menu, launcher and loader files are compiled with it; changed copies have to be noticed",
+          "mutations": 21,
+          "minChecks": 200
+        },
+        {
+          "target": "aln-mouse-input-tests",
+          "description": "the mouse, the keyboard and up to four virtual controllers through the real window, F1 menu and pad code: every input bound to every action, devices taking turns and all at once, focus, minimise, resize, display and scale changes, touch and trackpad, clicks kept by F1 and the text dialog, the F1 page drawn at ten sizes and three scales, two threads, and the game's own controls tables of each build naming what every button does (R2 shoots, R1 is melee); the cost of a frame with the mouse off and on",
+          "mutations": 30,
+          "minChecks": 52
+        },
+        {
+          "target": "aln-mouse-session-tests",
+          "description": "whose place the mouse aims from in each build's own player handler: host, clients in every seat, two to four local players, late join, lost host, reconnection, another room or seat, death, revival, respawn, another character, invasions, late data, and the game's menus, which end the aim; the game's thread beside the pad's; the cost of the traps and hooks",
+          "mutations": 35,
+          "minChecks": 85
+        },
+        {
+          "target": "aln-mouse-launcher-tests",
+          "description": "the launcher's own Controls page with the Mouse section, drawn without a window: off by default, every button bound, the reset, older and damaged settings, what the game and F1 read back, by mouse, Tab, arrow keys and controller, locked while the game starts, and its layout at every window size of six displays at 100, 150 and 225 percent",
+          "mutations": 9,
+          "minChecks": 18
+        },
+        {
+          "target": "aln-cheat-integrity-tests",
+          "description": "a character is marked as modified only by a cheat that changed the game: mouse aiming, installed traps and cheats switched on without an effect mark nothing, real cheats still do, per character, over restarts, imports, damaged and unreadable saves, in each build",
+          "minChecks": 1000
+        },
+        {
+          "target": "aln-cheat-integrity-proof-tests",
+          "description": "the same on changed copies of the trap handler and the integrity record; each change has to be noticed",
+          "mutations": 9,
+          "minChecks": 1000
+        },
+        {
+          "target": "server/lobby/test/integrity.test.js",
+          "description": "the Worker keeps each character's integrity: a mark stays, a clean character is taken as clean, characters and accounts stay apart",
+          "minChecks": 0,
+          "minTests": 5
+        },
+        {
+          "target": "aln-aim-camera-tests",
+          "description": "only the mission camera's matrix is taken, the player's place counts for a moment, Player 1 offline and the local player online, the camera hooks on each prepared build alone and beside True Ultrawide and the particle memory hooks",
+          "minChecks": 100
+        },
+        {
+          "target": "aln-cursor-tests",
+          "description": "cursor rules by last device, where the cursor is on the image, the fixed origin and the camera aim, the mouse events read before any overlay",
+          "minChecks": 100
+        },
+        {
+          "target": "aln-local-pad-tests",
+          "description": "the mouse's bound actions reach player 1 beside the controller, the right stick and its keys go to the video core, nothing while a menu is open or the window is away, nothing asked while the mouse is off",
+          "minChecks": 100
+        },
+        {
+          "target": "aln-script-hook-tests",
+          "description": "the player's position is read at one verified trap of each build, offline and online, with every cheat off, never for a remote player; the cheat and No Clip traps as before, noted as a cheat only when they changed the game",
+          "minChecks": 1000
+        },
+        {
+          "target": "aln-options-shortcut-tests",
+          "description": "the F1 menu with its new Controls rows still opens, closes and moves as before",
+          "minChecks": 1
+        },
+        {
+          "target": "aln-cheats-tests",
+          "description": "the menu's pages and the settings the launcher manages, with the mouse settings among them",
+          "minChecks": 1
+        },
+        {
+          "target": "aln-gameplay-frame-rate-tests",
+          "description": "the other rows of the F1 menu and the settings readers are unchanged",
+          "minChecks": 1
+        },
+        {
+          "target": "aln-launcher-ui-tests",
+          "description": "the launcher's other pages, sidebar and first interaction with the narrow window fix",
+          "minChecks": 2000
+        }
+      ]
     }
   ]
 }

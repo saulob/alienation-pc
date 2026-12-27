@@ -167,7 +167,31 @@ enum class Id {
     ResolutionInTitle,
     FrameCounter,
     SkipIntro,
+    MouseAiming,
+    MouseLeft,
+    MouseRight,
+    MouseMiddle,
+    MouseSide1,
+    MouseSide2,
+    MouseWheelUp,
+    MouseWheelDown,
 };
+
+inline constexpr auto kMouseActions = [] {
+    std::array<Choice, ALN_MOUSE_ACTIONS> choices{};
+    for (size_t i = 0; i < choices.size(); ++i) {
+        choices[i] = {aln_mouse_action_names[i], aln_mouse_action_labels[i]};
+    }
+    return choices;
+}();
+inline constexpr char kMouseAimHelp[] = "Aim with the mouse cursor while playing with keyboard and mouse.";
+inline constexpr char kMouseBindHelp[] = "The controller button this mouse input presses while Mouse Aiming is on.";
+
+// The mouse input a mapping row binds, or -1.
+constexpr int MouseInput(Id id) {
+    const int input = int(id) - int(Id::MouseLeft);
+    return input >= 0 && input < ALN_MOUSE_INPUTS ? input : -1;
+}
 
 struct Setting {
     Id id;
@@ -216,6 +240,21 @@ inline constexpr Setting kSettings[] = {
      Apply::Live, kHiddenShown},
     {Id::SkipIntro, Page::Gameplay, "skip_intro", "Skip Intro",
      "Skip startup videos and go directly to the title screen.", Apply::Restart, kOffOn},
+    {Id::MouseAiming, Page::Controls, "mouse_enabled", "Mouse Aiming", kMouseAimHelp, Apply::Live, kOffOn},
+    {Id::MouseLeft, Page::Controls, aln_mouse_input_keys[0], aln_mouse_input_labels[0], kMouseBindHelp, Apply::Live,
+     kMouseActions},
+    {Id::MouseRight, Page::Controls, aln_mouse_input_keys[1], aln_mouse_input_labels[1], kMouseBindHelp, Apply::Live,
+     kMouseActions},
+    {Id::MouseMiddle, Page::Controls, aln_mouse_input_keys[2], aln_mouse_input_labels[2], kMouseBindHelp, Apply::Live,
+     kMouseActions},
+    {Id::MouseSide1, Page::Controls, aln_mouse_input_keys[3], aln_mouse_input_labels[3], kMouseBindHelp, Apply::Live,
+     kMouseActions},
+    {Id::MouseSide2, Page::Controls, aln_mouse_input_keys[4], aln_mouse_input_labels[4], kMouseBindHelp, Apply::Live,
+     kMouseActions},
+    {Id::MouseWheelUp, Page::Controls, aln_mouse_input_keys[5], aln_mouse_input_labels[5], kMouseBindHelp, Apply::Live,
+     kMouseActions},
+    {Id::MouseWheelDown, Page::Controls, aln_mouse_input_keys[6], aln_mouse_input_labels[6], kMouseBindHelp, Apply::Live,
+     kMouseActions},
 };
 
 constexpr const Setting& SettingOf(Id id) {
@@ -246,6 +285,9 @@ inline int ChoiceIndex(const Setting& setting, std::string_view value) {
 
 inline std::string Current(const AlnSettings::Values& v, Id id) {
     const auto flag = [](bool on) { return std::string(on ? "1" : "0"); };
+    if (const int input = MouseInput(id); input >= 0) {
+        return aln_mouse_action_names[v.mouse_bind[input].load()];
+    }
     switch (id) {
     case Id::DisplayMode:
         return std::string(AlnGraphics::DisplayModeKeys[size_t(std::clamp(v.display_mode.load(), 0,
@@ -271,19 +313,31 @@ inline std::string Current(const AlnSettings::Values& v, Id id) {
     case Id::ResolutionInTitle: return flag(v.show_resolution_title);
     case Id::FrameCounter: return flag(v.show_fps);
     case Id::SkipIntro: return flag(v.skip_intro);
+    case Id::MouseAiming: return flag(v.mouse_enabled);
+    default: break;
     }
     return {};
 }
 
 // Whether the running game build supports the setting; the menu shows no row for one it does not.
 inline bool Available(const Setting& setting, const AlnSettings::Values& v) {
+    if (MouseInput(setting.id) >= 0 && !v.mouse_enabled) {
+        return false;
+    }
     return setting.feature == 0 || (v.features.load() & setting.feature) != 0;
 }
 
 // What the video core and the window read each frame. Only called for Live settings.
 inline void ApplyLive(AlnSettings::Values& v, Id id, std::string_view value) {
     const bool on = value == "1";
+    if (const int input = MouseInput(id); input >= 0) {
+        if (const int action = aln_mouse_action_from_name(std::string(value).c_str()); action >= 0) {
+            v.mouse_bind[input] = action;
+        }
+        return;
+    }
     switch (id) {
+    case Id::MouseAiming: v.mouse_enabled = on; break;
     case Id::DisplayMode: v.display_mode = AlnGraphics::ParseDisplayMode(value); break;
     case Id::VSync: v.vsync = on; break;
     case Id::Presentation: v.presentation = AlnGraphics::ParsePresentation(value); break;
@@ -302,7 +356,8 @@ inline void ApplyLive(AlnSettings::Values& v, Id id, std::string_view value) {
     case Id::AspectRatio:
     case Id::RenderResolution:
     case Id::TextureFiltering:
-    case Id::SkipIntro: break;
+    case Id::SkipIntro:
+    default: break;
     }
 }
 

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string_view>
 
+#include "aim_camera_sites.h"
 #include "aim_player.h"
 #include "ultrawide_camera.h"
 
@@ -17,67 +18,48 @@ constexpr std::string_view kGameCamera = "game_camera";
 // A script string: its length and its characters.
 constexpr size_t kNameLength = 0x10, kNameChars = 0x20, kNameMax = 64;
 constexpr size_t kCameraClip = 0x1c0;
-// The player's script runs every frame; this long without it, the player is not in play.
-constexpr std::chrono::milliseconds kPlayerFresh{250};
-
-// Both sites lie at a fixed distance from the camera constructor call ultrawide_camera.c knows in each build.
-constexpr uint32_t kNewSite = 0x15;    // after it: `mov rcx, [r14+0x30]; mov [rcx], rax`; rbx the name, r13 the camera
-constexpr uint32_t kMovedSite = 0x439; // before it: `add rbx, 0x2d0`; rbx the camera
-constexpr uint8_t kSiteLength = 7;
-
-struct Pattern {
-    int32_t offset; ///< from the camera constructor call
-    const char *hex; ///< ?? is a relative operand that differs between builds
-};
-constexpr Pattern kPatterns[] = {
-    {0x07, "e8????????488d7dc8e8????????498b4e30488901"},
-    {-0x6f7, "554889e54157415641554154534881ec280200004c8b2d????????4889fb"},
-    {-0x51f, "c5f82983c0010000c5f8298bd0010000c5f82993e0010000c5f8299bf0010000"},
-    {-0x44b, "c5f82845c0c5f81183c0020000e8????????4881c3d00200004c89f64889dfe8"},
-};
-
 std::mutex g_mutex;
 uintptr_t g_camera = 0;
 bool g_moved = false;
+std::chrono::steady_clock::time_point g_moved_at;
 float g_clip[16];
-
-int HexDigit(char c) {
-    return c <= '9' ? c - '0' : c - 'a' + 10;
-}
-
-bool Matches(const uint8_t *image, uint64_t size, int64_t start, const char *hex) {
-    const size_t length = std::strlen(hex) / 2;
-    if (start < 0 || uint64_t(start) + length > size) return false;
-    for (size_t i = 0; i < length; ++i)
-        if (hex[2 * i] != '?' && image[uint64_t(start) + i] != (HexDigit(hex[2 * i]) << 4 | HexDigit(hex[2 * i + 1]))) return false;
-    return true;
-}
 
 } // namespace
 
 extern "C" int aim_world_read(AlnAimWorld *out) {
     AlnAimWorld world;
+    const auto now = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point appeared;
+    if (!aln::aim::ReadPlayer(world.player, now, &appeared)) return 0;
     {
+        // The camera moves every frame it follows a character; one that stopped is another mission's or another player's.
         std::scoped_lock lock{g_mutex};
-        if (!g_moved) return 0;
+        if (!g_moved || g_moved_at < appeared || now - g_moved_at > aln::aim::kPlayerFresh) return 0;
         std::memcpy(world.clip, g_clip, sizeof(world.clip));
-    }
-    {
-        auto &player = aln::aim::g_player_spot;
-        std::scoped_lock lock{player.mutex};
-        if (!player.known || std::chrono::steady_clock::now() - player.noted > kPlayerFresh) return 0;
-        std::memcpy(world.player, player.at, sizeof(world.player));
     }
     *out = world;
     return 1;
 }
 
+extern "C" int aim_in_play(void) {
+    {
+        std::scoped_lock lock{aln::aim::g_player_spot.mutex};
+        if (!aln::aim::g_player_spot.observed) return 1;
+    }
+    float at[3];
+    return aln::aim::ReadPlayer(at);
+}
+
+extern "C" void aim_observer_set(int observed) {
+    aln::aim::ForgetPlayers();
+    aln::aim::SetObserved(observed != 0);
+}
+
 extern "C" int aim_camera_verify(const uint8_t *image, uint64_t size, const char *build, const char **why) {
     const UltrawideCameraSite *site = ultrawide_camera_site(build);
     if (!site) return *why = "not a supported build", 0;
-    for (const Pattern &pattern : kPatterns)
-        if (!Matches(image, size, int64_t(site->camera_new) + pattern.offset, pattern.hex))
-            return *why = "the game's camera code differs", 0;
+    if (!AlnAimSites::Verified(image, size, site->camera_new))
+        return *why = "the game's camera code differs", 0;
     return 1;
 }
 
@@ -107,6 +89,7 @@ extern "C" void aim_camera_moved(uintptr_t camera, const float *clip) {
     if (!camera || camera != g_camera) return;
     g_moved = std::all_of(clip, clip + 16, [](float v) { return std::isfinite(v); });
     std::memcpy(g_clip, clip, sizeof(g_clip));
+    g_moved_at = std::chrono::steady_clock::now();
 }
 
 extern "C" void GUEST_HOOK_ABI aim_camera_new_hook(GuestRegs *regs) {
@@ -130,8 +113,8 @@ extern "C" int aim_camera_install(uint8_t *image, uint64_t size, const char *bui
     }
     const uint32_t camera_new = ultrawide_camera_site(build)->camera_new;
     GuestHook hooks[2] = {
-        {"camera_new: game_camera", camera_new + kNewSite, kSiteLength, {}, aim_camera_new_hook},
-        {"camera moved", camera_new - kMovedSite, kSiteLength, {}, aim_camera_moved_hook},
+        {"camera_new: game_camera", AlnAimSites::NewSite(camera_new), AlnAimSites::kSiteLength, {}, aim_camera_new_hook},
+        {"camera moved", AlnAimSites::MovedSite(camera_new), AlnAimSites::kSiteLength, {}, aim_camera_moved_hook},
     };
     for (GuestHook &hook : hooks) std::memcpy(hook.original, image + hook.offset, hook.length);
     aim_camera_reset();

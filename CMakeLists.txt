@@ -323,6 +323,51 @@ target_compile_definitions(aln-script-hook-tests PRIVATE ALN_SOURCE_DIR="${CMAKE
 target_compile_options(aln-script-hook-tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aln-script-hook-tests PRIVATE ZLIB::ZLIB)
 
+# Which characters are marked as modified, from the script traps to the UNX login, on synthetic players and saves; the
+# second target has the same sources with switches for the counter-proofs.
+set(CHEAT_INTEGRITY_COPIES ${CMAKE_BINARY_DIR}/generated/cheat_integrity)
+set(CHEAT_INTEGRITY_SOURCES src/script_hook.cpp src/runtime_integrity.cpp src/unx/unx_integrity.cpp)
+add_custom_command(OUTPUT ${CHEAT_INTEGRITY_COPIES}/script_hook.cpp ${CHEAT_INTEGRITY_COPIES}/runtime_integrity.cpp
+        ${CHEAT_INTEGRITY_COPIES}/unx_integrity.cpp
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${CHEAT_INTEGRITY_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/cheat_integrity_mutants.cmake
+    DEPENDS tests/cheat_integrity_mutants.cmake tests/switches.cmake tests/mutants.cmake ${CHEAT_INTEGRITY_SOURCES}
+    COMMENT "Generating the cheat integrity counter-proofs"
+    VERBATIM)
+add_executable(aln-cheat-integrity-tests EXCLUDE_FROM_ALL tests/cheat_integrity_tests.cpp ${CHEAT_INTEGRITY_SOURCES})
+add_executable(aln-cheat-integrity-proof-tests EXCLUDE_FROM_ALL tests/cheat_integrity_tests.cpp
+    ${CHEAT_INTEGRITY_COPIES}/script_hook.cpp ${CHEAT_INTEGRITY_COPIES}/runtime_integrity.cpp
+    ${CHEAT_INTEGRITY_COPIES}/unx_integrity.cpp)
+target_compile_definitions(aln-cheat-integrity-proof-tests PRIVATE ALN_SWITCHED_COPIES)
+foreach(target aln-cheat-integrity-tests aln-cheat-integrity-proof-tests)
+    target_sources(${target} PRIVATE src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c
+        src/runtime_cheats.cpp launcher/exit_game_script.c)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(${target} PRIVATE src launcher tests)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(${target} PRIVATE aln_unx aln_net ZLIB::ZLIB $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+endforeach()
+
+# Which character and camera the mouse aims from as sessions, seats and menus change (switched copies on a test clock).
+set(MOUSE_SESSION_COPIES ${CMAKE_BINARY_DIR}/generated/mouse_session)
+add_custom_command(OUTPUT ${MOUSE_SESSION_COPIES}/script_hook.cpp ${MOUSE_SESSION_COPIES}/aim_camera.cpp
+        ${MOUSE_SESSION_COPIES}/aim_player.h
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${MOUSE_SESSION_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/mouse_session_mutants.cmake
+    DEPENDS tests/mouse_session_mutants.cmake tests/switches.cmake tests/mutants.cmake src/script_hook.cpp src/aim_camera.cpp
+            src/aim_player.h
+    COMMENT "Generating the mouse aiming session counter-proofs"
+    VERBATIM)
+add_executable(aln-mouse-session-tests EXCLUDE_FROM_ALL tests/mouse_session_tests.cpp ${MOUSE_SESSION_COPIES}/script_hook.cpp
+    ${MOUSE_SESSION_COPIES}/aim_camera.cpp ${MOUSE_SESSION_COPIES}/aim_player.h src/ultrawide_camera.c src/runtime_hosting.cpp
+    src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp launcher/exit_game_script.c)
+set_target_properties(aln-mouse-session-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-mouse-session-tests PRIVATE ${MOUSE_SESSION_COPIES} src launcher tests)
+target_compile_definitions(aln-mouse-session-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_compile_options(aln-mouse-session-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-mouse-session-tests PRIVATE ZLIB::ZLIB $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+
 add_executable(aln-stepper-diag-tests EXCLUDE_FROM_ALL tests/stepper_diag_tests.c src/stepper_diag.c src/guest_hook.c)
 target_include_directories(aln-stepper-diag-tests PRIVATE src)
 target_compile_options(aln-stepper-diag-tests PRIVATE -Wall -Wextra -Werror)
@@ -872,7 +917,7 @@ target_compile_options(aln-cursor-tests PRIVATE -Wall -Wextra -Werror)
 
 # Focused tests of the camera hooks mouse aiming uses (tools/test.ps1); not part of the default build.
 add_executable(aln-aim-camera-tests EXCLUDE_FROM_ALL tests/aim_camera_tests.cpp src/aim_camera.cpp src/ultrawide_camera.c
-    src/guest_hook.c)
+    src/guest_hook.c src/effect_counts.cpp)
 set_target_properties(aln-aim-camera-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(aln-aim-camera-tests PRIVATE src)
 target_compile_definitions(aln-aim-camera-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -1114,4 +1159,20 @@ if (NOT WIN32)
     target_compile_definitions(aln-fault-signal-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     target_compile_options(aln-fault-signal-tests PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(aln-fault-signal-tests PRIVATE aln_startup_phase Threads::Threads)
+endif()
+
+if(TARGET aln-mouse-aim-units AND TARGET aln-mouse-aim-tests)
+    add_dependencies(aln-mouse-aim-tests aln-mouse-aim-units)
+endif()
+
+# src/loader.c wires mouse aiming; compiled with the game's own flags beside the test, without linking the game.
+add_library(aln-mouse-aim-loader-unit OBJECT EXCLUDE_FROM_ALL src/loader.c)
+foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES)
+    get_target_property(value alienation ${property})
+    if(NOT value STREQUAL "value-NOTFOUND")
+        set_property(TARGET aln-mouse-aim-loader-unit PROPERTY ${property} "${value}")
+    endif()
+endforeach()
+if(TARGET aln-mouse-aim-tests)
+    add_dependencies(aln-mouse-aim-tests aln-mouse-aim-loader-unit)
 endif()

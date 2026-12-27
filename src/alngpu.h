@@ -68,12 +68,12 @@ int alngpu_write_new_buffer(void *dst, const void *src, uint64_t size);
 void alngpu_note_own_pages(uint64_t extra, int placed);
 /* The mouse_enabled setting; known once alngpu_init returned. */
 int alngpu_mouse_enabled(void);
-/* With mouse_enabled: 1, and player 1's right stick towards the cursor as PS4 stick bytes, aimed from the character's place
- * in `world`; NULL aims from the fixed origin. Without the setting, or with the cursor on the character: 0, x and y
- * unchanged. */
-int alngpu_mouse_aim_stick(const AlnAimWorld *world, uint8_t *x, uint8_t *y);
-/* The mouse buttons held, as SDL_BUTTON_*MASK bits; 0 without mouse_enabled. */
-uint32_t alngpu_mouse_buttons(void);
+/* 1, with player 1's right stick towards the cursor as PS4 stick bytes, while the mouse aims and a character is in play;
+ * aimed from the character's place in `world`, or from the fixed origin when NULL. Otherwise 0, x and y unchanged. */
+int alngpu_mouse_aim_stick(const AlnAimWorld *world, int in_play, int keys, uint8_t *x, uint8_t *y);
+/* The actions the mouse holds, one bit per AlnMouseActionId (aln_mouse_binds.h); 0 without mouse_enabled. What was pressed
+ * while no character was in play stays out of play. */
+uint32_t alngpu_mouse_buttons(int in_play);
 /* ALN_INPUT_LATENCY_TRACE=1: 1 when set; the SDL_GetTicksNS time of the newest host button or key press. */
 int alngpu_latency_trace_enabled(void);
 uint64_t alngpu_latency_press_ns(void);

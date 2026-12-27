@@ -10,6 +10,7 @@
 
 #include "aln_cursor.h"
 #include "aln_mouse_aim.h"
+#include "aln_mouse_binds.h"
 #include "aln_pad_axes.h"
 
 namespace {
@@ -540,7 +541,7 @@ void TestWindowIntegration() {
     const std::string window = ReadSource("gpu/shim/window.cpp");
     CHECK(!window.empty());
     CHECK(Count(window, "SDL_HideCursor()") == 1 && Count(window, "SDL_ShowCursor()") == 2);
-    const std::size_t update = window.find("if (const auto visible = cursor.Update(true, focused, AlnOverlay::CapturesInput())) {");
+    const std::size_t update = window.find("cursor.Update(true, focused, overlay);");
     CHECK(update != std::string::npos && window.find("SDL_HideCursor()") > update && window.find("SDL_ShowCursor()", update) > update);
     CHECK(Contains(window, "WindowSDL::~WindowSDL() {\n    SDL_ShowCursor();"));
     CHECK(Contains(window, "(SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0"));
@@ -754,22 +755,24 @@ void TestMouseAimWorldLimits() {
 
 void TestMouseAimWiring() {
     const std::string window = ReadSource("gpu/shim/window.cpp");
-    CHECK(Contains(window, "void WindowSDL::UpdateCursor() {\n    if (AlnSettings::Get().mouse_enabled) {\n        return;"));
-    CHECK(Contains(window, "    if (!settings.mouse_enabled) {\n        return;"));
-    CHECK(Contains(window, "    UpdateCursor();\n    UpdateMouse();\n    return is_open;"));
+    // Mouse events are read before an overlay can consume them; the cursor follows what the mouse state says.
+    CHECK(window.find("FeedMouse(event);") < window.find("if (AlnOverlay::HandleEvent(event)) {"));
+    CHECK(Contains(window, "    UpdateMouse();\n    UpdateCursor();\n    return is_open;"));
     // After the gamepad's right stick and the keys, and below the returns for a menu or an unfocused window.
     const std::string pad = ReadSource("src/runtime_pad.c");
-    const std::size_t aim = pad.find("if (d->right_x==128 && d->right_y==128) {\n        AlnAimWorld world;\n"
-                                     "        alngpu_mouse_aim_stick(aim_world_read(&world) ? &world : NULL,&d->right_x,&d->right_y);");
+    const std::size_t aim =
+        pad.find("alngpu_mouse_aim_stick(seen ? &world : NULL,in_play,aim_keys,&d->right_x,&d->right_y);");
+    CHECK(Contains(pad, "const int in_play=mouse_on && aim_in_play();"));
     CHECK(aim != std::string::npos && Count(pad, "alngpu_mouse_aim_stick") == 1);
     for (const char* earlier : {"if (alngpu_overlay_captures_input()) return; /* settings menu open", "    if (away) return;",
                                 "SDL_GAMEPAD_AXIS_RIGHTY", "ALN_KEY_RIGHT_STICK_DOWN"}) {
         CHECK(pad.find(earlier) < aim);
     }
-    // Without the setting the game's camera code stays as it is.
-    CHECK(Contains(ReadSource("src/loader.c"), "if (aim_camera_bytes && alngpu_mouse_enabled())\n        aim_camera_install("));
+    // The camera hooks are there from the start, so the menu can turn mouse aiming on in a mission.
+    CHECK(Contains(ReadSource("src/loader.c"), "if (aim_camera_bytes && gpu_enabled)\n        aim_camera_install("));
     // The game shoots with R2 and hits with R1.
-    CHECK(Contains(pad, "(held & SDL_BUTTON_LMASK ? BTN_R2 : 0u)|(held & SDL_BUTTON_RMASK ? BTN_R1 : 0u)"));
+    CHECK(aln_mouse_input_defaults[ALN_MOUSE_LEFT] == ALN_MOUSE_R2);
+    CHECK(aln_mouse_input_defaults[ALN_MOUSE_RIGHT] == ALN_MOUSE_R1);
 }
 
 void TestNoSecondGamepadPath() {
