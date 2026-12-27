@@ -554,12 +554,40 @@ Competitive services need to know that a character was not touched by cheats. Th
 - The log names a character by eight hex digits (`short_id`, an FNV-1a of the id, also computed by the Worker): `baseline of
   this save`, `character X verified`, `character X marked modified`, `character X stays unknown`, `character X is sent to the
   Worker as ...`, and the Worker's answer to the login (`UNX: login -> ok; character X is verified, so its missions count`).
+- Beside a mark the record keeps what caused it, once per character: `"marks": {"<id>": {"by": 2, "version", "cause", "was"}}`.
+  `cause` is the setting of the cheat (`cheat_no_clip`), `menu_action` or `unreadable_save`; `was` is `verified`, `unknown` or
+  `modified` (an older mark without a cause); `by` counts up when what makes a mark changes. The first cause stays, a damaged
+  one is ignored, and none ever decides anything: the flags alone do. The file stays version 1, so version 0.3.0 reads the
+  flags of it and drops the causes when it writes it again. The log has the cause too (`a cheat took effect (cheat_no_clip)`,
+  `sent to the Worker as modified (cheat_no_clip, version ...)`). It stays on this PC; the login does not carry it.
 - The login carries the flags (`clean`, `cheat`, `unknown`); the Worker merges them (see above) and `competitive(flags)` is true only
   for a character with no mark at all. Cheats are still locked off while Online play is on, and nothing here bans or
   blocks offline play.
 - This is bookkeeping for future ranked services, not anti-cheat: a player who edits files outside the game defeats it.
   The server can also not tell a lying client from an honest one; ranked services must keep validating their input
   (ids, ranges, replays and clocks are checked in the Worker, never trusted from the client).
+
+### Marks of version 0.3.0
+
+Version 0.3.0, the first with marks, noted a cheat whenever the game passed a cheat hook with Online play off, also with every
+cheat off. The next save marked each character it changed. With Online play on, or without a save, nothing was marked.
+
+Such a mark is kept, on the PC and in the Worker, because nothing tells it from a deserved one:
+
+- `unx_integrity.json` and the login of a character without a cheat are byte for byte those of one with any cheat
+  (`tests/integrity_released_tests.cpp`, on the sources of that version). The port writes nothing about cheats to the save,
+  which has only the game's own values, and values that look ordinary do not prove that no cheat was used.
+- The Worker stores one number per character: no cause, no time of the mark and no client version. Flags of 5 say that the
+  character was unknown before, not whether a cheat was used.
+- The logs name a cheat that is on, but they rotate, belong to a session and are text the player can edit.
+
+So neither side lifts a mark by itself, and the log says `modified (no cause recorded: ...)` for one of that version. A new
+character is verified as before. A character from before version 0.3.0 was never verified, so without the mark it would be
+unknown and still not ranked.
+
+What a mark hides and what it loses: missions stored before it stay in `unx_runs` and are only left out of the league, country
+and score figures; missions finished while a character is marked are answered `character_modified` and never stored, so their
+XP cannot be shown later. Clearing the flags in the Worker alone does nothing lasting, as the next login reports the mark again.
 
 ## DLC and trophies (investigation)
 
@@ -589,6 +617,7 @@ tools\test.ps1 -Build -Filter unx_static               # key, ping frame, hashes
 tools\test.ps1 -Build -Filter aln-online-hle-tests     # the game's calls against a real lobby, UNX connection included
 tools\test.ps1 -Filter BugReports04                    # league XP from the game's scripts to the Worker and back, Windows and Linux
 tools\test.ps1 -Filter BugReports05                    # missions on LEGEND that end without a result, the ones after them, and the lost device
+tools\test.ps1 -Filter CharacterIntegrityRecovery      # characters version 0.3.0 marked as modified, Windows and Linux
 tools\test.ps1 -Filter WorkerFinal                     # the whole Worker and what talks to it, before a deploy, Windows and Linux
 ```
 

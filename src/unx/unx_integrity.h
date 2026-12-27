@@ -13,10 +13,18 @@
 #include <string>
 #include <vector>
 
+#include "net/json.h"
+
 namespace aln::unx {
 
 // The flags the Worker stores (server/lobby/src/unx.js INTEGRITY).
 enum : int { kIntegrityClean = 0, kIntegrityCheat = 1, kIntegrityUnknown = 4 };
+
+// Counted up whenever what makes a mark changes. Version 0.3.0 was 1: it kept no cause and also marked characters no cheat
+// had touched, so a mark without a record proves nothing either way.
+inline constexpr int kMarkRevision = 2;
+// The cause of a mark that a cheating session left on every verified character, its save being unreadable.
+inline constexpr char kUnreadableSave[] = "unreadable_save";
 
 struct SaveCharacter {
     std::string id;          // the character's id string, "<number>-<ISO time>-<online name>"
@@ -39,23 +47,30 @@ public:
 
     // -1 for a character this store holds no mark for (UNKNOWN), else its flags.
     int flags(const std::string& character) const;
-    // True when the mark is new.
-    bool mark_cheat(const std::string& character);
+    // True when the mark is new. The first cause seen is kept beside it, also for a mark that came without one.
+    bool mark_cheat(const std::string& character, const std::string& cause);
+    // The cause kept with a mark and the version that made it; empty when there is none. Never decides anything.
+    std::string origin(const std::string& character) const;
     // A character seen being created while this PC watched: clean until a mark says otherwise. A known one is unchanged.
     // True when the character was not known before.
     bool observe_new(const std::string& character);
     // Every character the store knows gets the cheat mark: a cheating session whose save could not be read.
     void mark_all_known_cheat();
+    // Writes again what an earlier write could not (a locked file, a full disk).
+    void retry();
     bool writable() const { return writable_; }
     size_t size() const;
 
 private:
+    bool mark(const std::string& character, const std::string& cause);
     void save();
 
     std::filesystem::path path_;
     mutable std::mutex mutex_;
     std::map<std::string, int> flags_;
+    std::map<std::string, net::Json> causes_;
     bool writable_ = true;
+    bool unsaved_ = false;
 };
 
 // Follows one process's saves: what each mounted save looked like, and whether a cheat ran since.
@@ -63,7 +78,8 @@ class SessionTracker {
 public:
     explicit SessionTracker(IntegrityStore& store, std::function<void(const std::string&)> reporter = {})
         : store_(store), reporter_(std::move(reporter)) {}
-    void cheat_used();
+    // `cause` counts for the first cheat of the session only.
+    void cheat_used(const std::string& cause);
     bool cheated() { std::lock_guard<std::mutex> lock(mutex_); return cheated_; }
     // A save was mounted: its characters as they are now (an absent save is an empty list; nullopt when the file exists but
     // the parser does not understand it, with the reason in `problem`). A failed read keeps the earlier baseline.
@@ -82,6 +98,7 @@ private:
     std::mutex mutex_;
     std::map<std::string, std::vector<SaveCharacter>> before_;
     bool cheated_ = false;
+    std::string cause_;
 };
 
 } // namespace aln::unx

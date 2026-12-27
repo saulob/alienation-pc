@@ -2725,5 +2725,5 @@ extern "C" void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs) {
     }
     // The traps are in place with every cheat off; only one that changed the game counts as a cheat used.
     if (!runtime_cheats_online_locked() && vm.self && vm.top >= vm.base && Apply(trap->action, vm) == Outcome::Applied)
-        aln::unx::note_cheat_applied();
+        aln::unx::note_cheat_applied(script_site_cheat_bit(trap->action));
 }

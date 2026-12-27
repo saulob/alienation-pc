@@ -1211,7 +1211,7 @@ void TestIntegrityLifecycle(const fs::path& scratch) {
         IntegrityStore store(scratch / "life_d.json");
         SessionTracker tracker(store, [&](const std::string& l) { lines.push_back(l); });
         tracker.mounted("s", old_ones);
-        tracker.cheat_used();
+        tracker.cheat_used("cheat");
         std::vector<SaveCharacter> now = old_ones;
         now.push_back({"born-cheating", "b1"});
         tracker.saved("s", now);
@@ -1226,7 +1226,7 @@ void TestIntegrityLifecycle(const fs::path& scratch) {
         tracker.mounted("s", std::vector<SaveCharacter>{});
         tracker.saved("s", std::vector<SaveCharacter>{{"hero", "h1"}});
         CHECK(store.flags("hero") == kIntegrityClean);
-        tracker.cheat_used();
+        tracker.cheat_used("cheat");
         tracker.mounted("s", std::vector<SaveCharacter>{{"hero", "h2"}});
         CHECK((store.flags("hero") & kIntegrityCheat) && said("marked modified"));
         const size_t before = lines.size();
@@ -1251,7 +1251,7 @@ void TestIntegrityLifecycle(const fs::path& scratch) {
             std::vector<SaveCharacter> now = old_ones;
             now.push_back({"good", "g1"});
             tracker.saved("s", now);
-            tracker.cheat_used();
+            tracker.cheat_used("cheat");
             now.push_back({"bad", "b1"});
             tracker.saved("s", now);
         }
@@ -1277,7 +1277,7 @@ void TestIntegrity(const fs::path& scratch) {
         CHECK(!tracker.cheated());
 
         tracker.mounted("save", std::vector<SaveCharacter>{{"legacy", "f2"}, {"other", "o1"}, {"fresh", "n1"}});
-        tracker.cheat_used();
+        tracker.cheat_used("cheat");
         CHECK(tracker.cheated());
         tracker.saved("save", std::vector<SaveCharacter>{{"legacy", "f3"}, {"other", "o1"}, {"fresh", "n2"}, {"born", "b1"}});
         CHECK(store.flags("fresh") == kIntegrityCheat);      // changed in a cheating session
@@ -1301,7 +1301,7 @@ void TestIntegrity(const fs::path& scratch) {
         tracker.mounted("s", std::vector<SaveCharacter>{});
         tracker.saved("s", std::vector<SaveCharacter>{{"clean", "c1"}, {"bystander", "b1"}});
         CHECK(store.flags("clean") == 0 && store.flags("bystander") == 0);
-        tracker.cheat_used();
+        tracker.cheat_used("cheat");
         tracker.saved("s", std::vector<SaveCharacter>{{"clean", "c2"}, {"bystander", "b1"}});
         CHECK(store.flags("clean") == kIntegrityCheat && store.flags("bystander") == 0);
         // a save that cannot be read in a cheating session leaves no character vouched for
@@ -1310,7 +1310,7 @@ void TestIntegrity(const fs::path& scratch) {
         // no baseline: a save first seen after a cheat marks everything in it
         IntegrityStore third(scratch / "third.json");
         SessionTracker blind(third);
-        blind.cheat_used();
+        blind.cheat_used("cheat");
         blind.saved("t", std::vector<SaveCharacter>{{"x", "1"}});
         CHECK(third.flags("x") == kIntegrityCheat);
         // and without a cheat, with no baseline, nothing is observed as new
@@ -1325,7 +1325,7 @@ void TestIntegrity(const fs::path& scratch) {
         std::ofstream(broken) << "{ not json";
         IntegrityStore store(broken);
         CHECK(!store.writable() && store.flags("a") == -1);
-        store.mark_cheat("a");
+        store.mark_cheat("a", "cheat");
         store.observe_new("b");
         std::ifstream in(broken);
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -1333,7 +1333,7 @@ void TestIntegrity(const fs::path& scratch) {
         const fs::path newer = scratch / "newer.json";
         std::ofstream(newer) << "{\"version\":99,\"characters\":{\"a\":0}}";
         IntegrityStore future(newer);
-        future.mark_cheat("a");
+        future.mark_cheat("a", "cheat");
         std::ifstream in2(newer);
         std::string text2((std::istreambuf_iterator<char>(in2)), std::istreambuf_iterator<char>());
         CHECK(!future.writable() && text2 == "{\"version\":99,\"characters\":{\"a\":0}}");

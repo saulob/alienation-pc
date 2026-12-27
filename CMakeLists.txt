@@ -349,6 +349,47 @@ foreach(target aln-cheat-integrity-tests aln-cheat-integrity-proof-tests)
     target_link_libraries(${target} PRIVATE aln_unx aln_net ZLIB::ZLIB $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
 endforeach()
 
+# Characters marked by version 0.3.0 (tools/test.ps1 -Filter CharacterIntegrityRecovery): what that version did, on its own
+# sources from the history of the repository, and what is kept with a mark now (switched copies).
+set(INTEGRITY_RELEASED ${CMAKE_BINARY_DIR}/generated/integrity_released)
+set(INTEGRITY_RELEASED_SOURCES)
+foreach(source src/script_hook.cpp src/runtime_integrity.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp src/runtime_cheats.cpp
+        src/guest_hook.c src/unx/unx_integrity.cpp src/unx/unx_router.cpp src/unx/unx_value.cpp src/unx/save_preview.cpp
+        launcher/exit_game_script.c)
+    list(APPEND INTEGRITY_RELEASED_SOURCES ${INTEGRITY_RELEASED}/${source})
+endforeach()
+add_custom_command(OUTPUT ${INTEGRITY_RELEASED_SOURCES} ${INTEGRITY_RELEASED}/tests/script_hook_tests.cpp
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${INTEGRITY_RELEASED}
+            -P ${CMAKE_SOURCE_DIR}/tests/integrity_released.cmake
+    DEPENDS tests/integrity_released.cmake
+    COMMENT "Reading the sources of version 0.3.0"
+    VERBATIM)
+add_executable(aln-integrity-released-tests EXCLUDE_FROM_ALL tests/integrity_released_tests.cpp ${INTEGRITY_RELEASED_SOURCES}
+    ${INTEGRITY_RELEASED}/tests/script_hook_tests.cpp)
+set_source_files_properties(${INTEGRITY_RELEASED}/tests/script_hook_tests.cpp PROPERTIES HEADER_FILE_ONLY ON)
+target_include_directories(aln-integrity-released-tests PRIVATE ${INTEGRITY_RELEASED}/tests ${INTEGRITY_RELEASED}/src
+    ${INTEGRITY_RELEASED}/launcher tests)
+target_compile_definitions(aln-integrity-released-tests PRIVATE ALN_RELEASED_SOURCES)
+set(INTEGRITY_RECOVERY_COPIES ${CMAKE_BINARY_DIR}/generated/integrity_recovery)
+add_custom_command(OUTPUT ${INTEGRITY_RECOVERY_COPIES}/script_hook.cpp ${INTEGRITY_RECOVERY_COPIES}/unx_integrity.cpp
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${INTEGRITY_RECOVERY_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/integrity_recovery_mutants.cmake
+    DEPENDS tests/integrity_recovery_mutants.cmake tests/switches.cmake tests/mutants.cmake src/script_hook.cpp
+            src/unx/unx_integrity.cpp
+    COMMENT "Generating the integrity recovery counter-proofs"
+    VERBATIM)
+add_executable(aln-integrity-recovery-tests EXCLUDE_FROM_ALL tests/integrity_recovery_tests.cpp
+    ${INTEGRITY_RECOVERY_COPIES}/script_hook.cpp ${INTEGRITY_RECOVERY_COPIES}/unx_integrity.cpp src/runtime_integrity.cpp
+    src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp launcher/exit_game_script.c)
+target_include_directories(aln-integrity-recovery-tests PRIVATE src launcher tests)
+target_link_libraries(aln-integrity-recovery-tests PRIVATE aln_unx)
+foreach(target aln-integrity-released-tests aln-integrity-recovery-tests)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(${target} PRIVATE aln_net ZLIB::ZLIB $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+endforeach()
+
 # Which character and camera the mouse aims from as sessions, seats and menus change (switched copies on a test clock).
 set(MOUSE_SESSION_COPIES ${CMAKE_BINARY_DIR}/generated/mouse_session)
 add_custom_command(OUTPUT ${MOUSE_SESSION_COPIES}/script_hook.cpp ${MOUSE_SESSION_COPIES}/aim_camera.cpp

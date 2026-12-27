@@ -872,6 +872,72 @@
           "minChecks": 2000
         }
       ]
+    },
+    {
+      "name": "CharacterIntegrityRecovery",
+      "title": "Characters version 0.3.0 marked as modified without a cheat",
+      "gameBuilds": [
+        "CUSA00062-1.06",
+        "CUSA00062-1.00",
+        "CUSA04430-1.00"
+      ],
+      "suites": [
+        {
+          "target": "aln-integrity-released-tests",
+          "description": "version 0.3.0 on its own sources from the history of this repository: which characters it marked as modified without a cheat, by mission, menu, seat, Online play and restart, through each cheat hook of the three builds, and that its integrity record and its login are the same for such a character and for one with any of the 11 cheats",
+          "minChecks": 1400
+        },
+        {
+          "target": "aln-integrity-recovery-tests",
+          "description": "characters marked by version 0.3.0 stay marked, an unknown one is never verified by playing, and every mark made since keeps the cheat, the version and what the character was before: over restarts, failed writes, damaged records, another computer and four threads",
+          "mutations": 16,
+          "minChecks": 1200
+        },
+        {
+          "target": "aln-cheat-integrity-tests",
+          "description": "a character is marked as modified only by a cheat that changed the game: mouse aiming, installed traps and cheats switched on without an effect mark nothing, real cheats still do, per character, over restarts, imports, damaged and unreadable saves, in each build",
+          "minChecks": 1000
+        },
+        {
+          "target": "aln-cheat-integrity-proof-tests",
+          "description": "the same on changed copies of the trap handler and the integrity record; each change has to be noticed",
+          "mutations": 9,
+          "minChecks": 1000
+        },
+        {
+          "target": "aln-script-hook-tests",
+          "description": "the player's position is read at one verified trap of each build, offline and online, with every cheat off, never for a remote player; the cheat and No Clip traps as before, noted as a cheat only when they changed the game",
+          "minChecks": 1000
+        },
+        {
+          "target": "aln-unx-tests",
+          "description": "the UNX connection of the game: wire protocol, router, mission identity and character over lost links, answers of the Worker",
+          "minChecks": 370
+        },
+        {
+          "target": "server/lobby/test/integrity.test.js",
+          "description": "the Worker keeps each character's integrity: a mark stays, a clean character is taken as clean, characters and accounts stay apart",
+          "minChecks": 0,
+          "minTests": 5
+        },
+        {
+          "target": "server/lobby/test/integrity_recovery.test.js",
+          "description": "the Worker keeps no cause, time or version of a mark, no report of any client lifts one, and countries, leagues, tiers, scores, invasions and /admin follow a mark without another mission: this Worker and the one of 0.3.0, over restarts, a rollback and a failure of every write, with the clients of both",
+          "mutations": 17,
+          "minChecks": 800
+        },
+        {
+          "target": "server/lobby/test/country_totals.test.js",
+          "description": "the country statistics from kept sums are those of all missions, minute by minute as the Worker of 0.3.0 answers them: new missions, players who join, leave or are marked, missions of an older Worker, restarts, every write failing once; the queries and the rows they walk do not grow with the missions or the subscribers",
+          "mutations": 20,
+          "minChecks": 3300
+        },
+        {
+          "target": "server/lobby/test/worker_rollback.test.js",
+          "description": "the Worker of 0.3.0 and this one on one database, in turns, with the clients of both",
+          "minChecks": 500
+        }
+      ]
     }
   ]
 }

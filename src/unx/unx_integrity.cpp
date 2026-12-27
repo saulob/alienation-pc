@@ -10,6 +10,7 @@
 
 #include "net/crypto.h"
 #include "net/json.h"
+#include "net/online_version.h"
 
 namespace aln::unx {
 namespace {
@@ -186,15 +187,25 @@ IntegrityStore::IntegrityStore(std::filesystem::path path) : path_(std::move(pat
         }
         flags_[id] = int(flags);
     }
+    for (const auto& [id, record] : json->operator[]("marks").members()) {
+        const auto known = flags_.find(id);
+        if (record.is_object() && known != flags_.end() && (known->second & kIntegrityCheat)) causes_[id] = record;
+    }
 }
 
 void IntegrityStore::save() {
     if (!writable_ || path_.empty()) return;
+    unsaved_ = true;
     net::Json characters = net::Json::Object();
     for (const auto& [id, flags] : flags_) characters.set(id, flags);
     net::Json root = net::Json::Object();
     root.set("version", kStoreVersion);
     root.set("characters", std::move(characters));
+    if (!causes_.empty()) {
+        net::Json marks = net::Json::Object();
+        for (const auto& [id, record] : causes_) marks.set(id, record);
+        root.set("marks", std::move(marks));
+    }
     std::error_code ec;
     std::filesystem::create_directories(path_.parent_path(), ec);
     const std::filesystem::path temp = path_.string() + ".tmp";
@@ -204,7 +215,13 @@ void IntegrityStore::save() {
         if (!out) return void(std::filesystem::remove(temp, ec));
     }
     std::filesystem::rename(temp, path_, ec);
-    if (ec) std::filesystem::remove(temp, ec);
+    if (ec) return void(std::filesystem::remove(temp, ec));
+    unsaved_ = false;
+}
+
+void IntegrityStore::retry() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (unsaved_) save();
 }
 
 int IntegrityStore::flags(const std::string& character) const {
@@ -218,13 +235,34 @@ size_t IntegrityStore::size() const {
     return flags_.size();
 }
 
-bool IntegrityStore::mark_cheat(const std::string& character) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    int& flags = flags_[character];
-    if (flags & kIntegrityCheat) return false;
-    flags |= kIntegrityCheat;
-    save();
+bool IntegrityStore::mark(const std::string& character, const std::string& cause) {
+    const auto known = flags_.find(character);
+    const bool marked = known != flags_.end() && (known->second & kIntegrityCheat);
+    const auto kept = causes_.find(character);
+    if (marked && kept != causes_.end() && kept->second["cause"].as_string() != kUnreadableSave) return false;
+    net::Json record = net::Json::Object();
+    record.set("by", kMarkRevision);
+    record.set("version", net::port_version());
+    record.set("cause", cause);
+    record.set("was", known == flags_.end() || known->second == kIntegrityUnknown ? "unknown" : known->second == kIntegrityClean ? "verified" : "modified");
+    causes_[character] = std::move(record);
+    flags_[character] |= kIntegrityCheat;
     return true;
+}
+
+bool IntegrityStore::mark_cheat(const std::string& character, const std::string& cause) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto known = flags_.find(character);
+    const bool fresh = known == flags_.end() || !(known->second & kIntegrityCheat);
+    if (mark(character, cause)) save();
+    return fresh;
+}
+
+std::string IntegrityStore::origin(const std::string& character) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto kept = causes_.find(character);
+    if (kept == causes_.end()) return {};
+    return kept->second["cause"].as_string() + ", version " + kept->second["version"].as_string();
 }
 
 bool IntegrityStore::observe_new(const std::string& character) {
@@ -238,8 +276,8 @@ bool IntegrityStore::observe_new(const std::string& character) {
 void IntegrityStore::mark_all_known_cheat() {
     std::lock_guard<std::mutex> lock(mutex_);
     bool changed = false;
-    for (auto& [id, flags] : flags_)
-        if (!(flags & kIntegrityCheat)) flags |= kIntegrityCheat, changed = true;
+    for (const auto& [id, flags] : flags_)
+        if (!(flags & kIntegrityCheat)) changed |= mark(id, kUnreadableSave);
     if (changed) save();
 }
 
@@ -255,8 +293,9 @@ void SessionTracker::say(const std::string& line) {
     if (reporter_) reporter_(line);
 }
 
-void SessionTracker::cheat_used() {
+void SessionTracker::cheat_used(const std::string& cause) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!cheated_) cause_ = cause;
     cheated_ = true;
 }
 
@@ -294,6 +333,7 @@ void SessionTracker::unreadable(const std::string& save, const std::string& prob
 
 void SessionTracker::saved(const std::string& save, std::optional<std::vector<SaveCharacter>> characters, const std::string& problem) {
     std::lock_guard<std::mutex> lock(mutex_);
+    store_.retry();
     if (!characters) {
         unreadable(save, problem);
         // Not understood: if a cheat ran, no character this PC vouched for can still be called clean.
@@ -330,7 +370,7 @@ void SessionTracker::mark_cheated(const std::vector<SaveCharacter>* before, cons
             for (const SaveCharacter& c : *before)
                 if (c.id == character.id) was = &c;
         if (was && was->fingerprint == character.fingerprint) continue;
-        if (!store_.mark_cheat(character.id)) continue;
+        if (!store_.mark_cheat(character.id, cause_)) continue;
         const std::string tag = "Integrity: character " + short_id(character.id);
         say(tag + (was ? " marked modified: a cheat took effect while this session changed it"
                        : " is new but not verified: it was created in a session where a cheat took effect"));

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <sstream>
 
+#include "aln_cheats.h"
 #include "runtime.h"
 #include "runtime_invasion.h"
 #include "runtime_unx.h"
@@ -49,12 +50,19 @@ aln::unx::SessionTracker* Tracker() {
     return g_tracker.get();
 }
 
-void CheatApplied() {
-    if (aln::unx::SessionTracker* tracker = Tracker()) {
-        const bool first = !tracker->cheated();
-        tracker->cheat_used();
-        if (first) std::printf("Integrity: a cheat took effect; the characters this session changes are marked\n");
-    }
+// The setting of the cheat a hook belongs to. The hooks of the F1 menu's one-shot actions serve several of them.
+const char* CauseOf(uint32_t cheats) {
+    for (const aln::cheats::CheatInfo& info : aln::cheats::kCheats)
+        if (cheats == aln::cheats::Bit(info.cheat)) return info.key;
+    return "menu_action";
+}
+
+void CheatApplied(uint32_t cheats) {
+    aln::unx::SessionTracker* tracker = Tracker();
+    if (!tracker || tracker->cheated()) return;
+    const char* cause = CauseOf(cheats);
+    tracker->cheat_used(cause);
+    std::printf("Integrity: a cheat took effect (%s); the characters this session changes are marked\n", cause);
 }
 
 int SessionCheated() {
@@ -125,13 +133,16 @@ const char* InvasionBlocker() {
 
 int FlagsOf(const std::string& character) {
     int flags;
+    std::string origin;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         flags = g_store ? g_store->flags(character) : -1;
+        if (g_store && flags > 0) origin = g_store->origin(character);
         g_login_flags = flags;
     }
-    const char* state = flags < 0 ? "unknown (this PC did not see it created)" : flags == 0 ? "verified" : "modified";
-    std::printf("Integrity: character %s is sent to the Worker as %s\n", aln::unx::short_id(character).c_str(), state);
+    std::string state = flags < 0 ? "unknown (this PC did not see it created)" : flags == 0 ? "verified" : "modified";
+    if (flags > 0) state += origin.empty() ? " (no cause recorded: version 0.3.0 kept none and also marked without a cheat)" : " (" + origin + ")";
+    std::printf("Integrity: character %s is sent to the Worker as %s\n", aln::unx::short_id(character).c_str(), state.c_str());
     return flags;
 }
 

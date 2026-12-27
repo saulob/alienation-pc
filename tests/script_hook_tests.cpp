@@ -2511,7 +2511,7 @@ std::string TakeNotice() {
 void TestInvasionHandler() {
   // Online Play is on: the cheat traps are locked, the invasion trap is not, and it never counts as a cheat.
   runtime_cheats_set_online(1);
-  aln::unx::set_cheat_listener([] { ++g_cheat_notes; });
+  aln::unx::set_cheat_listener([](uint32_t) { ++g_cheat_notes; });
   g_cheat_notes = 0;
   runtime_invasion_reset();
   InvasionVm vm;
@@ -2663,7 +2663,7 @@ void TestInvaderMission() {
 // The observed steps never change the stack or the instruction, and they count with Online play's cheat lock on.
 void TestInvasionObserved() {
   runtime_cheats_set_online(1);
-  aln::unx::set_cheat_listener([] { ++g_cheat_notes; });
+  aln::unx::set_cheat_listener([](uint32_t) { ++g_cheat_notes; });
   g_cheat_notes = 0;
   runtime_invasion_reset();
   InvasionVm vm;

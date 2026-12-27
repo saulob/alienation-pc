@@ -51,12 +51,16 @@ try {
     $targets = 'aln-issue26-shader-tests', 'aln-issue26-trace-tests', 'aln-spawn-loop-bound-tests --issue26', 'aln-gpu-crash-trace-tests --issue26'
     Check (($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "issue 26 has exactly its suites, on both platforms: $($names -join '|')"
     Check (@($issue.Suites | ForEach-Object { $_.Mutations } | Measure-Object -Sum).Sum -eq 76) 'and 38 counter-proofs on each'
-    $cmake = (Read-Text (Join-Path $root 'CMakeLists.txt')) + (Read-Text (Join-Path $root 'launcher\CMakeLists.txt'))
+    $cmake = (Read-Text (Join-Path $root 'CMakeLists.txt')) + (Read-Text (Join-Path $root 'launcher\CMakeLists.txt')) + (Read-Text (Join-Path $root 'gpu\CMakeLists.txt'))
     $gate = Read-Text (Join-Path $root 'tools\test.ps1')
     $linux = Read-Text (Join-Path $root 'tools\build.sh')
     $mutants = Read-Text (Join-Path $root 'tests\issue26_mutants.cmake')
     foreach ($number in (Read-IssueRegistry $registry).Keys) {
         foreach ($target in @((Get-RegisteredIssue $registry $number).Suites | ForEach-Object { $_.Target } | Select-Object -Unique)) {
+            if ($target -like 'server/*') {
+                Check ((Test-Path -LiteralPath (Join-Path $root $target)) -and $gate.Contains("'server\lobby (npm test)'") -and $linux.Contains('"test/*.test.js"')) "issue #${number}: $target is a Worker test of both full test runs"
+                continue
+            }
             Check ($cmake.Contains("add_executable($target ") -and $gate -match "(?:@\(|'exe' )'$target'" -and $linux -match "[( ]$target[ )]") "issue #${number}: $target is a CMake target of both full test runs"
         }
     }
@@ -145,7 +149,7 @@ try {
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
     $second = 'ALN-93LGF5', 'ALN-F7ALZY', 'ALN-SWWCCQ', 'ALN-DWGVBQ', 'ALN-YYXTWD'
     $third = 'ALN-NSELDD', 'ALN-C7FG6B', 'ALN-39TDJL', 'ALN-5SDHA5'
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory') + $second + $third) } | Sort-Object)
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery') + $second + $third) } | Sort-Object)
     Check ($tickets.Count -eq 6 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
@@ -311,6 +315,18 @@ try {
     foreach ($suite in $memory.Suites[0..1]) { Check ($suite.Mutations -gt 0 -and $suite.Mutations -eq $written[$suite.Target]) "$($suite.Target) counts every changed copy: $($suite.Mutations) of $($written[$suite.Target])" }
     $wrong = @(foreach ($suite in $memory.Suites[2..4]) { $from = @((Get-RegisteredIssue $registry 13).Suites; (Get-RegisteredIssue $registry 11).Suites) | Where-Object { $_.Target -eq $suite.Target } | Select-Object -First 1; if ($from.Mutations -ne $suite.Mutations) { $suite.Target } })
     Check ($wrong.Count -eq 0) "with every counter-proof of the issues' suites: $($wrong -join ', ')"
+
+    # --- the characters version 0.3.0 marked as modified
+    $marks = Get-RegisteredReport $reports 'characterintegrityrecovery'
+    $names = Get-SuiteNames $marks.Suites
+    $targets = 'aln-integrity-released-tests', 'aln-integrity-recovery-tests', 'aln-cheat-integrity-tests', 'aln-cheat-integrity-proof-tests', 'aln-script-hook-tests', 'aln-unx-tests',
+        'server/lobby/test/integrity.test.js', 'server/lobby/test/integrity_recovery.test.js', 'server/lobby/test/country_totals.test.js', 'server/lobby/test/worker_rollback.test.js'
+    Check ($marks.Name -ceq 'CharacterIntegrityRecovery' -and $marks.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "CharacterIntegrityRecovery has exactly its suites, on both platforms: $($names -join '|')"
+    $written = @{
+        'aln-integrity-recovery-tests' = [regex]::Matches((Read-Text (Join-Path $root 'tests\integrity_recovery_mutants.cmake')), '(?m)^switched\(').Count
+        'server/lobby/test/integrity_recovery.test.js' = [regex]::Matches((Read-Text (Join-Path $root 'server\lobby\test\integrity_recovery.test.js')), "(?m)^  \{ id: '").Count
+    }
+    foreach ($suite in $marks.Suites[1], $marks.Suites[7]) { Check ($suite.Mutations -gt 0 -and $suite.Mutations -eq $written[$suite.Target]) "$($suite.Target) counts every changed copy: $($suite.Mutations) of $($written[$suite.Target])" }
 
     $issue = Get-RegisteredIssue $registry 8
     $names = Get-SuiteNames $issue.Suites
