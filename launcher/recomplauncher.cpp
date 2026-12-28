@@ -199,7 +199,10 @@ RecompLauncherData RecompLauncherDataOf(const std::string& marker, const fs::pat
     } else if (Within(exe_dir, data)) {
         result.error = "RECOMPLAUNCHER_DATA is the program's folder or holds it: " + shown;
     } else {
-        result.root = data.lexically_normal();
+        // Resolved once here: the installer refuses destinations with a link in their path, and a link above the data
+        // folder is the system's or RecompLauncher's (Fedora Atomic's /home -> /var/home), not one the installer made.
+        const fs::path resolved = fs::canonical(data, ec);
+        result.root = ec ? data.lexically_normal() : resolved;
     }
     return result;
 }

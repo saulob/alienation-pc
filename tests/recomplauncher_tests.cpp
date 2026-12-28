@@ -98,9 +98,10 @@ void TestDataRootValidation(const fs::path& scratch) {
     fs::create_directories(release / "x");
     Write(scratch / "a-file", "x");
 
+    const fs::path real_data = fs::canonical(data);
     RecompLauncherData found = RecompLauncherDataOf("1", data, release);
-    CHECK(found.requested && found.error.empty() && found.root == data);
-    CHECK(RecompLauncherDataOf("1", release / "x" / ".." / "recompdata", release).root == data);
+    CHECK(found.requested && found.error.empty() && found.root == real_data);
+    CHECK(RecompLauncherDataOf("1", release / "x" / ".." / "recompdata", release).root == real_data);
     CHECK(!RecompLauncherDataOf("", data, release).requested);
     CHECK(!RecompLauncherDataOf("0", data, release).requested);
     CHECK(!RecompLauncherDataOf("true", data, release).requested);
@@ -121,6 +122,17 @@ void TestDataRootValidation(const fs::path& scratch) {
     fs::create_directory_symlink(release, scratch / "link-to-release", ec);
     CHECK(!ec && refused(scratch / "link-to-release", "program's folder"));
     if (!ec) CHECK(fs::remove(scratch / "link-to-release"));
+
+    // A link above the data folder (Fedora Atomic's /home -> /var/home) is resolved, so the installer's link checks
+    // on its destination folders pass.
+    fs::create_directory_symlink(release, scratch / "linked-home", ec);
+    if (!ec) {
+        const RecompLauncherData linked = RecompLauncherDataOf("1", scratch / "linked-home" / "recompdata", release);
+        CHECK(linked.error.empty() && linked.root == real_data);
+        CHECK(fs::remove(scratch / "linked-home"));
+    } else {
+        CHECK(!ec);
+    }
 #endif
 }
 
