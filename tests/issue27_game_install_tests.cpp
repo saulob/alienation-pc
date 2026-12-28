@@ -25,6 +25,7 @@
 #include "installed_files.h"
 #include "log_scrubber.h"
 #include "path_links.h"
+#include "recomplauncher.h"
 
 namespace issue27 {
 extern const std::vector<Mutant> Mutants0, Mutants1, Mutants2, Mutants3, Mutants4, Mutants5;
@@ -253,6 +254,81 @@ std::string LinkedSourceRefused(const Port& port) {
     LinkFolder(home.physical / "Downloads" / "game", home.physical / "Downloads" / "CUSA00062");
     const Outcome out = port.install({.source = home.physical / "Downloads" / "game", .roots = PortFolder(home)});
     return NotRefused(out, "source-link source-is-link");
+}
+
+// RecompLauncher's setup step as --aln-prepare runs it; empty when it succeeds, else what it printed.
+std::string Setup(const Home& home, const PrepareRequest& request, const DataPlace& data) {
+    if (data.root.empty()) {
+        return "setup: " + data.error;
+    }
+    const fs::path log = home.area.path / "setup.txt";
+    std::FILE* out = std::fopen(Utf8(log).c_str(), "wb");
+    if (!out) {
+        return "setup: no output file";
+    }
+    const int code = RunPrepare(request, DefaultGameRoots(data.root), [] { return false; }, out, Builds());
+    std::fclose(out);
+    return code == kPrepareOk ? std::string() : "setup: " + Read(log);
+}
+
+std::string LinkedRecompSetupInstalls(const Port& port) {
+    const Home home("recomp-setup");
+    const fs::path drive = home.area.path / "drive", own = PathFromUtf8("J\xC3\xB6gos de PS4") / "alienation data";
+    const fs::path program = home.area.path / "RecompLauncher" / "alienation", downloads = home.logical / "Downloads";
+    fs::create_directories(drive / own);
+    fs::create_directories(program);
+    LinkFolder(home.physical / "Game drive", drive);
+    Write(drive / own / "user" / "saves" / "slot1.sav", "progress");
+    NewPackage(home, GameFiles(Base()));
+    NewPackage(home, UpdateFiles(), "Update.pkg");
+    const PrepareRequest packages{downloads / "Alienation.pkg", downloads / "Update.pkg"};
+    const fs::path given = home.logical / "Game drive" / own;
+    if (std::string problem = Setup(home, packages, port.recomp_data(given, program)); !problem.empty()) {
+        return problem;
+    }
+    const GameRoots roots = DefaultGameRoots(drive / own);
+    const Files updated = Merged(GameFiles(Base()), UpdateFiles());
+    for (const std::string& problem : {InstalledProblem(roots, Base(), GameFiles(Base())), InstalledProblem(roots, Updated(), updated)}) {
+        if (!problem.empty()) {
+            return problem;
+        }
+    }
+    // RecompLauncher sets up again at every start.
+    if (std::string problem = Setup(home, packages, port.recomp_data(given, program)); !problem.empty()) {
+        return problem;
+    }
+    if (!Read(home.area.path / "setup.txt").ends_with("progress 1.00 Already installed\n")) {
+        return "installed again: " + Read(home.area.path / "setup.txt");
+    }
+    // The data folder given as a link itself, with the Korean game.
+    fs::create_directories(drive / "second");
+    LinkFolder(home.area.path / "data link", drive / "second");
+    WriteFolder(home.physical / "Downloads" / "CUSA04430", GameFiles(Korean()));
+    const DataPlace second = port.recomp_data(home.area.path / "data link", program);
+    if (std::string problem = Setup(home, {downloads / "CUSA04430", {}}, second); !problem.empty()) {
+        return problem;
+    }
+    if (std::string problem = InstalledProblem(DefaultGameRoots(drive / "second"), Korean(), GameFiles(Korean())); !problem.empty()) {
+        return problem;
+    }
+    if (Read(drive / own / "user" / "saves" / "slot1.sav") != "progress") {
+        return "the save changed";
+    }
+    return Contents(program).empty() ? "" : "the program's folder was written";
+}
+
+std::string RecompKeepsProgramFolder(const Port& port) {
+    const Home home("recomp-program");
+    const fs::path program = home.physical / "RecompLauncher" / "alienation", alias = home.area.path / "alias";
+    fs::create_directories(program);
+    LinkFolder(alias, program);
+    for (const fs::path& data : {program, program.parent_path(), home.logical / "RecompLauncher" / "alienation", alias}) {
+        const DataPlace found = port.recomp_data(data, program);
+        if (!found.root.empty() || found.error.find("program's folder") == std::string::npos) {
+            return "accepted " + Utf8(data.lexically_relative(home.area.path));
+        }
+    }
+    return {};
 }
 
 // The marker as versions up to 0.3.0 wrote it: it does not say which files the installer laid out.
@@ -847,6 +923,21 @@ std::string BindMountedOverlapRefused(const Port& port) {
     return NotRefused(port.install({.source = home.area.path / "games", .roots = PortFolder(home)}), kOverlap);
 }
 
+std::string DotsAfterALinkFollowTheDisk(const Port& port) {
+    const Home home("recomp-dots");
+    const fs::path drive = home.area.path / "drive", program = home.area.path / "RecompLauncher";
+    fs::create_directories(drive / "data");
+    fs::create_directories(program);
+    LinkFolder(home.physical / "Game drive", drive);
+    NewPackage(home, GameFiles(Base()));
+    // ".." after the link is the folder above the drive, not the one that holds the link.
+    const DataPlace data = port.recomp_data(home.logical / "Game drive" / ".." / "drive" / "data", program);
+    if (std::string problem = Setup(home, {home.logical / "Downloads" / "Alienation.pkg", {}}, data); !problem.empty()) {
+        return problem;
+    }
+    return InstalledProblem(DefaultGameRoots(drive / "data"), Base(), GameFiles(Base()));
+}
+
 std::string FullDiskIsNamed(const Port& port) {
     const Area area("full-disk");
     const Mount disk(area.path / "disk", 8);
@@ -865,6 +956,8 @@ std::string FullDiskIsNamed(const Port& port) {
 const Property kProperties[] = {
     {"a game behind a linked home folder installs", LinkedHomeInstalls},
     {"a data folder behind a linked home folder works", LinkedDataFolderWorks},
+    {"RecompLauncher's setup installs behind linked folders", LinkedRecompSetupInstalls},
+    {"RecompLauncher's data folder is never the program's", RecompKeepsProgramFolder},
     {"one folder on disk is one folder under every name", OneFolderUnderEveryName},
     {"an overlap hidden by a link is refused", HiddenOverlapRefused},
     {"a game folder that leads elsewhere is refused", RedirectedGameFolderRefused},
@@ -908,6 +1001,7 @@ const Property kProperties[] = {
     {"an AppImage keeps the game outside its mount", AppImageMountNotChosen},
     {"an AppImage in a read-only folder uses XDG_DATA_HOME", ReadOnlyAppImageUsesXdg},
     {"an overlap behind a bind mount is refused", BindMountedOverlapRefused},
+    {"a data folder named with .. after a link is the one on disk", DotsAfterALinkFollowTheDisk},
     {"a full disk is named", FullDiskIsNamed},
     {"a package in the game behind a bind mount is refused", PackageInGameBehindMountStays},
     {"a source that holds the port behind a bind mount is refused", PortInSourceBehindMountRefused},
@@ -2110,6 +2204,10 @@ void TestDiagnostics() {
 const CounterProof Proofs[] = {
     {"linked-ancestor-refused", "a game behind a linked home folder installs", "source-unresolved"},
     {"data-folder-link-kept", "a data folder behind a linked home folder works", "destination-link"},
+    {"recomp-data-link-kept", "RecompLauncher's setup installs behind linked folders", "cannot be used"},
+    {"recomp-program-folder-accepted", "RecompLauncher's data folder is never the program's", "accepted"},
+    {"recomp-program-compared-by-name", "RecompLauncher's data folder is never the program's", "accepted"},
+    {"destination-link-called-foreign-files", "a game folder that leads elsewhere is refused", "got foreign-files"},
     {"folders-compared-by-name", "one folder on disk is one folder under every name", "another folder"},
     {"overlap-compared-as-text", "an overlap hidden by a link is refused", "got installed"},
     {"redirected-game-folder-accepted", "a game folder that leads elsewhere is refused", "got installed"},
@@ -2160,6 +2258,7 @@ const CounterProof PlatformProofs[] = {
     {"appimage-mount-chosen", "an AppImage keeps the game outside its mount", ".mount_Aliena"},
     {"xdg-data-home-ignored", "an AppImage in a read-only folder uses XDG_DATA_HOME", ".local"},
     {"bind-mount-overlap-accepted", "an overlap behind a bind mount is refused", "got installed"},
+    {"recomp-dots-resolved-before-links", "a data folder named with .. after a link is the one on disk", "no finished game"},
     {"full-disk-not-named", "a full disk is named", "got prepare-failed"},
     {"inner-mount-root-ignored", "a package in the game behind a bind mount is refused", "got installed"},
     {"mount-names-not-decoded", "a package in the game behind a bind mount is refused", "got installed"},

@@ -1,6 +1,6 @@
 # Counter-proofs of issue #27 (mutants.cmake), written to the build folder: whole copies of the installer and of the code
-# that finds its folders. PART of PARTS spreads the copies over the files of one build; LINUX chooses between those
-# of code that only one of the platforms compiles.
+# that finds its folders, RecompLauncher's data folder among it. PART of PARTS spreads the copies over the files of one
+# build; LINUX chooses between those of code that only one of the platforms compiles.
 #   cmake -DSOURCE_DIR=... -DOUTPUT=... -DPART=0 -DPARTS=6 -DLINUX=ON -P issue27_mutants.cmake
 cmake_minimum_required(VERSION 3.20)
 include(${CMAKE_CURRENT_LIST_DIR}/mutants.cmake)
@@ -22,9 +22,25 @@ foreach(path path_links.h path_links.cpp paths.h paths.cpp install_source.h inst
     set(SOURCE "${installer}${SOURCE}")
 endforeach()
 
+# Of recomplauncher.cpp only the data folder check: the rest is the setup step and its C interface.
+read_source(launcher/recomplauncher.cpp recomp)
+function(cut text first last result)
+    string(FIND "${text}" "${first}" from)
+    string(FIND "${text}" "${last}" to)
+    if(from EQUAL -1 OR to LESS from)
+        message(FATAL_ERROR "recomplauncher.cpp: no part from '${first}' to '${last}'")
+    endif()
+    math(EXPR length "${to} - ${from}")
+    string(SUBSTRING "${text}" ${from} ${length} part)
+    set(${result} "${part}" PARENT_SCOPE)
+endfunction()
+cut("${recomp}" "fs::path Comparable(" "std::atomic<bool> g_cancel_requested" recomp_checks)
+cut("${recomp}" "RecompLauncherData RecompLauncherDataOf(" "RecompLauncherData RecompLauncherDataFromEnvironment(" recomp_data)
+string(APPEND SOURCE "namespace fs = std::filesystem;\nnamespace aln {\nnamespace {\n${recomp_checks}} // namespace\n${recomp_data}} // namespace aln\n")
+
 set(NAMESPACE aln)
 set(JOIN "::")
-set(NAMESPACES 12)
+set(NAMESPACES 13)
 set(AFTER_COPY "ISSUE27_API(Api_@NAME@, aln::@NAME@);\n")
 set(ENTRY "PortOf<Api_@NAME@>()")
 
@@ -51,6 +67,18 @@ installer_mutant(linked-ancestor-refused
 installer_mutant(data-folder-link-kept
     "    folder.root = PinnedRoot(folder.root);\n"
     "    ::MutationReached();\n")
+installer_mutant(recomp-data-link-kept
+    "result.root = PinnedRoot(data).lexically_normal();"
+    "result.root = ::MutationReached() ? data.lexically_normal() : fs::path();")
+installer_mutant(recomp-program-folder-accepted
+    "} else if (Within(exe_dir, data)) {"
+    "} else if (Within(exe_dir, data) && !::MutationReached()) {")
+installer_mutant(recomp-program-compared-by-name
+    "return (ec ? path : canonical).lexically_normal();"
+    "return ::MutationReached() ? path.lexically_normal() : canonical;")
+installer_mutant(destination-link-called-foreign-files
+    "return Refused(InstallStatus::kUnsafeDestination, reason, root);"
+    "return Refused(::MutationReached() ? InstallStatus::kForeignFolder : InstallStatus::kUnsafeDestination, reason, root);")
 installer_mutant(folders-compared-by-name
     "if (fs::equivalent(at, folder, ec) && !ec) {"
     "if (fs::equivalent(at, folder, ec) && !ec && !::MutationReached()) {")
@@ -222,6 +250,9 @@ if(LINUX)
     installer_mutant(full-disk-not-named
         "problem == PathProblem::kFull     ? InstallStatus::kNoSpace"
         "problem == PathProblem::kFull && !::MutationReached() ? InstallStatus::kNoSpace")
+    installer_mutant(recomp-dots-resolved-before-links
+        "result.root = PinnedRoot(data).lexically_normal();"
+        "result.root = PinnedRoot(::MutationReached() ? data.lexically_normal() : data).lexically_normal();")
 else()
     installer_mutant(nested-junction-followed
         "    const bool link = IsLinkOrJunction(path);"

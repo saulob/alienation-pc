@@ -281,7 +281,7 @@ set(ISSUE27_GENERATED ${CMAKE_BINARY_DIR}/generated/issue27)
 set(ISSUE27_SOURCES tests/issue27_mutants.cmake tests/mutants.cmake launcher/path_links.h launcher/path_links.cpp
     launcher/paths.h launcher/paths.cpp launcher/install_source.h launcher/install_source.cpp launcher/installed_files.h
     launcher/installed_files.cpp launcher/game_install.h launcher/game_install.cpp launcher/addon_install.h
-    launcher/addon_install.cpp)
+    launcher/addon_install.cpp launcher/recomplauncher.cpp)
 list(TRANSFORM ISSUE27_SOURCES PREPEND ${PROJECT_SOURCE_DIR}/)
 set(ISSUE27_MUTANTS)
 foreach(part RANGE 5)

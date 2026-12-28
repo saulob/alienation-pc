@@ -767,6 +767,7 @@ struct Port {
     Removal (*remove_addon)(const GameRoots&, std::string_view label);
     void (*clean_addon_staging)(const fs::path& dir);
     void (*tell_share_by)(std::function<fs::path(const fs::path&)>);
+    DataPlace (*recomp_data)(const fs::path& data, const fs::path& program_folder); // of RECOMPLAUNCHER_DATA
 };
 
 struct Mutant {
@@ -803,6 +804,9 @@ struct Mutant {
             return SPACE::RemoveAddon(roots, aln::kDlcTitleId, label);                                                \
         }                                                                                                             \
         static void CleanAddon(const std::filesystem::path& dir) { SPACE::CleanupAddonStaging(dir); }                 \
+        static auto Recomp(const std::filesystem::path& data, const std::filesystem::path& program) {                 \
+            return SPACE::RecompLauncherDataOf("1", data, program);                                                   \
+        }                                                                                                             \
         static void TellShareBy(std::function<std::filesystem::path(const std::filesystem::path&)> share) {           \
             SPACE::ShareRoot() = std::move(share);                                                                    \
         }                                                                                                             \
@@ -851,7 +855,11 @@ Port PortOf() {
                                removed.kept.empty() ? std::vector<fs::path>() : std::vector<fs::path>{removed.kept}};
             },
             [](const fs::path& dir) { Api::CleanAddon(dir); },
-            [](std::function<fs::path(const fs::path&)> share) { Api::TellShareBy(std::move(share)); }};
+            [](std::function<fs::path(const fs::path&)> share) { Api::TellShareBy(std::move(share)); },
+            [](const fs::path& data, const fs::path& program) {
+                const auto found = Api::Recomp(data, program);
+                return DataPlace{found.root, "RecompLauncher", found.error};
+            }};
 }
 
 // Empty when the build is installed: the files are the ones given, and the next start takes them as a finished game.

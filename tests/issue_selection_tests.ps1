@@ -133,6 +133,9 @@ try {
 
     # --- the bug reports, alone and together
     $reports = Join-Path $root 'tools\bugreports.json'
+    $rows = { param($suites) @($suites | ForEach-Object { "$($_.Platform) $($_.Target) $($_.Arguments -join ' ') $($_.Mutations) $($_.MinChecks)" }) -join '|' }
+    $expected = & $rows (Get-RegisteredIssue $registry 27).Suites
+    Check ((& $rows (Get-RegisteredIssue $registry 31).Suites) -eq $expected -and (& $rows (Get-RegisteredReport $reports 'pr32').Suites) -eq $expected) "PR32 and issue 31 run exactly the suites of issue 27: $expected"
     $facts = Read-Text (Join-Path $root 'tests\bugreports01_reports.h')
     $shaders = Read-Text (Join-Path $root 'tests\bugreports01_shader_tests.cpp')
     $generator = Read-Text (Join-Path $root 'tests\bugreports01_mutants.cmake')
@@ -149,7 +152,7 @@ try {
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
     $second = 'ALN-93LGF5', 'ALN-F7ALZY', 'ALN-SWWCCQ', 'ALN-DWGVBQ', 'ALN-YYXTWD'
     $third = 'ALN-NSELDD', 'ALN-C7FG6B', 'ALN-39TDJL', 'ALN-5SDHA5'
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'BugReports06', 'BugReports07', 'ALN-B2J5JN', 'ALN-M6M8EG', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery', 'CharacterIntegrityAmnesty', 'GameBuildParity', 'LeagueBuildParity') + $second + $third) } | Sort-Object)
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'BugReports06', 'BugReports07', 'ALN-B2J5JN', 'ALN-M6M8EG', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery', 'CharacterIntegrityAmnesty', 'GameBuildParity', 'LeagueBuildParity', 'PR32') + $second + $third) } | Sort-Object)
     Check ($tickets.Count -eq 6 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
