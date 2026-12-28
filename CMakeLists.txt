@@ -87,7 +87,7 @@ find_package(ZLIB REQUIRED)
 # The original UNX Global Matrix protocol and the per-character integrity bookkeeping (docs/UNX.md); pure C++, no game
 # or window.
 add_library(aln_unx STATIC src/unx/aes256.cpp src/unx/unx_value.cpp src/unx/unx_session.cpp src/unx/unx_router.cpp
-    src/unx/league_score.cpp src/unx/unx_integrity.cpp src/unx/save_preview.cpp src/score/np_score.cpp)
+    src/unx/league_score.cpp src/unx/unx_integrity.cpp src/unx/save_preview.cpp src/unx/save_heroes.cpp src/score/np_score.cpp)
 target_include_directories(aln_unx PUBLIC src)
 set_target_properties(aln_unx PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln_unx PRIVATE -Wall -Wextra)
@@ -127,6 +127,7 @@ set(ALN_RUNTIME_SOURCES
     src/runtime_rtc.c
     src/runtime_rwlock.c
     src/runtime_savedata.c
+    src/runtime_save_builds.cpp
     src/runtime_session_log.c
     src/runtime_sema.c
     src/runtime_services.c
@@ -137,6 +138,7 @@ set(ALN_RUNTIME_SOURCES
     src/script_hook.cpp
     src/online_status.c
     src/custom_value_guard.c
+    src/departed_player.c
     src/skip_intro.c
     src/ultrawide_camera.c
     src/aim_camera.cpp
@@ -280,7 +282,7 @@ target_include_directories(aln-bugreports02-phasing-tests PRIVATE tests gpu/shim
 add_executable(aln-bugreports06-original-tests EXCLUDE_FROM_ALL tests/bugreports06_original_tests.cpp)
 foreach(target aln-unx-assignments-tests aln-bugreports02-phasing-tests aln-bugreports06-original-tests)
     target_sources(${target} PRIVATE launcher/unx_assignments_script.c launcher/room_leave_script.c
-        launcher/league_row_script.c launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c
+        launcher/league_row_script.c launcher/build_parity_script.c launcher/script_copies.c launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c
         launcher/store_shortcut_script.c src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp
         src/guest_hook.c src/runtime_cheats.cpp)
     set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
@@ -866,7 +868,7 @@ add_custom_command(OUTPUT ${EFFECT_COUNTS_MUTANTS}
     COMMENT "Generating the counter-proofs of the effects' memory hooks"
     VERBATIM)
 add_executable(aln-effect-counts-tests EXCLUDE_FROM_ALL tests/effect_counts_tests.cpp ${EFFECT_COUNTS_MUTANTS}
-    src/effect_counts.cpp src/guest_hook.c src/aim_camera.cpp src/ultrawide_camera.c src/custom_value_guard.c
+    src/effect_counts.cpp src/guest_hook.c src/aim_camera.cpp src/ultrawide_camera.c src/custom_value_guard.c src/departed_player.c
     src/skip_intro.c src/exit_game.c src/online_status.c src/stepper_diag.c src/step_recovery.c src/script_hook.cpp src/runtime_hosting.cpp
     src/runtime_invasion.cpp src/runtime_cheats.cpp launcher/exit_game_script.c
     gpu/shim/aln_settings.cpp)
@@ -1133,6 +1135,23 @@ add_executable(aln-savedata-tests EXCLUDE_FROM_ALL tests/savedata_tests.c src/ru
 target_include_directories(aln-savedata-tests PRIVATE src)
 target_compile_definitions(aln-savedata-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_compile_options(aln-savedata-tests PRIVATE -Wall -Wextra -Werror)
+# Characters of builds that share one save folder (tools/test.ps1 -Filter GameBuildParity), on switched copies.
+set(SAVE_BUILDS_COPIES ${CMAKE_BINARY_DIR}/generated/save_builds)
+add_custom_command(OUTPUT ${SAVE_BUILDS_COPIES}/save_heroes.cpp ${SAVE_BUILDS_COPIES}/runtime_save_builds.cpp
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${SAVE_BUILDS_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/save_builds_mutants.cmake
+    DEPENDS tests/save_builds_mutants.cmake tests/switches.cmake tests/mutants.cmake src/unx/save_heroes.cpp
+            src/runtime_save_builds.cpp
+    COMMENT "Generating the save compatibility counter-proofs"
+    VERBATIM)
+add_executable(aln-save-builds-tests EXCLUDE_FROM_ALL tests/save_builds_tests.cpp ${SAVE_BUILDS_COPIES}/save_heroes.cpp
+    ${SAVE_BUILDS_COPIES}/runtime_save_builds.cpp src/unx/unx_integrity.cpp src/runtime_savedata.c src/runtime_file.c
+    $<$<BOOL:${WIN32}>:src/compat_win.c>)
+target_include_directories(aln-save-builds-tests PRIVATE src tests)
+set_target_properties(aln-save-builds-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-save-builds-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-save-builds-tests PRIVATE aln_net ZLIB::ZLIB
+    $<IF:$<BOOL:${WIN32}>,bcrypt;-pthread,Threads::Threads;${CMAKE_DL_LIBS}>)
 # ALN-VECBNJ: the stall watchdog over the real save data layer on a controlled clock (tools/test.ps1).
 add_executable(aln-stall-diag-tests EXCLUDE_FROM_ALL tests/stall_diag_tests.c src/boot_diagnostic.c
     src/runtime_savedata.c src/runtime_file.c $<$<BOOL:${WIN32}>:src/compat_win.c>)
@@ -1199,7 +1218,7 @@ add_custom_command(OUTPUT ${BUGREPORTS04_MUTANTS}
     COMMENT "Generating the BugReports04 counter-proofs"
     VERBATIM)
 add_executable(aln-bugreports04-xp-tests EXCLUDE_FROM_ALL tests/bugreports04_xp_tests.cpp ${BUGREPORTS04_MUTANTS}
-    launcher/unx_assignments_script.c launcher/room_leave_script.c launcher/league_row_script.c
+    launcher/unx_assignments_script.c launcher/room_leave_script.c launcher/league_row_script.c launcher/build_parity_script.c launcher/script_copies.c
     launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c
     launcher/store_shortcut_script.c src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp
     src/guest_hook.c src/runtime_cheats.cpp src/runtime_unx.cpp)
@@ -1223,7 +1242,7 @@ add_custom_command(OUTPUT ${BUGREPORTS07_COPIES}
     COMMENT "Generating the BugReports07 counter-proofs"
     VERBATIM)
 add_executable(aln-bugreports07-league-xp-tests EXCLUDE_FROM_ALL tests/bugreports07_league_xp_tests.cpp ${BUGREPORTS07_COPIES}
-    launcher/unx_assignments_script.c launcher/room_leave_script.c launcher/rankings_model.cpp
+    launcher/unx_assignments_script.c launcher/room_leave_script.c launcher/build_parity_script.c launcher/script_copies.c launcher/rankings_model.cpp
     launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c
     launcher/store_shortcut_script.c src/script_hook.cpp src/runtime_hosting.cpp
     src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp src/runtime_unx.cpp)
@@ -1232,6 +1251,57 @@ set_target_properties(aln-bugreports07-league-xp-tests PROPERTIES CXX_STANDARD 2
 target_compile_definitions(aln-bugreports07-league-xp-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(aln-bugreports07-league-xp-tests PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 target_link_libraries(aln-bugreports07-league-xp-tests PRIVATE aln_unx aln_net ZLIB::ZLIB $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+# What the older builds lack of 1.06 (tools/test.ps1 -Filter GameBuildParity, and LeagueBuildParity for the leagues alone):
+# their own scripts before and after launcher/build_parity_script.c, and one league of the three builds on a loopback lobby.
+set(BUILD_PARITY_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/build_parity_script.cpp)
+set(GAME_START_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/exit_game_stream.cpp)
+set(LEAGUE_NAMES_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/league_names.cpp)
+set(SCRIPT_COPIES_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/script_copies.cpp)
+set(MENU_LAYOUT_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/ultrawide_layout.cpp)
+set(ONLINE_VERSION_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/online_version.cpp)
+set(UNX_VALUE_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/unx_value.cpp)
+set(DEPARTED_PLAYER_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/departed_player.cpp)
+add_custom_command(OUTPUT ${BUILD_PARITY_COPY} ${GAME_START_COPY} ${LEAGUE_NAMES_COPY} ${SCRIPT_COPIES_COPY} ${MENU_LAYOUT_COPY} ${ONLINE_VERSION_COPY} ${UNX_VALUE_COPY} ${DEPARTED_PLAYER_COPY}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/generated/build_parity
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/generated/build_parity
+            -P ${CMAKE_SOURCE_DIR}/tests/build_parity_mutants.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/tests/build_parity_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/switches.cmake
+            ${CMAKE_SOURCE_DIR}/tests/mutants.cmake ${CMAKE_SOURCE_DIR}/launcher/build_parity_script.c
+            ${CMAKE_SOURCE_DIR}/launcher/exit_game_stream.cpp ${CMAKE_SOURCE_DIR}/launcher/league_names.c
+            ${CMAKE_SOURCE_DIR}/launcher/script_copies.c ${CMAKE_SOURCE_DIR}/launcher/script_copies.inc
+            ${CMAKE_SOURCE_DIR}/launcher/ultrawide_layout.cpp ${CMAKE_SOURCE_DIR}/src/net/online_version.cpp
+            ${CMAKE_SOURCE_DIR}/src/unx/unx_value.cpp ${CMAKE_SOURCE_DIR}/src/departed_player.c
+    COMMENT "Generating the build parity counter-proofs"
+    VERBATIM)
+add_custom_target(aln-build-parity-copy DEPENDS ${BUILD_PARITY_COPY} ${GAME_START_COPY} ${LEAGUE_NAMES_COPY} ${SCRIPT_COPIES_COPY} ${MENU_LAYOUT_COPY} ${ONLINE_VERSION_COPY} ${UNX_VALUE_COPY} ${DEPARTED_PLAYER_COPY})
+add_executable(aln-level-cap-tests EXCLUDE_FROM_ALL tests/level_cap_tests.cpp ${UNX_VALUE_COPY})
+target_link_libraries(aln-level-cap-tests PRIVATE aln_net)
+add_executable(aln-build-parity-tests EXCLUDE_FROM_ALL tests/build_parity_tests.cpp ${GAME_START_COPY} ${SCRIPT_COPIES_COPY} ${ONLINE_VERSION_COPY})
+target_compile_definitions(aln-build-parity-tests PRIVATE ALN_PORT_VERSION="${ALN_PORT_VERSION}")
+add_executable(aln-league-parity-tests EXCLUDE_FROM_ALL tests/league_parity_tests.cpp src/runtime_unx.cpp)
+add_executable(aln-build-parity-behaviour-tests EXCLUDE_FROM_ALL tests/build_parity_behaviour_tests.cpp ${LEAGUE_NAMES_COPY} launcher/text_fix.c launcher/text_fix_stream.cpp
+    src/step_recovery.c)
+add_executable(aln-six-difficulties-tests EXCLUDE_FROM_ALL tests/six_difficulties_tests.cpp ${MENU_LAYOUT_COPY}
+    launcher/controller_prompts_data.c launcher/resolution.c)
+foreach(target aln-build-parity-tests aln-build-parity-behaviour-tests aln-league-parity-tests aln-six-difficulties-tests aln-level-cap-tests)
+    target_sources(${target} PRIVATE ${BUILD_PARITY_COPY}
+        launcher/unx_assignments_script.c launcher/room_leave_script.c launcher/league_row_script.c launcher/exit_game_script.c
+        launcher/online_status_script.c launcher/ultrawide_script.c launcher/store_shortcut_script.c src/script_hook.cpp
+        src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp)
+    add_dependencies(${target} aln-build-parity-copy)
+    target_include_directories(${target} PRIVATE tests gpu/shim src launcher)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(${target} PRIVATE -Wall -Wextra)
+    target_link_libraries(${target} PRIVATE ZLIB::ZLIB)
+endforeach()
+target_link_libraries(aln-league-parity-tests PRIVATE aln_unx aln_net $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+add_executable(aln-departed-player-tests EXCLUDE_FROM_ALL tests/departed_player_tests.cpp ${DEPARTED_PLAYER_COPY} src/guest_hook.c)
+add_dependencies(aln-departed-player-tests aln-build-parity-copy)
+target_include_directories(aln-departed-player-tests PRIVATE tests gpu/shim src)
+set_target_properties(aln-departed-player-tests PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_definitions(aln-departed-player-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(aln-departed-player-tests PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 # Local co-op input: SDL3 virtual gamepads through libScePad and libSceUserService; no window, no physical controller.
 add_executable(aln-local-pad-tests EXCLUDE_FROM_ALL tests/local_pad_tests.c src/runtime_pad.c src/runtime_users.c)
 target_include_directories(aln-local-pad-tests PRIVATE src)

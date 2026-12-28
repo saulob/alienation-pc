@@ -18,7 +18,9 @@
 #include "aln_options_menu.h"
 #include "aln_options_shortcut.h"
 #include "aln_options_ui.h"
+#include "game_profile.h"
 #include "imgui.h"
+#include "online_settings.h"
 #include "options.h"
 #include "settings.h"
 #include "test_root_guard.h"
@@ -189,6 +191,15 @@ void TestPersistence() {
 
     const std::string summary = aln::SettingsSummary(aln::LauncherSettings(aln::PathFromUtf8(path)), nullptr, nullptr);
     CHECK(Contains(summary, "Options menu shortcut off"));
+}
+
+// The log names the protocol the build signs in with, whatever name the build is shown by.
+void TestLoggedProtocol() {
+    const aln::LauncherSettings settings(aln::PathFromUtf8(WriteSettings("online.ini", std::string(aln::kOnlineEnabledKey) + " = 1\n")));
+    for (const aln::GameBuild& build : aln::SupportedBuilds()) {
+        const int protocol = std::string{build.version} == "1.06" ? 1 : 2;
+        CHECK(Contains(aln::SettingsSummary(settings, &build, nullptr), "Online Play on, online protocol " + std::to_string(protocol)));
+    }
 }
 
 // The mouse has no launcher row yet, and is off by default: the video core reads its keys, and a launcher save keeps the lines.
@@ -934,6 +945,7 @@ int main(int argc, char** argv) {
     TestWiring();
     if (!g_failures) {
         TestPersistence();
+        TestLoggedProtocol();
         TestVisualDiagKey();
         TestMouseAimSettings();
     }

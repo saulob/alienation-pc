@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "aim_player.h"
@@ -1960,6 +1961,27 @@ extern "C" unsigned script_sites_apply(uint8_t *bytecode, size_t size, const Scr
     g_enemy_tag_const = build->enemy_tag_const;
     g_active = cheats;
     return cheats;
+}
+
+extern "C" int script_squad_sites_add(uint8_t *bytecode, size_t size, const ScriptBuild *build, size_t from) {
+    if (!bytecode || !build || !(g_active & SCRIPT_HOSTING_BIT) || from > size ||
+        from < size_t(build->code_base) + build->code_size)
+        return 0;
+    constexpr uint32_t kStore = 9;
+    const uint8_t *begin = bytecode + from, *end = bytecode + size;
+    std::vector<Trap> found;
+    for (const auto &[action, window] : {std::pair{SCRIPT_ACTION_HOSTING_SQUAD_PRIVATE, "0b001262ac392e0b021462ac392e"},
+                                         std::pair{SCRIPT_ACTION_HOSTING_SQUAD_FRIENDS, "0b0012a33c7ec90b0214a33c7ec9"},
+                                         std::pair{SCRIPT_ACTION_HOSTING_SQUAD_INVASION, "0b0012f98e98320b0214f98e9832"}}) {
+        const std::vector<uint8_t> bytes = Unhex(window);
+        const uint8_t *at = std::search(begin, end, bytes.begin(), bytes.end());
+        if (at == end || std::search(at + 1, end, bytes.begin(), bytes.end()) != end) return 0;
+        found.push_back({uint32_t(at - bytecode) - build->code_base + kStore, at[kStore], action, false});
+    }
+    for (const Trap &t : found) bytecode[build->code_base + t.offset] = SCRIPT_TRAP_OPCODE;
+    g_traps.insert(g_traps.end(), found.begin(), found.end());
+    std::sort(g_traps.begin(), g_traps.end(), [](const Trap &a, const Trap &b) { return a.offset < b.offset; });
+    return 1;
 }
 
 extern "C" unsigned script_owner_cheats(void) {

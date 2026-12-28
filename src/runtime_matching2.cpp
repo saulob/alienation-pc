@@ -793,7 +793,7 @@ void RoomGone(uint16_t event, uint8_t cause) {
 
 Json HelloBody() {
     const Settings& s = settings();
-    return net::hello_body(s.identity, s.online_id, s.game, true, true, s.config.lobby_visible, s.build);
+    return net::hello_body(s.identity, s.online_id, s.game, true, true, s.config.lobby_visible, s.build, s.simulation);
 }
 
 // ---- lobby messages ----
@@ -899,7 +899,7 @@ void OnResponse(const net::LobbyMessage& m) {
         if (m.code == "incompatible")
             std::printf("Online: room of another game build or online version (room %s, protocol %lld; this PC %s, protocol %d)\n",
                         m.body["build"].as_string().c_str(), (long long)m.body["online_protocol"].as_int(),
-                        settings().build.c_str(), net::kOnlineProtocolVersion);
+                        settings().build.c_str(), net::online_protocol(settings().build, settings().simulation));
     }
     Complete(p, error, block, data);
 }

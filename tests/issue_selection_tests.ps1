@@ -149,7 +149,7 @@ try {
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
     $second = 'ALN-93LGF5', 'ALN-F7ALZY', 'ALN-SWWCCQ', 'ALN-DWGVBQ', 'ALN-YYXTWD'
     $third = 'ALN-NSELDD', 'ALN-C7FG6B', 'ALN-39TDJL', 'ALN-5SDHA5'
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'BugReports06', 'BugReports07', 'ALN-B2J5JN', 'ALN-M6M8EG', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery', 'CharacterIntegrityAmnesty') + $second + $third) } | Sort-Object)
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'BugReports06', 'BugReports07', 'ALN-B2J5JN', 'ALN-M6M8EG', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery', 'CharacterIntegrityAmnesty', 'GameBuildParity', 'LeagueBuildParity') + $second + $third) } | Sort-Object)
     Check ($tickets.Count -eq 6 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
@@ -334,6 +334,44 @@ try {
         Check ($rows -gt 0 -and $whole.Suites[1].Mutations -eq $rows) "and of the client: $($whole.Suites[1].Mutations) of $rows"
         $rows = [regex]::Matches((Read-Text (Join-Path $root 'tests\bugreports07_launcher_tests.cpp')), '\{"launcher-[a-z-]+", "').Count
         Check ($rows -gt 0 -and $whole.Suites[2].Target -ceq $page -and $whole.Suites[2].Mutations -eq $rows) "and of the launcher's page: $($whole.Suites[2].Mutations) of $rows"
+    }
+
+    # --- what the older builds lack of 1.06
+    $league = 'server/lobby/test/league_build_parity.test.js', 'aln-league-parity-tests', 'aln-bugreports07-league-xp-tests'
+    $also = 'aln-unx-assignments-tests', 'aln-bugreports04-xp-tests', 'aln-bugreports02-phasing-tests', 'aln-bugreports06-original-tests', 'aln-rankings-tests', 'aln-text-fix-tests', 'aln-save-builds-tests', 'aln-savedata-tests', 'aln-integrity-released-tests', 'aln-online-view-tests', 'aln-options-shortcut-tests'
+    $signingIn = @{ GameBuildParity = $league[1..2] + $also[1]; LeagueBuildParity = $league[1..2] }
+    $parity = @{ GameBuildParity = @('aln-build-parity-tests', 'aln-build-parity-behaviour-tests', 'aln-six-difficulties-tests', 'aln-level-cap-tests', 'aln-departed-player-tests', 'server/lobby/test/level_cap.test.js') + $league + $also; LeagueBuildParity = $league }
+    # The name of a changed copy: letters and digits, with single dots, hyphens and underscores between them.
+    $id = '[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*'
+    $rows = @{
+        'aln-build-parity-tests' = 'tests\build_parity_tests.cpp', "(?m)^    \{`"($id)`", `"[^\n{]*, \d{1,2}\},"
+        'aln-build-parity-behaviour-tests' = 'tests\build_parity_behaviour_tests.cpp', "(?m)^    \{`"($id)`", `"[^\n{]*, \d{1,2}\},"
+        'aln-six-difficulties-tests' = 'tests\six_difficulties_tests.cpp', "(?m)^    \{`"($id)`", `"[^\n]*, \d{1,2}\},"
+        'aln-level-cap-tests' = 'tests\level_cap_tests.cpp', "(?m)^    \{`"($id)`", `"[^\n]*, \d{1,2}\},"
+        'aln-departed-player-tests' = 'tests\departed_player_tests.cpp', "(?m)^    \{`"($id)`", `"[^\n]*, \d{1,2}\},"
+        'server/lobby/test/level_cap.test.js' = 'server\lobby\test\level_cap.test.js', "(?m)^  \{ id: '($id)'"
+        'aln-save-builds-tests' = 'tests\save_builds_tests.cpp', "(?m)^    \{`"($id)`", [A-Za-z]+, `"[^\n]*`"\},"
+        'aln-league-parity-tests' = 'tests\league_parity_tests.cpp', "(?m)^    \{`"($id)`", `"[^\n]*, \d{1,2}\},"
+        'server/lobby/test/league_build_parity.test.js' = 'server\lobby\test\league_build_parity.test.js', "(?m)^  \{ id: '($id)'"
+    }
+    foreach ($case in @(@('a.dot', 1), @('a-hyphen', 1), @('an_underscore', 1), @('300-vertices', 1), @('1.06', 1), @('A-b_c.D-9', 1), @('', 0), @('a space', 0), @('-first', 0), @('last.', 0), @('two--hyphens', 0), @('a:colon', 0), @('a*', 0))) {
+        Check ([regex]::Matches("    {`"$($case[0])`", `"what is seen`", 12},`n", $rows['aln-build-parity-tests'][1]).Count -eq $case[1]) "'$($case[0])' counts $($case[1]) times as the name of a changed copy"
+    }
+    foreach ($line in '    {"no-property", "what is seen"},', '    {"no-symptom", 12},', '    {"open", "what is seen", 12', '    // {"left-out", "what is seen", 12},') { Check (-not [regex]::IsMatch("$line`n", $rows['aln-build-parity-tests'][1])) "an incomplete row counts for nothing: $line" }
+    $written = @{}
+    foreach ($target in $rows.Keys) {
+        $file, $pattern = $rows[$target]
+        $ids = @([regex]::Matches((Read-Text (Join-Path $root $file)), $pattern) | ForEach-Object { $_.Groups[1].Value })
+        $written[$target] = $ids.Count
+        $twice = @($ids | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+        Check ($ids.Count -gt 0 -and $twice.Count -eq 0) "$file names every changed copy once: $($twice -join ', ')"
+    }
+    foreach ($name in $parity.Keys) {
+        $whole = Get-RegisteredReport $reports $name.ToLowerInvariant()
+        $names = Get-SuiteNames $whole.Suites
+        Check ($whole.Name -ceq $name -and $whole.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $parity[$name]) { "$platform $target" } }) -join '|')) "$name has exactly its suites, on both platforms: $($names -join '|')"
+        Check ((@($whole.Suites | Where-Object { $_.Lobby } | ForEach-Object { $_.Target } | Select-Object -Unique) -join '|') -ceq ($signingIn[$name] -join '|')) 'those that sign in get a lobby of their own'
+        foreach ($suite in $whole.Suites | Where-Object { $written.ContainsKey($_.Target) }) { Check ($suite.Mutations -gt 0 -and $suite.Mutations -eq $written[$suite.Target]) "$($suite.Target) counts every changed copy: $($suite.Mutations) of $($written[$suite.Target])" }
     }
 
     # --- the effects' counters on pages of their own (PR #30)

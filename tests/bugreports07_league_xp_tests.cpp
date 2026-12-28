@@ -628,17 +628,20 @@ void TestOriginalRows() {
     }
 }
 
-/// The scripts of CUSA00062 1.00 and CUSA04430 switch their League screens off themselves; 1.06 has no such switch.
-void TestLeagueSwitch(const std::string& build, const std::vector<uint8_t>& block) {
+/// The scripts of CUSA00062 1.00 and CUSA04430 switch their League screens off themselves and the port switches them on;
+/// 1.06 has no such switch.
+void TestLeagueSwitch(const std::string& build, const std::vector<uint8_t>& block, bool patched) {
     const uint32_t code = Get32(&block.at(0x14)), size = Get32(&block.at(0x18)), enable_league = 0x59895bdd;
-    int off = 0, other = 0;
+    int on = 0, off = 0, other = 0;
     for (uint32_t at = 3; at + 5 <= size; ++at) {
         const uint8_t* op = &block[code + at];
         if (*op != 0x14 || Get32(op + 1) != enable_league) continue;
-        const bool is_false = op[-1] == 0x03 || (op[-3] == 0x03 && op[-2] == 0x0b && op[-1] == 0x01);
-        ++(is_false ? off : other);
+        const uint8_t value = op[-2] == 0x0b && op[-1] == 0x01 ? op[-3] : op[-1];
+        ++(value == 0x04 ? on : value == 0x03 ? off : other);
     }
-    CHECK_SEEN(other == 0 && off == (build == "CUSA00062-1.06" ? 0 : 1), std::to_string(off) + " times off, " + std::to_string(other) + " otherwise");
+    const int there = build == "CUSA00062-1.06" ? 0 : 1;
+    CHECK_SEEN(other == 0 && on == (patched ? there : 0) && off == (patched ? 0 : there),
+               std::to_string(on) + " times on, " + std::to_string(off) + " times off, " + std::to_string(other) + " otherwise");
 }
 
 // Each client with each Worker: the text of the report's four players.
@@ -821,7 +824,7 @@ int main() {
                 const bool loaded = LoadBlock(build, block) && (!patched || PatchAll(build, block, true));
                 CHECK_SEEN(loaded, "no script block of this build in game/prepared, or a patch does not apply");
                 if (!loaded) continue;
-                TestLeagueSwitch(build, block);
+                TestLeagueSwitch(build, block, patched);
                 if (!patched) g_screens.push_back(std::make_unique<RowScreen>(i, *g_formatters[size_t(i)]));
                 else g_screens.at(size_t(i))->Scripts(block);
                 screens.push_back({build, *g_formatters[size_t(i)], LeagueRow(RowSites[i], std::move(block), *g_formatters[size_t(i)])});

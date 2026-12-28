@@ -30,6 +30,8 @@
 #include "exit_game.h"
 #include "online_status.h"
 #include "custom_value_guard.h"
+#include "departed_player.h"
+#include "build_parity_script.h"
 #include "exit_game_stream.h"
 #include "text_fix.h"
 #include "controller_prompts.h"
@@ -71,6 +73,7 @@ static const AlnResolution *render_resolution=&aln_resolutions[0];
 static const AlnAspectRatio *aspect_ratio=&aln_aspect_ratios[0];
 static AlnResolution render_target;
 static int xbox_menu_layout;
+static int menu_texts_installed;
 static size_t page_size;
 typedef struct { uint64_t base, size, init, tls_address, tls_memsz, tls_filesz, tls_module; } LinkedModule;
 static LinkedModule modules[16];
@@ -462,8 +465,12 @@ static void install_ultrawide_layout(const char *app0, const char *build_key, co
     aln_ultrawide_menu_screen_install(app0, build_key, width, height, screen, sizeof(screen));
     if (!(patches->applied & ALN_SCRIPT_ULTRAWIDE))
         snprintf(detail, sizeof(detail), "menu backgrounds unchanged: %s", patches->ultrawide);
-    else if (aln_ultrawide_layout_install(app0, build_key, width, height, xbox_menu_layout, detail, sizeof(detail)) < 0)
-        snprintf(detail + strlen(detail), sizeof(detail) - strlen(detail), " (menu backgrounds unchanged)");
+    else {
+        int boxes = (patches->applied & ALN_SCRIPT_DIFFICULTIES ? ALN_LAYOUT_DIFFICULTIES : 0) |
+                    (patches->applied & ALN_SCRIPT_STATUS ? ALN_LAYOUT_STATUS : 0);
+        if (aln_menu_layout_install(app0, build_key, width, height, xbox_menu_layout, &boxes, detail, sizeof(detail)) < 0)
+            snprintf(detail + strlen(detail), sizeof(detail) - strlen(detail), " (menu backgrounds unchanged)");
+    }
     printf("True Ultrawide: %dx%d, aspect %.3f: %s; %s\n", width,
            height, aln_ultrawide_aspect(width, height), screen, detail);
 }
@@ -487,11 +494,30 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
     const int ultrawide = ultrawide_key && aln_ultrawide_active(render_target.width, render_target.height);
     if (ultrawide) wanted |= ALN_SCRIPT_ULTRAWIDE;
     video_side_fill_enable(ultrawide);
-    wanted |= ALN_SCRIPT_STORE_SHORTCUT | ALN_SCRIPT_UNX_EVENT | ALN_SCRIPT_AIM;
+    wanted |= ALN_SCRIPT_STORE_SHORTCUT | ALN_SCRIPT_UNX_EVENT | ALN_SCRIPT_AIM | ALN_SCRIPT_OFFICIAL_FIXES;
     if (unx_assignments_early) wanted |= ALN_SCRIPT_UNX_ASSIGNMENTS;
-    if (online) wanted |= ALN_SCRIPT_ROOM_LEAVE | ALN_SCRIPT_STALE_MISSIONS | ALN_SCRIPT_LEAGUE_ROW;
+    if (online) wanted |= ALN_SCRIPT_ROOM_LEAVE | ALN_SCRIPT_STALE_MISSIONS | ALN_SCRIPT_LEAGUE_ROW | ALN_SCRIPT_LEAGUES;
+    /* What draws in new places goes in only with them, and what says new words only with the words. */
+    char places[160] = "";
+    const int difficulties = build_parity_wants(build_key, PARITY_DIFFICULTIES), status = build_parity_wants(build_key, PARITY_STATUS);
+    int boxes = (difficulties ? ALN_LAYOUT_DIFFICULTIES : 0) | (status ? ALN_LAYOUT_STATUS : 0);
+    if (boxes) aln_menu_layout_install(app0, build_key, 0, 0, xbox_menu_layout, &boxes, places, sizeof(places));
+    if (boxes & ALN_LAYOUT_DIFFICULTIES) wanted |= ALN_SCRIPT_DIFFICULTIES;
+    if (boxes & ALN_LAYOUT_STATUS) wanted |= ALN_SCRIPT_STATUS;
+    const int squads = online && build_parity_wants(build_key, PARITY_SQUADS);
+    if (squads && menu_texts_installed) wanted |= ALN_SCRIPT_SQUADS;
     AlnScriptPatches patches;
     aln_script_stream_install(app0, build_key, wanted, &patches);
+    runtime_online_scripts_ready((patches.applied & ALN_SCRIPT_OFFICIAL_FIXES) != 0, (patches.applied & ALN_SCRIPT_DIFFICULTIES) != 0);
+    if (difficulties)
+        printf("Difficulty levels: %s%s\n", patches.applied & ALN_SCRIPT_DIFFICULTIES ? "" : "three: ",
+               wanted & ALN_SCRIPT_DIFFICULTIES ? patches.difficulties : places);
+    if (status)
+        printf("Status page counters: %s%s\n", patches.applied & ALN_SCRIPT_STATUS ? "" : "unavailable: ",
+               wanted & ALN_SCRIPT_STATUS ? patches.status : places);
+    if (squads)
+        printf("Squads: %s%s\n", patches.applied & ALN_SCRIPT_SQUADS ? "" : "made with a mission only: ",
+               wanted & ALN_SCRIPT_SQUADS ? patches.squads : "their words are missing");
     aim_observer_set((patches.applied & ALN_SCRIPT_AIM) != 0);
     printf("Mouse: player position %s\n", patches.applied & ALN_SCRIPT_AIM ? "read from the player script" : "unavailable");
     if (wanted & ALN_SCRIPT_MISSION)
@@ -506,6 +532,9 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
                patches.stale_missions);
     if (wanted & ALN_SCRIPT_LEAGUE_ROW)
         printf("League rows: %s%s\n", patches.applied & ALN_SCRIPT_LEAGUE_ROW ? "" : "unavailable: ", patches.league_row);
+    if (wanted & ALN_SCRIPT_LEAGUES)
+        printf("Leagues: %s%s\n", patches.applied & ALN_SCRIPT_LEAGUES ? "" : "unavailable: ", patches.leagues);
+    printf("Official fixes: %s%s\n", patches.applied & ALN_SCRIPT_OFFICIAL_FIXES ? "" : "unavailable: ", patches.official_fixes);
     if (!unx_assignments_early)
         printf("UNX Assignments: early unlock off; the game's own World Level 2 requirement is kept\n");
     else if (patches.applied & ALN_SCRIPT_UNX_ASSIGNMENTS)
@@ -765,6 +794,7 @@ int main(int argc, char **argv) {
                 printf("Controller prompts: Xbox unavailable (%s)\n",prompts_detail);
             char text_detail[160]="";
             const int fixed=aln_text_fix_install(app0,build_key,text_detail,sizeof(text_detail));
+            menu_texts_installed=fixed>0;
             if (fixed>0) printf("Text fixes: %s\n",text_detail);
             else if (fixed<0) printf("Text fixes: unavailable (%s)\n",text_detail);
         }
@@ -772,6 +802,8 @@ int main(int argc, char **argv) {
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0);
         if (sfo_value(sfo,"INSTALL_DIR_SAVEDATA",id,sizeof(id),NULL) || sfo_value(sfo,"TITLE_ID",id,sizeof(id),NULL))
             runtime_savedata_configure(id);
+        runtime_savedata_set_build(known_build ? build_key : NULL);
+        runtime_save_builds_configure(known_build ? build_key : NULL);
         trophy_runtime_configure(app0, user_dir ? user_dir : "user");
     }
     if (!check_imports) runtime_online_configure(settings_file, user_dir ? user_dir : "user", known_build ? build_key : NULL);
@@ -903,8 +935,9 @@ int main(int argc, char **argv) {
     const size_t custom_value_bytes = known_build ? aln_custom_value_guard_stub_bytes() : 0;
     const size_t aim_camera_bytes = known_build ? aim_camera_stub_bytes() : 0;
     const size_t effect_count_bytes = known_build ? effect_counts_stub_bytes() : 0;
+    const size_t departed_bytes = known_build ? departed_player_stub_bytes(build_key) : 0;
     const size_t all_hook_bytes = skip_intro_bytes + exit_game_bytes + status_bytes + stepper_bytes + cheat_bytes +
-        ultrawide_camera_bytes + custom_value_bytes + aim_camera_bytes + effect_count_bytes;
+        ultrawide_camera_bytes + custom_value_bytes + aim_camera_bytes + effect_count_bytes + departed_bytes;
     const size_t hook_bytes = all_hook_bytes ? round_page(all_hook_bytes) : 0;
     /* The hook stubs follow the image, within a jump of it. */
     image = allocate(round_page(size) + hook_bytes);
@@ -1080,6 +1113,12 @@ int main(int argc, char **argv) {
         effect_counts_install(image,!segments[0].address && (segments[0].flags & 1) ? segments[0].size : size,
             image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes+ultrawide_camera_bytes+
             custom_value_bytes+aim_camera_bytes,effect_count_bytes,alngpu_write_new_buffer,alngpu_note_own_pages);
+    if (departed_bytes) {
+        const char *why = "";
+        if (departed_player_install(image,size,build_key,image+round_page(size)+all_hook_bytes-departed_bytes,departed_bytes,&why))
+            printf("Players who leave: their entries are taken out of the list of remote objects, as in 1.06 (%s)\n",build_key);
+        else printf("Players who leave: their entries stay in the list of remote objects for %s: %s\n",build_key,why);
+    }
     runtime_cheats_log_state();
     if (known_build)
         stepper_diag_install(image,size,build_key,game_build.label,

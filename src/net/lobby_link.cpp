@@ -25,7 +25,7 @@ std::string Envelope(const std::string& op, uint32_t seq, Json body) {
 } // namespace
 
 Json hello_body(const Identity& identity, const std::string& name, const std::string& game, bool presence, bool relay,
-                bool lobby_visible, const std::string& build) {
+                bool lobby_visible, const std::string& build, Simulation simulation) {
     Json h = Json::Object();
     h.set("proto", kLobbyProtocol);
     h.set("game", game);
@@ -33,7 +33,7 @@ Json hello_body(const Identity& identity, const std::string& name, const std::st
     h.set("secret", identity.secret);
     h.set("name", name);
     h.set("presence", presence);
-    h.set("online_protocol", kOnlineProtocolVersion);
+    h.set("online_protocol", online_protocol(build, simulation));
     h.set("version", port_version());
     h.set("platform", host_platform());
     if (!build.empty()) h.set("build", build);

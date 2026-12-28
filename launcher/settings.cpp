@@ -478,7 +478,7 @@ std::string SettingsSummary(const LauncherSettings& settings, const GameBuild* b
     net::OnlineConfig online = ReadOnlineConfig(settings.file());
     net::apply_environment(online);
     line(!online.enabled ? std::string("Online Play off")
-                         : "Online Play on, online protocol " + std::to_string(net::kOnlineProtocolVersion) +
+                         : "Online Play on, online protocol " + std::to_string(net::online_protocol(build ? build->folder : "")) +
                                (online.lobby == net::kDefaultLobbyUrl ? std::string() : ", lobby override " + online.lobby) +
                                ", cheats locked for Online Play");
     line(std::string("Controller prompts ") + AlnPromptStyleLabel(aln_controller_prompts_style(Utf8(settings.file()).c_str())));

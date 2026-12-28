@@ -85,6 +85,13 @@ Only the same game build plays together: CUSA00062 1.00 (EUR), CUSA00062 1.06 (E
 (ASIA/KR) never meet each other, because the game's lockstep simulation needs the same executable on every PC. A complete 1.06
 package runs as CUSA00062 1.06 (same executable and game data).
 
+CUSA00062 1.00 and CUSA04430 also need the same port generation: since the port gives them the difficulty levels and
+corrections of 1.06, the same mission has other enemies than with v0.3.0 or earlier. These two builds therefore report online
+protocol 2 and do not meet players of an earlier port version, who are shown as **Incompatible**. The number says what is
+really in place: 3 when only the corrections could be installed, 4 when only the difficulty levels, and 1 when neither, which is
+the unchanged game of v0.3.0. The link to the lobby therefore starts after the scripts were patched. CUSA00062 1.06 keeps
+protocol 1 and plays with v0.3.0. The lobby service lets only equal numbers meet and needs no change.
+
 ## Bug reports
 
 The launcher's Bug Report page sends a report only when the player presses Send report (`incident.file` on a short lobby
@@ -192,14 +199,16 @@ How the game holds them (Stated bytecode, all three builds; `tests/hosting_stati
 - The player's last choice is the screen's saved options (`menu_mission_select`, `savedata`: `is_private`, `friends_only`,
   `invasion_allowed`, written by the game when the player changes an option). Each time the screen opens it copies them into the
   selected mission, with invasion off when there is no saved value, and then clears invasion for a private mission itself.
-- The squad the screen creates through `stop_scan` (1.06 and KR; 1.00 has no such path and creates the room from the selected
-  mission) builds its message from the saved options, the room's attributes then come from that message.
+- The squad the screen creates through `stop_scan` builds its message from the saved options, the room's attributes then come from
+  that message. 1.06 and KR have this path; 1.00 gets it from the port (docs/BUILD_PARITY.md), without a change of the room, the
+  protocol or the lobby service.
 - The invasion switch row is built only when `Data.game_mode == 'normal'`, so Hardcore has no switch.
 
 What is trapped (`kHostingSites` in `src/script_hook.cpp`, group `SCRIPT_HOSTING_BIT`, same trap mechanism and loader walk
 neutrality as the other script hooks): the three stores of the restore, the three stores of the squad message and the stores of
 the player's own change (four visibility stores, one invasion store). Counts per build: 1.00 has 8 sites, 1.06 and the Asian
-build 11. The group is installed only when a preference is not Use Game Setting, and only when every site verifies exactly.
+build 11. The three stores of the squad message the port adds to 1.00 are found in that code after it is written and trapped too, all or
+none (`script_squad_sites_add`). The group is installed only when a preference is not Use Game Setting, and only when every site verifies exactly.
 
 When the preferences are applied: at the mission screen's restore and at the squad message, until the player changes that
 option in the game. The first change of visibility (or of invasion) in the game marks it as the player's own for the rest of the
@@ -819,6 +828,8 @@ League XP above 2,147,483,647, up to 9,007,199,254,740,991, is shown whole once 
 and a client newer than 0.3.0. Either side may be updated first; with an older one the capped number is shown as before. The
 limit of a single mission stays 2,147,483,647 XP. There is no migration, and rolling the Worker back only brings the capped number
 back (docs/UNX.md).
+The League screens of CUSA00062 1.00 and CUSA04430 are opened by the client alone: no Worker change, no migration and no order of
+updates ([BUILD_PARITY.md](BUILD_PARITY.md)).
 ALN-8SBSF3 needs the 0.3.0 Worker first: it accepts room world 0 and corrects rooms created by 0.2.2 launchers from
 attribute 0x4f, so their World Level 1 squads stop requiring World Level 2.
 

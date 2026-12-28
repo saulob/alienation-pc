@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -12,6 +13,7 @@
 #include "runtime_invasion.h"
 #include "runtime_unx.h"
 #include "unx/cheat_listener.h"
+#include "unx/save_heroes.h"
 #include "unx/save_preview.h"
 #include "unx/unx_integrity.h"
 
@@ -42,7 +44,9 @@ std::optional<std::vector<aln::unx::SaveCharacter>> ReadCharacters(const char* h
         problem = bytes.empty() ? "the file is empty" : "the file is too large";
         return std::nullopt;
     }
-    return aln::unx::parse_save(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &problem);
+    std::ifstream beside(std::filesystem::path(host) / aln::unx::kHeroesFile, std::ios::binary);
+    const std::vector<uint8_t> heroes{std::istreambuf_iterator<char>(beside), std::istreambuf_iterator<char>()};
+    return aln::unx::stored_characters({bytes.begin(), bytes.end()}, heroes, &problem);
 }
 
 aln::unx::SessionTracker* Tracker() {

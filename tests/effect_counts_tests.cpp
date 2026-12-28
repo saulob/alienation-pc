@@ -12,6 +12,7 @@
 #include "aln_settings.h"
 #include "aln_write_through_stats.h"
 #include "custom_value_guard.h"
+#include "departed_player.h"
 #include "effect_counts_image.h"
 #include "exit_game.h"
 #include "issue26_check.h"
@@ -635,6 +636,7 @@ void TestOtherHooks(const Image& image, const char* build, bool recovery) {
         {"mouse aiming (PR #29)", aim_camera_stub_bytes(), [&](auto* at, auto size, auto* stubs, auto room) { return aim_camera_install(at, size, build, stubs, room); }},
         {"True Ultrawide", ultrawide_camera_stub_bytes(), [&](auto* at, auto size, auto* stubs, auto room) { return ultrawide_camera_install(at, size, build, 1.1, stubs, room); }},
         {"custom value guard", aln_custom_value_guard_stub_bytes(), [&](auto* at, auto size, auto* stubs, auto room) { return aln_custom_value_guard_install(at, size, build, stubs, room); }},
+        {"players who leave", departed_player_stub_bytes(build), [&](auto* at, auto size, auto* stubs, auto room) { const char* why = ""; return departed_player_install(at, size, build, stubs, room, &why) == (room != 0) ? 1 : 0; }},
         {"skip intro", skip_intro_stub_bytes(), [&](auto* at, auto size, auto* stubs, auto room) { return skip_intro_install(at, size, build, stubs, room); }},
         {"exit game", exit_game_stub_bytes(), [&](auto* at, auto size, auto* stubs, auto room) { return exit_game_install(at, size, exit_game_site(build), stubs, room); }},
         {"online status", online_status_stub_bytes(), [&](auto* at, auto size, auto* stubs, auto room) { return online_status_install(at, size, build, [] { return 0; }, stubs, room); }},

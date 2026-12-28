@@ -77,11 +77,15 @@ launcher's Leagues tab.
 | Build | In-game League screens | Why |
 |---|---|---|
 | CUSA00062 1.06 | available: the League tab of the rankings and the screen after a mission, while signed in to the online services | no switch in the scripts; the update's patch notes list leagues as added |
-| CUSA00062 1.00 | present, not reachable | the scripts register `global_settings.enable_league = false`, their only assignment of it |
-| CUSA04430 1.00 | present, not reachable | the same switch, also false |
+| CUSA00062 1.00 | available with the port, as in 1.06 | the scripts register `global_settings.enable_league = false`, their only assignment of it; the port makes it true |
+| CUSA04430 1.00 | available with the port, as in 1.06 | the same switch |
 
-With the switch off the scripts skip the league request after signing in, the League tab and the screen after a mission. The
-switch is the original game's; the port neither sets nor clears it. Turning it on in these two builds has not been tried.
+With the switch off the scripts skip the league request after signing in, the League tab and the screen after a mission. With
+Online Play on, `launcher/build_parity_script.c` sets it in the script block in memory. In 1.00 it also makes the open League
+screen ask at once instead of after 30 seconds, keeps the `Summary` parameter when that screen closes and lets the map read its
+new focus after it, as the later builds do. The log says `Leagues: switched on in this build`. The Worker knows no
+difference between the builds. Checked on the scripts of each build and a local lobby, not by playing
+([BUILD_PARITY.md](BUILD_PARITY.md)).
 
 ## Connection lifecycle (CONFIRMED in the 1.06 scripts)
 
@@ -151,7 +155,7 @@ not explained.
   (0.3.0's Worker: 100,000). There is no lower limit in the scripts to use instead: an enemy's XP grows with its level and is
   multiplied, and an Ark Ship run has no last floor. The Worker of 0.3.0 and earlier refused more than 10,000,000 XP, which long missions of high-level characters pass on any difficulty. The difficulty itself
   (the last digit of the matchmaking value: in 1.06 0 ROOKIE, 1 PROFESSIONAL, 2 VETERAN, 3 EXPERT, 4 MASTER, 5 LEGEND; on the
-  Ark Ship 0 VETERAN and any other LEGEND; in 1.00 and KR 0 EASY, 1 NORMAL, 2 HARD) only decides the level of the enemies,
+  Ark Ship 0 VETERAN and any other LEGEND; 1.00 and KR as released have only the first three, as EASY, NORMAL and HARD) only decides the level of the enemies,
   whose XP grows with it. A league's stored sums go on (they are exact up to 2^53 - 1, where the queries stop them): places,
   ties, promotions and the log's note use the whole sum, and the League screen shows it whole.
 - **League XP past 2,147,483,647.** The script VM's integers are signed 32-bit numbers and the wire's have 32 bits, but the
@@ -717,6 +721,7 @@ tools\test.ps1 -Build -Filter unx_static               # key, ping frame, hashes
 tools\test.ps1 -Build -Filter aln-online-hle-tests     # the game's calls against a real lobby, UNX connection included
 tools\test.ps1 -Filter BugReports04                    # league XP from the game's scripts to the Worker and back, Windows and Linux
 tools\test.ps1 -Filter BugReports07                    # league XP above 2,147,483,647 from the Worker to the League row's text, Windows and Linux
+tools\test.ps1 -Filter LeagueBuildParity               # the leagues of the three builds: screens, one group for all, promotions, Windows and Linux
 tools\test.ps1 -Filter BugReports05                    # missions on LEGEND that end without a result, the ones after them, and the lost device
 tools\test.ps1 -Filter CharacterIntegrityRecovery      # characters version 0.3.0 marked as modified, Windows and Linux
 tools\test.ps1 -Filter CharacterIntegrityAmnesty       # their one recovery, from the record on the PC to the Worker
@@ -759,9 +764,9 @@ a character's integrity; `score.record`, `submitMissionEndStats`, `login` and `j
   `menu__league__tier_title_finished_suffix` are `tier0`, `tier0_title` to `tier8`, `tier8_title`, and the 18 entries between
   "Failed to submit mission results to the game server." and "FINAL RESULTS" alternate name and "NAME LEAGUE":
   1.06 Bronze, Silver, Gold, Platinum, Diamond, Warrior, Expert, Master, Elite; the Asian build Recruit, Trainee, Grunt, Fighter,
-  Soldier, Warrior, Expert, Master, Elite; CUSA00062 1.00 has none (its League screens are switched off). "STAYING IN %s" takes the `_title` text
+  Soldier, Warrior, Expert, Master, Elite; CUSA00062 1.00 has only TIER0 to TIER8, in every language, and gets the names of 1.06 from the port (`launcher/league_names.c`). "STAYING IN %s" takes the `_title` text
   ("STAYING IN BRONZE LEAGUE"). The key hash is not recomputed: the mapping rests on the key order of the table, checked by
-  `tests/ranking_resource_tests.py`. Rewards are computed by the game and are not shown. The league emblem
+  `tests/ranking_resource_tests.py`. Rewards are computed by the game; in the two older builds the port adds the XP multiplier. The launcher shows none. The league emblem
   (`LEAGUE_RANK_ICON_%d` is formatted and passed to a generated HUD mesh) was not traced to a texture, so none is shown.
 - **Flags**: the 61 countries of the game's map have a flag from the MIT-licensed flag-icons set (`assets/launcher/flags`, notice in
   `packaging/licenses/THIRD-PARTY-LICENSES.txt`), embedded in the launcher and drawn at the needed size; the game's own flag

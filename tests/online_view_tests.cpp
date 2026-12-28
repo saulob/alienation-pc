@@ -15,10 +15,11 @@ using namespace aln;
 
 namespace {
 
-int g_failures = 0;
+int g_checks = 0, g_failures = 0;
 
 #define CHECK(cond)                                             \
     do {                                                        \
+        ++g_checks;                                             \
         if (!(cond)) {                                          \
             std::printf("FAIL line %d: %s\n", __LINE__, #cond); \
             ++g_failures;                                       \
@@ -147,11 +148,11 @@ void FriendsAndJoin() {
     const std::string eu = "CUSA00062-1.00";
     const auto friends = ReadOnlinePlayers(Parse(R"([
         {"account":"1","name":"Alpha","online":true,"room":"4096","build":"CUSA00062-1.00","joinable":true,
-         "online_protocol":1,"session":"0123abcd-0000-0000-0000-000000000000"},
+         "online_protocol":2,"session":"0123abcd-0000-0000-0000-000000000000"},
         {"account":"2","name":"Bravo","online":true,"room":"4097","build":"CUSA00062-1.06","joinable":false,"online_protocol":1},
-        {"account":"3","name":"Charlie","online":true,"room":"4098","build":"CUSA00062-1.00","joinable":false,"online_protocol":1},
+        {"account":"3","name":"Charlie","online":true,"room":"4098","build":"CUSA00062-1.00","joinable":false,"online_protocol":2},
         {"account":"4","name":"Delta","online":false},
-        {"account":"5","name":"Echo","online":true,"online_protocol":1,"build":"CUSA00062-1.00"}])"));
+        {"account":"5","name":"Echo","online":true,"online_protocol":2,"build":"CUSA00062-1.00"}])"));
     CHECK(friends.size() == 5);
     CHECK(FriendStatusOf(friends[0], eu).text.rfind("Online, in a joinable room", 0) == 0 && CanJoinFriend(friends[0], eu));
     CHECK(FriendStatusOf(friends[1], eu).incompatible && !CanJoinFriend(friends[1], eu));
@@ -161,6 +162,15 @@ void FriendsAndJoin() {
     CHECK(!CanJoinFriend(friends[0], "") && !CanJoinFriend(friends[0], "CUSA00062-1.06"));
     CHECK(!FriendStatusOf(friends[4], eu).incompatible && FriendStatusOf(friends[4], "CUSA04430-1.00").incompatible);
     CHECK(!FriendStatusOf(friends[3], "CUSA04430-1.00").incompatible);
+    // Another version of the port that gives the enemies of 1.00 other levels, and 1.06, where nothing changed.
+    for (const std::string& build : {kBuild100, kBuildKr, kBuild106})
+        for (const int protocol : {0, 1, 2, 3}) {
+            OnlinePlayer player = friends[0];
+            player.build = build;
+            player.online_protocol = protocol;
+            const bool together = protocol == (build == kBuild106 ? 1 : 2);
+            CHECK(CanJoinFriend(player, build) == together && FriendStatusOf(player, build).incompatible == !together);
+        }
     CHECK(FriendSectionTitle("Friends", 2) == "Friends (2)" && FriendSectionTitle("Outgoing requests", 0) == "Outgoing requests (0)");
     const auto requests = ReadOnlinePlayers(Parse(R"([{"account":"9","name":"Bravo","ms":1}])"));
     CHECK(requests.size() == 1 && requests[0].name == "Bravo" && !requests[0].online);
@@ -465,6 +475,6 @@ int main() {
     StatusFromTest();
     FactsCodec();
     LobbyRefreshCadence();
-    std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "online view tests OK", g_failures);
+    std::printf("%s (%d checks, %d failures)\n", g_failures ? "FAILED" : "online view tests OK", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

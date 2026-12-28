@@ -828,6 +828,71 @@ static void test_root_guard(void) {
     }
 }
 
+static void save_as(const char *build, const char *text) {
+    MountResult r;
+    runtime_savedata_set_build(build);
+    CHECK(mount_save("savedata", MODE_RDWR, &r) == 0 || mount_save("savedata", MODE_RDWR | MODE_CREATE, &r) == 0);
+    if (text) guest_write(r.point.data, text);
+    CHECK(save_umount(&r.point) == 0);
+}
+static int kept_is(const char *user, const char *from, const char *text) {
+    char leaf[96], path[800], found[64];
+    snprintf(leaf, sizeof(leaf), "savedata.from-%s.aln-kept/savedata.dat", from);
+    save_path(user, leaf, path, sizeof(path));
+    read_text(path, found, sizeof(found));
+    return !strcmp(found, text);
+}
+
+/* EUR 1.00 shows characters saved by EUR 1.06 as empty slots, in the same save folder. */
+static void test_saves_of_other_builds(void) {
+    char user[600], path[800], text[64];
+    MountResult r;
+    snprintf(user, sizeof(user), "%s/user/builds", root);
+    use_profile(user);
+    save_as(NULL, "before the note");
+    save_path(user, "savedata.written-by-game-version.aln-build", path, sizeof(path));
+    CHECK(!exists(path));
+
+    runtime_savedata_set_build("CUSA00062-1.06");
+    CHECK(mount_save("savedata", MODE_RDONLY, &r) == 0 && save_umount(&r.point) == 0);
+    CHECK(!exists(path) && kept_is(user, "earlier-version", ""));
+
+    save_as("CUSA00062-1.06", "level 60 of 1.06");
+    CHECK(kept_is(user, "earlier-version", "before the note"));
+    save_as("CUSA00062-1.06", "level 61 of 1.06");
+    CHECK(kept_is(user, "earlier-version", "before the note") && kept_is(user, "CUSA00062-1.06", ""));
+    read_text(path, text, sizeof(text));
+    CHECK(!strcmp(text, "CUSA00062-1.06"));
+
+    save_as("CUSA00062-1.00", "a new character of 1.00");
+    CHECK(kept_is(user, "CUSA00062-1.06", "level 61 of 1.06"));
+    save_as("CUSA00062-1.00", "level 2 of 1.00");
+    CHECK(kept_is(user, "CUSA00062-1.06", "level 61 of 1.06"));
+    save_as("CUSA00062-1.06", NULL);
+    CHECK(kept_is(user, "CUSA00062-1.00", "level 2 of 1.00") && kept_is(user, "CUSA00062-1.06", "level 61 of 1.06"));
+    save_path(user, "savedata/savedata.dat", path, sizeof(path));
+    read_text(path, text, sizeof(text));
+    CHECK(!strcmp(text, "level 2 of 1.00"));
+    CHECK(no_leftovers(user));
+
+    CHECK(mount_save("savedata.from-x.aln-kept", MODE_RDONLY, &r) == ERR_PARAMETER);
+    CHECK(mount_save("savedata.aln-work", MODE_RDONLY, &r) == ERR_PARAMETER);
+    DirName names[8]; memset(names, 0, sizeof(names));
+    SearchCond cond; memset(&cond, 0, sizeof(cond)); cond.user = 1;
+    SearchResult found; memset(&found, 0, sizeof(found));
+    found.names = names; found.names_capacity = 8;
+    CHECK(save_search(&cond, &found) == 0 && found.hits == 1 && !strcmp(names[0].data, "savedata"));
+
+    snprintf(user, sizeof(user), "%s/user/new-build", root);
+    use_profile(user);
+    save_as("CUSA04430-1.00", "a first save");
+    CHECK(kept_is(user, "earlier-version", "") && kept_is(user, "CUSA04430-1.00", ""));
+    save_path(user, "savedata.written-by-game-version.aln-build", path, sizeof(path));
+    CHECK(exists(path));
+    runtime_savedata_set_build(NULL);
+    use_profile(user_a);
+}
+
 int main(void) {
     if (!aln_test_temp_create(&fixture, "aln-savedata", ALN_SOURCE_DIR)) {
         puts("FAIL: could not create temporary fixture");
@@ -854,6 +919,7 @@ int main(void) {
     test_recovery();
     test_profiles_and_names();
     test_local_players();
+    test_saves_of_other_builds();
     test_mount_failures_are_logged();
     test_slow_commit_summary();
     test_repeated_saves();

@@ -251,7 +251,7 @@ std::string LeagueTierName(const std::string& build, int tier) {
     static constexpr const char* kRecruitToElite[kLeagueTiers] = {"Recruit", "Trainee", "Grunt", "Fighter", "Soldier",
                                                                   "Warrior", "Expert", "Master", "Elite"};
     if (tier < 0 || tier >= kLeagueTiers) return {};
-    if (build == "CUSA00062-1.06") return kBronzeToElite[tier];
+    if (build == "CUSA00062-1.06" || build == "CUSA00062-1.00") return kBronzeToElite[tier];
     if (build == "CUSA04430-1.00") return kRecruitToElite[tier];
     return {};
 }

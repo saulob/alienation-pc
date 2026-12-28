@@ -149,6 +149,9 @@ int runtime_system_event_push(const void *event, size_t size);
  * build ("CUSA00062-1.00"; NULL for an unknown build, which stays offline), then configures the NP layer. Before the
  * imports are bound. */
 void runtime_online_configure(const char *settings_file, const char *user_dir, const char *build);
+/* Once the scripts are patched: which of the changes to the simulation they have. The lobby is told, so the link to it
+ * starts here. */
+void runtime_online_scripts_ready(int corrections, int levels);
 int runtime_online_active(void);
 /* Online Play as the settings and ALN_ONLINE ask for it, even when the game stays offline (no identity, unknown build). */
 int runtime_online_requested(void);
@@ -234,6 +237,15 @@ int runtime_memory_prepare(void);
 uintptr_t runtime_rtc_resolve(const char *name);
 const char *runtime_file_user_dir(void);
 void runtime_savedata_configure(const char *title);
+/* The game build about to write saves: a save another build wrote last is copied before this one writes it. */
+void runtime_savedata_set_build(const char *build);
+/* Turns a save folder into what the running build can read (OPEN) and back into its form at rest (REST). ASK: 1 when OPEN
+ * would change it. 0: nothing changed; negative: the folder must not be used. */
+enum { RUNTIME_SAVE_ASK, RUNTIME_SAVE_OPEN, RUNTIME_SAVE_REST };
+typedef int (*RuntimeSaveBridge)(const char *dir, int step);
+void runtime_savedata_set_bridge(RuntimeSaveBridge settle);
+/* Installs the bridge that keeps the characters of game builds apart which cannot read each other's (docs/BUILD_PARITY.md). */
+void runtime_save_builds_configure(const char *build);
 /* The profile's per-character integrity marks (unx_integrity.json), kept from here on (docs/UNX.md). */
 void runtime_integrity_configure(const char *user_dir);
 /* Called with the host directory of a save after it was mounted and after the game's commit of it succeeded. */

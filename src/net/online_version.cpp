@@ -21,7 +21,14 @@ std::string FirstLine(const char* path) {
 } // namespace
 #endif
 
-bool online_compatible(int remote_protocol) { return remote_protocol == kOnlineProtocolVersion; }
+int online_protocol(std::string_view game_build, Simulation simulation) {
+    const bool completed = game_build == "CUSA00062-1.00" || game_build == "CUSA04430-1.00";
+    if (!completed || (!simulation.corrections && !simulation.levels)) return kOnlineProtocolVersion;
+    if (!simulation.levels) return kCorrectionsOnlyProtocolVersion;
+    return simulation.corrections ? kCompletedBuildProtocolVersion : kLevelsOnlyProtocolVersion;
+}
+
+bool online_compatible(int remote_protocol, std::string_view game_build) { return remote_protocol == online_protocol(game_build); }
 
 const std::string& port_version() {
     static const std::string version = ALN_PORT_VERSION;

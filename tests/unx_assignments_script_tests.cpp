@@ -14,6 +14,7 @@
 #include <zlib.h>
 
 #include "script_blocks.h"
+#include "script_copies.h"
 
 namespace {
 
@@ -42,6 +43,14 @@ size_t DeflatedSize(const std::vector<uint8_t>& data) {
   const size_t size = stream.total_out;
   deflateEnd(&stream);
   return result == Z_STREAM_END ? size : SIZE_MAX;
+}
+
+// As a game start does: routines the scripts hold twice are shared only where the block would not fit.
+size_t SizeInTheBlock(std::vector<uint8_t> data, const char* build, size_t capacity) {
+  const size_t whole = DeflatedSize(data);
+  const char* why = "";
+  if (whole <= capacity || !script_copies_share(data.data(), data.size(), build, &why)) return whole;
+  return DeflatedSize(data);
 }
 
 // What the game's compare does at a gate: the tab and the entry need level >= operand; the request needs level > operand.
@@ -178,9 +187,10 @@ void TestBuild(const char* build, int& run) {
   const uint64_t capacity = uint64_t(exit_site->units) * 64u - EXIT_GAME_BLOCK_HEADER;
   std::vector<uint8_t> with = original, without = original;
   CHECK(PatchAll(build, with, true) && PatchAll(build, without, false));
-  CHECK(DeflatedSize(with) <= capacity && DeflatedSize(without) <= capacity);
-  std::printf("%s: %zu of %llu bytes with the unlock, %zu without\n", build, DeflatedSize(with),
-              static_cast<unsigned long long>(capacity), DeflatedSize(without));
+  const size_t unlocked = SizeInTheBlock(with, build, size_t(capacity)), locked = SizeInTheBlock(without, build, size_t(capacity));
+  CHECK(unlocked <= capacity && locked <= capacity);
+  std::printf("%s: %zu of %llu bytes with the unlock, %zu without\n", build, unlocked,
+              static_cast<unsigned long long>(capacity), locked);
 }
 
 // INV-N8F247: the squad host's Leave branch sends Network_Manager's own update_room_filters, as its join path does.

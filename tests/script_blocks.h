@@ -8,6 +8,7 @@
 
 #include <zlib.h>
 
+#include "build_parity_script.h"
 #include "exit_game_script.h"
 #include "league_row_script.h"
 #include "online_status_script.h"
@@ -43,7 +44,7 @@ inline bool PatchAll(const char* build, std::vector<uint8_t>& block, bool with_u
   const ScriptBuild* script = script_hook_build(build);
   const size_t original = block.size();
   block.resize(original + exit_game_script_extra(exit_site) + online_status_script_extra() + room_leave_script_extra() +
-               stale_missions_script_extra() + league_row_script_extra());
+               stale_missions_script_extra() + league_row_script_extra() + PARITY_GROUPS * build_parity_script_extra());
   const unsigned cheats = script_sites_verify(block.data(), original, script, script_build_cheats(script), &why);
   unsigned wanted = 0, online = 0;
   for (const unsigned group : {script_build_invasion(script), script_build_hosting(script), script_build_aim(script),
@@ -59,6 +60,8 @@ inline bool PatchAll(const char* build, std::vector<uint8_t>& block, bool with_u
   size = size ? room_leave_script_patch(block.data(), size, block.size(), &why) : 0;
   size = size ? stale_missions_script_patch(block.data(), size, block.size(), &why) : 0;
   size = size ? league_row_script_patch(block.data(), size, block.size(), build, &why) : 0;
+  for (const ParityGroup group : {PARITY_LEAGUES, PARITY_OFFICIAL_FIXES, PARITY_DIFFICULTIES, PARITY_STATUS, PARITY_SQUADS})
+    size = size ? build_parity_script_patch(block.data(), size, block.size(), build, group, &why) : 0;
   size = size && unx_assignments_event_patch(block.data(), original, build, &why) ? size : 0;
   // These groups are trapped, observers included, on the block the other patches rewrote.
   if (size) {

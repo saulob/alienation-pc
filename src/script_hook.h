@@ -65,7 +65,7 @@ typedef enum {
     SCRIPT_ACTION_HOSTING_RESTORE_INVASION, /* the mission screen's restore of its saved options: invasion_allowed */
     SCRIPT_ACTION_HOSTING_RESTORE_PRIVATE,  /* ... is_private */
     SCRIPT_ACTION_HOSTING_RESTORE_FRIENDS,  /* ... friends_only */
-    SCRIPT_ACTION_HOSTING_SQUAD_PRIVATE,    /* the squad message built from the saved options: is_private (1.06, KR) */
+    SCRIPT_ACTION_HOSTING_SQUAD_PRIVATE,    /* the squad message built from the saved options: is_private */
     SCRIPT_ACTION_HOSTING_SQUAD_FRIENDS,    /* ... friends_only */
     SCRIPT_ACTION_HOSTING_SQUAD_INVASION,   /* ... invasion_allowed */
     SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, /* the player picks a visibility in the mission screen */
@@ -167,6 +167,10 @@ unsigned script_sites_verify(const uint8_t *bytecode, size_t size, const ScriptB
 /* Writes the trap opcode at the sites of `cheats` (their windows are checked again first) and makes them the active
  * traps of the handler. Returns the cheats trapped. */
 unsigned script_sites_apply(uint8_t *bytecode, size_t size, const ScriptBuild *build, unsigned cheats);
+
+/* 1.00 builds no squad message of its own: the port's code at bytecode + from does (PARITY_SQUADS). Traps its three stores
+ * like those of the later builds, all or none, once the Hosting sites are active. Returns whether they are trapped. */
+int script_squad_sites_add(uint8_t *bytecode, size_t size, const ScriptBuild *build, size_t from);
 unsigned script_traps_active(void);
 /* No Clip's phase for Player 1 (an aln::noclip::Phase); 0 is Off. */
 int script_noclip_phase(void);

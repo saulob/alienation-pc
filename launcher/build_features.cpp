@@ -104,7 +104,7 @@ public:
         LocalCoop();
         DataBlocks("True Ultrawide: menu screen", "aln_ultrawide_menu_screen_install (launcher/ultrawide_screen.cpp)",
                    "aln_menu_screen_pieces (launcher/ultrawide_screen_pieces.c)", MenuScreenRefs());
-        DataBlocks("True Ultrawide: menu layout", "aln_ultrawide_layout_install (launcher/ultrawide_layout.cpp)",
+        DataBlocks("True Ultrawide: menu layout", "aln_menu_layout_install (launcher/ultrawide_layout.cpp)",
                    "AlnControllerScenePatches \"menu_layout\" (launcher/controller_prompts_data.c)", SceneRefs(true));
         PromptBlocks();
         TextFix();

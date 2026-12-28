@@ -7,7 +7,8 @@
  *
  * As on the console, a writable mount is committed when it is unmounted: the guest works on <dir>.aln-work, and the
  * unmount swaps it in. <dir>.aln-commit marks a work copy as complete, so an interrupted swap finishes at the next
- * mount, and a work copy without it (the game stopped before unmounting) is dropped. */
+ * mount, and a work copy without it (the game stopped before unmounting) is dropped. A read-only mount whose build needs
+ * another view of the characters works on such a copy too. */
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "aln_runtime_perf.h"
@@ -25,8 +26,13 @@
 #include <unistd.h>
 #ifdef _WIN32
 #include <windows.h>
+typedef HANDLE SaveLock;
+#define NO_LOCK INVALID_HANDLE_VALUE
 #else
 #include <ftw.h>
+#include <sys/file.h>
+typedef int SaveLock;
+#define NO_LOCK (-1)
 #endif
 
 #define ERR_PARAMETER ((int32_t)0x809F0000)
@@ -48,6 +54,11 @@
 #define OLD_SUFFIX ".aln-old"
 #define COMMIT_SUFFIX ".aln-commit"
 #define TEMP_SUFFIX ".aln-tmp"
+#define KEPT_SUFFIX ".aln-kept"
+/* These names are long enough for versions of the port that do not know it: their directory search leaves out names of 32 characters. */
+#define BUILD_SUFFIX ".written-by-game-version.aln-build"
+#define LOCK_SUFFIX ".one-game-at-a-time-writes.aln-lock"
+#define LOCK_WAIT_MS 5000
 
 typedef struct { char data[10]; char pad[6]; } TitleId;
 typedef struct { char data[32]; } DirName;
@@ -83,7 +94,7 @@ typedef struct { uint64_t ms[PHASES], files, bytes; } SaveTiming;
 
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static int initialized;
-static char title_id[16]="UNKNOWN";
+static char title_id[16]="UNKNOWN", game_build[32]="";
 /* Save operations in progress, read by the stall watchdog without the save lock (a slow commit holds it). A record is
  * claimed by a compare-and-swap of `seq`; its other fields are atomic on their own. */
 #define TRACKED_OPS 4
@@ -94,7 +105,7 @@ static uint64_t operations, last_seq, last_end, last_total, last_slowest_ms;
 static const char *last_slowest;
 static int last_failed;
 
-static struct { int used, writable; char host[700], work[720], meta[700], name[33]; uint64_t blocks, seq, mounted_at;
+static struct { int used, writable, view; SaveLock save_lock; char host[700], work[720], meta[700], name[33]; uint64_t blocks, seq, mounted_at;
                 SaveTiming timing; Activity *activity; } slots[SLOTS];
 static char memory_path[720];
 static uint64_t memory_size;
@@ -106,6 +117,9 @@ static uint64_t host_clock_ms(void) {
     return (uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000;
 }
 static uint64_t (*clock_ms)(void)=host_clock_ms;
+static int flushing=1;
+void runtime_savedata_set_test_flush(int on) { flushing=on; }
+static int flush_file(int fd) { return flushing ? fsync(fd) : 0; }
 static void (*phase_entered)(const char *phase);
 void runtime_savedata_set_test_hooks(uint64_t (*clock)(void), void (*phase)(const char *)) {
     clock_ms=clock ? clock : host_clock_ms;
@@ -170,6 +184,11 @@ void runtime_savedata_configure(const char *title) {
     printf("Save: profile %s, title %s\n",name,title_id);
 }
 
+void runtime_savedata_set_build(const char *build) { snprintf(game_build,sizeof(game_build),"%s",build ? build : ""); }
+
+static RuntimeSaveBridge bridge;
+void runtime_savedata_set_bridge(RuntimeSaveBridge settle) { bridge=settle; }
+
 static int make_dirs(const char *path) {
     char buffer[700];
     snprintf(buffer,sizeof(buffer),"%s",path);
@@ -193,12 +212,13 @@ static int ends_with(const char *s, const char *suffix) {
 }
 static int internal_name(const char *name) {
     return ends_with(name,WORK_SUFFIX) || ends_with(name,OLD_SUFFIX) || ends_with(name,COMMIT_SUFFIX) ||
-           ends_with(name,TEMP_SUFFIX);
+           ends_with(name,TEMP_SUFFIX) || ends_with(name,BUILD_SUFFIX) || ends_with(name,KEPT_SUFFIX) ||
+           ends_with(name,LOCK_SUFFIX);
 }
 #ifdef _WIN32
 static void remove_tree(const char *path) { compat_remove_tree(path); }
 static int replace_file(const char *from, const char *to) {
-    return MoveFileExA(from,to,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH) ? 0 : -1;
+    return MoveFileExA(from,to,MOVEFILE_REPLACE_EXISTING|(flushing ? MOVEFILE_WRITE_THROUGH : 0)) ? 0 : -1;
 }
 static void sync_dir(const char *path) { (void)path; } /* MOVEFILE_WRITE_THROUGH flushes the rename */
 #else
@@ -222,7 +242,7 @@ static int sync_file(const char *path, SaveTiming *t) {
     if (fd<0) return errno==EACCES ? 0 : -1; /* a read-only file was copied, not written */
     struct stat st;
     if (!fstat(fd,&st)) { ++t->files; t->bytes+=(uint64_t)st.st_size; }
-    int r=fsync(fd);
+    int r=flush_file(fd);
     close(fd);
     return r;
 }
@@ -232,7 +252,7 @@ static int write_file_atomic(const char *path, const void *data, size_t size) {
     snprintf(temp,sizeof(temp),"%s" TEMP_SUFFIX,path);
     FILE *f=fopen(temp,"wb");
     if (!f) return -1;
-    int ok=fwrite(data,1,size,f)==size && !fflush(f) && !fsync(fileno(f));
+    int ok=fwrite(data,1,size,f)==size && !fflush(f) && !flush_file(fileno(f));
     ok&=!fclose(f);
     if (!ok || replace_file(temp,path)) { remove(temp); return -1; }
     parent_of(path,dir,sizeof(dir));
@@ -250,10 +270,10 @@ static int copy_file(const char *from, const char *to) {
     while (ok && (n=fread(buffer,1,sizeof(buffer),in))>0) ok=fwrite(buffer,1,n,out)==n;
     ok&=!ferror(in);
     fclose(in);
-    ok&=!fflush(out) && !fsync(fileno(out));
     ok&=!fclose(out);
     return ok ? 0 : -1;
 }
+/* Not flushed: a work copy is before it is swapped in, a kept copy before it gets its name. */
 static int copy_tree(const char *from, const char *to) {
     if (make_dirs(to)) return -1;
     DIR *d=opendir(from);
@@ -285,6 +305,39 @@ static int sync_tree(const char *path, SaveTiming *t) {
 }
 static void sibling(const char *host, const char *suffix, char *out, size_t size) { snprintf(out,size,"%s%s",host,suffix); }
 static const char *leaf(const char *path) { const char *slash=strrchr(path,'/'); return slash ? slash+1 : path; }
+
+/* Two games of one profile must not prepare the same save at once: the second waits, then its mount fails. A folder that
+ * takes no lock file is left to the mount itself, which then says why it cannot be written. 1: another game has it. */
+static int lock_save(const char *host, SaveLock *held) {
+    char path[760];
+    snprintf(path,sizeof(path),"%s" LOCK_SUFFIX,host);
+    *held=NO_LOCK;
+    for (uint64_t start=host_clock_ms();;) {
+#ifdef _WIN32
+        *held=CreateFileA(path,GENERIC_WRITE,0,NULL,OPEN_ALWAYS,FILE_FLAG_DELETE_ON_CLOSE,NULL);
+        if (*held!=INVALID_HANDLE_VALUE) return 0;
+        const DWORD e=GetLastError();
+        if (e!=ERROR_SHARING_VIOLATION && !(e==ERROR_ACCESS_DENIED && is_file(path))) return 0;
+#else
+        *held=open(path,O_RDWR|O_CREAT|O_CLOEXEC,0644);
+        if (*held<0) return 0;
+        if (!flock(*held,LOCK_EX|LOCK_NB)) return 0;
+        close(*held);
+        *held=NO_LOCK;
+#endif
+        if (host_clock_ms()-start>=LOCK_WAIT_MS) return 1;
+        usleep(20000);
+    }
+}
+static void unlock_save(SaveLock *held) {
+    if (*held==NO_LOCK) return;
+#ifdef _WIN32
+    CloseHandle(*held);
+#else
+    close(*held);
+#endif
+    *held=NO_LOCK;
+}
 
 /* Finishes a committed swap or drops an uncommitted work copy left by a stopped process. -1: a committed swap is
  * still pending (folder in use) and the save must not be used yet. */
@@ -333,6 +386,34 @@ static int commit(const char *host, const char *work, Stopwatch *w) {
     remove(marker);
     remove_tree(old);
     return 0;
+}
+
+/* Before another build writes a save from before its characters were kept in both forms (aln-characters.dat), the save
+ * stays beside it as <dir>.from-<build that wrote it last>.aln-kept. */
+static void keep_for_other_build(const char *host, int exists) {
+    if (!game_build[0]) return;
+    char note[760], last[32]="", kept[800], temp[820];
+    snprintf(note,sizeof(note),"%s" BUILD_SUFFIX,host);
+    FILE *f=fopen(note,"rb");
+    if (f) { last[fread(last,1,sizeof(last)-1,f)]=0; fclose(f); }
+    if (!strcmp(last,game_build)) return;
+    snprintf(kept,sizeof(kept),"%s/aln-characters.dat",host);
+    if (exists && !is_file(kept)) {
+        const char *from=valid_name(last,sizeof(last)) ? last : "earlier-version";
+        snprintf(kept,sizeof(kept),"%s.from-%s" KEPT_SUFFIX,host,from);
+        snprintf(temp,sizeof(temp),"%s" TEMP_SUFFIX,kept);
+        remove_tree(temp);
+        SaveTiming unused={0};
+        if (copy_tree(host,temp) || sync_tree(temp,&unused)) {
+            remove_tree(temp);
+            printf("Save: no copy of '%s' could be kept before another game version writes it\n",leaf(host));
+            return;
+        }
+        remove_tree(kept);
+        if (rename(temp,kept)) { remove_tree(temp); return; }
+        printf("Save: kept '%s' as the %s game version left it\n",leaf(host),from);
+    }
+    if (write_file_atomic(note,game_build,strlen(game_build))) printf("Save: cannot note the game version of '%s'\n",leaf(host));
 }
 
 static void write_param(const char *meta, const Param *p) {
@@ -401,41 +482,51 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64
         if (!slots[i].used && slot<0) slot=i;
     }
     if (slot<0) { pthread_mutex_unlock(&lock); return mount_failed(why,ERR_MOUNT_FULL,"every mount point is in use",0); }
-    if (recover(host)) {
-        const int e=errno;
+    SaveLock held=NO_LOCK;
+    { char parent[700]; parent_of(host,parent,sizeof(parent)); if (is_dir(parent) && lock_save(host,&held)) {
         pthread_mutex_unlock(&lock);
-        return mount_failed(why,ERR_INTERNAL,"an interrupted save is still being swapped in (folder in use)",e);
-    }
+        return mount_failed(why,ERR_INTERNAL,"another game of this profile is writing it",0);
+    } }
+#define REFUSE(code,reason,error) do { \
+        const int refused_errno=(error); \
+        unlock_save(&held); \
+        pthread_mutex_unlock(&lock); \
+        return mount_failed(why,code,reason,refused_errno); \
+    } while (0)
+    if (recover(host)) REFUSE(ERR_INTERNAL,"an interrupted save is still being swapped in (folder in use)",errno);
     const int exists=is_dir(host);
-    if ((mode & MODE_CREATE) && exists) { pthread_mutex_unlock(&lock); return mount_failed(why,ERR_EXISTS,"it already exists",0); }
-    if (!(mode & (MODE_CREATE|MODE_CREATE2)) && !exists) {
-        pthread_mutex_unlock(&lock);
-        return mount_failed(why,ERR_NOT_FOUND,"it does not exist",0);
-    }
-    if (!exists && (make_dirs(host) || make_dirs(meta))) {
-        const int e=errno;
-        pthread_mutex_unlock(&lock);
-        return mount_failed(why,ERR_INTERNAL,"cannot create its folder",e);
-    }
+    if ((mode & MODE_CREATE) && exists) REFUSE(ERR_EXISTS,"it already exists",0);
+    if (!(mode & (MODE_CREATE|MODE_CREATE2)) && !exists) REFUSE(ERR_NOT_FOUND,"it does not exist",0);
+    if (!exists && (make_dirs(host) || make_dirs(meta))) REFUSE(ERR_INTERNAL,"cannot create its folder",errno);
     if (!exists) { Param empty={0}; write_param(meta,&empty); }
-    if (writable) enter(w,PH_COPY);
-    if (writable && copy_tree(host,work)) {
+    if (writable) { enter(w,PH_COPY); keep_for_other_build(host,exists); }
+    const int asked=!writable && bridge ? bridge(host,RUNTIME_SAVE_ASK) : 0;
+    if (asked<0) REFUSE(ERR_INTERNAL,"a newer version of Alienation PC wrote it",0);
+    const int view=asked>0;
+    if ((writable || view) && copy_tree(host,work)) {
         const int e=errno;
         remove_tree(work);
-        pthread_mutex_unlock(&lock);
-        return mount_failed(why,ERR_INTERNAL,"cannot prepare it for writing",e);
+        REFUSE(ERR_INTERNAL,"cannot prepare it for writing",e);
     }
-    if (normalizer) normalizer(writable ? work : host);
+    if (normalizer) normalizer(writable || view ? work : host);
+    if ((writable || view) && bridge && bridge(work,RUNTIME_SAVE_OPEN)<0) {
+        remove_tree(work);
+        REFUSE(ERR_INTERNAL,"its characters cannot be prepared for this game version",0);
+    }
+#undef REFUSE
+    if (!writable) unlock_save(&held);
     enter(w,-1);
     slots[slot].used=1;
     slots[slot].writable=writable;
+    slots[slot].view=view;
+    slots[slot].save_lock=held;
     slots[slot].blocks=blocks;
     slots[slot].seq=seq;
     slots[slot].timing=*w->timing;
     slots[slot].mounted_at=clock_ms();
     slots[slot].activity=writable ? w->a : NULL;
     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
-    snprintf(slots[slot].work,sizeof(slots[slot].work),"%s",writable ? work : host);
+    snprintf(slots[slot].work,sizeof(slots[slot].work),"%s",writable || view ? work : host);
     snprintf(slots[slot].meta,sizeof(slots[slot].meta),"%s",meta);
     snprintf(slots[slot].name,sizeof(slots[slot].name),"%s",dir->data);
     memset(result,0,sizeof(*result));
@@ -446,7 +537,8 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64
     if (runtime_file_mount(result->point.data,slots[slot].work)) {
         slots[slot].used=0;
         slots[slot].activity=NULL;
-        if (writable) remove_tree(work);
+        if (writable || view) remove_tree(work);
+        unlock_save(&slots[slot].save_lock);
         pthread_mutex_unlock(&lock);
         return mount_failed(why,ERR_INTERNAL,"cannot map it (path too long or too many mounts)",0);
     }
@@ -573,7 +665,10 @@ static ABI int32_t save_umount_untimed(const MountPoint *point) {
         game_ms=asked>=slots[slot].mounted_at ? asked-slots[slot].mounted_at : 0;
         runtime_file_unmount(point->data);
         writable=slots[slot].writable;
-        if (writable) committed=commit(slots[slot].host,slots[slot].work,&w);
+        if (writable && bridge && bridge(slots[slot].work,RUNTIME_SAVE_REST)<0) { remove_tree(slots[slot].work); committed=-1; }
+        else if (writable) committed=commit(slots[slot].host,slots[slot].work,&w);
+        if (slots[slot].view) remove_tree(slots[slot].work);
+        unlock_save(&slots[slot].save_lock);
         enter(&w,-1);
         if (writable && committed>=0) ++commits_done;
         snprintf(name,sizeof(name),"%s",slots[slot].name);
@@ -601,7 +696,7 @@ static uint64_t used_blocks(const char *dir) {
     for (struct dirent *e;(e=readdir(d));) {
         char path[1100]; struct stat st;
         snprintf(path,sizeof(path),"%s/%s",dir,e->d_name);
-        if (strcmp(e->d_name,".") && strcmp(e->d_name,"..") && !stat(path,&st) && S_ISREG(st.st_mode)) bytes+=(uint64_t)st.st_size;
+        if (strcmp(e->d_name,".") && strcmp(e->d_name,"..") && strcmp(e->d_name,"aln-characters.dat") && !stat(path,&st) && S_ISREG(st.st_mode)) bytes+=(uint64_t)st.st_size;
     }
     closedir(d);
     return (bytes+BLOCK_SIZE-1)/BLOCK_SIZE;

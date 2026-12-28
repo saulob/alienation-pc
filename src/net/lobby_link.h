@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "net/json.h"
+#include "net/online_version.h"
 #include "net/relay_frame.h"
 #include "net/websocket.h"
 
@@ -48,7 +49,8 @@ struct Identity;
 // `lobby_visible` lists the session in the public Lobby from its first moment, so a reconnect stays listed. `build`
 // ("CUSA00062-1.00") is the game build whose rooms this session may see and join; empty for a session without rooms.
 Json hello_body(const Identity& identity, const std::string& name, const std::string& game, bool presence,
-                bool relay = false, bool lobby_visible = false, const std::string& build = std::string());
+                bool relay = false, bool lobby_visible = false, const std::string& build = std::string(),
+                Simulation simulation = {});
 
 // What the lobby's hello answer says about its relay; an older lobby says nothing.
 struct RelayCapability {

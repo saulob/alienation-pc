@@ -6634,12 +6634,15 @@ struct HostingVm {
 
   // The store at `action`'s site of `value` into a table holding `fields`; returns the value the game then stores.
   uint64_t Store(ScriptAction action, uint64_t value, std::vector<Entry> fields = {}, size_t pushed = 2, int nth = 0) {
+    return StoreAt(HostingOffset(action, nth), value, std::move(fields), pushed);
+  }
+  uint64_t StoreAt(uint32_t offset, uint64_t value, std::vector<Entry> fields = {}, size_t pushed = 2) {
     std::sort(fields.begin(), fields.end(), [](const Entry& a, const Entry& b) { return a.hash < b.hash; });
     target.Set(fields);
     stack = {value, target.Value(), 0, 0};
     const uint64_t top = reinterpret_cast<uint64_t>(stack.data() + pushed);
     std::memcpy(machine.data() + 0x98, &top, 8);
-    regs.r11 = reinterpret_cast<uint64_t>(bytecode.data.data() + bytecode.code_base + HostingOffset(action, nth));
+    regs.r11 = reinterpret_cast<uint64_t>(bytecode.data.data() + bytecode.code_base + offset);
     regs.rbx = SCRIPT_TRAP_OPCODE;
     script_trap_handler(&regs);
     CHECK(regs.rbx == 0x14);
@@ -6755,6 +6758,38 @@ void TestHostingInvasionChoices() {
   CHECK(stored("game", "on", "hardcore", kFalse, true, kTrue) == kTrue);
   CHECK(stored("game", "on", "normal", kFalse, true, kFalse) == kTrue);
   CHECK(stored("game", "on", "normal", kFalse, true, 0) == kTrue);
+  runtime_hosting_reset();
+}
+
+// The squad message the port adds to 1.00 (build_parity_script.h) is outside the code the sites are listed for.
+void TestHostingSquadOfThePort() {
+  const char* windows[] = {"0b001262ac392e0b021462ac392e", "0b0012a33c7ec90b0214a33c7ec9", "0b0012f98e98320b0214f98e9832"};
+  runtime_hosting_configure("invite", "on");
+  HostingVm vm("normal");
+  std::vector<uint8_t>& block = vm.bytecode.data;
+  const size_t from = block.size();
+  std::vector<uint32_t> stores;
+  for (const char* window : windows) {
+    CHECK(!script_squad_sites_add(block.data(), block.size(), &vm.build, from));
+    const std::vector<uint8_t> code = Unhex(window);
+    stores.push_back(uint32_t(block.size() + 9 - vm.bytecode.code_base));
+    block.insert(block.end(), code.begin(), code.end());
+  }
+  const std::vector<uint8_t> before = block;
+  CHECK(!script_squad_sites_add(block.data(), block.size() - 1, &vm.build, from) && block == before);
+  CHECK(!script_squad_sites_add(block.data(), block.size(), &vm.build, vm.bytecode.code_base) && block == before);
+  const unsigned listed = script_traps_of(SCRIPT_HOSTING_BIT, nullptr);
+  CHECK(script_squad_sites_add(block.data(), block.size(), &vm.build, from) && script_traps_of(SCRIPT_HOSTING_BIT, nullptr) == listed + 3);
+  for (uint32_t store : stores) CHECK(block[vm.bytecode.code_base + store] == SCRIPT_TRAP_OPCODE);
+  const uint64_t moved = reinterpret_cast<uint64_t>(block.data());
+  std::memcpy(vm.frame.data() + vm.frame.size() - 0x3c8, &moved, 8);
+  CHECK(vm.StoreAt(stores[0], kFalse) == kTrue && vm.StoreAt(stores[1], kTrue) == kFalse);
+  CHECK(vm.StoreAt(stores[2], kTrue, {{kIsPrivateName, 0, kTrue}}) == kFalse);
+  runtime_hosting_configure("game", "on");
+  CHECK(vm.StoreAt(stores[0], kFalse) == kFalse && vm.StoreAt(stores[2], kFalse, {{kIsPrivateName, 0, kFalse}}) == kTrue);
+  script_traps_reset();
+  block = before;
+  CHECK(!script_squad_sites_add(block.data(), block.size(), &vm.build, from) && block == before);
   runtime_hosting_reset();
 }
 
@@ -7001,6 +7036,7 @@ int main(int argc, char** argv) {
   TestHostingVisibilityChoices();
   TestHostingInvasionChoices();
   TestHostingInGameChanges();
+  TestHostingSquadOfThePort();
   TestHostingStackGuards();
   TestRealHostingSites();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);

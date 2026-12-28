@@ -198,7 +198,6 @@ void Leagues() {
     CHECK(!ParseLeague(J("{}")) && !ParseLeague(J(R"({"concluded":[],"current":{"tier_index":1}})")));
     CHECK(!ParseLeague(J(R"({"concluded":[],"current":{"tier_index":1,"end_time":"2026-12-07T00:00:00Z","members_promote":[]}})")));
 
-    // The game names nine tiers TIER0..TIER8 and no division names.
     CHECK(TierLabel(0) == "Tier 0" && TierLabel(8) == "Tier 8" && TierLabel(-2) == "Tier 0");
     const char* const bronze[] = {"Bronze", "Silver", "Gold", "Platinum", "Diamond", "Warrior", "Expert", "Master", "Elite"};
     const char* const recruit[] = {"Recruit", "Trainee", "Grunt", "Fighter", "Soldier", "Warrior", "Expert", "Master", "Elite"};
@@ -206,7 +205,7 @@ void Leagues() {
         CHECK(LeagueTierName("CUSA00062-1.06", tier) == bronze[tier]);
         CHECK(LeagueTierName("CUSA04430-1.00", tier) == recruit[tier]);
         CHECK(TierTitle(tier, "CUSA00062-1.06") == std::string(bronze[tier]) + " League");
-        CHECK(LeagueTierName("CUSA00062-1.00", tier).empty() && TierLabel(tier, "CUSA00062-1.00") == "Tier " + std::to_string(tier));
+        CHECK(LeagueTierName("CUSA00062-1.00", tier) == bronze[tier] && TierLabel(tier, "CUSA00062-1.00") == bronze[tier]);
     }
     CHECK(LeagueTierName("CUSA00062-1.06", 9).empty() && LeagueTierName("CUSA00062-1.06", -1).empty() && LeagueTierName("", 0).empty());
     CHECK(TierTitle(0, "CUSA00062-1.06") == "Bronze League" && TierTitle(0) == "Tier 0");

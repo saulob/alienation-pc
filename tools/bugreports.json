@@ -1368,6 +1368,154 @@
           "minTests": 31
         }
       ]
+    },
+    {
+      "name": "GameBuildParity",
+      "title": "What CUSA00062 1.00 and CUSA04430 lack of CUSA00062 1.06",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-build-parity-tests",
+          "description": "each value a later update corrected, read through the game's own code in each prepared build, before and after the port's patches; the script patches of a game start on each installed stream.dat, with and without Online Play; the settings, difficulties and port sites of each build; only known code is changed, whole or not at all; the 41 area circles; routines the scripts hold twice shared whole, once, and entered at their start only; every patch together in the room of each block, to the byte; the level curve; five groups of changes, each checked, written and left out on its own; the hosting preferences in every squad; the natives with a number, by each executable, and that no code the port adds calls their empty functions; a packing reused only for the very same content, and a quick packing that changes nothing a check reads",
+          "mutations": 47,
+          "minChecks": 178
+        },
+        {
+          "target": "aln-build-parity-behaviour-tests",
+          "description": "the same piece of the game's own code in each prepared build, as released, with the port's patches and in 1.06: menus after the stick is let go, a slowed Brute, what a Wraith follows, effects of no player, the text box, a shield's size, a hive without aliens, melee kills, the XP of a division for missions and HUD, the next league after a round; the last values of the Arch Vile, hive bosses, weapon upgrades, scenery and map; the trophy for one explosive, the click of an empty weapon, prompts of a dead player, captains on a restart, negative bonuses, combat music, the Arch Vile's attack; the league names of 1.00 in all 18 languages beside those of 1.06, the text each league asks for, every other text unchanged, names written only where they fit; the six difficulty levels of the older builds in all 18 languages, by the identifier their screen asks for, each beside 1.06; a poison cloud beside the code of 1.06, from a quarter of a second to a minute, at 10 to 240 FPS with grouped steps, a stall and a pause, for several targets and clouds; taking a core out of a weapon of 1.00: Square, the cores of the slots behind it, the stock without loss or copies, the line of buttons and its words; the kills of an enemy on its bestiary page; a squad made on the BATTLES screen of 1.00 beside CUSA04430, from the button to the room, its end, a refusal, a lost network and a second press, and its words in 18 languages; the damage of explosions above level 35 beside 1.06; the active respawn beacon of 1.00 that explodes once when another one is activated, with the damage of its own data",
+          "mutations": 88,
+          "minChecks": 143
+        },
+        {
+          "target": "aln-six-difficulties-tests",
+          "description": "the six difficulty levels in CUSA00062 1.00 and CUSA04430, through each build's own code: what a level adds to the aliens and needs to open beside 1.06, the rows, reasons and icons of the difficulty screen, keyboard and controller focus on the last choice, names in every language, the two levels of the Ark Ship, a win at a locked level, saves with none, three, six and more levels; the kills, shots and accuracy of the status page of 1.00 beside CUSA04430 and the place of their boxes, with either page's layout unknown; the screen's layout with PlayStation and Xbox prompts at four widths, and other layouts refused",
+          "mutations": 36,
+          "minChecks": 53
+        },
+        {
+          "target": "aln-level-cap-tests",
+          "description": "the hero levels above the 30th up to 299, shown as 300, in the own code of each prepared build beside 1.06: the highest level, the XP each of four places asks, a rise by one level and by one big reward, the seven places that raise a level, every screen's text, and the level on its way to the Worker; levels around 30, 249, 255 and 299; the XP inside a level when 1.06 restores a hero of an older build, beside the released code that empties it",
+          "mutations": 14,
+          "minChecks": 26
+        },
+        {
+          "target": "aln-departed-player-tests",
+          "description": "what a player who leaves takes along in CUSA00062 1.00 and CUSA04430: the function of each boot image, run with the port's hook beside the code 1.06 has for it: one, several and all entries, the host, two players at once, a player told twice, coming back 50 times, and other code, builds and too little room refused",
+          "mutations": 7,
+          "minChecks": 19
+        },
+        {
+          "target": "server/lobby/test/level_cap.test.js",
+          "description": "the Worker keeps every hero level a login or a rise sends, from the three builds, and no level counts in the league or as a cheat",
+          "mutations": 4,
+          "minChecks": 200
+        },
+        {
+          "target": "server/lobby/test/league_build_parity.test.js",
+          "description": "the Worker does not ask for the build: players of the three share one league, three rounds of promotions and demotions are the same for any mix of builds, a player keeps the league over an update, modified and unverified characters add nothing",
+          "mutations": 6,
+          "minChecks": 350
+        },
+        {
+          "target": "aln-league-parity-tests",
+          "lobby": true,
+          "description": "the game's own login, rankings, mission summary, League screen and map in each prepared build: the leagues open, the screen asks at once and every minute, the map keeps its focus, no other setting is switched on; one group of the three builds on a loopback lobby with XP above 32 bits, a new connection, cheats and a lost server",
+          "mutations": 14,
+          "minChecks": 57
+        },
+        {
+          "target": "aln-bugreports07-league-xp-tests",
+          "lobby": true,
+          "description": "the league over a loopback lobby, the UNX connection and the Router into the League row's own code and number formatting of each prepared build: the report's missions and four sums, every total in every language, each client with each Worker, broken rows; the row's own code with the port's patch lays the name and the XP out in every font of the game: new and counted up, up to 9,007,199,254,740,991 XP, ten players, seven resolutions, and without the patch the XP runs into the name; other builds and other code are refused; the League screens CUSA00062 1.00 and CUSA04430 switch off themselves; the same XP in the launcher",
+          "mutations": 37,
+          "minChecks": 7200
+        },
+        {
+          "target": "aln-unx-assignments-tests",
+          "description": "every script patch of a game start together still fits the block of each build"
+        },
+        {
+          "target": "aln-bugreports04-xp-tests",
+          "lobby": true,
+          "description": "the scripts of each prepared build add the XP up, build the request and send it again over the UNX connection to the Worker, and the league that comes back has it; the report's session on the Worker of 0.3.0 and on this one; a replaced lobby socket with this client and the one of 0.3.0, a change of the character before a resend, a lobby that says nothing",
+          "mutations": 19,
+          "minChecks": 670
+        },
+        {
+          "target": "aln-bugreports02-phasing-tests",
+          "description": "the Phasing Mutant's own code of each prepared build, before and after the port's script patches: when it glows, vanishes and comes back, and that other enemies never do",
+          "mutations": 5,
+          "minChecks": 82
+        },
+        {
+          "target": "aln-bugreports06-original-tests",
+          "description": "the game's own code of each prepared build over one to four steps a frame: its game step, component dispatcher and physics component update with their order, count and step length, and the Phasing Mutant's own script with its states, glow and sounds, the same however the steps are grouped",
+          "mutations": 9,
+          "minChecks": 43
+        },
+        {
+          "target": "aln-rankings-tests",
+          "description": "the launcher's Rankings page on the same leagues and countries",
+          "minChecks": 223
+        },
+        {
+          "target": "aln-text-fix-tests",
+          "description": "the port's change of the game's text block, which the league names go through too",
+          "minChecks": 45
+        },
+        {
+          "target": "aln-save-builds-tests",
+          "description": "1.00 and 1.06 on one save: each build finds its own characters after any change of build, a hundred changes, progress made in the older build, deletions, hardcore, ten characters, marked, recovered and unknown ones, damaged, cut and old copies, a full disk, a read-only file, a stop at every step, two games at once, older and newer versions of the port; the completed difficulty levels version 0.3.0 leaves out come back to the same character in the same campaign, and to no other; hero levels up to 301 stay what they are",
+          "mutations": 27,
+          "minChecks": 58
+        },
+        {
+          "target": "aln-savedata-tests",
+          "description": "the save layer below it: one copy of an earlier version's save is kept, one game writes at a time; create, overwrite, interruption, recovery and profiles",
+          "minChecks": 430
+        },
+        {
+          "target": "aln-integrity-released-tests",
+          "description": "a character marked by version 0.3.0 without a cheat, through each cheat hook of the three builds: what the record of a character says does not depend on the build",
+          "minChecks": 1400
+        },
+        {
+          "target": "aln-online-view-tests",
+          "description": "who can play together: the same build with the same online protocol, which CUSA00062 1.00 and CUSA04430 have of their own since their enemies have the levels of 1.06"
+        },
+        {
+          "target": "aln-options-shortcut-tests",
+          "description": "the log names the online protocol each build signs in with",
+          "minChecks": 626
+        }
+      ]
+    },
+    {
+      "name": "LeagueBuildParity",
+      "title": "The Leagues in every supported build",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "server/lobby/test/league_build_parity.test.js",
+          "description": "the Worker does not ask for the build: players of the three share one league, three rounds of promotions and demotions are the same for any mix of builds, a player keeps the league over an update, modified and unverified characters add nothing",
+          "mutations": 6,
+          "minChecks": 350
+        },
+        {
+          "target": "aln-league-parity-tests",
+          "lobby": true,
+          "description": "the game's own login, rankings, mission summary, League screen and map in each prepared build: the leagues open, the screen asks at once and every minute, the map keeps its focus, no other setting is switched on; one group of the three builds on a loopback lobby with XP above 32 bits, a new connection, cheats and a lost server",
+          "mutations": 14,
+          "minChecks": 57
+        },
+        {
+          "target": "aln-bugreports07-league-xp-tests",
+          "lobby": true,
+          "description": "the league over a loopback lobby, the UNX connection and the Router into the League row's own code and number formatting of each prepared build: the report's missions and four sums, every total in every language, each client with each Worker, broken rows; the row's own code with the port's patch lays the name and the XP out in every font of the game: new and counted up, up to 9,007,199,254,740,991 XP, ten players, seven resolutions, and without the patch the XP runs into the name; other builds and other code are refused; the League screens CUSA00062 1.00 and CUSA04430 switch off themselves; the same XP in the launcher",
+          "mutations": 37,
+          "minChecks": 7200
+        }
+      ]
     }
   ]
 }
