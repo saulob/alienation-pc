@@ -170,7 +170,8 @@ struct Eboot {
 };
 
 struct EbootOptions {
-    bool resolution = true, width = true, frame_rate = true, frame_bytes = true, buttons = true, stepper = true;
+    bool resolution = true, width = true, frame_rate = true, frame_bytes = true, frame_tail = true, buttons = true,
+         stepper = true;
     bool second_pair = false, same_button_names = false, stepper_prefix = false;
 };
 
@@ -187,7 +188,8 @@ Bytes MakeEboot(const EbootOptions& options = {}) {
         }
     }
     if (options.frame_rate) {
-        if (options.frame_bytes) e.Code(kFrameRate, {0x48, 0x8b, 0x47, 0x28, 0xc3});
+        if (options.frame_bytes) e.Pattern(kFrameRate, aln_engine_set_fps_shape);
+        if (!options.frame_tail) e.code[kFrameRate + ALN_SET_FPS_TAIL] ^= 0xff;
         e.Register(kRegistration, kFrameRate, "engine_set_fps");
     }
     if (options.buttons) {
@@ -746,6 +748,9 @@ void TestLocators() {
     changed.frame_bytes = false;
     const BuildDiagnosis rejected = DiagnoseEboot(changed);
     CHECK(Has(rejected, "Frame rate (engine_set_fps): rejected (frame rate patch: unexpected instruction at image offset " + Hex(kFrameRate)));
+    EbootOptions other_tail; // ALN-M6M8EG: the 30 FPS entry jumps to the end of the binding
+    other_tail.frame_tail = false;
+    CHECK(Has(DiagnoseEboot(other_tail), "Frame rate (engine_set_fps): rejected (frame rate patch: unexpected instruction at image offset " + Hex(kFrameRate)));
     EbootOptions same;
     same.same_button_names = true;
     CHECK(Has(DiagnoseEboot(same), "Asian Menu Buttons: rejected (the confirm and cancel getters differ)"));

@@ -623,7 +623,8 @@ void TestThreads(const Image& image) {
 // ---- the port's other hooks
 
 /// Every module that writes into the game's code, before and after these hooks: each finds its original bytes.
-void TestOtherHooks(const Image& image, const char* build) {
+void TestOtherHooks(const Image& image, const char* build, bool recovery) {
+    stepper_recovery_enable(recovery); // ALN-M6M8EG: 60 FPS and above add a hook to the frame steps
     const CheckedInput input{image.name + ", with the port's other hooks"};
     struct Other {
         const char* name;
@@ -804,7 +805,9 @@ int main(int argc, char** argv) {
         TestHeapModel(image);
         TestWholeFunction(image);
         TestThreads(image);
-        TestOtherHooks(image, build);
+        for (const bool recovery : {false, true}) {
+            TestOtherHooks(image, build, recovery);
+        }
         images.push_back(std::move(image));
     }
     TestSameFunction(images);

@@ -9,7 +9,7 @@ namespace aln::frame_rate {
 
 inline constexpr int kDefaultGameplay = 30;
 // frame_rate when the file has none. 60 adds no repeats and drops no flips, so the game's own flip rate decides what is
-// shown: 30 in original gameplay (it flips every second vblank) and 60 in menus.
+// shown: with 30 it flips every second vblank.
 inline constexpr int kDefaultPresented = 60;
 
 struct Choice {

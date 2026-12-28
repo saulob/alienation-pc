@@ -1038,12 +1038,12 @@ int main(int argc, char **argv) {
             snprintf(message,sizeof(message),"%s, game build %s",error,game_build.label);
             fail_running(message);
         }
+        stepper_recovery_enable(1);
         if (gameplay_fps == ALN_GAMEPLAY_FPS_ENHANCED)
             printf("Gameplay frame rate: 60 FPS; the game's engine_set_fps script calls are ignored, so gameplay stays "
                    "at 59.94\n");
         else
-            printf("Gameplay frame rate: 30 FPS (Original); the game's scripts set 29.97 in gameplay and 59.94 in "
-                   "menus\n");
+            printf("Gameplay frame rate: 30 FPS (Original); the engine runs at 29.97 in gameplay, menus and loading\n");
     }
     if (known_build) {
         char message[160];

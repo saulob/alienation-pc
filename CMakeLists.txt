@@ -142,6 +142,7 @@ set(ALN_RUNTIME_SOURCES
     src/aim_camera.cpp
     src/effect_counts.cpp
     src/stepper_diag.c
+    src/step_recovery.c
     src/video_side_fill.c)
 # The built-in system fonts are assembled into runtime_font.c (.incbin): rebuild it when a font changes.
 set(ALN_NOTO_SANS ${CMAKE_SOURCE_DIR}/third_party/fonts/NotoSans-Regular.ttf)
@@ -276,7 +277,8 @@ add_executable(aln-unx-assignments-tests EXCLUDE_FROM_ALL tests/unx_assignments_
 # script patch of a game start.
 add_executable(aln-bugreports02-phasing-tests EXCLUDE_FROM_ALL tests/bugreports02_phasing_tests.cpp)
 target_include_directories(aln-bugreports02-phasing-tests PRIVATE tests gpu/shim)
-foreach(target aln-unx-assignments-tests aln-bugreports02-phasing-tests)
+add_executable(aln-bugreports06-original-tests EXCLUDE_FROM_ALL tests/bugreports06_original_tests.cpp)
+foreach(target aln-unx-assignments-tests aln-bugreports02-phasing-tests aln-bugreports06-original-tests)
     target_sources(${target} PRIVATE launcher/unx_assignments_script.c launcher/room_leave_script.c
         launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c
         launcher/store_shortcut_script.c src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp
@@ -341,7 +343,7 @@ add_executable(aln-cheat-integrity-proof-tests EXCLUDE_FROM_ALL tests/cheat_inte
 target_compile_definitions(aln-cheat-integrity-proof-tests PRIVATE ALN_SWITCHED_COPIES)
 foreach(target aln-cheat-integrity-tests aln-cheat-integrity-proof-tests)
     target_sources(${target} PRIVATE src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c
-        src/runtime_cheats.cpp launcher/exit_game_script.c)
+        src/runtime_cheats.cpp src/step_recovery.c launcher/exit_game_script.c)
     set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_include_directories(${target} PRIVATE src launcher tests)
     target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -435,7 +437,7 @@ target_compile_definitions(aln-mouse-session-tests PRIVATE ALN_SOURCE_DIR="${CMA
 target_compile_options(aln-mouse-session-tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aln-mouse-session-tests PRIVATE ZLIB::ZLIB $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
 
-add_executable(aln-stepper-diag-tests EXCLUDE_FROM_ALL tests/stepper_diag_tests.c src/stepper_diag.c src/guest_hook.c)
+add_executable(aln-stepper-diag-tests EXCLUDE_FROM_ALL tests/stepper_diag_tests.c src/stepper_diag.c src/step_recovery.c src/guest_hook.c)
 target_include_directories(aln-stepper-diag-tests PRIVATE src)
 target_compile_options(aln-stepper-diag-tests PRIVATE -Wall -Wextra -Werror)
 
@@ -811,6 +813,10 @@ aln_effect_test(aln-bugreports02-effects-tests alngpu $<$<BOOL:${WIN32}>:onecore
 aln_effect_test(aln-particle-effects-common-tests Threads::Threads)
 target_compile_options(aln-particle-effects-common-tests PRIVATE -Wall -Wextra)
 
+# ALN-M6M8EG: the video player over the videos of each prepared build. Not part of the default build.
+add_executable(aln-bugreports06-video-tests EXCLUDE_FROM_ALL tests/bugreports06_video_tests.cpp)
+aln_effect_test(aln-bugreports06-video-tests alngpu $<$<BOOL:${WIN32}>:onecore>)
+
 # Issue #13 (tools/test.ps1 -Issue 13): the buffer cache functions as they are in the source, over a guest, a driver and a
 # GPU of the tests' own; generated copies with one change each have to be noticed. No engine and no Vulkan; not part of the
 # default build.
@@ -861,7 +867,7 @@ add_custom_command(OUTPUT ${EFFECT_COUNTS_MUTANTS}
     VERBATIM)
 add_executable(aln-effect-counts-tests EXCLUDE_FROM_ALL tests/effect_counts_tests.cpp ${EFFECT_COUNTS_MUTANTS}
     src/effect_counts.cpp src/guest_hook.c src/aim_camera.cpp src/ultrawide_camera.c src/custom_value_guard.c
-    src/skip_intro.c src/exit_game.c src/online_status.c src/stepper_diag.c src/script_hook.cpp src/runtime_hosting.cpp
+    src/skip_intro.c src/exit_game.c src/online_status.c src/stepper_diag.c src/step_recovery.c src/script_hook.cpp src/runtime_hosting.cpp
     src/runtime_invasion.cpp src/runtime_cheats.cpp launcher/exit_game_script.c
     gpu/shim/aln_settings.cpp)
 target_include_directories(aln-effect-counts-tests PRIVATE src launcher gpu/shim tests)
@@ -876,6 +882,35 @@ foreach(target aln-effect-counts-tests aln-pr30-particle-memory-tests)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers
         -Wno-unused-lambda-capture)
     target_link_libraries(${target} PRIVATE Threads::Threads)
+endforeach()
+
+# ALN-M6M8EG (tools/test.ps1 -Filter BugReports06): the game's own stepper, controller update and frame rate calls of each
+# prepared build with the port's step recovery and 30 FPS menus, and the setting that chooses between them. The C sources
+# are copies whose changes for the counter-proofs are off until a test turns one on. Not part of the default build.
+set(BUGREPORTS06_GENERATED ${CMAKE_BINARY_DIR}/generated/bugreports06)
+set(BUGREPORTS06_COPIES step_recovery.c stepper_diag.c frame_rate.c)
+list(TRANSFORM BUGREPORTS06_COPIES PREPEND ${BUGREPORTS06_GENERATED}/)
+add_custom_command(OUTPUT ${BUGREPORTS06_COPIES}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${BUGREPORTS06_GENERATED}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${BUGREPORTS06_GENERATED}
+            -P ${CMAKE_SOURCE_DIR}/tests/bugreports06_mutants.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/tests/bugreports06_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/switches.cmake
+            ${CMAKE_SOURCE_DIR}/tests/mutants.cmake ${CMAKE_SOURCE_DIR}/src/step_recovery.c
+            ${CMAKE_SOURCE_DIR}/src/stepper_diag.c ${CMAKE_SOURCE_DIR}/launcher/frame_rate.c
+    COMMENT "Generating the BugReports06 counter-proofs"
+    VERBATIM)
+add_library(aln-bugreports06-engine STATIC EXCLUDE_FROM_ALL ${BUGREPORTS06_COPIES} src/guest_hook.c src/skip_intro.c)
+target_include_directories(aln-bugreports06-engine PRIVATE src launcher)
+target_compile_options(aln-bugreports06-engine PRIVATE -Wall -Wextra)
+add_executable(aln-bugreports06-stepper-tests EXCLUDE_FROM_ALL tests/bugreports06_stepper_tests.cpp)
+add_executable(aln-bugreports06-menu-tests EXCLUDE_FROM_ALL tests/bugreports06_menu_tests.cpp)
+add_executable(aln-bugreports06-simulation-tests EXCLUDE_FROM_ALL tests/bugreports06_simulation_tests.cpp)
+foreach(area stepper menu simulation original)
+    set_target_properties(aln-bugreports06-${area}-tests PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(aln-bugreports06-${area}-tests PRIVATE tests src launcher gpu/shim)
+    target_compile_definitions(aln-bugreports06-${area}-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(aln-bugreports06-${area}-tests PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    target_link_libraries(aln-bugreports06-${area}-tests PRIVATE aln-bugreports06-engine Threads::Threads)
 endforeach()
 
 # Issue #5 (tools/test.ps1 -Issue 5): a frame's way from the game to the screen in simulated time, through the production
@@ -1024,7 +1059,7 @@ target_compile_options(aln-present-tests PRIVATE -Wall -Wextra -Werror)
 
 # Focused tests of the Frame rate setting and the game's flip-paced timing under it (tools/test.ps1); not part of the
 # default build.
-add_executable(aln-frame-pacing-tests EXCLUDE_FROM_ALL tests/frame_pacing_tests.cpp src/stepper_diag.c src/guest_hook.c)
+add_executable(aln-frame-pacing-tests EXCLUDE_FROM_ALL tests/frame_pacing_tests.cpp src/stepper_diag.c src/step_recovery.c src/guest_hook.c)
 set_target_properties(aln-frame-pacing-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(aln-frame-pacing-tests PRIVATE gpu/shim src gpu/shadps4)
 target_compile_definitions(aln-frame-pacing-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -1128,7 +1163,7 @@ endif()
 # The classic Matching2, NpWebApi sessions, the Invitation dialog, DGRAM_P2P entry points and the launcher's online client
 # against a loopback development lobby (tools/test.ps1 starts one).
 add_executable(aln-online-hle-tests EXCLUDE_FROM_ALL tests/online_hle_tests.cpp src/runtime_matching2.cpp src/runtime_p2p.cpp
-    src/runtime_unx.cpp    src/runtime_webapi.cpp src/runtime_invasion.cpp src/online_status.c src/guest_hook.c launcher/online_client.cpp launcher/online_view.cpp)
+    src/runtime_unx.cpp    src/runtime_webapi.cpp src/runtime_invasion.cpp src/online_status.c src/guest_hook.c src/step_recovery.c launcher/online_client.cpp launcher/online_view.cpp)
 target_include_directories(aln-online-hle-tests PRIVATE src launcher)
 set_target_properties(aln-online-hle-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-online-hle-tests PRIVATE -Wall -Wextra)
@@ -1243,3 +1278,5 @@ endforeach()
 if(TARGET aln-mouse-aim-tests)
     add_dependencies(aln-mouse-aim-tests aln-mouse-aim-loader-unit)
 endif()
+# It turns the step recovery on, too.
+add_dependencies(aln-bugreports06-menu-tests aln-mouse-aim-loader-unit)

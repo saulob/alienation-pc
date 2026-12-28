@@ -95,10 +95,16 @@ and Linux players of the same build play together.
 ## Frame rate, Gamescope and the Steam Deck
 
 The Frame rate setting works the same on both platforms. 30 FPS (Original, the default) keeps the
-original timing: 30 FPS in gameplay and 60 in menus. 60 FPS runs gameplay at 60. 90 to 240 and Unlimited
-also run gameplay at 60 and show the latest game frame again between new ones (repeated frames, no interpolation). A
-host that cannot keep the gameplay rate plays in slow motion, as the game never catches up; on a Steam Deck keep
-30 FPS (Original). The Vulkan presenter repeats frames, on Linux as on Windows.
+original 30 FPS in gameplay and runs menus and loading screens at 30 too. 60 FPS runs both at 60. 90 to 240 and
+Unlimited also run the game at 60 and show the latest game frame again between new ones (repeated frames, no
+interpolation). The game keeps its normal speed down to about 15 FPS (about 10 with 30 FPS, Original) by running up to
+three more of its own steps in a late frame, as long as the processor has time for them. The Vulkan presenter repeats frames, on Linux as on Windows.
+
+On a Steam Deck keep 30 FPS (Original): it asks the least of the processor and graphics chip. Frame generation such as
+lsfg-vk counts its generated frames against the limit it runs under, so a limit of 60 with 2x generation shows 30 new
+frames a second: all that 30 FPS (Original) makes, menus included. With 60 FPS, or with 3x, the frames beyond the limit
+are made and not shown. Generated frames never change the game's speed by themselves. When the game makes fewer frames
+than its setting, the log names the likely reason once a minute (`Frame limit: ... likely ...`).
 
 Under Gamescope (Steam Deck Gaming Mode, detected by `GAMESCOPE_WAYLAND_DISPLAY`) the swapchain asks for the surface's
 minimum image count. On every system a new frame takes the place of one the presenter has not taken yet, so a Steam frame

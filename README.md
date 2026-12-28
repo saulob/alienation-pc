@@ -71,11 +71,13 @@ The **Frame rate** option (Gameplay page of the launcher and of the in-game Opti
 
 | Choice | Gameplay | Shown |
 | --- | --- | --- |
-| **30 FPS (Original)**, the default | 30, as on the PlayStation 4 | up to 30 a second in gameplay and 60 in menus, as on the PlayStation 4 |
+| **30 FPS (Original)**, the default | 30, as on the PlayStation 4 | up to 30 a second, in menus too |
 | **60 FPS** | 60 | up to 60 a second |
 | **90, 120, 144, 165, 240 FPS** or **Unlimited** | 60 | the chosen rate, by repeating the latest frame |
 
-30 FPS is the original game speed and is recommended for better stability and fewer slowdowns; higher frame rates require more performance. The game never catches up a frame it could not make in time, so a computer that cannot keep 60 during gameplay plays in slow motion. 30 FPS lowers that risk, but does not prevent every slowdown or crash.
+30 FPS is the original game speed and is recommended for better stability and fewer slowdowns; higher frame rates require more performance. With 30 FPS, menus and loading screens run at 30 as well (the PlayStation 4 shows them at 60), at their normal speed, also under a frame limit or frame generation that shows 30 new frames a second.
+
+The game keeps its normal speed when the picture falls below the chosen rate: it runs up to three more steps of its own in a frame that took too long. 30 FPS (Original) does the same below 30 and stays at 30 steps a second. There is no setting for this. It works down to about 15 FPS with 60 FPS and about 10 with 30 FPS (Original), needs a processor with time left for the extra steps, and does not raise the frame rate: in the heaviest fights a slower processor can show fewer frames to keep the speed. When the processor itself cannot keep up, or below those rates, the game still slows down.
 
 Above 60 the game still makes 60 frames a second and **repeats the latest one**: there is **no interpolation**. Repeats never go beyond the display's refresh, where a repeated image can no longer be seen (480 a second for Unlimited when the refresh is unknown). In the in-game menu, moving between 30 and a faster choice applies after a restart; the rest applies at once. A setting from an older version that no choice matches (for example 30 FPS gameplay shown at 30 or 120) is kept, shown as Custom, until you pick a choice. The window title and the frame counter show the game's own frame rate, with the presented rate in brackets when it differs: `FPS: 60.00 (presented 144.00)`. An overlay that counts presents (MangoHud, Steam) counts the repeats too, so its number is not the game's frame rate.
 

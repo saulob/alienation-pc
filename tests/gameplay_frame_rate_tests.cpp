@@ -2,6 +2,7 @@
 // settings reader, the presentation filter and the in-game Options menu see it; ALN-AWMHBY: gameplay_frame_rate as the
 // game start reads it. Settings files live in a guarded folder inside the build tree.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -112,6 +113,11 @@ int ShownPerSecond(int frame_rate, int flip_rate, int every) {
 constexpr int kGameplayFlipRate = 1;
 constexpr int kMenuFlipRate = 0;
 
+// The engine's display code: clamp(round(1 / (fps * vblank period)) - 1, 0, 2) at 60 Hz.
+int EngineFlipRate(float fps) {
+    return std::clamp(int(std::lround(60.0 / double(fps))) - 1, 0, 2);
+}
+
 void TestChoices() {
     CHECK(std::size(fr::kChoices) == AlnFramePacing::kFrameRateModes.size());
     std::set<std::pair<int, int>> pairs;
@@ -159,7 +165,12 @@ void TestChoices() {
 void TestPresentation() {
     const int original = fr::Find("30")->presented;
     CHECK(ShownPerSecond(original, kGameplayFlipRate, 1) == 30);
-    CHECK(ShownPerSecond(original, kMenuFlipRate, 1) == 60);
+    // ALN-M6M8EG: menus and loading run at the rate of the choice too.
+    for (const fr::Choice& choice : fr::kChoices) {
+        const int flip_rate = EngineFlipRate(aln_engine_fps(choice.gameplay));
+        CHECK(flip_rate == (choice.gameplay == 30 ? kGameplayFlipRate : kMenuFlipRate));
+        CHECK(ShownPerSecond(choice.presented, flip_rate, 1) == choice.gameplay);
+    }
     CHECK(AlnFramePacing::RepeatCadenceHz(original, 144.0) == 0u && !AlnFramePacing::IsHighRate(original));
 
     const int enhanced = fr::Find("60")->presented;

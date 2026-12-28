@@ -1082,7 +1082,7 @@ void TestIssue5SummaryLine() {
     CHECK(!AlnFrameReport::SummaryClock{At(5.0)}.Due(At(64.999)) && AlnFrameReport::SummaryClock{At(5.0)}.Due(At(65.0)));
 
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
-    CHECK(InOrder(driver, "if (!AlnStats::enabled) {", "PrintFrameRate(seconds, final);"));
+    CHECK(InOrder(driver, "if (!AlnStats::enabled) {", "PrintFrameRate(seconds, final, steps);"));
     CHECK(InOrder(driver, "if (rates.game_fps > 0.0) {", "AlnFrameReport::SummaryLine(rates, load)"));
     CHECK(InOrder(driver, "main_port.vblank_cv.notify_all();", "summary.Tick(tick_start);"));
     CHECK(InOrder(driver, "summary.Tick(tick_start);", "repeats.BeginInterval(tick_start, vblank_period, new_frame);"));
@@ -1196,9 +1196,9 @@ void TestIssue5StepperReportRate() {
 
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
     CHECK(InOrder(driver, "AlnFrameReport::ReportDue(clock_, now, final_summary.Pending());",
-                  "PrintFrameRate(seconds, final);"));
-    CHECK(InOrder(driver, "PrintFrameRate(seconds, final);", "stepper_diag_report(seconds, stepper, sizeof(stepper))"));
-    CHECK(InOrder(driver, "stepper_diag_report(seconds, stepper, sizeof(stepper))", "Restart(now);"));
+                  "PrintFrameRate(seconds, final, steps);"));
+    CHECK(InOrder(driver, "PrintFrameRate(seconds, final, steps);", "stepper_window_format(&steps, seconds, stepper, sizeof(stepper))"));
+    CHECK(InOrder(driver, "stepper_window_format(&steps, seconds, stepper, sizeof(stepper))", "Restart(now);"));
     const std::string loader = ReadSource("src/loader.c");
     CHECK(InOrder(loader, "const size_t stepper_bytes = known_build ? stepper_diag_stub_bytes() : 0;",
                   "stepper_diag_install(image,size,build_key,game_build.label,"));
@@ -1949,7 +1949,7 @@ void TestIssue5WindowCloseSummary() {
     const std::string driver = ReadSource("gpu/shadps4/core/libraries/videoout/driver.cpp");
     CHECK(InOrder(driver, "AlnFrameReport::ReportDue(clock_, now, final_summary.Pending());",
                   "if (report != AlnFrameReport::Report::FinalTooShort) {"));
-    CHECK(InOrder(driver, "stepper_diag_report(seconds, stepper, sizeof(stepper))", "final_summary.Done();"));
+    CHECK(InOrder(driver, "stepper_window_format(&steps, seconds, stepper, sizeof(stepper))", "final_summary.Done();"));
     CHECK(InOrder(driver, "aln_log_line(stdout, AlnFrameReport::FinalHeader(seconds).c_str());",
                   "AlnFrameReport::SummaryLine(rates, load)"));
     const std::string gpu = ReadSource("gpu/shim/alngpu.cpp");

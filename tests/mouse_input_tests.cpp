@@ -365,6 +365,17 @@ public:
         for (int n = 1; n <= kPads; ++n) seen_[static_cast<size_t>(n - 1)] = ReadPad(n);
         return seen_[0];
     }
+    /// A frame with several steps of the game: the window and the overlay once, the pads in every step.
+    std::vector<std::array<Pad, kPads>> Steps(int steps) {
+        std::vector<std::array<Pad, kPads>> read;
+        Frame(steps * 16);
+        read.push_back(seen_);
+        for (int step = 1; step < steps; ++step) {
+            for (int n = 1; n <= kPads; ++n) seen_[static_cast<size_t>(n - 1)] = ReadPad(n);
+            read.push_back(seen_);
+        }
+        return read;
+    }
     const Pad& Wait(int ms) {
         for (int at = 0; at < ms; at += 16) Frame();
         return seen_[0];
@@ -1597,6 +1608,106 @@ std::string TwoThreads(Stage& s) {
     return {};
 }
 
+/// ALN-M6M8EG: frames that recover one to three steps. The game reads its pads in each step and counts a press where the
+/// step before had none.
+std::string SeveralSteps(Stage& s) {
+    s.Plug(0);
+    s.Plug(1);
+    for (int steps = 1; steps <= 4; ++steps) {
+        const std::string when = " with " + std::to_string(steps) + " steps a frame";
+        std::array<uint32_t, 2> before{};
+        std::array<std::map<uint32_t, int>, 2> presses;
+        bool nothing = true;
+        const auto frame = [&] {
+            const auto read = s.Steps(steps);
+            nothing = true;
+            for (size_t step = 0; step < read.size(); ++step) {
+                for (size_t n = 0; n < before.size(); ++n) {
+                    const uint32_t now = read[step][n].buttons;
+                    if (step > 0 && MutantOn("press-again-in-an-extra-step")) before[n] = 0;
+                    for (const uint32_t button : {kR2, kCross, kCircle, kTriangle}) presses[n][button] += (now & ~before[n] & button) != 0;
+                    before[n] = now;
+                    nothing = nothing && now == 0;
+                }
+            }
+        };
+        const auto key = [&](SDL_Scancode code, const char* twice) {
+            for (int i = 0; i < (MutantOn(twice) ? 2 : 1); ++i) {
+                s.Key(code, true);
+                frame();
+                s.Key(code, false);
+                frame();
+            }
+        };
+        s.Point(Aim::Right);
+        frame();
+        presses = {};
+        for (int i = 0; i < 5; ++i) {
+            s.Button(SDL_BUTTON_LEFT, true);
+            s.Press(1, SDL_GAMEPAD_BUTTON_EAST, true);
+            for (int held = 0; held < 3; ++held) frame();
+            s.Button(SDL_BUTTON_LEFT, false);
+            s.Press(1, SDL_GAMEPAD_BUTTON_EAST, false);
+            for (int free = 0; free < 6; ++free) frame();
+        }
+        NEED(presses[0][kR2] == 5, std::to_string(presses[0][kR2]) + " of 5 clicks" + when);
+        NEED(presses[1][kCircle] == 5, std::to_string(presses[1][kCircle]) + " of 5 presses of Player 2" + when);
+
+        // The mouse and the controller take turns: each shows in the first step after it moves.
+        for (int turn = 0; turn < 3; ++turn) {
+            if (!MutantOn("device-switch-lost")) s.RightStick(0, 0, 32767);
+            frame();
+            NEED(Aims(s.Player(1), Aim::Down), "the controller does not take over" + when + ": " + Text(s.Player(1)));
+            s.RightStick(0, 0, 0);
+            s.Point(turn % 2 ? Aim::Right : Aim::Left);
+            frame();
+            NEED(Aims(s.Player(1), turn % 2 ? Aim::Right : Aim::Left), "the mouse does not take over" + when + ": " + Text(s.Player(1)));
+        }
+
+        // F1 opens on its press and closes on the next one; no step under it sees a button.
+        presses = {};
+        key(SDL_SCANCODE_F1, "f1-twice");
+        NEED(AlnOverlay::CapturesInput(), "F1 did not open the menu once" + when);
+        s.Press(0, SDL_GAMEPAD_BUTTON_NORTH, true);
+        for (int i = 0; i < 4; ++i) {
+            frame();
+            NEED(nothing, "a button reaches the game under F1" + when);
+        }
+        s.Press(0, SDL_GAMEPAD_BUTTON_NORTH, false);
+        frame();
+        s.CloseMenu();
+        frame();
+        NEED(presses[0][kTriangle] == 0, "a button of the menu counts after it" + when);
+
+        const bool full = (SDL_GetWindowFlags(s.Sdl()) & SDL_WINDOW_FULLSCREEN) != 0;
+        key(SDL_SCANCODE_F11, "f11-twice");
+        NEED(((SDL_GetWindowFlags(s.Sdl()) & SDL_WINDOW_FULLSCREEN) != 0) != full, "F11 did not change the window once" + when);
+        key(SDL_SCANCODE_F11, "f11-twice");
+
+        // Another size, another program and a controller that leaves, each between the steps of a slow stretch.
+        s.Size(steps % 2 ? 1920 : 1280, steps % 2 ? 1080 : 720);
+        s.Point(Aim::Up);
+        frame();
+        NEED(Aims(s.Player(1), Aim::Up), "the aim after another size" + when + ": " + Text(s.Player(1)));
+        s.Button(SDL_BUTTON_LEFT, true);
+        frame();
+        s.SwitchAway();
+        frame();
+        NEED(nothing, "a button stays down in another program" + when);
+        s.Button(SDL_BUTTON_LEFT, false);
+        s.ShowGame();
+        s.Press(1, SDL_GAMEPAD_BUTTON_EAST, true);
+        frame();
+        s.Unplug(1);
+        frame();
+        NEED(s.Player(2).buttons == 0, "a controller that left keeps its button" + when);
+        s.Plug(1);
+        frame();
+        s.Wait(700);
+    }
+    return {};
+}
+
 struct Scenario {
     const char* name;
     std::string (*run)(Stage&);
@@ -1680,6 +1791,23 @@ int main(int argc, char** argv) {
     }
     std::map<std::string, std::string> baseline;
     const std::string only = argc > 1 ? argv[1] : "";
+    if (only == "--bugreports06") {
+        constexpr const char* Claim = "devices, F1, F11 and the window under one to four steps a frame";
+        const std::string seen = CheckProperty(Claim, [&] { return Clean(stage, SeveralSteps); });
+        for (const auto& [mutant, symptom] : {std::pair{"press-again-in-an-extra-step", "of 5 clicks"}, std::pair{"f1-twice", "F1 did not open the menu once"},
+                                              std::pair{"f11-twice", "F11 did not change the window once"},
+                                              std::pair{"device-switch-lost", "the controller does not take over"},
+                                              std::pair{"button-stays-down", "clicks"}, std::pair{"game-reads-the-pad-under-f1", "a button reaches the game under F1"}}) {
+            CheckMutant({mutant, Claim, symptom}, seen, [&] {
+                stage.Reset();
+                ActiveMutant active(mutant);
+                return SeveralSteps(stage);
+            });
+        }
+        stage.Stop();
+        std::printf("mouse input: %d checks, %d failures\n", g_checks, g_failures);
+        return g_failures == 0 ? 0 : 1;
+    }
     for (const Scenario& scenario : kScenarios) {
         if (!only.empty() && !std::strstr(scenario.name, only.c_str())) continue;
         baseline[scenario.name] = CheckProperty(scenario.name, [&] { return Clean(stage, scenario.run); });

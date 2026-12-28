@@ -7,6 +7,7 @@
 
 #include "effect_proofs.h"
 #include "effect_shaders.h"
+#include "mutant_switch.h"
 
 extern "C" std::uint64_t runtime_disabled_optimizations = 0;
 
@@ -186,9 +187,111 @@ constexpr Proof Proofs[] = {
     {{"arguments-forgotten-at-once", WholeLife, "blood drops missing"}, DrawnUntilTheEnd},
 };
 
+/// ALN-M6M8EG: a frame that recovers steps shows what all of them started, and ages it by the whole frame.
+Scene Grouped(u32 rate, u32 steps, std::set<u32> deaths, BloodShape shape) {
+    constexpr u32 Seconds = 3;
+    Scene scene = Blood({}, Seconds * rate / steps, shape);
+    scene.dt = float(MutantOn("effects-aged-by-one-step") ? 1 : steps) / float(rate);
+    scene.records = [steps, deaths = std::move(deaths), shape](u32, u32 frame) {
+        std::vector<CpuRecord> records;
+        for (u32 step = frame * steps; step < (frame + 1) * steps; ++step) {
+            if (step != frame * steps && MutantOn("emission-of-an-extra-step-lost")) {
+                continue;
+            }
+            for (u32 i = 0; deaths.contains(step) && i < shape.spawned; ++i) {
+                records.push_back({step * 64 + i, true});
+            }
+        }
+        return records;
+    };
+    return scene;
+}
+
+constexpr BloodShape GroupedBlood{.spawned = 2, .drops = 10, .lifetime = 0.6f};
+
+std::string GroupedEmissions(PlayScene) {
+    for (const u32 rate : {60u, 30u}) {
+        const std::set<u32> deaths = rate == 60 ? std::set<u32>{12, 13, 14, 15, 29, 47, 60} : std::set<u32>{12, 13, 14, 15, 29, 31};
+        size_t born = 0;
+        for (const u32 steps : {1u, 2u, 3u, 4u}) {
+            const Scene scene = Grouped(rate, steps, deaths, GroupedBlood);
+            const std::string when = std::to_string(steps) + " steps a frame at " + std::to_string(rate);
+            std::map<std::pair<u32, u32>, u32> shown;
+            for (const auto& frame : ConsoleFrames(scene)) {
+                for (const Drawn& particle : frame) {
+                    shown[{particle.id, particle.born}] += particle.effect == 2;
+                }
+            }
+            if (steps == 1) {
+                born = shown.size();
+            }
+            if (shown.empty() || shown.size() != born) {
+                return std::to_string(shown.size()) + " particles instead of " + std::to_string(born) + ", " + when;
+            }
+            for (const auto& [particle, frames] : shown) {
+                const float seconds = float(frames * steps) / float(rate);
+                if (std::abs(seconds - GroupedBlood.lifetime) > float(steps) / float(rate) + 1e-3f) {
+                    return "particles last " + std::to_string(seconds) + " s, " + when;
+                }
+            }
+        }
+    }
+    return {};
+}
+
+std::string GroupedDrawn(PlayScene play) {
+    std::string left;
+    for (const u32 steps : {2u, 3u, 4u}) {
+        for (const Timing& timing : Timings) {
+            const Outcome out = play(At(timing, Grouped(60, steps, {12, 13}, {})));
+            if (!out.missing.empty() || out.most_drawn == 0) {
+                return out.missing.empty() ? "nothing is drawn" : out.missing;
+            }
+            if (left.empty()) {
+                left = Describe(out);
+            }
+        }
+    }
+    return left;
+}
+
+constexpr const char* GroupedLife = "the effects of several steps in one frame are drawn for their whole lifetime";
+constexpr Proof GroupedProofs[] = {
+    {{"group-counts-never-reach-the-guest", GroupedLife, "blood drops missing"}, GroupedDrawn},
+    {{"write-at-the-arguments-missed", GroupedLife, "blood drops missing"}, GroupedDrawn},
+    {{"only-the-newest-copy-lands", GroupedLife, "blood drops missing"}, GroupedDrawn},
+    {{"arguments-forgotten-at-once", GroupedLife, "blood drops missing"}, GroupedDrawn},
+};
+
+int SeveralStepsMain() {
+    constexpr const char* Emissions = "every step's emission shows once and ends with its own lifetime";
+    CheckProofs(GroupedProofs, {EffectMutants, EffectMutantCount});
+    const std::string seen = CheckProperty(Emissions, [] { return GroupedEmissions(Production); });
+    for (const CounterProof& proof : {CounterProof{"emission-of-an-extra-step-lost", Emissions, " particles instead of "},
+                                      CounterProof{"effects-aged-by-one-step", Emissions, "particles last "}}) {
+        CheckMutant(proof, seen, [&] {
+            const ActiveMutant mutant{proof.mutant};
+            return GroupedEmissions(Production);
+        });
+    }
+    std::vector<Shaders::ShaderName> wanted = Shaders::ShadersOf({&Shaders::BloodDrop});
+    wanted.push_back(Shaders::BloodEmitter);
+    Shaders::ForEachBuild(wanted, [](const std::string& build, const Shaders::Codes& codes) {
+        for (const float frame : {2.0f / 60.0f, 3.0f / 60.0f, 4.0f / 60.0f, 3.0f / 30.0f}) {
+            Shaders::CheckBloodFields(build, codes, frame, 64);
+            Shaders::CheckDeath(build, codes, 1, frame);
+        }
+    });
+    std::printf("%d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view{argv[1]} == "--bugreports06") {
+        return SeveralStepsMain();
+    }
     TestBloodAndSmoke();
     TestStartingAgain();
     TestPoolFillLevels();

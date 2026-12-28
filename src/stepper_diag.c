@@ -168,7 +168,7 @@ int stepper_diag_locate(const uint8_t *image, uint64_t size, StepperDiagSite *si
 }
 
 size_t stepper_diag_stub_bytes(void) {
-    return guest_hook_stub_size();
+    return 2 * guest_hook_stub_size();
 }
 
 void stepper_window_add(StepperWindow *window, int32_t steps, int32_t skipped, float update_ms, float step_seconds) {
@@ -181,6 +181,9 @@ void stepper_window_add(StepperWindow *window, int32_t steps, int32_t skipped, f
     window->steps += (uint64_t)steps;
     window->skipped += (uint64_t)skipped;
     window->skipping_frames += skipped > 0;
+    window->recovered += (uint64_t)(steps - 1);
+    window->recovering_frames += steps > 1;
+    if (steps > window->most_steps) window->most_steps = steps;
     window->update_ms_sum += update_ms;
     if (update_ms > window->update_ms_max) window->update_ms_max = update_ms;
     if (isfinite(step_seconds) && step_seconds > 0.0f && step_seconds < 1.0f) window->step_seconds = step_seconds;
@@ -206,8 +209,10 @@ int stepper_window_format(const StepperWindow *window, double seconds, char *lin
 
 /* The hook runs on the game's thread, the reporter on the vblank thread. */
 static atomic_flag g_lock = ATOMIC_FLAG_INIT;
-static StepperWindow g_window;
+static StepperWindow g_window, g_session;
 static const uint8_t *g_state;
+/* Only the game's thread uses it, inside the frame update. */
+static StepRecovery g_recovery;
 
 static void lock(void) {
     while (atomic_flag_test_and_set_explicit(&g_lock, memory_order_acquire)) {
@@ -224,6 +229,11 @@ static _Atomic uint64_t g_total_steps, g_total_skipped, g_total_update_us;
 void stepper_diag_record(int32_t steps, int32_t skipped, float update_ms, float step_seconds) {
     lock();
     stepper_window_add(&g_window, steps, skipped, update_ms, step_seconds);
+    stepper_window_add(&g_session, steps, skipped, update_ms, step_seconds);
+    if (g_recovery.enabled && skipped > 0) {
+        ++g_window.dropped_at[g_recovery.state];
+        ++g_session.dropped_at[g_recovery.state];
+    }
     unlock();
     if (steps > 0) atomic_fetch_add_explicit(&g_total_steps, (uint64_t)steps, memory_order_relaxed);
     if (skipped > 0) atomic_fetch_add_explicit(&g_total_skipped, (uint64_t)skipped, memory_order_relaxed);
@@ -252,6 +262,57 @@ int stepper_diag_report(double seconds, char *line, size_t size) {
     return stepper_window_format(&window, seconds, line, size);
 }
 
+int stepper_recovery_format(const StepperWindow *window, int enabled, double seconds, char *line, size_t size) {
+    if (!window->frames || !size) return 0;
+    int used = snprintf(line, size,
+                        "Step recovery %s: %llu extra steps in %llu of %llu frames, at most %d steps a frame, %llu dropped",
+                        enabled ? "on" : "off", (unsigned long long)window->recovered,
+                        (unsigned long long)window->recovering_frames, (unsigned long long)window->frames,
+                        window->most_steps, (unsigned long long)window->skipped);
+    if (enabled && used > 0 && (size_t)used < size)
+        used += snprintf(line + used, size - (size_t)used,
+                         "; frames that dropped steps: %llu at the limit of %d extra, %llu after a stall, %llu with steps too "
+                         "costly to repeat, %llu trying one step fewer",
+                         (unsigned long long)window->dropped_at[STEP_RECOVERY_READY], STEP_RECOVERY_MOST_EXTRA,
+                         (unsigned long long)window->dropped_at[STEP_RECOVERY_STALL],
+                         (unsigned long long)window->dropped_at[STEP_RECOVERY_OVERLOAD],
+                         (unsigned long long)window->dropped_at[STEP_RECOVERY_TRIAL]);
+    if (seconds > 0.0 && window->step_seconds > 0.0f && used > 0 && (size_t)used < size)
+        snprintf(line + used, size - (size_t)used, "; %.1f%% of real time",
+                 100.0 * (double)window->steps * (double)window->step_seconds / seconds);
+    return 1;
+}
+
+int stepper_recovery_report(char *line, size_t size) {
+    lock();
+    const StepperWindow session = g_session;
+    unlock();
+    return stepper_recovery_format(&session, g_recovery.enabled, 0.0, line, size);
+}
+
+int stepper_recovery_enabled(void) {
+    return g_recovery.enabled;
+}
+
+void stepper_recovery_enable(int enabled) {
+    memset(&g_recovery, 0, sizeof(g_recovery));
+    g_recovery.enabled = enabled != 0;
+}
+
+/* At the frame update's stepper call: rdi the stepper, whose +0x18 is its clock; rbx + 0x28 the time xmm0 was measured
+ * at, both in TSC ticks; xmm1 the step. */
+void GUEST_HOOK_ABI stepper_recovery_hook(GuestRegs *regs) {
+    float frame_seconds, step_seconds;
+    uint64_t now, clock;
+    void *const clock_at = (void *)(uintptr_t)(regs->rdi + 0x18);
+    memcpy(&frame_seconds, regs->xmm[0], sizeof(frame_seconds));
+    memcpy(&step_seconds, regs->xmm[1], sizeof(step_seconds));
+    memcpy(&now, (const void *)(uintptr_t)(regs->rbx + 0x28), sizeof(now));
+    memcpy(&clock, clock_at, sizeof(clock));
+    regs->rsi = (uint64_t)step_recovery_begin(&g_recovery, now, &clock, frame_seconds, step_seconds);
+    memcpy(clock_at, &clock, sizeof(clock));
+}
+
 /* At the frame update's call to the timeline accessor: the stepper has just returned, xmm0 holds its time in
  * milliseconds and rbx is the frame update's object, whose +8 holds the step configuration (+0xc: 1 / fps). */
 void GUEST_HOOK_ABI stepper_diag_hook(GuestRegs *regs) {
@@ -264,6 +325,7 @@ void GUEST_HOOK_ABI stepper_diag_hook(GuestRegs *regs) {
     memcpy(&update_ms, regs->xmm[0], sizeof(update_ms));
     memcpy(&config, (const void *)(uintptr_t)(regs->rbx + 8), sizeof(config));
     if (config) memcpy(&step_seconds, (const void *)(uintptr_t)(config + 0xc), sizeof(step_seconds));
+    if (g_recovery.enabled) skipped = step_recovery_end(&g_recovery, steps, skipped, update_ms, step_seconds);
     stepper_diag_record(steps, skipped, update_ms, step_seconds);
 }
 
@@ -276,16 +338,25 @@ int stepper_diag_install(uint8_t *image, uint64_t size, const char *build, const
         printf("Issue5Diag: stepper unavailable for %s: %s\n", name, why);
         return 0;
     }
-    GuestHook hook = {"frame update: stepper time", site->frame_update + STEPPER_DIAG_HOOK, STEPPER_DIAG_HOOK_LENGTH,
-                      {0}, stepper_diag_hook};
-    memcpy(hook.original, image + hook.offset, hook.length);
+    GuestHook hooks[] = {
+        {"frame update: stepper time", site->frame_update + STEPPER_DIAG_HOOK, STEPPER_DIAG_HOOK_LENGTH, {0}, stepper_diag_hook},
+        {"frame update: stepper call", site->frame_update + STEPPER_RECOVERY_HOOK, STEPPER_DIAG_HOOK_LENGTH, {0},
+         stepper_recovery_hook},
+    };
+    const size_t count = g_recovery.enabled ? 2 : 1;
+    for (size_t i = 0; i < count; ++i) memcpy(hooks[i].original, image + hooks[i].offset, hooks[i].length);
     size_t bad;
-    const GuestHookStatus status = guest_hooks_install(image, size, 0, NULL, &hook, 1, stubs, stubs_size, &bad);
+    const GuestHookStatus status = guest_hooks_install(image, size, 0, NULL, hooks, count, stubs, stubs_size, &bad);
     if (status != GUEST_HOOK_OK) {
         printf("Issue5Diag: stepper unavailable for %s: %s\n", name, guest_hook_status_text(status));
         return 0;
     }
     g_state = image + site->state;
     printf("Issue5Diag: stepper source %s\n", name);
+    if (g_recovery.enabled)
+        printf("Step recovery: on, the game's own stepper may run up to %d extra steps in a frame the computer drew late\n",
+               STEP_RECOVERY_MOST_EXTRA);
+    else
+        printf("Step recovery: off, the original one step a frame\n");
     return 1;
 }

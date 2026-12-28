@@ -1065,6 +1065,219 @@
           "minTests": 51
         }
       ]
+    },
+    {
+      "name": "BugReports06",
+      "title": "Slow menus at 30 FPS and slow motion below 60 FPS: ALN-M6M8EG",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports06-stepper-tests",
+          "description": "the game's own frame update and stepper of each prepared build with the step recovery at both simulation rates: 60 FPS from 15 to 240 frames a second and 30 FPS (Original) from 10, uneven and changing rates, stalls of 16 ms to 30 s, steps of 1 to 30 ms, hordes, sessions of 1 minute to 10 hours: normal speed while the processor can, never faster, no step lost at a rate it can hold, 30 FPS (Original) stays at 30 steps a second, no step made up after a stall or by a computer whose steps are too slow",
+          "mutations": 33,
+          "minChecks": 205
+        },
+        {
+          "target": "aln-bugreports06-menu-tests",
+          "description": "the game's own frame rate calls at its start, in menus, on loading screens and in missions of each prepared build: 30 or 60 as the one Frame rate setting says over a thousand transitions, menu times of 100 ms to 60 s, 17 frame limits with and without frame generation as on a Steam Deck, the report's menus at half speed before and at normal speed now, and the log line that names what holds the frames back",
+          "mutations": 14,
+          "minChecks": 80
+        },
+        {
+          "target": "aln-bugreports06-simulation-tests",
+          "description": "several steps in one frame through each prepared build's stepper and controller code: a modelled mission with the same buttons in the same steps is the same at every frame rate, clicks, double clicks, wheel, held buttons, purchases, grenades and four controllers count once, two computers at different rates stay together, effects are worked on once a frame, and nothing of the game but the stepper's clock is written",
+          "mutations": 27,
+          "minChecks": 123
+        },
+        {
+          "target": "aln-bugreports06-original-tests",
+          "description": "the game's own code of each prepared build over one to four steps a frame: its game step, component dispatcher and physics component update with their order, count and step length, and the Phasing Mutant's own script with its states, glow and sounds, the same however the steps are grouped",
+          "mutations": 9,
+          "minChecks": 43
+        },
+        {
+          "target": "aln-bugreports06-video-tests",
+          "description": "the port's video player over a video of each prepared build while the frames run one to four steps: pictures at their time, the clock as the wall clock",
+          "mutations": 1,
+          "minChecks": 6
+        },
+        {
+          "target": "aln-stepper-diag-tests",
+          "description": "the stepper sites of the three builds and the accounting of steps the log is written from"
+        },
+        {
+          "target": "aln-resolution-patch-tests",
+          "description": "the frame rate patch of the start and of the scripts' call, and what refuses it"
+        },
+        {
+          "target": "aln-gameplay-frame-rate-tests",
+          "description": "the one Frame rate setting in the launcher, the game start and the in-game Options menu, saved, changed and read back"
+        },
+        {
+          "target": "aln-frame-pacing-tests",
+          "description": "flips, repeats and the log lines of the frame rate"
+        },
+        {
+          "target": "aln-build-diagnostics-tests",
+          "description": "both frame rate patches tried on a copy of an unsupported build"
+        },
+        {
+          "target": "aln-effect-counts-tests",
+          "description": "the step recovery hook beside every other hook of the port, installed in both orders",
+          "mutations": 18,
+          "minChecks": 16000
+        },
+        {
+          "target": "aln-issue25-particle-lifetime-tests",
+          "arguments": ["--bugreports06"],
+          "description": "the game's particle shaders with one to four steps in a frame: every emission kept, blood and effects of enemies gone at their time",
+          "mutations": 6,
+          "minChecks": 2059
+        },
+        {
+          "target": "aln-mouse-input-tests",
+          "arguments": ["--bugreports06"],
+          "description": "SDL3 virtual controllers, mouse and keyboard with several steps in a frame: presses, F1, F11 and a change of device count once",
+          "mutations": 6,
+          "minChecks": 7
+        },
+        {
+          "target": "aln-online-hle-tests",
+          "lobby": true,
+          "arguments": ["--bugreports06"],
+          "description": "computers at different frame rates over a loopback lobby and the game's own transport: every packet and mission event once and in order, the mission's clock together",
+          "mutations": 3,
+          "minChecks": 25
+        },
+        {
+          "target": "aln-cheat-integrity-proof-tests",
+          "arguments": ["--bugreports06"],
+          "description": "several steps in one frame mark no character as modified",
+          "mutations": 1,
+          "minChecks": 2
+        },
+        {
+          "target": "aln-bugreports02-phasing-tests",
+          "description": "the Phasing Mutant's own code of each prepared build, one step at a time",
+          "mutations": 5,
+          "minChecks": 82
+        },
+        {
+          "target": "aln-incident-tests",
+          "arguments": ["--performance-report"],
+          "description": "a report names its worst performance incident whole and every other one by a line",
+          "minChecks": 75
+        }
+      ]
+    },
+    {
+      "name": "ALN-M6M8EG",
+      "title": "Menus in slow motion with a Steam frame limit and frame generation (launcher 0.2.2, Steam Deck)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports06-stepper-tests",
+          "arguments": ["--report", "ALN-M6M8EG"],
+          "description": "the game's own frame update and stepper of each prepared build with the step recovery at both simulation rates: 60 FPS from 15 to 240 frames a second and 30 FPS (Original) from 10, uneven and changing rates, stalls of 16 ms to 30 s, steps of 1 to 30 ms, hordes, sessions of 1 minute to 10 hours: normal speed while the processor can, never faster, no step lost at a rate it can hold, 30 FPS (Original) stays at 30 steps a second, no step made up after a stall or by a computer whose steps are too slow",
+          "mutations": 33,
+          "minChecks": 101
+        },
+        {
+          "target": "aln-bugreports06-menu-tests",
+          "arguments": ["--report", "ALN-M6M8EG"],
+          "description": "the game's own frame rate calls at its start, in menus, on loading screens and in missions of each prepared build: 30 or 60 as the one Frame rate setting says over a thousand transitions, menu times of 100 ms to 60 s, 17 frame limits with and without frame generation as on a Steam Deck, the report's menus at half speed before and at normal speed now, and the log line that names what holds the frames back",
+          "mutations": 14,
+          "minChecks": 38
+        },
+        {
+          "target": "aln-bugreports06-simulation-tests",
+          "arguments": ["--report", "ALN-M6M8EG"],
+          "description": "several steps in one frame through each prepared build's stepper and controller code: a modelled mission with the same buttons in the same steps is the same at every frame rate, clicks, double clicks, wheel, held buttons, purchases, grenades and four controllers count once, two computers at different rates stay together, effects are worked on once a frame, and nothing of the game but the stepper's clock is written",
+          "mutations": 27,
+          "minChecks": 41
+        },
+        {
+          "target": "aln-bugreports06-original-tests",
+          "arguments": ["--report", "ALN-M6M8EG"],
+          "description": "the game's own code of each prepared build over one to four steps a frame: its game step, component dispatcher and physics component update with their order, count and step length, and the Phasing Mutant's own script with its states, glow and sounds, the same however the steps are grouped",
+          "mutations": 9,
+          "minChecks": 17
+        },
+        {
+          "target": "aln-bugreports06-video-tests",
+          "arguments": ["--report", "ALN-M6M8EG"],
+          "description": "the port's video player over a video of each prepared build while the frames run one to four steps: pictures at their time, the clock as the wall clock",
+          "mutations": 1,
+          "minChecks": 2
+        },
+        {
+          "target": "aln-stepper-diag-tests",
+          "description": "the stepper sites of the three builds and the accounting of steps the log is written from"
+        },
+        {
+          "target": "aln-resolution-patch-tests",
+          "description": "the frame rate patch of the start and of the scripts' call, and what refuses it"
+        },
+        {
+          "target": "aln-gameplay-frame-rate-tests",
+          "description": "the one Frame rate setting in the launcher, the game start and the in-game Options menu, saved, changed and read back"
+        },
+        {
+          "target": "aln-frame-pacing-tests",
+          "description": "flips, repeats and the log lines of the frame rate"
+        },
+        {
+          "target": "aln-build-diagnostics-tests",
+          "description": "both frame rate patches tried on a copy of an unsupported build"
+        },
+        {
+          "target": "aln-effect-counts-tests",
+          "description": "the step recovery hook beside every other hook of the port, installed in both orders",
+          "mutations": 18,
+          "minChecks": 16000
+        },
+        {
+          "target": "aln-issue25-particle-lifetime-tests",
+          "arguments": ["--bugreports06"],
+          "description": "the game's particle shaders with one to four steps in a frame: every emission kept, blood and effects of enemies gone at their time",
+          "mutations": 6,
+          "minChecks": 2059
+        },
+        {
+          "target": "aln-mouse-input-tests",
+          "arguments": ["--bugreports06"],
+          "description": "SDL3 virtual controllers, mouse and keyboard with several steps in a frame: presses, F1, F11 and a change of device count once",
+          "mutations": 6,
+          "minChecks": 7
+        },
+        {
+          "target": "aln-online-hle-tests",
+          "lobby": true,
+          "arguments": ["--bugreports06"],
+          "description": "computers at different frame rates over a loopback lobby and the game's own transport: every packet and mission event once and in order, the mission's clock together",
+          "mutations": 3,
+          "minChecks": 25
+        },
+        {
+          "target": "aln-cheat-integrity-proof-tests",
+          "arguments": ["--bugreports06"],
+          "description": "several steps in one frame mark no character as modified",
+          "mutations": 1,
+          "minChecks": 2
+        },
+        {
+          "target": "aln-bugreports02-phasing-tests",
+          "description": "the Phasing Mutant's own code of each prepared build, one step at a time",
+          "mutations": 5,
+          "minChecks": 82
+        },
+        {
+          "target": "aln-incident-tests",
+          "arguments": ["--performance-report"],
+          "description": "a report names its worst performance incident whole and every other one by a line",
+          "minChecks": 75
+        }
+      ]
     }
   ]
 }

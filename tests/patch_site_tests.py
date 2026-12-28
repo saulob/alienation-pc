@@ -46,9 +46,9 @@ def sites(source, name):
 
 
 def frame_rate(source, name):
-    match = re.search(rf'{name} = \{{(0x[0-9a-f]+), \{{([^}}]*)\}}, \{{([^}}]*)\}}\}};', source)
+    match = re.search(rf'{name} = \{{(0x[0-9a-f]+), \{{([^}}]*)\}}, \{{([^}}]*)\}}, (0x[0-9a-f]+)\}};', source)
     to_bytes = lambda text: bytes(int(b, 16) for b in text.split(','))
-    return int(match.group(1), 16), to_bytes(match.group(2)), to_bytes(match.group(3))
+    return int(match.group(1), 16), to_bytes(match.group(2)), to_bytes(match.group(3)), int(match.group(4), 16)
 
 
 def skip_intro_site(source, build):
@@ -155,6 +155,42 @@ def check_timing(label, image, build, set_fps_binding):
     check(abs(f32(image, rip(image, set_fps + 11)) - 59.94) < 1e-4, f'{label}: the startup rate is not 59.94')
     check(rip(image, set_fps + 3) == rip(image, set_fps_binding + 0x3f),
           f'{label}: startup SetFps and engine_set_fps use different engines')
+
+
+# ALN-M6M8EG: 30 FPS replaces the binding's first 11 bytes with mov eax, 29.97f; vmovd xmm0, eax; jmp to the SetFps tail
+# call, so every script call sets 29.97. The whole binding must be the shape launcher/frame_rate.c checks.
+ORIGINAL_ENTRY_BYTES = 11
+SET_FPS_TAIL = 0x3c
+STARTUP_SET_FPS_BYTES = 24
+
+
+def frame_rate_shape(name):
+    frame_rate_c = (ROOT / 'launcher' / 'frame_rate.c').read_text(encoding='utf-8')
+    return ''.join(re.findall(r'"([0-9a-f?]+)"', frame_rate_c.split(f'{name}[] =')[1].split(';')[0]))
+
+
+def check_set_fps_shape(label, image, binding):
+    shape = frame_rate_shape('aln_engine_set_fps_shape')
+    check(len(shape) == 2 * 0x4f, f'{label}: the binding shape is not 0x4f bytes')
+    check(masked(shape).fullmatch(bytes(image[binding:binding + len(shape) // 2])) is not None,
+          f'{label}: engine_set_fps at {binding:#x} is not the shape the 30 FPS entry needs')
+    tail = binding + SET_FPS_TAIL
+    check(bytes(image[tail:tail + 3]) == bytes.fromhex('488d05') and
+          bytes(image[tail + 7:tail + 19]) == bytes.fromhex('488b38488b07488b4018ffe0'),
+          f'{label}: the binding does not tail-call SetFps at +0x3c')
+    check(struct.pack('<f', 29.97) == bytes.fromhex('8fc2ef41'), 'the 30 FPS entry constant is not the scripts\' 29.97')
+
+
+# 30 FPS also rewrites the native startup SetFps(59.94), which runs before any script, to load 29.97 into the same engine.
+def check_startup_set_fps(label, image, build, binding, startup):
+    check(startup == TIMING[build][4], f'{label}: the profile startup call {startup:#x} is not the timing table one')
+    shape = frame_rate_shape('aln_startup_set_fps_shape')
+    check(len(shape) == 2 * STARTUP_SET_FPS_BYTES, f'{label}: the startup shape is not {STARTUP_SET_FPS_BYTES} bytes')
+    code = bytes(image[:0x1e90000])
+    engine = rip(image, binding + SET_FPS_TAIL + 3)
+    hits = [m.start() for m in masked(shape).finditer(code) if rip(image, m.start() + 3) == engine]
+    check(hits == [startup], f'{label}: the startup SetFps of the binding engine is not unique at {startup:#x} ({hits})')
+    check(abs(f32(image, rip(image, startup + 11)) - 59.94) < 1e-4, f'{label}: the startup call does not load 59.94')
 
 
 # ALN-AWMHBY: the frame update's timing object (its [rbx+8]) starts with max frame skip 4; SetFps stores 1 / fps and
@@ -265,6 +301,12 @@ def check_stepper_diag(label, image, build, spans):
             check(not frame_pattern.match(code, other_update) and not stepper_code.match(code, other_stepper),
                   f'{label}: {other}\'s Issue5Diag offsets match this build')
     check(rip(image, frame_update + 0x9b + 1) == stepper, f'{label}: Issue5Diag frame update does not call the stepper')
+    # ALN-M6M8EG step recovery: esi is the max frame skip there, and [rbx+0x28] the time the frame's delta was taken at.
+    check(bytes(image[frame_update + 0x4b:frame_update + 0x53]) == bytes.fromhex('488b45d048894328') and
+          bytes(image[frame_update + 0x84:frame_update + 0xa0]).startswith(bytes.fromhex('ff5040')) and
+          bytes(image[frame_update + 0x96:frame_update + 0x9c]) == bytes.fromhex('4c89ff89c6e8'),
+          f'{label}: the stepper call does not take the max frame skip in esi')
+    spans.append((frame_update + 0x9b, frame_update + 0xa0))
     hook = frame_update + 0x107
     check(image[hook] == 0xe8 and bytes(image[hook - 13:hook - 9]) == bytes.fromhex('c5fa5905') and
           f32(image, rip(image, hook - 9)) == 1000.0 and bytes(image[hook + 5:hook + 14]) == bytes.fromhex('c5fa1045c4c5fa1100'),
@@ -868,10 +910,13 @@ def check_build(label, folder, source, skip_source, build, resolution_name, fram
         spans.append((offset, offset + length + 4))
     check(sum(1 for site in resolution if site[5]) == 2, f'{label}: expected both startup functions')
     check({site[0] for site in resolution if site[5]} == set(HEAP_LITERALS), f'{label}: heap sites are not the startup literals')
-    offset, original, replacement = frame_rate(source, frame_name)
+    offset, original, replacement, startup = frame_rate(source, frame_name)
     check(bytes(image[offset:offset + 4]) == original, f'{label}: engine_set_fps entry differs at {offset:#x}')
     check(replacement == bytes.fromhex('31c0c390'), f'{label}: replacement is not xor eax,eax; ret')
-    spans.append((offset, offset + 4))
+    check_set_fps_shape(label, image, offset)
+    spans.append((offset, offset + ORIGINAL_ENTRY_BYTES))
+    check_startup_set_fps(label, image, build, offset, startup)
+    spans.append((startup, startup + STARTUP_SET_FPS_BYTES))
     check(registered_natives(image).get(offset) == 'engine_set_fps', f'{label}: {offset:#x} is not engine_set_fps')
     check_timing(label, image, build, offset)
     check_engine_timing(label, image, build, offset)

@@ -19,6 +19,7 @@
 #endif
 #include "common/assert.h"
 #include "aln_fault_mark.h"
+#include "aln_frame_limit.h"
 #include "aln_frame_pacing.h"
 #include "aln_flip_stall.h"
 #include "aln_draw_load.h"
@@ -879,6 +880,9 @@ std::vector<std::string> IncidentExtras() {
         "waiting for a slot; %llu frames not shown (the presenter still had an older one)",
         load(pace.on_time), load(pace.late), load(pace.missed), pace.kept.load(std::memory_order_relaxed),
         pace.ready.load(std::memory_order_relaxed), load(AlnPacingStats::replaced)));
+    if (char recovery[512]; stepper_recovery_report(recovery, sizeof(recovery))) {
+        lines.push_back(std::string("session: ") + recovery);
+    }
     return lines;
 }
 
@@ -924,11 +928,15 @@ public:
         if (report != AlnFrameReport::Report::FinalTooShort) {
             const double seconds = clock_.Seconds(now);
             const bool final = report == AlnFrameReport::Report::Final;
+            const StepperWindow steps = stepper_diag_take();
             if (!AlnStats::enabled) {
-                PrintFrameRate(seconds, final);
+                PrintFrameRate(seconds, final, steps);
             }
-            char stepper[320];
-            if (stepper_diag_report(seconds, stepper, sizeof(stepper))) {
+            char stepper[512];
+            if (stepper_window_format(&steps, seconds, stepper, sizeof(stepper))) {
+                aln_log_line(stdout, stepper);
+            }
+            if (stepper_recovery_format(&steps, stepper_recovery_enabled(), seconds, stepper, sizeof(stepper))) {
                 aln_log_line(stdout, stepper);
             }
             Restart(now);
@@ -951,7 +959,7 @@ public:
     }
 
 private:
-    void PrintFrameRate(double seconds, bool final) {
+    void PrintFrameRate(double seconds, bool final, const StepperWindow& steps) {
         const AlnFrameReport::Counters counters = AlnOverlay::FrameCounters();
         const AlnFrameReport::Rates rates = AlnFrameReport::RatesBetween(counters_, counters, seconds);
         if (rates.game_fps > 0.0) {
@@ -984,6 +992,17 @@ private:
             window.display_hz = AlnSettings::Get().display_refresh_hz.load();
             aln_log_line(stdout, AlnPacingStats::FrameLine(window).c_str());
             aln_log_line(stdout, AlnPacingStats::PaceLine(window).c_str());
+            const std::string limit = AlnFrameLimit::Line({
+                .seconds = seconds,
+                .new_fps = rates.game_fps,
+                .target_fps = steps.step_seconds > 0.0f ? 1.0 / steps.step_seconds : 0.0,
+                .present_wait_seconds = double(AlnStats::present_frame_wait_ns.load() - frame_wait_ns_) / 1e9,
+                .gpu_wait_share = load.gpu_wait / 100.0,
+                .stepper_seconds = steps.update_ms_sum / 1e3,
+            });
+            if (!limit.empty()) {
+                aln_log_line(stdout, limit.c_str());
+            }
         }
     }
 

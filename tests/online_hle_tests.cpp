@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include "step_recovery.h"
 #include "net/identity.h"
 #include "net/lobby_link.h"
 #include "net/online_version.h"
@@ -2580,7 +2581,193 @@ int WorldLevelMain() {
     return g_failures ? 1 : 0;
 }
 
+// ALN-M6M8EG: two computers whose frames run different numbers of steps, over the game's own DGRAM_P2P socket and a peer
+// socket on loopback. How many steps a frame runs comes from step_recovery.c and a model of the engine's stepper.
+struct SteppedSide {
+    SteppedSide(double fps_, double rate) : fps(fps_), length(1.0 / rate) {}
+    int Frame() {
+        now += 1.0 / fps;
+        const auto ticks = uint64_t(now * kTicks), step = uint64_t(length * kTicks);
+        const int extra = step_recovery_begin(&recovery, ticks, &clock, float(1.0 / fps), float(length));
+        int ran = 1, dropped = 0;
+        clock += step;
+        for (; int64_t(ticks - clock) >= int64_t(step); clock += step) ++(ran <= extra ? ran : dropped);
+        step_recovery_end(&recovery, ran, dropped, 0.5f * float(ran), float(length));
+        return ran;
+    }
+    static constexpr double kTicks = 1e9;
+    double fps, length, now = 10.0;
+    StepRecovery recovery{};
+    uint64_t clock = uint64_t(10.0 * kTicks);
+    uint32_t steps = 0;
+    // what this side has taken from the other
+    uint32_t taken = 0, started = 0, ended = 0, awards = 0;
+    std::string wrong;
+};
+
+enum class StepFault { None, PacketTwice, MissionTwice, Reordered };
+
+struct StepPacket {
+    uint32_t sequence, start, end, award;
+};
+constexpr uint32_t kMissionStart = 30, kMissionEnd = 540, kAwardEvery = 45;
+
+void Take(SteppedSide& side, const std::vector<uint8_t>& bytes) {
+    StepPacket p{};
+    if (bytes.size() != sizeof(p)) {
+        if (side.wrong.empty()) side.wrong = "a packet of another size";
+        return;
+    }
+    std::memcpy(&p, bytes.data(), sizeof(p));
+    if (p.sequence != side.taken && side.wrong.empty())
+        side.wrong = "packet " + std::to_string(p.sequence) + " instead of " + std::to_string(side.taken);
+    side.taken = p.sequence + 1;
+    side.started += p.start;
+    side.ended += p.end;
+    side.awards += p.award;
+}
+
+std::string PlaySteps(Mesh& nodes, uint16_t ctx, uint64_t room, int32_t sock, double host_fps, double client_fps, double host_rate,
+                      double client_rate, StepFault fault) {
+    MeshNode& node = *nodes[0];
+    int32_t status = 0;
+    uint32_t ip = 0;
+    uint16_t port = 0;
+    if (!Pump(nodes, [&] {
+            return Fn<Status>("sceNpMatching2SignalingGetConnectionStatus")(ctx, room, uint16_t(node.seat), &status, &ip, &port) == 0 &&
+                   status == 2 && node.Connected(0x10);
+        })) return "the players are not linked";
+    uint8_t to[16];
+    Address(to, ip, port, 1872);
+    SteppedSide host(host_fps, host_rate), client(client_fps, client_rate);
+    const auto receive = [&](bool as_host) {
+        for (;;) {
+            std::vector<uint8_t> bytes(0x1800);
+            if (as_host) {
+                uint8_t from[16];
+                uint32_t from_size = 16;
+                const int64_t read = Fn<RecvFrom>("sceNetRecvfrom")(sock, bytes.data(), bytes.size(), 0, from, &from_size);
+                if (read <= 0) return;
+                bytes.resize(size_t(read));
+            } else if (!node.socket->receive(node.links[0x10], bytes)) {
+                return;
+            }
+            Take(as_host ? host : client, bytes);
+        }
+    };
+    uint64_t sent = 0;
+    const auto step = [&](SteppedSide& side, int index) {
+        const bool as_host = &side == &host;
+        receive(as_host);
+        const bool again = index > 0 && fault == StepFault::MissionTwice;
+        StepPacket p{side.steps, side.steps == kMissionStart, side.steps == kMissionEnd, side.steps % kAwardEvery == 0 ? 1u + again : 0u};
+        if (fault == StepFault::Reordered && index > 0) p.sequence ^= 1;
+        ++side.steps;
+        for (int i = 0; i < (fault == StepFault::PacketTwice && index > 0 ? 2 : 1); ++i, ++sent) {
+            const bool ok = as_host ? Fn<SendTo>("sceNetSendto")(sock, &p, sizeof(p), 0, to, 16) == int64_t(sizeof(p))
+                                    : node.socket->send(node.links[0x10], &p, sizeof(p));
+            if (!ok && side.wrong.empty()) side.wrong = "a packet is not sent";
+        }
+    };
+    const auto wait = [&](uint64_t left) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline) {
+            receive(true);
+            receive(false);
+            if (host.taken + client.taken + left >= host.steps + client.steps) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    while (host.now < 30.0 || client.now < 30.0) {
+        SteppedSide& side = host.now <= client.now ? host : client;
+        const int steps = side.Frame();
+        for (int i = 0; i < steps; ++i) step(side, i);
+        if (sent % 16 == 0) wait(24);
+    }
+    wait(0);
+    for (const auto& [side, other, name] : {std::tuple{&host, &client, "host"}, std::tuple{&client, &host, "client"}}) {
+        const std::string who = std::string("the ") + name + ": ";
+        if (!side->wrong.empty()) return who + side->wrong;
+        if (side->taken != other->steps) return who + std::to_string(side->taken) + " of " + std::to_string(other->steps) + " packets";
+        if (side->started != 1 || side->ended != 1) return who + std::to_string(side->started) + " mission starts, " + std::to_string(side->ended) + " ends";
+        const uint32_t awards = (other->steps + kAwardEvery - 1) / kAwardEvery;
+        if (side->awards != awards) return who + std::to_string(side->awards) + " awards instead of " + std::to_string(awards);
+    }
+    const double apart = std::abs(host.steps * host.length - client.steps * client.length);
+    return apart > 0.15 ? "the missions are " + std::to_string(apart) + " s apart" : std::string();
+}
+
+int SeveralStepsMain() {
+    const char* url = std::getenv("ALN_TEST_LOBBY");
+    if (!url || !*url) {
+        std::printf("online-hle several steps: set ALN_TEST_LOBBY to a running development lobby\n");
+        return 1;
+    }
+    const TestTempDir fixture("aln-several-steps");
+    const auto& base = fixture.path;
+    g_settings.enabled = true;
+    g_settings.config.lobby = url;
+    g_settings.config.upnp = false;
+    g_settings.config.stun = "off";
+    g_settings.config.bind_ip = kLoopback;
+    g_settings.identity = net::load_identity(base / "host");
+    g_settings.online_id = "Alpha";
+    g_settings.game = net::kOnlineGame;
+    g_settings.build = kEu;
+    CHECK(Fn<Init>("sceNpMatching2Initialize")(nullptr) == 0);
+    uint16_t ctx = 0;
+    CHECK(Fn<CreateContext>("sceNpMatching2CreateContext")(nullptr, &ctx) == 0 && ctx != 0);
+    Fn<RegisterCtx>("sceNpMatching2RegisterContextCallback")(reinterpret_cast<void*>(&OnContext), nullptr);
+    CHECK(Fn<Start>("sceNpMatching2ContextStart")(ctx, 10000000) == 0);
+    CHECK(PumpUntil([] { return !g_seen.context.empty(); }));
+    g_np_signed_in = 1;
+    Fn<Register>("sceNpMatching2RegisterRoomEventCallback")(ctx, reinterpret_cast<void*>(&OnRoom), nullptr);
+    void* opt[4] = {reinterpret_cast<void*>(&OnRequest), nullptr, nullptr, nullptr};
+    const int32_t sock = Fn<Socket>("sceNetSocket")("udpp2p_socket", 2, 6, 0);
+    const int32_t one = 1;
+    CHECK(sock > 0 && Fn<SetOpt>("sceNetSetsockopt")(sock, 0xffff, 0x20000, &one, 4) == 0 &&
+          Fn<SetOpt>("sceNetSetsockopt")(sock, 0xffff, 0x1200, &one, 4) == 0);
+    uint8_t local[16];
+    Address(local, 0, 0, 1872);
+    CHECK(Fn<Bind>("sceNetBind")(sock, local, 16) == 0);
+    const Seen::Request* hosted = CreateAsGame(ctx, opt, 2);
+    CHECK(hosted && hosted->error == 0);
+    if (hosted && !hosted->error) {
+        const uint64_t room = hosted->room;
+        Mesh nodes;
+        nodes.push_back(std::make_unique<MeshNode>(url, base / "client", "Bravo"));
+        CHECK(nodes[0]->ok() && nodes[0]->Join(room) == "ok");
+        constexpr double kEnhanced = 59.94, kOriginal = 29.97;
+        struct Pair {
+            double host, client, host_rate, client_rate;
+        };
+        const Pair pairs[] = {{60, 60, kEnhanced, kEnhanced}, {60, 35, kEnhanced, kEnhanced}, {35, 60, kEnhanced, kEnhanced},
+                              {30, 60, kEnhanced, kEnhanced}, {60, 30, kEnhanced, kEnhanced}, {25, 30, kEnhanced, kEnhanced},
+                              {35, 45, kEnhanced, kEnhanced}, {20, 60, kOriginal, kEnhanced}, {15, 25, kOriginal, kOriginal}};
+        for (const Pair& p : pairs) {
+            const std::string seen = PlaySteps(nodes, ctx, room, sock, p.host, p.client, p.host_rate, p.client_rate, StepFault::None);
+            if (!seen.empty()) std::printf("host %.0f FPS, client %.0f FPS: %s\n", p.host, p.client, seen.c_str());
+            CHECK(seen.empty());
+        }
+        const std::tuple<const char*, StepFault, const char*> proofs[] = {{"packet-twice-in-an-extra-step", StepFault::PacketTwice, "instead of"},
+                                                                          {"mission-event-twice", StepFault::MissionTwice, "awards instead of"},
+                                                                          {"packets-out-of-order", StepFault::Reordered, "instead of"}};
+        for (const auto& [name, fault, symptom] : proofs) {
+            const std::string seen = PlaySteps(nodes, ctx, room, sock, 60, 35, kEnhanced, kEnhanced, fault);
+            const bool detected = seen.find(symptom) != std::string::npos;
+            std::printf("MUTATION %s %s | property: two computers take every step's packet once and in order | expected: %s | observed: %s\n",
+                        detected ? "DETECTED" : "SURVIVED", name, symptom, seen.empty() ? "the property holds" : seen.c_str());
+            CHECK(detected);
+        }
+        nodes[0]->Leave(room);
+        LeaveAsGame(ctx, opt, room);
+    }
+    std::printf("%s (%d checks, %d failures)\n", g_failures ? "FAILED" : "OK", g_checks.load(), g_failures);
+    return g_failures ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && !std::strcmp(argv[1], "--bugreports06")) return SeveralStepsMain();
     if (argc > 1 && !std::strcmp(argv[1], "--lifecycle")) return LifecycleMain();
     if (argc > 1 && !std::strcmp(argv[1], "--world-level")) return WorldLevelMain();
     CHECK(std::system(("\"" + std::string(argv[0]) + "\" --lifecycle").c_str()) == 0);

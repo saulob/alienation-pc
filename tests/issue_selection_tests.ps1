@@ -149,7 +149,7 @@ try {
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
     $second = 'ALN-93LGF5', 'ALN-F7ALZY', 'ALN-SWWCCQ', 'ALN-DWGVBQ', 'ALN-YYXTWD'
     $third = 'ALN-NSELDD', 'ALN-C7FG6B', 'ALN-39TDJL', 'ALN-5SDHA5'
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery', 'CharacterIntegrityAmnesty') + $second + $third) } | Sort-Object)
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'BugReports06', 'ALN-M6M8EG', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery', 'CharacterIntegrityAmnesty') + $second + $third) } | Sort-Object)
     Check ($tickets.Count -eq 6 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
@@ -302,6 +302,21 @@ try {
     Check ($written.Count -gt 0 -and (@($rows | Sort-Object -Unique) -join '|') -eq (@($written | Sort-Object) -join '|') -and $loops.Suites[0].Mutations -eq $rows.Count) "each of the $($written.Count) changed copies has a check, and the registry counts them all: $($loops.Suites[0].Mutations) of $($rows.Count)"
     $wrong = @(foreach ($suite in $loops.Suites[1], $loops.Suites[2], $loops.Suites[4]) { $from = @($lot.Suites; $masks.Suites; (Get-RegisteredIssue $registry 26).Suites) | Where-Object { $_.Target -eq $suite.Target } | Select-Object -First 1; if ($from.Mutations -ne $suite.Mutations) { $suite.Target } })
     Check ($wrong.Count -eq 0) "with every counter-proof of the earlier lots: $($wrong -join ', ')"
+
+    # --- the sixth lot: slow menus and slow motion below 60 FPS
+    $speed6 = Get-RegisteredReport $reports 'bugreports06'
+    $slow = Get-RegisteredReport $reports 'aln-m6m8eg'
+    $own = 'aln-bugreports06-stepper-tests', 'aln-bugreports06-menu-tests', 'aln-bugreports06-simulation-tests', 'aln-bugreports06-original-tests', 'aln-bugreports06-video-tests'
+    $near = 'aln-stepper-diag-tests', 'aln-resolution-patch-tests', 'aln-gameplay-frame-rate-tests', 'aln-frame-pacing-tests', 'aln-build-diagnostics-tests', 'aln-effect-counts-tests', 'aln-issue25-particle-lifetime-tests --bugreports06', 'aln-mouse-input-tests --bugreports06', 'aln-online-hle-tests --bugreports06', 'aln-cheat-integrity-proof-tests --bugreports06', 'aln-bugreports02-phasing-tests', 'aln-incident-tests --performance-report'
+    foreach ($entry in @(, @($speed6, 'BugReports06', '')) + @(, @($slow, 'ALN-M6M8EG', ' --report ALN-M6M8EG'))) {
+        $names = Get-SuiteNames $entry[0].Suites
+        $targets = @($own | ForEach-Object { "$_$($entry[2])" }) + $near
+        Check ($entry[0].Name -ceq $entry[1] -and $entry[0].GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "$($entry[1]) has exactly its suites, on both platforms: $($names -join '|')"
+        foreach ($suite in $entry[0].Suites | Where-Object { $own -contains $_.Target }) {
+            $written = [regex]::Matches((Read-Text (Join-Path $root "tests\$(($suite.Target -replace '^aln-') -replace '-', '_').cpp")), '\{"[a-z0-9-]+", "", "').Count
+            Check ($written -gt 0 -and $suite.Mutations -eq $written) "$($suite.Target) counts its counter-proofs: $($suite.Mutations) of $written"
+        }
+    }
 
     # --- the effects' counters on pages of their own (PR #30)
     $memory = Get-RegisteredReport $reports 'pr30particlememory'

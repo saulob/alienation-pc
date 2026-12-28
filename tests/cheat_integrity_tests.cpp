@@ -3,6 +3,7 @@
 // saves in a temporary folder. The machines are those of script_hook_tests.cpp.
 
 #include "integrity_computer.h"
+#include "step_recovery.h"
 
 namespace {
 
@@ -175,6 +176,33 @@ std::string LongSession() {
   return Verified(pc);
 }
 
+// Slow frames of 25 a second at both simulation rates: every step passes the traps, as the extra ones do.
+std::string SeveralSteps() {
+  Computer pc("steps");
+  pc.Start();
+  pc.Create(kHero);
+  for (const float step : {1.0f / 59.94f, 1.0f / 29.97f}) {
+    constexpr uint64_t kFrame = 40'000'000;
+    const auto length = uint64_t(double(step) * 1e9);
+    StepRecovery recovery{};
+    uint64_t now = kFrame, clock = now;
+    int all = 0;
+    for (int frame = 0; frame < 200; ++frame, now += kFrame) {
+      const int extra = step_recovery_begin(&recovery, now, &clock, 0.04f, step);
+      int steps = 0;
+      do {
+        if (RunSites(LocalSeat(0))) return "a cheat changed the game";
+        clock += length;
+      } while (++steps <= extra && clock + length <= now);
+      step_recovery_end(&recovery, steps, 0, 4.0f * float(steps), step);
+      all += steps;
+    }
+    if (all < 230) return "no frame ran several steps";
+  }
+  pc.Play(kHero);
+  return Verified(pc);
+}
+
 std::string LocalPlayers() {
   Computer pc("local");
   pc.Start();
@@ -217,6 +245,7 @@ constexpr Scenario kLegitimate[] = {
     {"a change of the character", SwitchedCharacter},
     {"back to the menu, saves, restarts", MenusAndRestart},
     {"reconnections", Reconnected},
+    {"several steps in one frame", SeveralSteps},
     {"four local players", LocalPlayers},
     {"a long session", LongSession},
     {"a modified character on the same account", ModifiedBesideLegitimate},
@@ -330,8 +359,23 @@ std::string AllRecorded() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef ALN_SWITCHED_COPIES
+  if (argc > 1 && std::string_view(argv[1]) == "--bugreports06") {
+    const char* const property = "several steps in one frame mark nobody";
+    const std::string seen = CheckProperty(property, SeveralSteps);
+    CheckMutant({"trap-passed-marks", property, "the legitimate character is sent as 1"}, seen, [] {
+      ActiveMutant active("trap-passed-marks");
+      return SeveralSteps();
+    });
+    std::printf("cheat integrity: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+  }
+#else
+  (void)argv;
+  if (argc > 1) return 2;
+#endif
   CHECK(VerifyBody());
   for (const Scenario& s : kLegitimate) CheckProperty(s.name, s.run);
   for (const Used& used : EveryCheat()) CheckProperty(used.name, [&] { return CheatIsRecorded(used); });
