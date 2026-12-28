@@ -1,4 +1,5 @@
 #include "unx/unx_router.h"
+#include "unx/league_score.h"
 
 #include <algorithm>
 #include <chrono>
@@ -240,7 +241,8 @@ std::optional<Value> Router::handle(const Value& request) {
     Value reply = Status(status == "ok" ? "ok" : "bad_req");
     if (status == "ok" && answer.body.has("result")) {
         Value result;
-        if (!from_json(answer.body["result"], result)) return Status("bad_req");
+        const net::Json& body = answer.body["result"];
+        if (!from_json(answers_with_league(req) ? league_for_scripts(body) : body, result)) return Status("bad_req");
         reply.set(*name_hash("result"), std::move(result));
     }
     return reply;

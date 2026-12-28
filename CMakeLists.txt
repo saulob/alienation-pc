@@ -87,7 +87,7 @@ find_package(ZLIB REQUIRED)
 # The original UNX Global Matrix protocol and the per-character integrity bookkeeping (docs/UNX.md); pure C++, no game
 # or window.
 add_library(aln_unx STATIC src/unx/aes256.cpp src/unx/unx_value.cpp src/unx/unx_session.cpp src/unx/unx_router.cpp
-    src/unx/unx_integrity.cpp src/unx/save_preview.cpp src/score/np_score.cpp)
+    src/unx/league_score.cpp src/unx/unx_integrity.cpp src/unx/save_preview.cpp src/score/np_score.cpp)
 target_include_directories(aln_unx PUBLIC src)
 set_target_properties(aln_unx PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln_unx PRIVATE -Wall -Wextra)
@@ -280,7 +280,7 @@ target_include_directories(aln-bugreports02-phasing-tests PRIVATE tests gpu/shim
 add_executable(aln-bugreports06-original-tests EXCLUDE_FROM_ALL tests/bugreports06_original_tests.cpp)
 foreach(target aln-unx-assignments-tests aln-bugreports02-phasing-tests aln-bugreports06-original-tests)
     target_sources(${target} PRIVATE launcher/unx_assignments_script.c launcher/room_leave_script.c
-        launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c
+        launcher/league_row_script.c launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c
         launcher/store_shortcut_script.c src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp
         src/guest_hook.c src/runtime_cheats.cpp)
     set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
@@ -1199,14 +1199,39 @@ add_custom_command(OUTPUT ${BUGREPORTS04_MUTANTS}
     COMMENT "Generating the BugReports04 counter-proofs"
     VERBATIM)
 add_executable(aln-bugreports04-xp-tests EXCLUDE_FROM_ALL tests/bugreports04_xp_tests.cpp ${BUGREPORTS04_MUTANTS}
-    launcher/unx_assignments_script.c launcher/room_leave_script.c launcher/exit_game_script.c launcher/online_status_script.c
-    launcher/ultrawide_script.c launcher/store_shortcut_script.c src/script_hook.cpp src/runtime_hosting.cpp
-    src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp src/runtime_unx.cpp)
+    launcher/unx_assignments_script.c launcher/room_leave_script.c launcher/league_row_script.c
+    launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c
+    launcher/store_shortcut_script.c src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp
+    src/guest_hook.c src/runtime_cheats.cpp src/runtime_unx.cpp)
 target_include_directories(aln-bugreports04-xp-tests PRIVATE tests gpu/shim src launcher)
 set_target_properties(aln-bugreports04-xp-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_definitions(aln-bugreports04-xp-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_compile_options(aln-bugreports04-xp-tests PRIVATE -Wall -Wextra)
 target_link_libraries(aln-bugreports04-xp-tests PRIVATE aln_unx aln_net ZLIB::ZLIB $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+# ALN-B2J5JN (tools/test.ps1 -Filter BugReports07): the league XP from the Worker of a loopback development lobby through the
+# Router into the League row and the number formatting of each prepared build.
+set(BUGREPORTS07_GENERATED ${CMAKE_BINARY_DIR}/generated/bugreports07)
+set(BUGREPORTS07_COPIES ${BUGREPORTS07_GENERATED}/league_score.cpp ${BUGREPORTS07_GENERATED}/unx_router.cpp
+    ${BUGREPORTS07_GENERATED}/league_row_script.cpp)
+add_custom_command(OUTPUT ${BUGREPORTS07_COPIES}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${BUGREPORTS07_GENERATED}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${BUGREPORTS07_GENERATED}
+            -P ${CMAKE_SOURCE_DIR}/tests/bugreports07_mutants.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/tests/bugreports07_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/switches.cmake
+            ${CMAKE_SOURCE_DIR}/tests/mutants.cmake ${CMAKE_SOURCE_DIR}/src/unx/league_score.cpp
+            ${CMAKE_SOURCE_DIR}/src/unx/unx_router.cpp ${CMAKE_SOURCE_DIR}/launcher/league_row_script.c
+    COMMENT "Generating the BugReports07 counter-proofs"
+    VERBATIM)
+add_executable(aln-bugreports07-league-xp-tests EXCLUDE_FROM_ALL tests/bugreports07_league_xp_tests.cpp ${BUGREPORTS07_COPIES}
+    launcher/unx_assignments_script.c launcher/room_leave_script.c launcher/rankings_model.cpp
+    launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c
+    launcher/store_shortcut_script.c src/script_hook.cpp src/runtime_hosting.cpp
+    src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp src/runtime_unx.cpp)
+target_include_directories(aln-bugreports07-league-xp-tests PRIVATE tests gpu/shim src launcher)
+set_target_properties(aln-bugreports07-league-xp-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_definitions(aln-bugreports07-league-xp-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(aln-bugreports07-league-xp-tests PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+target_link_libraries(aln-bugreports07-league-xp-tests PRIVATE aln_unx aln_net ZLIB::ZLIB $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
 # Local co-op input: SDL3 virtual gamepads through libScePad and libSceUserService; no window, no physical controller.
 add_executable(aln-local-pad-tests EXCLUDE_FROM_ALL tests/local_pad_tests.c src/runtime_pad.c src/runtime_users.c)
 target_include_directories(aln-local-pad-tests PRIVATE src)
@@ -1225,7 +1250,7 @@ add_executable(aln-rankings-tests EXCLUDE_FROM_ALL tests/rankings_tests.cpp laun
 target_include_directories(aln-rankings-tests PRIVATE launcher src)
 set_target_properties(aln-rankings-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-rankings-tests PRIVATE -Wall -Wextra)
-target_link_libraries(aln-rankings-tests PRIVATE aln_net)
+target_link_libraries(aln-rankings-tests PRIVATE aln_unx aln_net)
 
 foreach(target IN ITEMS aln-paths-tests aln-online-hle-tests aln-trophy-tests
                         aln-update-network-tests aln-incident-upload-tests aln-opengl-backend-tests

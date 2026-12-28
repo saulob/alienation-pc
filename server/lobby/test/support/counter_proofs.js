@@ -31,7 +31,8 @@ export function openFixture(prefix) {
   return fixture;
 }
 
-function writeMutant(fixture, { id, edits, file: changed = 'rankings.js' }) {
+// A copy of the Worker with `edits`; answers with its test harness.
+export function writeMutant(fixture, { id, edits, file: changed = 'rankings.js' }) {
   let text = readFileSync(join(lobbyFolder, 'src', changed), 'utf8').replaceAll('\r', '');
   for (const [old, now] of edits) {
     if (text.split(old).length !== 2) throw new Error(`the text to change occurs ${text.split(old).length - 1} times: ${old}`);

@@ -382,7 +382,7 @@ function placesFollowTheWholeSum({ makeLobby }) {
   same([...up, ...stay].map((m) => m.score), [MOST, MOST, MOST, MOST, MOST, MOST, MOST, MOST, MOST - 1, MOST - 2], 'the scores the game reads');
   store(env, players[4], MOST, 5000);
   const note = ask(players[4], 'getCurrentLeagueGroupData').note;
-  expect(note.endsWith(`place 1 of 10, XP ${5001 * MOST + 2} (the game shows ${MOST})`), `league note: ${note}`);
+  expect(note.endsWith(`place 1 of 10, XP ${5001 * MOST + 2}`), `league note: ${note}`);
 }
 
 function sumsNeverOverflow({ makeLobby }) {
@@ -698,7 +698,7 @@ const MUTANTS = [
   { id: 'unverified-character-counts', property: 'whoTakesNoPart', symptom: '{"integrity":-1}: ok, counted',
     edits: [["const now = this.now();\n    const shown = state === 'verified' ||", `const now = this.now();\n    const shown = ${REACHED} ||`]] },
   { id: 'score-of-32-unsigned-bits', property: 'sumsStayReadable', symptom: 'a league score the game prints as -',
-    edits: [['score: Math.min(r.score, MAX_MISSION_XP) });', `score: ${REACHED} && Math.min(r.score, 0xffffffff) });`]] },
+    edits: [['{ score: MAX_MISSION_XP, score_high_bits', `{ score: ${REACHED} && Math.min(xp, 0xffffffff), score_high_bits`]] },
   { id: 'zones-use-the-shown-score', property: 'placesFollowTheWholeSum', symptom: 'promoted: []',
     edits: [['const zones = zonesOf(rows, tier', `const zones = zonesOf(rows.map((r) => ({ ...r, score: ${REACHED} && Math.min(r.score, MAX_MISSION_XP) })), tier`]] },
   { id: 'note-tells-the-shown-score', property: 'placesFollowTheWholeSum', symptom: `place 1 of 10, XP ${MOST}`,

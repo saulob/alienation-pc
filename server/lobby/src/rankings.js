@@ -112,6 +112,8 @@ const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
 const high = (n) => Math.floor(n / 4294967296);
 const low = (n) => n % 4294967296;
+// The scripts hold 31 bits: a sum that reaches them also goes out whole, in names the client of 0.3.0 knows.
+const leagueXp = (xp) => (xp < MAX_MISSION_XP ? { score: xp } : { score: MAX_MISSION_XP, score_high_bits: high(xp), score_low_bits: low(xp) });
 const fault = (reason, note) => ({ reason, note: `not counted: ${note}` });
 
 // Text the client sent is never repeated in a note, only its type.
@@ -454,7 +456,7 @@ export class Rankings {
 
   leagueView(rows, groupId, tier, round) {
     const zones = zonesOf(rows, tier, this.policy);
-    const entry = (r) => ({ id: r.player_id ?? 0, user_id: r.name ?? '', country: regionCode(r.country), score: Math.min(r.score, MAX_MISSION_XP) });
+    const entry = (r) => ({ id: r.player_id ?? 0, user_id: r.name ?? '', country: regionCode(r.country), ...leagueXp(r.score) });
     return { id: groupId, tier_index: tier, starts_at: iso(this.roundStart(round)), end_time: iso(this.roundStart(round + 1)),
       members_promote: zones.promote.map(entry), members_remain: zones.remain.map(entry), members_demote: zones.demote.map(entry) };
   }
@@ -476,7 +478,7 @@ export class Rankings {
     if (rows) {
       const place = rows.findIndex((r) => r.account === att.account);
       const xp = rows[place]?.score ?? 0;
-      return `league round ${round}, tier ${tier}, place ${place + 1} of ${rows.length}, XP ${xp}${xp > MAX_MISSION_XP ? ` (the game shows ${MAX_MISSION_XP})` : ''}`;
+      return `league round ${round}, tier ${tier}, place ${place + 1} of ${rows.length}, XP ${xp}`;
     }
     const profile = this.playing(att);
     const state = integrityState(profile?.integrity);

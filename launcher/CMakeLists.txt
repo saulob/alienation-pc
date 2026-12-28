@@ -51,14 +51,14 @@ add_library(aln_launcher_core STATIC addon_install.cpp boot_image.cpp build_diag
     controller_prompts.cpp controller_prompts_style.c controller_prompts_data.c
     controller_prompts_glyphs_data.c exit_game_script.c exit_game_stream.cpp online_status_script.c text_fix.c text_fix_stream.cpp
     ultrawide_layout.cpp ultrawide_screen.cpp ultrawide_screen_pieces.c ultrawide_script.c store_shortcut_script.c unx_assignments_script.c
-    room_leave_script.c
+    room_leave_script.c league_row_script.c
     trophy_content.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trophy_data.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_key.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_pack.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trophy_runtime.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_service.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trophy_store.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_view.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trp_archive.cpp)
 target_include_directories(aln_launcher_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(aln_launcher_core PUBLIC trg_core SDL3::SDL3 aln_ui_text aln_keys aln_net aln_startup_phase aln_site_checks
+target_link_libraries(aln_launcher_core PUBLIC trg_core SDL3::SDL3 aln_ui_text aln_keys aln_unx aln_net aln_startup_phase aln_site_checks
     PRIVATE ZLIB::ZLIB)
 # Hashes and ciphers: CNG on Windows, OpenSSL's libcrypto elsewhere.
 if (WIN32)
@@ -244,6 +244,22 @@ target_link_libraries(aln-launcher-ui-tests PRIVATE aln_launcher_core trg_launch
 target_include_directories(aln-launcher-ui-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/shim)
 set_target_properties(aln-launcher-ui-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-launcher-ui-tests PRIVATE -Wall -Wextra)
+
+# ALN-B2J5JN: every length of XP on the Rankings page, with changed copies of it that have to be noticed: no window.
+set(BUGREPORTS07_PAGE ${CMAKE_BINARY_DIR}/generated/bugreports07-launcher)
+add_custom_command(OUTPUT ${BUGREPORTS07_PAGE}/rankings_page.cpp
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${BUGREPORTS07_PAGE}
+    COMMAND ${CMAKE_COMMAND} -DKIND=launcher -DSOURCE_DIR=${PROJECT_SOURCE_DIR} -DOUTPUT_DIR=${BUGREPORTS07_PAGE}
+            -P ${PROJECT_SOURCE_DIR}/tests/bugreports07_mutants.cmake
+    DEPENDS ${PROJECT_SOURCE_DIR}/tests/bugreports07_mutants.cmake ${PROJECT_SOURCE_DIR}/tests/switches.cmake
+            ${PROJECT_SOURCE_DIR}/tests/mutants.cmake rankings_page.cpp
+    COMMENT "Generating the counter-proofs of the Rankings page"
+    VERBATIM)
+add_executable(aln-bugreports07-launcher-tests EXCLUDE_FROM_ALL ../tests/bugreports07_launcher_tests.cpp ${BUGREPORTS07_PAGE}/rankings_page.cpp)
+target_link_libraries(aln-bugreports07-launcher-tests PRIVATE aln_launcher_core trg_launcher_headless)
+target_include_directories(aln-bugreports07-launcher-tests PRIVATE . ../tests ${PROJECT_SOURCE_DIR}/gpu/shim)
+set_target_properties(aln-bugreports07-launcher-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-bugreports07-launcher-tests PRIVATE -Wall -Wextra)
 
 # The launcher's crash dump upload against a loopback development lobby (tools/test.ps1 starts one): no window.
 add_executable(aln-incident-upload-tests EXCLUDE_FROM_ALL ../tests/incident_upload_tests.cpp ../tests/legacy_report_history/legacy_report_history.cpp)

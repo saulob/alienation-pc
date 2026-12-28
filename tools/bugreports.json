@@ -1278,6 +1278,96 @@
           "minChecks": 75
         }
       ]
+    },
+    {
+      "name": "BugReports07",
+      "title": "League XP shown whole: ALN-B2J5JN (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "server/lobby/test/bugreports07.test.js",
+          "description": "the Worker sends the whole XP of a league row in two words beside the 31 bits of the scripts: every total, the group of the report, one XP between places above 32 bits, ties at the edge of a promotion, ten players, ended rounds, modified and unverified characters, the limit of a mission, no further query; only field names the client of 0.3.0 knows; 0.3.0, the Worker before this one and this one in turns on one database",
+          "mutations": 19,
+          "minChecks": 370
+        },
+        {
+          "target": "aln-bugreports07-league-xp-tests",
+          "lobby": true,
+          "description": "the league over a loopback lobby, the UNX connection and the Router into the League row's own code and number formatting of each prepared build: the report's missions and four sums, every total in every language, each client with each Worker, broken rows; the row's own code with the port's patch lays the name and the XP out in every font of the game: new and counted up, up to 9,007,199,254,740,991 XP, ten players, seven resolutions, and without the patch the XP runs into the name; other builds and other code are refused; the League screens CUSA00062 1.00 and CUSA04430 switch off themselves; the same XP in the launcher",
+          "mutations": 37,
+          "minChecks": 7200
+        },
+        {
+          "target": "aln-bugreports07-launcher-tests",
+          "description": "the launcher's Leagues and My Records tabs on headless frames: every length of XP for ten players at 100, 150 and 225 percent in four windows, long names, resizing, an older Worker's numbers",
+          "mutations": 7,
+          "minChecks": 32
+        },
+        {
+          "target": "aln-rankings-tests",
+          "description": "the same sums on the launcher's Rankings page",
+          "minChecks": 223
+        },
+        {
+          "target": "aln-unx-tests",
+          "description": "the UNX connection, the Router and what it logs, unchanged for every other answer"
+        },
+        {
+          "target": "aln-unx-assignments-tests",
+          "description": "every script patch of a game start together still fits the block of each build"
+        },
+        {
+          "target": "server/lobby/test/rankings.test.js",
+          "description": "the rules of the rankings, unchanged",
+          "minChecks": 0,
+          "minTests": 31
+        }
+      ]
+    },
+    {
+      "name": "ALN-B2J5JN",
+      "title": "The XP in the league stops at 2,147,483,647 (version 0.3.0)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "server/lobby/test/bugreports07.test.js",
+          "description": "the Worker sends the whole XP of a league row in two words beside the 31 bits of the scripts: every total, the group of the report, one XP between places above 32 bits, ties at the edge of a promotion, ten players, ended rounds, modified and unverified characters, the limit of a mission, no further query; only field names the client of 0.3.0 knows; 0.3.0, the Worker before this one and this one in turns on one database",
+          "mutations": 19,
+          "minChecks": 370
+        },
+        {
+          "target": "aln-bugreports07-league-xp-tests",
+          "lobby": true,
+          "description": "the league over a loopback lobby, the UNX connection and the Router into the League row's own code and number formatting of each prepared build: the report's missions and four sums, every total in every language, each client with each Worker, broken rows; the row's own code with the port's patch lays the name and the XP out in every font of the game: new and counted up, up to 9,007,199,254,740,991 XP, ten players, seven resolutions, and without the patch the XP runs into the name; other builds and other code are refused; the League screens CUSA00062 1.00 and CUSA04430 switch off themselves; the same XP in the launcher",
+          "mutations": 37,
+          "minChecks": 7200
+        },
+        {
+          "target": "aln-bugreports07-launcher-tests",
+          "description": "the launcher's Leagues and My Records tabs on headless frames: every length of XP for ten players at 100, 150 and 225 percent in four windows, long names, resizing, an older Worker's numbers",
+          "mutations": 7,
+          "minChecks": 32
+        },
+        {
+          "target": "aln-rankings-tests",
+          "description": "the same sums on the launcher's Rankings page",
+          "minChecks": 223
+        },
+        {
+          "target": "aln-unx-tests",
+          "description": "the UNX connection, the Router and what it logs, unchanged for every other answer"
+        },
+        {
+          "target": "aln-unx-assignments-tests",
+          "description": "every script patch of a game start together still fits the block of each build"
+        },
+        {
+          "target": "server/lobby/test/rankings.test.js",
+          "description": "the rules of the rankings, unchanged",
+          "minChecks": 0,
+          "minTests": 31
+        }
+      ]
     }
   ]
 }

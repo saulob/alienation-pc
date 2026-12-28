@@ -15,17 +15,12 @@
 #include <stdexcept>
 #include <variant>
 
+#include "unx_player.h" // before windows.h
+
 #include "bugreports04_runs.h"
-#include "net/identity.h"
-#include "net/lobby_link.h"
-#include "net/online_version.h"
-#include "runtime_online.h"
-#include "runtime_unx.h"
 #include "script_blocks.h"
 #include "test_temp_dir.h"
-#include "unx/unx_integrity.h"
 #include "unx/unx_router.h"
-#include "unx/unx_session.h"
 
 using namespace aln;
 
@@ -40,20 +35,13 @@ struct Submission {
     int64_t xp = 0, retry = 0;
 };
 
-online::Settings g_settings;
-std::string g_build;
-net::LobbySession* g_lobby = nullptr;
 Link g_link = Link::Good;
 bool g_client_030 = false; // names no character
-int g_integrity = unx::kIntegrityClean;
 std::vector<Submission> g_submissions;
 
 } // namespace
 
 namespace aln::online {
-const Settings& settings() { return g_settings; }
-std::string own_build() { return g_build; }
-bool unx_service_ready() { return true; }
 bool lobby_call(const std::string& op, net::Json body, net::Json* reply, std::string* code, int) {
     const bool mission = body["req"].as_string() == "submitMissionEndStats";
     if (g_client_030) {
@@ -388,10 +376,6 @@ private:
 
 // ---- the player ----
 
-uint32_t H(const char* name) {
-    return unx::name_hash(name).value();
-}
-
 /// As the game writes a script value on the wire, which has no form for nil.
 unx::Value Wire(const Cell& cell) {
     if (const auto* whole = std::get_if<int32_t>(&cell)) return unx::Value::Int(*whole);
@@ -404,141 +388,6 @@ unx::Value Wire(const Cell& cell) {
     }
     return table;
 }
-
-class Player {
-public:
-    Player(const std::string& url, const std::filesystem::path& folder, const char* build_, int integrity_ = unx::kIntegrityClean)
-        : build{build_}, integrity{integrity_} {
-        static int number = 0;
-        character = std::to_string(++number) + "-synthetic-character";
-        const std::filesystem::path own = folder / std::to_string(number);
-        std::filesystem::create_directories(own);
-        identity = net::load_identity(own);
-        Relink(url);
-        SignIn();
-    }
-    /// Another character of the same account, on a second computer.
-    Player(const std::string& url, const Player& same, const char* suffix, int integrity_)
-        : build{same.build}, character{same.character + suffix}, integrity{integrity_}, identity{same.identity} {
-        Relink(url);
-        SignIn();
-    }
-    ~Player() { online::unx_close(fd); }
-    Player(const Player&) = delete;
-    Player& operator=(const Player&) = delete;
-
-    /// A new socket to the lobby, of which the game's UNX connection notices nothing.
-    void Relink(const std::string& url) {
-        lobby.close();
-        std::string error;
-        const net::Json hello = net::hello_body(identity, net::online_id("Player", identity.account), net::kOnlineGame, true, true, false, build);
-        if (!lobby.open(url, hello, nullptr, &error)) throw std::runtime_error("the lobby refused the player: " + error);
-    }
-    void ChangeCharacter(const Player& to) {
-        character = to.character;
-        integrity = to.integrity;
-        SignIn();
-    }
-    /// A level gained in play; false when the game's connection ended over it.
-    bool LevelUp() {
-        unx::Value own = unx::Value::Table(), data = unx::Value::Table();
-        own.set(H("level"), unx::Value::Int(30));
-        own.set(H("paragon_level"), unx::Value::Int(96));
-        data.set(H("character"), std::move(own));
-        try {
-            return Accepted(Ask("updateOwnPlayerData", std::move(data)));
-        } catch (const std::runtime_error&) {
-            return false;
-        }
-    }
-
-    /// A new connection of the game to the UNX server, and its login.
-    void SignIn() {
-        if (fd >= 0) online::unx_close(fd);
-        fd = online::unx_socket();
-        uint8_t address[16] = {16, 2, uint8_t(unx::kEndpointPort >> 8), uint8_t(unx::kEndpointPort & 255)};
-        for (int i = 0; i < 4; ++i) address[4 + i] = uint8_t(unx::kEndpointAddress >> (24 - 8 * i));
-        if (online::unx_connect(fd, address, sizeof(address)) != 0) throw std::runtime_error("no UNX connection");
-        const uint8_t nonce[8] = {1, 3, 3, 7, 4, 2, 4, 2};
-        codec = std::make_unique<unx::ClientCodec>(nonce);
-        Send(codec->hello());
-        const std::vector<uint8_t> reply = Receive(12);
-        if (!codec->accept_reply(reply.data(), reply.size())) throw std::runtime_error("no UNX handshake");
-
-        unx::Value own = unx::Value::Table();
-        own.set(H("id"), unx::Value::String(character));
-        own.set(H("armor"), unx::Value::String("health_regen"));
-        own.set(H("level"), unx::Value::Int(30));
-        own.set(H("paragon_level"), unx::Value::Int(95));
-        own.set(H("game_mode"), unx::Value::String("normal"));
-        unx::Value login = unx::Value::Table();
-        login.set(H("character"), std::move(own));
-        const unx::Value answer = Ask("login", std::move(login));
-        const unx::Value* me = Accepted(answer) && answer.find(H("result")) ? answer.find(H("result"))->find(H("id")) : nullptr;
-        if (me == nullptr) throw std::runtime_error("the login was refused");
-        id = me->integer;
-    }
-
-    unx::Value Ask(const std::string& request, std::optional<unx::Value> data = std::nullopt) {
-        g_lobby = &lobby;
-        g_build = build;
-        g_integrity = integrity;
-        unx::Value message = unx::Value::Table();
-        message.set(H("req"), unx::Value::String(request));
-        message.set(H("seq"), unx::Value::Int(++sequence));
-        if (data) message.set(H("data"), std::move(*data));
-        Send(codec->frame(message));
-        std::vector<uint8_t> bytes = Receive(4);
-        const std::vector<uint8_t> body = Receive(size_t(bytes[0]) << 24 | size_t(bytes[1]) << 16 | size_t(bytes[2]) << 8 | bytes[3]);
-        bytes.insert(bytes.end(), body.begin(), body.end());
-        std::vector<unx::Value> messages = codec->read(bytes.data(), bytes.size());
-        if (messages.size() != 1) throw std::runtime_error("no answer to " + request);
-        return std::move(messages[0]);
-    }
-
-    static bool Accepted(const unx::Value& answer) {
-        const unx::Value* status = answer.find(H("status"));
-        return status != nullptr && status->text == "ok";
-    }
-
-    /// What the league the game shows has for this player; nothing when the player is in none.
-    std::optional<int64_t> LeagueXp() {
-        const unx::Value answer = Ask("getCurrentLeagueGroupData");
-        const unx::Value* result = answer.find(H("result"));
-        const unx::Value* current = result != nullptr ? result->find(H("current")) : nullptr;
-        for (const char* zone : {"members_promote", "members_remain", "members_demote"}) {
-            const unx::Value* members = current != nullptr ? current->find(H(zone)) : nullptr;
-            if (members == nullptr) continue;
-            for (const unx::Value& member : members->list) {
-                if (member.find(H("id"))->integer == id) return member.find(H("score"))->integer;
-            }
-        }
-        return std::nullopt;
-    }
-
-private:
-    void Send(const std::vector<uint8_t>& bytes) {
-        if (online::unx_send(fd, bytes.data(), bytes.size()) != int64_t(bytes.size())) throw std::runtime_error("the UNX connection is closed");
-    }
-    std::vector<uint8_t> Receive(size_t size) {
-        std::vector<uint8_t> bytes(size);
-        for (size_t got = 0; got < size;) {
-            const int64_t more = online::unx_recv(fd, bytes.data() + got, size - got);
-            if (more <= 0) throw std::runtime_error("the UNX connection ended");
-            got += size_t(more);
-        }
-        return bytes;
-    }
-
-    std::string build, character;
-    int integrity;
-    net::Identity identity;
-    net::LobbySession lobby;
-    int32_t fd = -1;
-    std::unique_ptr<unx::ClientCodec> codec;
-    int64_t id = 0;
-    int64_t sequence = 0;
-};
 
 /// A mission between its result screen and the game's last word about it.
 struct Sending {
@@ -648,12 +497,12 @@ void TestEveryXpArrives(const World& world) {
         CHECK_SEEN(league == xp, Say(league));
     }
 
-    // the league shows signed 32-bit numbers, so two such missions stay at the largest one
+    // the league has two such missions whole
     Player player(world.url, world.folder, world.build);
     Play(game, player, {kMostXp});
     Play(game, player, {kMostXp});
     const auto league = player.LeagueXp();
-    CHECK_SEEN(league == kMostXp, Say(league));
+    CHECK_SEEN(league == 2 * int64_t{kMostXp}, Say(league));
 }
 
 void TestWhatIsSent(const World& world) {

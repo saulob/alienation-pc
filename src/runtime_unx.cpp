@@ -19,6 +19,7 @@
 #include "runtime_invasion.h"
 #include "runtime_online.h"
 #include "runtime_unx.h"
+#include "unx/league_score.h"
 #include "unx/log_budget.h"
 #include "unx/mission_runs.h"
 #include "unx/unx_router.h"
@@ -149,9 +150,11 @@ unx::BackendReply AskWorker(const net::Json& request) {
         reply.reachable = true;
         reply.body = std::move(answer);
         const std::string& note = reply.body["note"].as_string();
+        const std::string league = unx::answers_with_league(req) ? unx::describe_league_scores(reply.body["result"]) : "";
         if (LineAllowed(g_request_lines))
-            std::printf("UNX: %s -> %s (%ld ms)%s%.200s%s\n", req.c_str(), reply.body["status"].as_string().c_str(), ms,
-                        note.empty() ? "" : "; ", note.c_str(), DescribeMissionEnd(request, unx::MissionReason(reply.body)).c_str());
+            std::printf("UNX: %s -> %s (%ld ms)%s%.200s%s%s%s\n", req.c_str(), reply.body["status"].as_string().c_str(), ms,
+                        note.empty() ? "" : "; ", note.c_str(), league.empty() ? "" : "; ", league.c_str(),
+                        DescribeMissionEnd(request, unx::MissionReason(reply.body)).c_str());
         return reply;
     }
     if (code == "timeout" || code == net::kUnreachable || code == net::kLinkLost || code.empty()) {

@@ -211,7 +211,10 @@ void DrawCards(trg::Ui& ui, const std::vector<StatCard>& cards, int columns) {
                      trg::Col(tone == Tone::kNone ? t.dim : tint));
             value_x = pad + mark + std::round(6.0f * s);
         }
-        draw->AddText(number_font, number_h, ImVec2(min.x + value_x, min.y + pad), trg::Col(known ? tint : t.dim), card.value.c_str());
+        const float room = card_w - value_x - pad, value_w = number_font->CalcTextSizeA(number_h, FLT_MAX, 0.0f, card.value.c_str()).x;
+        const float value_h = value_w > room ? std::floor(number_h * room / value_w) : number_h;
+        draw->AddText(number_font, value_h, ImVec2(min.x + value_x, min.y + pad + std::floor((number_h - value_h) * 0.5f)),
+                      trg::Col(known ? tint : t.dim), card.value.c_str());
         draw->AddText(label_font, label_h, ImVec2(min.x + pad, min.y + pad + number_h + 2.0f * s), trg::Col(t.text, 0.72f),
                       Tr(card.label.c_str()));
         draw->PopClipRect();
@@ -1076,6 +1079,23 @@ void RankingsPage::DrawLeagueLadder(trg::Ui& ui, int current_tier, float width, 
     ImGui::Dummy(ImVec2(width, bottom));
 }
 
+namespace {
+
+struct LeagueColumns {
+    float rank, score, status;
+};
+
+LeagueColumns ColumnsOf(const League& league, float s) {
+    LeagueColumns columns{std::round(52.0f * s), std::round(84.0f * s), std::round(92.0f * s)};
+    for (const LeagueMember& member : league.members) {
+        columns.score = std::max(columns.score, std::ceil(ImGui::CalcTextSize(FormatNumber(member.score).c_str()).x));
+        columns.status = std::max(columns.status, std::ceil(ImGui::CalcTextSize(Tr(ZoneLabel(member.zone))).x));
+    }
+    return columns;
+}
+
+} // namespace
+
 void RankingsPage::DrawLeagueTable(trg::Ui& ui) {
     const trg::Theme& t = ui.theme();
     const float s = ui.scale();
@@ -1083,7 +1103,8 @@ void RankingsPage::DrawLeagueTable(trg::Ui& ui) {
     PushTable(t);
     RowLayout layout(s);
     if (ImGui::BeginTable("##league_rankings", 4, kTableFlags)) {
-        SetupColumns({std::round(52.0f * s), 0.0f, std::round(84.0f * s), std::round(92.0f * s)});
+        const LeagueColumns columns = ColumnsOf(league, s);
+        SetupColumns({columns.rank, 0.0f, columns.score, columns.status});
         HeaderRow(ui, {{"Rank", false}, {"Player", false}, {"Score", true}, {"Status", true}});
         for (const LeagueMember& member : league.members) {
             const bool mine_row = league_view_.own == &member;
@@ -1147,7 +1168,10 @@ void RankingsPage::DrawLeagues(trg::Ui& ui, double now) {
     }
     const float width = ImGui::GetContentRegionAvail().x;
     const int tier = league_view_.league->tier;
-    if (LeagueSideBySide(width, s)) {
+    const LeagueColumns columns = ColumnsOf(*league_view_.league, s);
+    const float cell_paddings = 72.0f * s;
+    const float name_w = width * kLeagueTableShare - columns.rank - columns.score - columns.status - cell_paddings;
+    if (LeagueSideBySide(width, s) && name_w >= 90.0f * s) {
         if (ImGui::BeginTable("##league_layout", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings)) {
             ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthStretch, kLeagueTableShare);
             ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthStretch, 1.0f - kLeagueTableShare);

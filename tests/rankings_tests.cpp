@@ -181,6 +181,18 @@ void Leagues() {
     CHECK(std::string(ZoneLabel(Zone::kPromote)) == "Promotion" && std::string(ZoneLabel(Zone::kRemain)) == "Staying" &&
           std::string(ZoneLabel(Zone::kDemote)) == "Relegation");
 
+    // ALN-B2J5JN: whole sums above 31 bits, a sum an older lobby cut, and words that belong to no such score.
+    const std::optional<LeagueState> large = ParseLeague(J(R"({"current":{"id":7,"tier_index":1,"starts_at":"2026-11-30T00:00:00Z",
+        "end_time":"2026-12-07T00:00:00Z","members_promote":[{"id":1,"user_id":"A","country":0,"score":2147483647,"score_high_bits":1,"score_low_bits":678625395}],
+        "members_remain":[{"id":2,"user_id":"B","country":0,"score":2147483647},{"id":3,"user_id":"C","country":0,"score":900,"score_high_bits":9,"score_low_bits":9}],
+        "members_demote":[{"id":4,"user_id":"D","country":0,"score":2147483647,"score_high_bits":2097151,"score_low_bits":4294967295}]},"concluded":[]})"));
+    CHECK(large && large->current && large->current->members.size() == 4);
+    if (large && large->current && large->current->members.size() == 4) {
+        const auto& rows = large->current->members;
+        CHECK(rows[0].score == 4973592691 && rows[1].score == 2147483647 && rows[2].score == 900 && rows[3].score == 9007199254740991);
+        CHECK(FormatNumber(rows[0].score) == "4,973,592,691" && FormatNumber(rows[3].score) == "9,007,199,254,740,991");
+    }
+
     const std::optional<LeagueState> none = ParseLeague(J(R"({"concluded":[]})"));
     CHECK(none && !none->current && none->concluded == 0);
     CHECK(!ParseLeague(J("{}")) && !ParseLeague(J(R"({"concluded":[],"current":{"tier_index":1}})")));

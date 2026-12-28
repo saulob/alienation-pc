@@ -489,7 +489,7 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
     video_side_fill_enable(ultrawide);
     wanted |= ALN_SCRIPT_STORE_SHORTCUT | ALN_SCRIPT_UNX_EVENT | ALN_SCRIPT_AIM;
     if (unx_assignments_early) wanted |= ALN_SCRIPT_UNX_ASSIGNMENTS;
-    if (online) wanted |= ALN_SCRIPT_ROOM_LEAVE | ALN_SCRIPT_STALE_MISSIONS;
+    if (online) wanted |= ALN_SCRIPT_ROOM_LEAVE | ALN_SCRIPT_STALE_MISSIONS | ALN_SCRIPT_LEAGUE_ROW;
     AlnScriptPatches patches;
     aln_script_stream_install(app0, build_key, wanted, &patches);
     aim_observer_set((patches.applied & ALN_SCRIPT_AIM) != 0);
@@ -504,6 +504,8 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
     if (wanted & ALN_SCRIPT_STALE_MISSIONS)
         printf("Battles map missions: %s%s\n", patches.applied & ALN_SCRIPT_STALE_MISSIONS ? "" : "unavailable: ",
                patches.stale_missions);
+    if (wanted & ALN_SCRIPT_LEAGUE_ROW)
+        printf("League rows: %s%s\n", patches.applied & ALN_SCRIPT_LEAGUE_ROW ? "" : "unavailable: ", patches.league_row);
     if (!unx_assignments_early)
         printf("UNX Assignments: early unlock off; the game's own World Level 2 requirement is kept\n");
     else if (patches.applied & ALN_SCRIPT_UNX_ASSIGNMENTS)

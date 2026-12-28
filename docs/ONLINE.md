@@ -815,6 +815,10 @@ connections (see the manual A/B test in the delivery notes).
 See [server/lobby/README.md](../server/lobby/README.md): `wrangler secret put ALN_DASHBOARD_TOKEN`, then
 `.\tools\worker.ps1 -DryRun` and `.\tools\worker.ps1` from the repository root. Deploy the Worker before releasing a
 launcher that relies on a Worker change; Lote 11 needs no order (an older launcher keeps working with the new Worker).
+League XP above 2,147,483,647, up to 9,007,199,254,740,991, is shown whole once both sides are updated: the Worker that sends it
+and a client newer than 0.3.0. Either side may be updated first; with an older one the capped number is shown as before. The
+limit of a single mission stays 2,147,483,647 XP. There is no migration, and rolling the Worker back only brings the capped number
+back (docs/UNX.md).
 ALN-8SBSF3 needs the 0.3.0 Worker first: it accepts room world 0 and corrects rooms created by 0.2.2 launchers from
 attribute 0x4f, so their World Level 1 squads stop requiring World Level 2.
 

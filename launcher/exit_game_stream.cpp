@@ -11,6 +11,7 @@
 #include <zlib.h>
 
 #include "exit_game_script.h"
+#include "league_row_script.h"
 #include "online_status_script.h"
 #include "room_leave_script.h"
 #include "runtime.h"
@@ -74,6 +75,7 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         if (wanted & ALN_SCRIPT_UNX_EVENT) SetDetail(out->unx_event, sizeof(out->unx_event), why);
         if (wanted & ALN_SCRIPT_ROOM_LEAVE) SetDetail(out->room_leave, sizeof(out->room_leave), why);
         if (wanted & ALN_SCRIPT_STALE_MISSIONS) SetDetail(out->stale_missions, sizeof(out->stale_missions), why);
+        if (wanted & ALN_SCRIPT_LEAGUE_ROW) SetDetail(out->league_row, sizeof(out->league_row), why);
         if (wanted & ALN_SCRIPT_INVASION) SetDetail(out->invasion, sizeof(out->invasion), why);
         if (wanted & ALN_SCRIPT_HOSTING) SetDetail(out->hosting, sizeof(out->hosting), why);
         script_traps_reset();
@@ -104,7 +106,8 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         return fail("bytecode identity mismatch");
 
     std::vector<unsigned char> bytecode(site->dsize + exit_game_script_extra(site) + online_status_script_extra() +
-                                        room_leave_script_extra() + stale_missions_script_extra());
+                                        room_leave_script_extra() + stale_missions_script_extra() +
+                                        league_row_script_extra());
     uLongf inflated = site->dsize;
     if (uncompress(bytecode.data(), &inflated, compressed.data(), static_cast<uLong>(compressed.size())) != Z_OK ||
         inflated != site->dsize)
@@ -175,6 +178,11 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         if (patched) size = patched, applied |= ALN_SCRIPT_STALE_MISSIONS;
         else SetDetail(out->stale_missions, sizeof(out->stale_missions), why);
     }
+    if (wanted & ALN_SCRIPT_LEAGUE_ROW) {
+        const size_t patched = league_row_script_patch(bytecode.data(), size, bytecode.size(), build_key, &why);
+        if (patched) size = patched, applied |= ALN_SCRIPT_LEAGUE_ROW;
+        else SetDetail(out->league_row, sizeof(out->league_row), why);
+    }
     if (wanted & ALN_SCRIPT_UNX_EVENT) {
         if (unx_assignments_event_patch(bytecode.data(), site->dsize, build_key, &why)) applied |= ALN_SCRIPT_UNX_EVENT;
         else SetDetail(out->unx_event, sizeof(out->unx_event), why);
@@ -244,5 +252,7 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         SetDetail(out->room_leave, sizeof(out->room_leave), "a squad host republishes its squad's description when a member leaves");
     if (applied & ALN_SCRIPT_STALE_MISSIONS)
         SetDetail(out->stale_missions, sizeof(out->stale_missions), "a lost server connection takes its listed missions with it");
+    if (applied & ALN_SCRIPT_LEAGUE_ROW)
+        SetDetail(out->league_row, sizeof(out->league_row), "the XP of a row keeps to its place, also while it counts up");
     if (applied & ALN_SCRIPT_ULTRAWIDE) SetDetail(out->ultrawide, sizeof(out->ultrawide), "videos and world maps keep the retail Background box; pause covers span the frame");
 }

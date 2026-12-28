@@ -149,7 +149,7 @@ try {
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
     $second = 'ALN-93LGF5', 'ALN-F7ALZY', 'ALN-SWWCCQ', 'ALN-DWGVBQ', 'ALN-YYXTWD'
     $third = 'ALN-NSELDD', 'ALN-C7FG6B', 'ALN-39TDJL', 'ALN-5SDHA5'
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'BugReports06', 'ALN-M6M8EG', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery', 'CharacterIntegrityAmnesty') + $second + $third) } | Sort-Object)
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'BugReports06', 'BugReports07', 'ALN-B2J5JN', 'ALN-M6M8EG', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery', 'CharacterIntegrityAmnesty') + $second + $third) } | Sort-Object)
     Check ($tickets.Count -eq 6 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
@@ -316,6 +316,24 @@ try {
             $written = [regex]::Matches((Read-Text (Join-Path $root "tests\$(($suite.Target -replace '^aln-') -replace '-', '_').cpp")), '\{"[a-z0-9-]+", "", "').Count
             Check ($written -gt 0 -and $suite.Mutations -eq $written) "$($suite.Target) counts its counter-proofs: $($suite.Mutations) of $written"
         }
+    }
+
+    # --- the seventh lot: the league XP past 31 bits
+    $own = 'server/lobby/test/bugreports07.test.js', 'aln-bugreports07-league-xp-tests'
+    $page = 'aln-bugreports07-launcher-tests'
+    $targets = $own + @($page, 'aln-rankings-tests', 'aln-unx-tests', 'aln-unx-assignments-tests', 'server/lobby/test/rankings.test.js')
+    foreach ($name in 'BugReports07', 'ALN-B2J5JN') {
+        $whole = Get-RegisteredReport $reports $name.ToLowerInvariant()
+        $names = Get-SuiteNames $whole.Suites
+        Check ($whole.Name -ceq $name -and $whole.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "$name has exactly its suites, on both platforms: $($names -join '|')"
+        Check ((@($whole.Suites | Where-Object { $_.Lobby } | ForEach-Object { $_.Target } | Select-Object -Unique) -join '|') -ceq $own[1]) 'the one that signs in gets a lobby of its own'
+        $worker = (Read-Text (Join-Path $root $own[0])) -replace "`r"
+        $rows = [regex]::Matches([regex]::Match($worker, '(?ms)^const MUTANTS = \[\n(.*?)^\];').Groups[1].Value, "(?m)^  \{ id: '").Count
+        Check ($rows -gt 0 -and $whole.Suites[0].Mutations -eq $rows) "with every changed copy of the Worker: $($whole.Suites[0].Mutations) of $rows"
+        $rows = [regex]::Matches((Read-Text (Join-Path $root 'tests\bugreports07_league_xp_tests.cpp')), '\{"[a-z0-9-]+", "", "').Count
+        Check ($rows -gt 0 -and $whole.Suites[1].Mutations -eq $rows) "and of the client: $($whole.Suites[1].Mutations) of $rows"
+        $rows = [regex]::Matches((Read-Text (Join-Path $root 'tests\bugreports07_launcher_tests.cpp')), '\{"launcher-[a-z-]+", "').Count
+        Check ($rows -gt 0 -and $whole.Suites[2].Target -ceq $page -and $whole.Suites[2].Mutations -eq $rows) "and of the launcher's page: $($whole.Suites[2].Mutations) of $rows"
     }
 
     # --- the effects' counters on pages of their own (PR #30)

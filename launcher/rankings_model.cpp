@@ -7,6 +7,7 @@
 #include <ctime>
 
 #include "net/countries.h"
+#include "unx/league_score.h"
 
 namespace aln::rankings {
 namespace {
@@ -294,7 +295,7 @@ std::optional<LeagueState> ParseLeague(const net::Json& result) {
             row.id = member["id"].as_int();
             row.name = member["user_id"].as_string();
             row.country = CountryFromRegion(member["country"].as_int());
-            row.score = member["score"].as_int();
+            row.score = unx::read_league_score(member).xp;
             row.zone = zone.zone;
             league.members.push_back(std::move(row));
         }

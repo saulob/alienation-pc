@@ -416,14 +416,14 @@ Image offsets in 1.06 (`eboot.bin` mapped at 0). The menu text itself is in the 
 | Create / join squad | `menu__missions__squad_creating` `0x17aedaa` (new), `menu__squad_mission__join` `0x17b09d7`, `menu__missions__squad_change` `0x17aed8d`, `menu__missions__editsquad_*` `0x17adf38`, `menu__squad_mission__*` `0x17b099a`-`0x17b0a79` | mostly yes |
 | Friends only / invite only | `menu__missions__online_option_friends_only` `0x17aebaf`, `menu__missions__online_option_invite_only` `0x17aebda`, `- friends_only (bool)` `0x17a0fed`, `menu__options__invite_friends` `0x17af923`, `menu__network__invite_*` `0x17af35f`-`0x17af431` | yes |
 | Invite sessions (script API) | `Creates a new multiplayer invite session` `0x179d910` and the session/accepted/received helpers to `0x179dc5b`; `Online_Sessions_Orbis.cpp` `0x17f9d42` | yes |
-| Leagues | `menu__league__*` `0x17ad63f`-`0x17ada1a` (tiers 0-7, promotion, deadline), new `menu__league__guide2` `0x17ad74f`, `menu__league__reward_xp_multiplier` `0x17ad85d`, `- league_tier(int)` `0x17a22dc`; `Rankings_Cache.cpp` `0x17d83d2`, `Online rankings handle` `0x17cfe3a` | partly |
+| Leagues | `menu__league__*` `0x17ad63f`-`0x17ada1a` (tiers 0-7, promotion, deadline), new `menu__league__guide2` `0x17ad74f`, `menu__league__reward_xp_multiplier` `0x17ad85d`, `- league_tier(int)` `0x17a22dc`; `Rankings_Cache.cpp` `0x17d83d2`, `Online rankings handle` `0x17cfe3a` | yes; 1.00 and CUSA04430 hold the League screens too but their scripts switch them off (`enable_league = false`), see [UNX.md](UNX.md) |
 | Weekly missions | `an__weekly__override_enabled` `0x179eec1` (lea at `0xb24ad`), `an__weekly__mission_location_override` `0x179eede` (`0xb2509`), `an__weekly__mission_id_override` `0x179ef04` (`0xb257a`), `menu__player__weekly_missions_completed` `0x17b00ba`, `menu__weekly__missioninfo` `0x17b1c7b` | partly |
 | Title small storage (server data) | script bindings `tss_is_ready` `0x17a1f7f` (lea `0xb9903`), `tss_get_data` `0x17a1fda` (`0xb9a63`), help text `0x17a1f8c` (`0xb9930`); imports `sceNpTssCreateNpTitleCtx`, `sceNpTssGetDataAsync` | no |
 | Friends list | `/v1/users/%s/friendList?...` `0x17c38f4`, `online_user_get_friends` `0x17ed3dc` | yes |
 | Rooms | `Network_Room_Orbis.cpp` `0x17f9884`, `menu__network__*` | yes |
 
-Weekly missions and leagues read server data through TSS and rankings; the runtime answers those as signed out, so
-these modes should report themselves unavailable rather than crash. Not verified in game.
+Leagues run on the port's lobby Worker (see [UNX.md](UNX.md)). Weekly missions read server data through TSS, which the runtime
+answers as signed out, so they should report themselves unavailable rather than crash. Not verified in game.
 
 ## Saves and trophies
 
