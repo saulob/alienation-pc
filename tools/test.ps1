@@ -640,15 +640,22 @@ function Test-Coverage {
     }
     if ($problems.Count) { return New-Result 1 @($problems) }
     $excluded = @($known | Where-Object { $excludedTargets.ContainsKey($_) })
+    $linuxBuild = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'build.sh')
+    $isRun = {
+        param($Row)
+        if (Test-ScriptTarget $Row.Target) { return $listed -contains ($Row.Target -replace '/', '\') }
+        if (Test-WorkerTarget $Row.Target) { return Test-Path -LiteralPath (Join-Path $root $Row.Target) }
+        if ($runTargets -contains $Row.Target) { return $true }
+        return $Row.Platform -eq 'Linux' -and $linuxBuild -cmatch "(?<![\w-])$([regex]::Escape($Row.Target))(?![\w-])"
+    }
     foreach ($record in (Read-IssueRegistry (Join-Path $PSScriptRoot 'issues.json')).Keys) {
         foreach ($row in (Get-RegisteredIssue (Join-Path $PSScriptRoot 'issues.json') $record).Suites) {
-            if ($runTargets -notcontains $row.Target) { return New-Result 1 @("tools\issues.json, issue #${record}: $($row.Target) is not run by tools\test.ps1") }
+            if (-not (& $isRun $row)) { return New-Result 1 @("tools\issues.json, issue #${record}: $($row.Target) is not run by tools\test.ps1") }
         }
     }
     foreach ($record in (Read-ReportRegistry (Join-Path $PSScriptRoot 'bugreports.json')).Keys) {
         foreach ($row in (Get-RegisteredReport (Join-Path $PSScriptRoot 'bugreports.json') $record).Suites) {
-            $run = if (Test-ScriptTarget $row.Target) { $listed -contains ($row.Target -replace '/', '\') } elseif (Test-WorkerTarget $row.Target) { Test-Path -LiteralPath (Join-Path $root $row.Target) } else { $runTargets -contains $row.Target }
-            if (-not $run) { return New-Result 1 @("tools\bugreports.json, ${record}: $($row.Target) is not run by tools\test.ps1") }
+            if (-not (& $isRun $row)) { return New-Result 1 @("tools\bugreports.json, ${record}: $($row.Target) is not run by tools\test.ps1") }
         }
     }
     $summary = if ($known.Count) { "$($known.Count - $excluded.Count) CMake test targets, all run" } else { 'test scripts and sources all run' }
@@ -1299,10 +1306,10 @@ try {
         $null = Save-TestHistory $script:History
     }
     foreach ($name in $environment.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name]) }
-    try {
-        if (-not $script:TreeStopped) { Remove-TestTempDirectory $fixture }
-        if ($diagnostics) { Remove-TestTempDirectory $diagnostics }
-    } catch { Add-ValidationProblem 'cleanup' $_.Exception.Message }
+    foreach ($folder in @($(if (-not $script:TreeStopped) { $fixture }), $diagnostics) | Where-Object { $_ }) {
+        $left = Remove-RunFolder $folder
+        if ($left) { Add-ValidationProblem 'cleanup' $left }
+    }
 
     $timing = Format-TimingReport $script:Progress $clock.Elapsed.TotalSeconds $previousRun
     $buildText = if ($script:BuildSeconds -gt 0) { Format-Elapsed $script:BuildSeconds } elseif ($NoBuild) { 'nothing built (-NoBuild)' } elseif ($script:Trusted) { 'nothing to build, every selected binary was current' } else { 'nothing built' }

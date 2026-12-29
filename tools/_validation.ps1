@@ -392,6 +392,20 @@ function Add-ValidationWarnings([string[]]$Lines) {
 
 # A failure outside the suites: preparation, the build of the test targets or the cleanup. It fails every issue of the run,
 # or only $Issues; with -InSuites, those of the suites it stopped.
+# A stopped program can hold a file a moment longer. Returns why the folder is still there, or nothing.
+function Remove-RunFolder($Fixture, [double]$LimitSeconds = 15, [scriptblock]$Remove = { param($folder) Remove-TestTempDirectory $folder },
+    [scriptblock]$Elapsed = { $watch.Elapsed.TotalSeconds }, [scriptblock]$Pause = { [Threading.Thread]::Sleep(200) }) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (Test-Path -LiteralPath $Fixture.Path) {
+        try { $null = & $Remove $Fixture; break }
+        catch {
+            if ((& $Elapsed) -ge $LimitSeconds) { return $_.Exception.Message }
+            & $Pause
+        }
+    }
+    return ''
+}
+
 function Add-ValidationProblem([string]$Stage, [string]$Reason, [string[]]$Lines = @(), [int[]]$Issues = $script:Validation.Selection.Issues, [switch]$InSuites) {
     $v = $script:Validation
     $failures = @(Get-ValidationFailures $Lines)

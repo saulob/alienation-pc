@@ -128,10 +128,12 @@ std::string PlayAll(const std::string& path) {
             plays.emplace_back([&, i] { seen[i] = Play(path, rates[i].first, rates[i].second); });
         }
     }
+    // Every rate's finding: a stall at one must not hide what another one shows.
+    std::string all;
     for (const std::string& wrong : seen) {
-        if (!wrong.empty()) return wrong;
+        if (!wrong.empty()) all += (all.empty() ? "" : "; ") + wrong;
     }
-    return {};
+    return all;
 }
 
 } // namespace

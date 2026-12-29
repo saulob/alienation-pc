@@ -30,6 +30,10 @@ $fixture = New-TestTempDirectory 'aln-validation-tests' $root
 $work = $fixture.Path
 $reports = Join-Path $work 'reports'
 
+function Check-Equal([string]$Name, $Expected, $Observed, [string]$More = '') {
+    Check ("$Observed" -ceq "$Expected") "${Name}: expected '$Expected', observed '$Observed' $More"
+}
+
 function Read-Text([string]$Path) {
     $reader = New-Object IO.StreamReader([IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite'))
     try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
@@ -307,6 +311,41 @@ try {
     $tag = " ($($real.Current.Label))"
     $slug = $real.Current.Label.ToLowerInvariant() -replace ' ', '-'
 
+    # --- the removal of a run's temporary folders, with an injected clock
+    $state = @{}
+    $pause = { $state.ms += 200; $state.pauses++; if ($state.held -and $state.pauses -ge $state.releaseAfter) { $state.held.Dispose(); $state.held = $null } }
+    $elapsed = { $state.ms / 1000 }
+    function New-CleanupCase([int]$ReleaseAfter = 0) {
+        $folder = New-TestTempDirectory 'aln-cleanup' $root
+        $file = Join-Path $folder.Path 'out.txt'
+        [IO.File]::WriteAllText($file, 'x')
+        $state.ms = 0; $state.pauses = 0; $state.releaseAfter = $ReleaseAfter
+        $state.held = if ($ReleaseAfter) { [IO.File]::Open($file, 'Open', 'Read', 'None') } else { $null }
+        return $folder
+    }
+
+    $case = New-CleanupCase
+    Check-Equal 'a folder nothing holds: reason' '' (Remove-RunFolder $case -Elapsed $elapsed -Pause $pause)
+    Check-Equal 'a folder nothing holds: pauses' 0 $state.pauses
+    Check-Equal 'a folder nothing holds: still there' $false (Test-Path -LiteralPath $case.Path)
+    Check-Equal 'a folder already removed: reason' '' (Remove-RunFolder $case -Remove { throw 'called' } -Elapsed $elapsed -Pause $pause)
+
+    foreach ($releaseAfter in 20, 74) {
+        $case = New-CleanupCase $releaseAfter
+        Check-Equal "a file released after $releaseAfter pauses: reason" '' (Remove-RunFolder $case -Elapsed $elapsed -Pause $pause)
+        Check-Equal "a file released after $releaseAfter pauses: pauses" $releaseAfter $state.pauses
+        Check-Equal "a file released after $releaseAfter pauses: folder still there" $false (Test-Path -LiteralPath $case.Path)
+    }
+
+    $case = New-CleanupCase 1000
+    try {
+        $why = Remove-RunFolder $case -Elapsed $elapsed -Pause $pause
+        Check-Equal 'a file never released: the reason names it' $true ($why.Contains('out.txt')) $why
+        Check-Equal 'a file never released: seconds before giving up' 15 ($state.ms / 1000)
+        Check-Equal 'a file never released: folder still there' $true (Test-Path -LiteralPath $case.Path)
+    } finally { if ($state.held) { $state.held.Dispose(); $state.held = $null } }
+    Check-Equal 'the same folder once released: reason' '' (Remove-RunFolder $case)
+
     # --- tools\test.ps1 on a copied tree, in a folder with spaces and other letters
     $tree = Join-Path $work ('tree ' + $accents)
     $temp = Join-Path $work 'temp'
@@ -327,6 +366,14 @@ try {
         'touch_tests.ps1' = "[IO.File]::WriteAllText((Join-Path (Split-Path `$PSScriptRoot) 'left.txt'), 'x')"
         'shell_tests.ps1' = "'edition ' + `$PSVersionTable.PSEdition + ' ' + `$PSVersionTable.PSVersion`n'hash ' + (Get-FileHash -LiteralPath `$PSCommandPath).Hash.Length`nif (`$PSVersionTable.PSEdition -eq 'Desktop') { 'skipped: long names (PowerShell 7 required)' } elseif (`$env:TEST_CORE_FAILS) { exit 1 }"
         'nested_tests.ps1' = "'reports of a nested run: ' + (`$env:ALN_VALIDATION_ROOT -like `"`$env:TEMP*`")"
+        # Ends with 0 and leaves a hidden program that holds a file until HOLD_SECONDS pass or held.release appears.
+        'held_tests.ps1' = @'
+$code = '$f = [IO.File]::Open((Join-Path $env:TEMP ''held.txt''), ''Create'', ''Write'', ''None''); [IO.File]::WriteAllText((Join-Path $env:MARKS ''held.ready''), [string]$PID); $until = [DateTime]::UtcNow.AddSeconds([int]$env:HOLD_SECONDS); while ([DateTime]::UtcNow -lt $until -and -not (Test-Path -LiteralPath (Join-Path $env:MARKS ''held.release''))) { Start-Sleep -Milliseconds 100 }; [IO.File]::WriteAllText((Join-Path $env:MARKS ''held.freed''), ''x''); $f.Dispose()'
+$null = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-Command', $code -WindowStyle Hidden
+$watch = [Diagnostics.Stopwatch]::StartNew()
+while (-not (Test-Path -LiteralPath (Join-Path $env:MARKS 'held.ready')) -and $watch.Elapsed.TotalSeconds -lt 20) { Start-Sleep -Milliseconds 100 }
+if (Test-Path -LiteralPath (Join-Path $env:MARKS 'held.ready')) { '1 checks passed' } else { exit 1 }
+'@
     }
     foreach ($name in $scripts.Keys) { [IO.File]::WriteAllText((Join-Path $tree "tests\$name"), $scripts[$name] + "`n") }
     [IO.File]::WriteAllText((Join-Path $bin 'ninja.cmd'), "@echo off`r`necho %* | findstr /c:`" -n `" >nul && (echo [1/1] Linking aln-made-tests.exe& exit /b 0)`r`necho %* | findstr /c:`"aln-made-tests`" >nul || exit /b 0`r`necho [1/2] Building made.obj`r`necho src/made.cpp:12:5: error: unknown type name 'seat'`r`nexit /b 1`r`n")
@@ -336,6 +383,11 @@ try {
     $start = '$process = [System.Diagnostics.Process]::Start($info)'
     Check ($discovery.Contains($start)) 'the start of an identification is found'
     [IO.File]::WriteAllText((Join-Path $tree 'tools\_powershell.ps1'), $discovery.Replace($start, '[IO.File]::AppendAllText((Join-Path $env:MARKS "probes.txt"), "$Path`n"); ' + $start))
+
+    $cleanupSource = Read-Text (Join-Path $root 'tools\_validation.ps1')
+    $limit = '[double]$LimitSeconds = 15'
+    Check ($cleanupSource.Contains($limit)) 'the cleanup limit is found'
+    [IO.File]::WriteAllText((Join-Path $tree 'tools\_validation.ps1'), $cleanupSource.Replace($limit, '[double]$LimitSeconds = $(if ($env:TEST_CLEANUP_LIMIT) { $env:TEST_CLEANUP_LIMIT } else { 15 })'), (New-Object Text.UTF8Encoding($true)))
 
     $table = @(
         '$s = ''Synthetic'''
@@ -352,6 +404,7 @@ try {
         'Add-Suite $s ''script'' ''tests\slow_tests.ps1'' ''stopped'' @{ Host = $hostShell }'
         'Add-NotRun $s ''optional part'' ''its tool is not installed'''
         'Add-ShellSuites $s ''tests\shell_tests.ps1'' ''shells'' ''interpreters: '''
+        'Add-Suite $s ''script'' ''tests\held_tests.ps1'' ''held'' @{ Host = $hostShell }'
         '')
     $runner = Read-Text (Join-Path $root 'tools\test.ps1')
     $from = $runner.IndexOf('$s = ''Build and parity''')
@@ -374,7 +427,7 @@ try {
     $logs = Join-Path $tree 'build\logs\validation'
     $repository = Join-Path $work 'tree.git'
     $settings = @{ GIT_DIR = $repository; GIT_WORK_TREE = $tree; TEMP = $temp; TMP = $temp; MARKS = $marks; ALN_VALIDATION_ROOT = $null; ALN_TEST_ANIMATE = $null; TEST_BASH = $bash
-                   ALN_TEST_HISTORY = $null; ALN_TEST_PACKAGES = $null; ALN_TEST_DLC_PACKAGES = $null; ALN_FAKE_PASSWORD = 'correct-horse'; TEST_CORE_FAILS = $null }
+                   ALN_TEST_HISTORY = $null; ALN_TEST_PACKAGES = $null; ALN_TEST_DLC_PACKAGES = $null; ALN_FAKE_PASSWORD = 'correct-horse'; TEST_CORE_FAILS = $null; HOLD_SECONDS = '4'; TEST_CLEANUP_LIMIT = $null }
     $before = @{}
     foreach ($name in $settings.Keys) { $before[$name] = [Environment]::GetEnvironmentVariable($name) }
 
@@ -402,13 +455,22 @@ try {
     }
     function Get-RunNames { return @(Get-ChildItem -LiteralPath $logs -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ' ' }
 
+    function Get-TempFolders { return @(Get-ChildItem -LiteralPath $temp -Directory -Filter 'aln-*' | ForEach-Object { $_.Name }) }
+    function Check-Outcome([string]$Case, $Run, [int]$Code, [string]$Result, [string[]]$Before, [int]$Kept) {
+        $summary = (Get-TreeRun ($Run.Lines[-1] -replace '^.*(run_\d+).*$', '$1')).Json
+        Check-Equal "${Case}: exit code" $Code $Run.Code $Run.Text
+        Check-Equal "${Case}: result in summary.json" $Result $summary.result
+        Check-Equal "${Case}: exit code in summary.json" $Run.Code $summary.exitCode
+        $new = @(Get-TempFolders | Where-Object { $Before -notcontains $_ })
+        Check-Equal "${Case}: temporary folders left" $Kept $new.Count ($new -join ' ')
+    }
     try {
         & git init --bare --quiet $repository
         & git config --file (Join-Path $repository 'config') core.bare false
         foreach ($name in $settings.Keys) { [Environment]::SetEnvironmentVariable($name, $settings[$name]) }
 
         $run = Invoke-Runner @('-List')
-        Check ($run.Code -eq 0 -and $run.Text.Contains("$(11 + $real.All.Count) suites") -and -not (Test-Path -LiteralPath $logs)) '-List writes no report'
+        Check ($run.Code -eq 0 -and $run.Text.Contains("$(12 + $real.All.Count) suites") -and -not (Test-Path -LiteralPath $logs)) '-List writes no report'
 
         # Passing, filtered, redirected: three lines, everything else in the log.
         $run = Invoke-Runner @('-Filter', 'green', '-NoBuild') -From $temp
@@ -435,7 +497,9 @@ try {
         Check ($run.Text -notmatch '100%' -and (Get-TreeRun 'run_004').Log -notmatch '\x1b|\d+% [|/\\-]') 'never 100% before the end, and no drawing in the log'
 
         # Failure, timeout, missing dependency and a flood on both streams.
+        $folders = Get-TempFolders
         $run = Invoke-Runner @('-Filter', 'mixed', '-NoBuild')
+        Check-Outcome 'a failed suite' $run 1 'FAIL' $folders 0
         $mixed = Get-TreeRun 'run_005'
         Check ($run.Code -eq 1 -and $run.Lines[0] -match '^FAIL  1/4 suites \| 3 failures \| ' -and $run.Lines -contains "Failed  fail_tests.ps1$tag" -and $run.Lines -contains 'Reason  seats stay assigned') "a failing run is short: $($run.Text)"
         Check ($run.Lines[-1] -ceq "Log: $logs\run_005\validation.log" -and $run.Lines.Count -le 9) 'and ends with the log'
@@ -458,7 +522,9 @@ try {
         Check ($run.Code -eq 1 -and $run.Lines -contains 'Failed  preparation' -and (Get-TreeRun 'run_007').Log.Contains('empty directory: tests/stray') -and (Get-TreeRun 'run_007').Json.totals.notRun -eq 3) "a failed preparation is reported and nothing ran: $($run.Text)"
 
         # A suite that changes the working tree stops the run.
+        $folders = Get-TempFolders
         $run = Invoke-Runner @('-Filter', 'changes', '-NoBuild')
+        Check-Outcome 'a changed tree keeps its folder for diagnosis' $run 1 'FAIL' $folders 1
         $touched = Get-TreeRun 'run_008'
         Remove-Item -LiteralPath (Join-Path $tree 'left.txt')
         Check ($run.Code -eq 1 -and $touched.Json.suites[0].status -eq 'FAIL' -and $touched.Json.suites[1].status -eq 'NOT RUN' -and $touched.Log.Contains('added: left.txt')) "a changed working tree fails the suite that changed it: $($run.Text)"
@@ -478,6 +544,7 @@ try {
         $other = Start-Process -FilePath $shell -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 60' -WindowStyle Hidden -PassThru
         try {
             $owner = $env:ALN_RUN_OWNER
+            $folders = Get-TempFolders
             $session = [powershell]::Create().AddScript('param($Gate) & $Gate -Filter stopped -NoBuild').AddArgument($gate)
             $wait = $session.BeginInvoke()
             $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -490,7 +557,10 @@ try {
             Check ($stopped.Json.result -eq 'INTERRUPTED' -and $stopped.Json.exitCode -eq 1 -and $stopped.Json.suites[0].status -eq 'INTERRUPTED' -and $stopped.Json.totals.failures -eq 0) 'an interrupted run is neither a pass nor a failure'
             Check ($stopped.Log.Contains('work started') -and "$($said[0])".StartsWith('INTERRUPTED  0/1 suites') -and "$($said[-1])" -ceq "Log: $logs\run_009\validation.log") "it keeps the partial output and says where: $($said -join ' / ')"
             Check ((Test-SlowEnded) -and -not $other.HasExited) 'its own program is ended, another one is not'
-            Check (@(Get-ChildItem -LiteralPath $temp -Directory -Filter 'aln-tree-snapshots-*').Count -eq 0 -and $env:TEMP -eq $temp -and $env:ALN_RUN_OWNER -eq $owner) 'temporary files and the environment are restored'
+            $left = @(Get-TempFolders | Where-Object { $folders -notcontains $_ })
+            Check-Equal 'an interrupted run: temporary folders left' 0 $left.Count ($left -join ' ')
+            Check-Equal 'an interrupted run: TEMP' $temp $env:TEMP
+            Check-Equal 'an interrupted run: owner mark' $owner $env:ALN_RUN_OWNER
         } finally { if (-not $other.HasExited) { $other.Kill() }; $other.Dispose() }
         Check ((Read-Text (Join-Path $logs 'latest\summary.json')) -eq (Read-Text (Join-Path $logs 'run_009\summary.json'))) 'latest is the interrupted run, the last one that ended'
 
@@ -498,6 +568,33 @@ try {
         $full = Get-TreeRun 'run_010'
         Check ($run.Code -eq 0 -and $run.Lines[0] -match '^PASS  3/3 suites \| 14 checks \| \d+s$' -and $run.Lines -contains 'Not run  2 suites' -and $full.Log.Contains("shell tests under $(if ($real.Current.Edition -eq 'Core') { 'Windows PowerShell 5.1' } else { 'PowerShell 7' })") -and $full.Json.selection.kind -eq 'full' -and -not $full.Json.selection.partial -and
                $full.Log.Contains('every suite (3 of 3 suites)')) "a run without a filter is a full one: $($run.Text)"
+
+        foreach ($held in @(
+                @{ Case = 'a file released late'; More = @{}; Code = 0; Result = 'PASS'; Kept = 0; Freed = $true }
+                @{ Case = 'a file held past the limit'; More = @{ HOLD_SECONDS = '60'; TEST_CLEANUP_LIMIT = '1' }; Code = 1; Result = 'FAIL'; Kept = 1; Freed = $false })) {
+            Remove-Item -Path (Join-Path $marks 'held.*')
+            $folders = Get-TempFolders
+            try {
+                $run = Invoke-Runner @('-Filter', 'held', '-NoBuild') $held.More
+                Check-Equal "$($held.Case): released before the run ended" $held.Freed (Test-Path -LiteralPath (Join-Path $marks 'held.freed'))
+                Check-Outcome $held.Case $run $held.Code $held.Result $folders $held.Kept
+                $suite = (Get-TreeRun ($run.Lines[-1] -replace '^.*(run_\d+).*$', '$1')).Json.suites[0]
+                Check-Equal "$($held.Case): suite status" 'PASS' $suite.status
+                Check-Equal "$($held.Case): suite checks" 1 $suite.checks
+            } finally {
+                # The handle is taken before the release: Get-Process can still list a program that has already ended.
+                $ready = Join-Path $marks 'held.ready'
+                $holder = if (Test-Path -LiteralPath $ready) { Get-Process -Id ([int](Read-Text $ready)) -ErrorAction SilentlyContinue }
+                if ($holder) { $null = $holder.Handle }
+                [IO.File]::WriteAllText((Join-Path $marks 'held.release'), 'x')
+                if ($holder) {
+                    $watch = [Diagnostics.Stopwatch]::StartNew()
+                    $ended = $holder.WaitForExit(30000)
+                    Check-Equal "$($held.Case): holding program ended" $true $ended "after $([int]$watch.Elapsed.TotalSeconds) s; saw the release: $(Test-Path -LiteralPath (Join-Path $marks 'held.freed'))"
+                    $holder.Dispose()
+                }
+            }
+        }
 
         # Every interpreter as the host, PowerShell 7 through each of its paths: the same suites, each run by the one it names.
         $historyFile = Join-Path $tree 'build\test-history\timings.json'
