@@ -634,7 +634,7 @@ function Test-Coverage {
     foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $root 'tests') -File | Where-Object { $_.Extension -in '.py', '.ps1' })) {
         if ($listed -notcontains "tests\$($file.Name)") { $problems.Add("tests\$($file.Name) is not run by tools\test.ps1") }
     }
-    $cmake = (Get-Content -Raw -LiteralPath (Join-Path $root 'CMakeLists.txt')) + (Get-Content -Raw -LiteralPath (Join-Path $root 'launcher\CMakeLists.txt'))
+    $cmake = (@('CMakeLists.txt', 'launcher\CMakeLists.txt', 'gpu\CMakeLists.txt') | ForEach-Object { Get-Content -Raw -LiteralPath (Join-Path $root $_) }) -join "`n"
     foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $root 'tests') -File | Where-Object { $_.Name -match '_tests\.(c|cpp)$' })) {
         if (-not $cmake.Contains("tests/$($file.Name)")) { $problems.Add("tests\$($file.Name) belongs to no CMake test target") }
     }
