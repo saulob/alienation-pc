@@ -395,7 +395,8 @@ export class Rankings {
     const round = this.roundOf(now);
     if (!this.sql.get('SELECT 1 AS played FROM unx_runs WHERE round = ? AND account = ? AND character = ? AND rowid > ? LIMIT 1',
       round, account, character, hidden)) return '';
-    const joined = this.enroll(account, now);
+    let joined;
+    this.sql.transaction(() => { joined = this.enroll(account, now); });
     return joined.created ? `league membership created in tier ${joined.tier} for its stored mission` : `in league round ${round}`;
   }
 
@@ -550,7 +551,11 @@ export class Rankings {
     // The score of a character marked as modified since then is on no board and holds no place for the others.
     const best = this.sql.get(`SELECT s.score, s.info ${this.from()} WHERE s.board = ? AND s.account = ? AND (${INTEGRITY_NOW} & ?) = 0`,
       msg.board, att.account, MODIFIED_MARKS);
-    if (best && best.score >= msg.score) {
+    const shown = state === 'verified' || this.policy.includeUnverified;
+    const seen = this.policy.includeUnverified || !best || !this.sql.get(`SELECT 1 AS unverified ${this.from()}
+      WHERE s.board = ? AND s.account = ? AND (${INTEGRITY_NOW} & ?) != 0`, msg.board, att.account, UNKNOWN_MARK);
+    // A score nobody sees neither replaces nor blocks one on the board.
+    if (best && (shown === seen ? best.score >= msg.score : seen)) {
       this.count(best.score === msg.score && best.info === info ? 'score_duplicate' : 'score_rejected');
       return ok({ recorded: false, rank: this.rankOf(msg.board, att.account) });
     }
@@ -558,7 +563,6 @@ export class Rankings {
       ON CONFLICT(board, account) DO UPDATE SET score = excluded.score, info = excluded.info,
         character = excluded.character, recorded = excluded.recorded`,
     msg.board, att.account, msg.score, info, profile.character, Math.max(this.now(), profile.scores_from ?? 0));
-    const shown = state === 'verified' || this.policy.includeUnverified;
     this.count(shown ? 'score_recorded' : 'score_unverified');
     return ok({ recorded: true, rank: shown ? this.rankOf(msg.board, att.account) : 0, verified: state === 'verified' });
   }

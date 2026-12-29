@@ -9,7 +9,8 @@
 #include <string.h>
 
 static int failures;
-#define CHECK(condition) do { if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
+static int checks;
+#define CHECK(condition) do { ++checks; if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
 #define DEVICE_LOST_REASON "GPU device lost: first detected in vkWaitSemaphores (semwait), result -4, thread 4242 (aln:VkRecorder), draw tick 34967; device Test GPU; device fault: page fault, 1 addresses, first invalid read at 0x1000"
 
 static LONG CALLBACK production_vectored(EXCEPTION_POINTERS *info) { return aln_crash_guard_vectored(info); }
@@ -444,6 +445,6 @@ int main(int argc, char **argv) {
 
     remove_files();
     CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR));
-    if (!failures) puts("crash guard tests passed");
+    printf("crash guard tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

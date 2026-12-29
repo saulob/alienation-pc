@@ -79,7 +79,8 @@ done
 printf '#!/usr/bin/env bash\necho entered\nexit 7\n' >"$FAKE_UB_RUN"
 chmod +x "$FAKE_UB_RUN"
 for script in tools/build.sh tools/package-linux.sh tools/package-release-linux.sh; do
-    check_not "$script does not enter ub-run twice" eval 'UB_RUN_ID=1 bash "$tree/$script" --help | grep -q entered'
+    out=$(UB_RUN_ID=1 bash "$tree/$script" --help 2>&1)
+    check_not "$script does not enter ub-run twice" grep -q entered <<<"$out"
     out=$(FAKE_UB_RUN=/nonexistent WSL_DISTRO_NAME=Other bash "$tree/$script" --help 2>&1)
     code=$?
     check "$script works in a distribution without ub-run" test "$code" = 0
@@ -241,7 +242,8 @@ rm "$out.stamp"
 rm -rf "$store"
 cp "$work/rebuilt" "$given"
 said=$(ALN_APPIMAGE_RUNTIME="$given" runtime_script)
-check 'a given runtime with another SHA-256 is refused' eval '[[ $? == 0 ]] && grep -q "not the reviewed $RUNTIME_SHA256" <<<"$said"'
+code=$?
+check 'a given runtime with another SHA-256 is refused' eval '[[ $code == 1 ]] && grep -q "not the reviewed $RUNTIME_SHA256" <<<"$said"'
 check 'the valid runtime stays' reviewed "$out"
 cp "$work/reviewed" "$given"
 cp "$work/other-manifest" "$given.manifest"

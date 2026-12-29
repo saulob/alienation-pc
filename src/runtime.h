@@ -248,10 +248,17 @@ void runtime_savedata_set_bridge(RuntimeSaveBridge settle);
 void runtime_save_builds_configure(const char *build);
 /* The profile's per-character integrity marks (unx_integrity.json), kept from here on (docs/UNX.md). */
 void runtime_integrity_configure(const char *user_dir);
-/* Called with the host directory of a save after it was mounted and after the game's commit of it succeeded. */
+/* Whether each write of those marks reaches the disk before it takes the place of the last one. */
+void runtime_integrity_flush(int on);
+/* The process ends: what no file has yet gets one more try, which takes a second at most. */
+void runtime_integrity_finish(void);
+/* Called with the host directory of a save after it was mounted and after the game's commit of it succeeded. The second also
+ * comes when the finished save waits as <host>.aln-work, marked by <host>.aln-commit, to take the place of the last one. */
 void runtime_savedata_set_listener(void (*mounted)(const char *host), void (*committed)(const char *host));
 /* Called with a save folder when it is mounted, before the game reads it; nonzero means the folder was changed. */
 void runtime_savedata_set_normalizer(int (*normalize)(const char *dir));
+/* The process ends: a save another thread is writing, and its marks, get up to `wait_ms` to be complete. */
+void runtime_savedata_finish(uint32_t wait_ms);
 uintptr_t runtime_savedata_resolve(const char *name);
 void runtime_savedata_report(void);
 /* Tests only: a controlled clock (NULL restores the host clock) and a callback as each save phase begins. */

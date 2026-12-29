@@ -108,6 +108,23 @@ std::string RedirectedGameFolderRefused(const Port& port) {
     return problem.empty() ? Difference(before, Contents(elsewhere)) : problem;
 }
 
+std::string UnresolvedDestinationNamed(const Port& port) {
+    const Home home("unresolved-destination");
+    const fs::path disk = home.area.path / "disk", link = home.area.path / "link";
+    fs::create_directories(disk);
+    LinkFolder(link, disk);
+    fs::remove(disk);
+    const Outcome out =
+        port.install({.source = NewPackage(home, GameFiles(Base())), .roots = DefaultGameRoots(link / "AlienationPC")});
+    if (const std::string problem = NotRefused(out, "unsafe-destination destination-unresolved"); !problem.empty()) {
+        return problem;
+    }
+    if (out.text.find("leads nowhere") == std::string::npos) {
+        return "the player reads: " + out.text;
+    }
+    return fs::exists(disk) ? "a folder was made behind the broken link" : "";
+}
+
 std::string StagingLinkNotFollowed(const Port& port) {
     const Home home("staging-link");
     const fs::path elsewhere = home.area.path / "elsewhere", game = BuildPaths(PortFolder(home), Base()).app0;
@@ -542,6 +559,38 @@ std::string OldUpdateRemovedKeepingFiles(const Port& port) {
     return problem.empty() ? KeptProblem(removed.kept, mine) : problem;
 }
 
+std::string UpdateWithFilesSaysSo(const Port& port) {
+    const Home home("update-with-files");
+    const GameRoots roots = PortFolder(home);
+    const fs::path app0 = BuildPaths(roots, Updated()).app0;
+    for (const auto& [files, name] : {std::pair{GameFiles(Base()), "base.pkg"}, std::pair{UpdateFiles(), "update.pkg"}}) {
+        if (const Outcome out = port.install({.source = NewPackage(home, files, name), .roots = roots}); !out.ok) {
+            return NotInstalled(out);
+        }
+    }
+    Write(app0 / "mods" / "mine.txt", "mine");
+    const Snapshot before = Contents(roots.prepared.parent_path());
+    const Removal refused = port.remove_updates(roots, Updated().title_id);
+    if (refused.ok) {
+        return "removed although it holds the player's files";
+    }
+    if (const std::string changed = Difference(before, Contents(roots.prepared.parent_path())); !changed.empty()) {
+        return "refused, yet changed: " + changed;
+    }
+    if (refused.text.find("files the port did not install") == std::string::npos) {
+        return "the player reads \"" + refused.text + "\"";
+    }
+    if (refused.detail.find("mods") == std::string::npos) {
+        return "the log does not name the file: " + refused.detail;
+    }
+    RemoveTree(app0 / "mods");
+    const Removal removed = port.remove_updates(roots, Updated().title_id);
+    if (!removed.ok || !removed.kept.empty() || fs::exists(app0)) {
+        return "not removed without the file: " + removed.detail;
+    }
+    return removed.text == "Installed updates removed" ? InstalledProblem(roots, Base(), GameFiles(Base())) : "the player reads \"" + removed.text + "\"";
+}
+
 // The states of an interrupted swap: the new game moved in from another folder, `renames` steps done.
 struct Swapped {
     Swapped(const Port& port, const Home& home) : game(BuildPaths(PortFolder(home), Base())) {
@@ -961,6 +1010,7 @@ const Property kProperties[] = {
     {"one folder on disk is one folder under every name", OneFolderUnderEveryName},
     {"an overlap hidden by a link is refused", HiddenOverlapRefused},
     {"a game folder that leads elsewhere is refused", RedirectedGameFolderRefused},
+    {"a broken link above the game folder is named", UnresolvedDestinationNamed},
     {"a link in place of the staging folder is not followed", StagingLinkNotFollowed},
     {"a game folder with a link out of it is refused", LinkOutOfSourceRefused},
     {"somebody else's files are never replaced", ForeignFilesStay},
@@ -985,6 +1035,7 @@ const Property kProperties[] = {
     {"files of the game the player changed are kept", ChangedGameFilesKept},
     {"a damaged list authorizes no removal", DamagedListAuthorizesNothing},
     {"an old update is removed without the player's files", OldUpdateRemovedKeepingFiles},
+    {"an update that holds other files stays and says so", UpdateWithFilesSaysSo},
     {"the next start keeps the player's files of a backup", StartKeepsFilesOfBackup},
     {"the next start keeps the player's files of an undone game", StartKeepsFilesOfUndoneGame},
     {"an update does not take over the player's files of the base", UpdateLeavesPlayersFilesInBase},
@@ -2211,6 +2262,9 @@ const CounterProof Proofs[] = {
     {"folders-compared-by-name", "one folder on disk is one folder under every name", "another folder"},
     {"overlap-compared-as-text", "an overlap hidden by a link is refused", "got installed"},
     {"redirected-game-folder-accepted", "a game folder that leads elsewhere is refused", "got installed"},
+    {"unresolved-destination-called-link", "a broken link above the game folder is named", "got unsafe-destination destination-link"},
+    {"unresolved-path-accepted", "a broken link above the game folder is named", "got unsafe-destination destination-link"},
+    {"unresolved-destination-not-told", "a broken link above the game folder is named", "the player reads"},
     {"redirected-staging-accepted", "a link in place of the staging folder is not followed", "written through the link"},
     {"link-out-of-the-source-accepted", "a game folder with a link out of it is refused", "got installed"},
     {"foreign-folder-replaced", "somebody else's files are never replaced", "got installed"},
@@ -2240,6 +2294,8 @@ const CounterProof Proofs[] = {
     {"list-with-a-name-outside-accepted", "a damaged list authorizes no removal", "a name outside: "},
     {"list-with-a-name-twice-accepted", "a damaged list authorizes no removal", "a name twice: "},
     {"update-emptied", "an old update is removed without the player's files", "kept in 0 folders"},
+    {"foreign-update-removed", "an update that holds other files stays and says so", "removed although"},
+    {"foreign-update-called-in-use", "an update that holds other files stays and says so", "Close anything using"},
     {"backup-emptied-by-the-next-start", "the next start keeps the player's files of a backup", "kept in 0 folders"},
     {"undone-game-emptied-by-the-next-start", "the next start keeps the player's files of an undone game", "kept in 0 folders"},
     {"players-file-laid-into-the-update", "an update does not take over the player's files of the base", "is new"},

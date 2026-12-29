@@ -28,9 +28,10 @@ const AlnTextFix *aln_text_fixes(const char *build, size_t *count);
 /* Replaces the text at fix->offset in the inflated block; 0 (nothing written) unless the original bytes are there. */
 int aln_text_fix_apply(uint8_t *data, size_t size, const AlnTextFix *fix);
 
-/* Registers the fixes of `build` in the guest's stream.dat; the count applied, 0 for a build without any (nothing
- * registered), -1 on failure with `detail` saying why. */
-int aln_text_fix_install(const char *app0, const char *build_key, char *detail, size_t detail_size);
+/* Registers the new texts of `build` in the guest's stream.dat, each language whole or as released; the count of changed
+ * languages, 0 for a build without any (nothing registered), -1 when none could be changed. `complete` is 1 only with every
+ * language changed; `detail` names the others, by their place in the table, and why. */
+int aln_text_fix_install(const char *app0, const char *build_key, int *complete, char *detail, size_t detail_size);
 
 #ifdef __cplusplus
 }

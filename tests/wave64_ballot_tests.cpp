@@ -140,7 +140,7 @@ std::string CompleteMasksAreTheWaves(const Wave64Lowering& passes) {
                                        : shape == Shape::Straight || shape == Shape::AfterLoop ? LaneMasks::Completed
                                                                                                : LaneMasks::CompletedEarlier;
             if (lowered.info().lane_masks != expected) {
-                return fmt::format("{}, {} threads: the mask is {} instead of {}", NameOf(shape), Threads(size),
+                return fmt::format("{}, {} threads: the mask is {}, not {}", NameOf(shape), Threads(size),
                                    Common::LaneMasksText(lowered.info().lane_masks), Common::LaneMasksText(expected));
             }
             const bool every_order = Threads(size) == 64 || Threads(size) == 96;

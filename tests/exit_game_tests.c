@@ -6,7 +6,8 @@
 #include <string.h>
 
 static int failures;
-#define CHECK(condition) do { if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
+static int checks;
+#define CHECK(condition) do { ++checks; if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
 
 static const char *const kBuilds[] = {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"};
 
@@ -530,6 +531,6 @@ int main(void) {
         test_hooks(i, i == 0);
     }
     test_shutdown_path();
-    printf("exit game tests: %d failures\n", failures);
+    printf("exit game tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -74,6 +74,37 @@ try {
     foreach ($file in 'tools\package-linux.sh', 'tools\package-release-linux.sh') {
         Check ((Read-Source $file) -match "--exclude '/cache'|\|cache\|") "$file keeps cache\ out of the mirror and the package"
     }
+
+    # The scripts and texts of the game only fit their blocks packed by zlib itself, not by the system's replacement of it.
+    $parts = @(
+        @{ File = 'CMakeLists.txt'; Text = 'find_library(ALN_STATIC_ZLIB NAMES libz.a REQUIRED)' }
+        @{ File = 'CMakeLists.txt'; Text = 'set(ZLIB_LIBRARY "${ALN_STATIC_ZLIB}")' }
+        @{ File = 'CMakeLists.txt'; Text = 'set(ZLIB_LIBRARY_RELEASE "${ALN_STATIC_ZLIB}")' }
+        @{ File = 'CMakeLists.txt'; Text = 'add_link_options("LINKER:--exclude-libs,libz.a")' }
+        @{ File = 'tools\package-linux.sh'; Text = "grep -q '(NEEDED).*\[libz\.so' <<<`"`$dynamic`" && problem" }
+        @{ File = 'tools\package-linux.sh'; Text = '$8 == "deflate"' }
+        @{ File = 'tools\package-linux.sh'; Text = '/usr/share/doc/zlib1g-dev/copyright' }
+    )
+    function Get-ZlibProblem([hashtable]$Sources) {
+        $before = $Sources['CMakeLists.txt'].IndexOf('add_subdirectory(gpu)')
+        foreach ($part in $parts) {
+            $at = $Sources[$part.File].IndexOf($part.Text)
+            if ($at -lt 0) { return "missing: $($part.Text)" }
+            if ($part.File -eq 'CMakeLists.txt' -and $at -gt $before) { return "too late: $($part.Text)" }
+        }
+        return ''
+    }
+    $sources = @{ 'CMakeLists.txt' = Read-Source 'CMakeLists.txt'; 'tools\package-linux.sh' = $package }
+    $problem = Get-ZlibProblem $sources
+    Check ($problem -eq '') "the Linux program brings its own zlib: $problem"
+    foreach ($part in $parts) {
+        $changed = $sources.Clone()
+        $changed[$part.File] = $changed[$part.File].Replace($part.Text, '')
+        Check ((Get-ZlibProblem $changed) -eq "missing: $($part.Text)") "a build without it is noticed: $($part.Text)"
+    }
+    $changed = $sources.Clone()
+    $changed['CMakeLists.txt'] = "add_subdirectory(gpu)`n" + $changed['CMakeLists.txt']
+    Check ((Get-ZlibProblem $changed) -like 'too late: *') 'a library chosen after the parts that link it is noticed'
 } finally {
     Remove-TestTempDirectory $fixture
 }

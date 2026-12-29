@@ -816,7 +816,7 @@ constexpr Proof Proofs[] = {
     {"locked-level-can-be-chosen", "before the Mothership the screen has", 2},
     {"without-names-of-the-Ark-Ship-levels-in-the-list", "on the Ark Ship the screen has DIFFICULTY_LEVEL1", 2},
     {"store-read-as-a-drop", "before the Mothership the screen has", 2},
-    {"without-icon-colours-of-the-difficulty-levels", "the check broke", 3},
+    {"without-icon-colours-of-the-difficulty-levels", "a field that is not there", 3},
     {"without-large-icon-of-a-difficulty-level", "the large icon of level 4 has another colour", 3},
     {"without-last-chosen-difficulty-is-kept", "level 1 is focused after 0", 4},
     {"without-last-chosen-difficulty-is-focused", "is focused after", 4},

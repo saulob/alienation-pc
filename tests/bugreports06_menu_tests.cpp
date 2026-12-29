@@ -3,6 +3,7 @@
 //   aln-bugreports06-menu-tests [--report ALN-M6M8EG]
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <sstream>
 
 #include "aln_frame_limit.h"
@@ -311,8 +312,9 @@ int main(int argc, char** argv) {
         CHECK_SEEN(!game.image.empty(), "UNAVAILABLE GAME DATA: build/image/.../boot.bin");
         if (game.image.empty()) continue;
         std::printf("%s\n", build);
+        std::map<std::string, std::string> baselines;
         for (const Property& property : {AllRates, Times, AllTransitions, Changed, EveryChoice, Outside}) {
-            CheckProperty(property.name, [&] { return property.check(game); });
+            baselines[property.name] = CheckProperty(property.name, [&] { return property.check(game); });
         }
         if (game.build == Builds[0]) Table(game);
         const std::pair<Property, CounterProof> proofs[] = {
@@ -333,7 +335,7 @@ int main(int argc, char** argv) {
         };
         for (auto [property, proof] : proofs) {
             proof.property = property.name;
-            CheckMutant(proof, {}, [&] {
+            CheckMutant(proof, baselines.at(property.name), [&] {
                 const ActiveMutant mutant{proof.mutant};
                 return property.check(game);
             });

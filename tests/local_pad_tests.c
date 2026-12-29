@@ -322,7 +322,6 @@ static void key_stick_tests(void) {
  * window is away; which of the two aims is decided there. */
 static void mouse_aim_tests(Virtual v, int32_t handle, int32_t other) {
     const Sticks centre={128,128,128,128}, aimed={128,128,218,37};
-    if (!SDL_WasInit(SDL_INIT_VIDEO)) return; /* no keyboard, so the runtime reads the gamepad alone */
     CHECK(same_sticks(sticks(handle),centre));
     mouse_aims=1; mouse_stick_x=218; mouse_stick_y=37;
     CHECK(same_sticks(sticks(handle),aimed) && same_sticks(sticks(other),centre));
@@ -375,7 +374,6 @@ static void mouse_button_tests(Virtual v, int32_t handle, int32_t other) {
     static const uint32_t ps[ALN_MOUSE_ACTIONS]={0,0x4000u,0x2000u,0x8000u,0x1000u,0x400u,0x800u,0x100u,0x200u,0x2u,0x4u,
         0x8u,0x100000u,0x100000u,0x10u,0x40u,0x80u,0x20u};
     const uint32_t r1=0x800u, r2=0x200u;
-    if (!SDL_WasInit(SDL_INIT_VIDEO)) return;
     CHECK(buttons(handle,NULL)==0 && r2_of(handle)==0);
     for (int action=1;action<ALN_MOUSE_ACTIONS;++action) {
         mouse_held=1u<<action;
@@ -1163,7 +1161,7 @@ static void noclip_reset_tests(Virtual a, int32_t p1, Virtual b, int32_t p2) {
     CHECK(buttons(p2,NULL)==0);
 
     /* Home asks once, needs a release, and leaves the game's buttons alone. */
-    if (SDL_WasInit(SDL_INIT_VIDEO)) {
+    {
         reset_requests=0;
         CHECK(set_home(true));
         CHECK(buttons(p1,NULL)==0 && reset_requests==1);
@@ -1196,8 +1194,10 @@ int main(int argc, char **argv) {
         printf("local pad tests: SDL gamepad subsystem unavailable (%s)\n",SDL_GetError());
         return 1;
     }
-    if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
-        printf("local pad tests: SDL video subsystem unavailable (%s)\n",SDL_GetError());
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        printf("FAIL local pad tests: SDL's dummy video did not start (%s)\n",SDL_GetError());
+        return 1;
+    }
     runtime_pad_set_diag_sink(diag_sink);
     CHECK(((Init)pad("scePadInit"))()==0);
 

@@ -355,6 +355,7 @@ def check_platforms():
     check('-x86_64.AppImage"' in config and 'HasOriginalAppImage(appimage)' in config,
           'the Linux updater does not replace the original AppImage')
     check('sigaction(SIGPIPE, &ignore_pipe' in read('src/loader.c'), 'Linux would end on a closed peer (SIGPIPE)')
+    check('runtime_integrity_flush(1);' in read('src/loader.c'), 'a power loss could cut the integrity record short')
 
     windows = windows_suites()
     linux, script = linux_suites()

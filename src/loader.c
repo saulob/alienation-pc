@@ -517,7 +517,7 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
                wanted & ALN_SCRIPT_STATUS ? patches.status : places);
     if (squads)
         printf("Squads: %s%s\n", patches.applied & ALN_SCRIPT_SQUADS ? "" : "made with a mission only: ",
-               wanted & ALN_SCRIPT_SQUADS ? patches.squads : "their words are missing");
+               wanted & ALN_SCRIPT_SQUADS ? patches.squads : "their words are missing in a language");
     aim_observer_set((patches.applied & ALN_SCRIPT_AIM) != 0);
     printf("Mouse: player position %s\n", patches.applied & ALN_SCRIPT_AIM ? "read from the player script" : "unavailable");
     if (wanted & ALN_SCRIPT_MISSION)
@@ -792,9 +792,8 @@ int main(int argc, char **argv) {
                 printf("Controller prompts: %s\n",prompts_detail[0] ? prompts_detail : "PlayStation (original)");
             } else
                 printf("Controller prompts: Xbox unavailable (%s)\n",prompts_detail);
-            char text_detail[160]="";
-            const int fixed=aln_text_fix_install(app0,build_key,text_detail,sizeof(text_detail));
-            menu_texts_installed=fixed>0;
+            char text_detail[400]="";
+            const int fixed=aln_text_fix_install(app0,build_key,&menu_texts_installed,text_detail,sizeof(text_detail));
             if (fixed>0) printf("Text fixes: %s\n",text_detail);
             else if (fixed<0) printf("Text fixes: unavailable (%s)\n",text_detail);
         }
@@ -807,6 +806,7 @@ int main(int argc, char **argv) {
         trophy_runtime_configure(app0, user_dir ? user_dir : "user");
     }
     if (!check_imports) runtime_online_configure(settings_file, user_dir ? user_dir : "user", known_build ? build_key : NULL);
+    runtime_integrity_flush(1);
     runtime_integrity_configure(user_dir ? user_dir : "user");
     runtime_cheats_set_online(runtime_online_requested());
     {

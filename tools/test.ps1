@@ -313,6 +313,7 @@ Add-Exes $s @(
     , @('aln-build-parity-behaviour-tests', 'COMPLETE-BUILD-PARITY-SECOND-PASS-D9E4B7: the same piece of the scripts of CUSA00062 1.00, CUSA04430 and 1.06 run on each prepared build''s real Stated bytecode, as released, with the port''s patches and beside 1.06: menus after the stick is let go, a slowed Brute, what a Wraith follows, effects of no player, the text box, a shield''s size, a hive without aliens, melee kills, cores taken out, the explosion of an old beacon, kills in the bestiary, the XP of a division for missions and HUD, the next league after a round; the league names of 1.00 in all 18 languages through the installer; squads made on the BATTLES screen of 1.00; a check per changed copy', 112)
     , @('aln-bugreports02-phasing-tests', 'BugReports02 (ALN-DWGVBQ, ALN-YYXTWD): the Phasing Mutant''s own code of each prepared build, before and after every script patch of a game start: it glows and then vanishes in one step, comes back at full glow, shows itself after a hit and only near a target that sees it, and enemies without the ability never vanish; FSR 1 does not run at the output''s own size; 5 counter-proofs are noticed')
     , @('aln-text-fix-tests', 'ASIA/KR Portuguese Voice-Over Language text fix', 45)
+    , @('aln-text-languages-tests', 'POST-030: new texts language by language on made-up games of 18: one that cannot be changed stays as released and stops no other; a check per changed copy', 22)
     , @('aln-six-difficulties-tests', 'COMPLETE-BUILD-PARITY-FOURTH-PASS-F7C3A9: the six difficulty levels of 1.06 in CUSA00062 1.00 and CUSA04430 through each prepared build''s own scripts: levels, unlocks, rows, icons, focus, names, wins and saves, the two levels of the Ark Ship, and the difficulty screen''s layout with both prompt styles at four widths; a check per changed copy', 53)
     , @('aln-level-cap-tests', 'COMPLETE-BUILD-PARITY-FIFTH-PASS-B9D7E3: hero levels above the 30th up to 299 in each prepared build''s own scripts beside 1.06: the limit, the XP of a level, the XP an updated hero keeps, rises, screens and the level the Worker gets; a check per changed copy', 26)
     , @('aln-departed-player-tests', 'COMPLETE-BUILD-PARITY-FIFTH-PASS-B9D7E3: what a player who leaves takes along in CUSA00062 1.00 and CUSA04430: the game''s own function of each boot image with the port''s hook, beside 1.06''s own code, and refused on other code; a check per changed copy', 19)
@@ -338,7 +339,8 @@ Add-Suite $s 'exe' 'aln-cheats-tests' 'Local slot model, action round and observ
 
 $s = 'Save data'
 Add-Exes $s @(, @('aln-savedata-tests', 'save create, overwrite, recovery, profile isolation, four local users mounted at once; a failed mount logs one line with the save name (printable, invalid names withheld), call, error, mode, reason and host error, keeps the error the game gets, and a successful mount logs no failure; ALN-VECBNJ: on a controlled clock a 5 s fsync gives one summary line per save (operation, total, slowest phase, mount, game, commit, lock wait, files, bytes; no contents, no paths), the watchdog''s report names the phase it is stuck in and never waits for the save lock, twenty repeated saves commit once each, a mount names its time only from 250 ms, a failed file sync keeps the previous save and reports it, a failed swap is finished by a later mount, two threads contending for the save lock both finish with the wait measured, the save APIs mark the calling guest thread only while inside; a save another game version wrote last is kept beside it before this one writes it, hidden from the game; the test root guard refuses empty, relative, dot, .git, .claude, repository, parent, build folder and junction or link paths', 430))
-Add-Exes $s @(, @('aln-save-builds-tests', 'COMPLETE-BUILD-PARITY-THIRD-PASS-E8B4C2: CUSA00062 1.00 and 1.06 on one save through the real save layer: each build finds its own characters after any change of build, a hundred changes, CUSA04430 by itself, progress made in the older build, deletions, hardcore, ten characters, marked, recovered and unknown ones, damaged, cut and old copies, a full disk, a read-only file, a stop at every step, two games at once, older and newer versions of the port; made-up saves in a temporary folder; a check per changed copy', 41))
+Add-Exes $s @(, @('aln-save-builds-tests', 'COMPLETE-BUILD-PARITY-THIRD-PASS-E8B4C2: CUSA00062 1.00 and 1.06 on one save through the real save layer: each build finds its own characters after any change of build, a hundred changes, CUSA04430 by itself, progress made in the older build, deletions, hardcore, ten characters, marked, recovered and unknown ones, damaged, cut and old copies, a full disk, a read-only file, a stop at every step, two games at once, older and newer versions of the port; made-up saves in a temporary folder; a check per changed copy', 84))
+Add-Exes $s @(, @('aln-shared-profile-tests', 'POST-030: several games of one profile, each a process of its own: saves, deletions and the integrity record take turns; a game killed, refused or failing at any step loses nothing of another; a mark outlives a game that ends without its turn; folders without a lock, links, programs without the lock and kept copies; a check per changed copy', 59))
 Add-Exes $s @(, @('aln-stall-diag-tests', 'ALN-VECBNJ: the stall watchdog over the real save data layer on a controlled clock: an hour of steady flips prints nothing, a stall inside a 6 s save commit gives one snapshot naming the game thread in save data unmount, the file sync phase and an idle GPU, a stall while the GPU builds pipelines during combat names the busy GPU side and no save, every stall reports when flips resume and how long they stopped, six snapshots at most and nothing after, each snapshot six lines plus its end; ALN-8EWF87: a flip event queue wait that times out after 2.4 s with no guest flip reports at once from the waiting thread (VideoOut state, GPU progress, thread waits) before the game''s own assertion can stop it; short waits, a wait during which a flip arrived, another queue and waits before the first flip report nothing; two reports at most', 30))
 
 $s = 'DLC'
@@ -442,7 +444,15 @@ if ($registered) {
     $suites = New-Object System.Collections.Generic.List[object]
     foreach ($row in $registered.Suites) {
         $label = (@($row.Arguments | ForEach-Object { " $_" }) -join '') + " ($($row.Platform))"
-        Add-Suite $row.Platform (Get-RegisteredKind $row) $row.Target $row.Description @{ Label = $label; Args = $row.Arguments; MinChecks = $row.MinChecks; Mutations = $row.Mutations; Lobby = $row.Lobby; MinTests = $row.MinTests; Platform = $row.Platform; Issues = $row.Issues }
+        $kind = Get-RegisteredKind $row
+        $name = $row.Target -replace '^tests/', 'tests\'
+        # A test script runs with the interpreters it has in the whole run.
+        $interpreters = @(if ($kind -eq 'script') { $allSuites | Where-Object { $_.Name -eq $name } | ForEach-Object { $_.Options['Host'] } } else { $null })
+        foreach ($interpreter in $interpreters) {
+            $options = @{ Label = $label; Args = $row.Arguments; MinChecks = $row.MinChecks; Mutations = $row.Mutations; Lobby = $row.Lobby; MinTests = $row.MinTests; Platform = $row.Platform; Issues = $row.Issues }
+            if ($interpreter) { $options['Host'] = $interpreter }
+            Add-Suite $row.Platform $kind $name $row.Description $options
+        }
     }
 }
 
@@ -637,7 +647,7 @@ function Test-Coverage {
     }
     foreach ($record in (Read-ReportRegistry (Join-Path $PSScriptRoot 'bugreports.json')).Keys) {
         foreach ($row in (Get-RegisteredReport (Join-Path $PSScriptRoot 'bugreports.json') $record).Suites) {
-            $run = if (Test-WorkerTarget $row.Target) { Test-Path -LiteralPath (Join-Path $root $row.Target) } else { $runTargets -contains $row.Target }
+            $run = if (Test-ScriptTarget $row.Target) { $listed -contains ($row.Target -replace '/', '\') } elseif (Test-WorkerTarget $row.Target) { Test-Path -LiteralPath (Join-Path $root $row.Target) } else { $runTargets -contains $row.Target }
             if (-not $run) { return New-Result 1 @("tools\bugreports.json, ${record}: $($row.Target) is not run by tools\test.ps1") }
         }
     }
@@ -1217,17 +1227,15 @@ try {
         $status = if ($run.Code -eq 0) { 'PASS' } else { 'FAIL' }
         $problem = ''
         $cause = $run.Cause
-        $checks = 0
-        foreach ($line in $lines) { if ($line -match '(\d+) checks') { $checks = [int]$Matches[1] } }
+        $reported = Get-ValidationChecks $lines
+        $checks = [Math]::Max($reported, 0)
         if ($run.TimedOut) { $status = 'TIMEOUT'; $problem = $lines[-1] -replace '^TIMEOUT: ', 'no result, ' }
         elseif ($treeProblem.Count) { $problem = $treeProblem -join ' ' }
         elseif ($cause -eq 'test binary' -and (Test-NotBuilt $suite)) { $status = 'NOT BUILT' }
         elseif ($cause -eq 'Linux unavailable') { $status = 'NOT RUN'; $problem = $lines[0] }
         if ($status -eq 'PASS' -and @($lines | Where-Object { $_ -match '^\s*(FAIL|FAILED)\b' }).Count) { $status = 'FAIL'; Write-Validation 'exit code 0, but the output reports FAIL' }
-        if ($status -eq 'PASS' -and $suite.Options['MinChecks'] -gt 0 -and $checks -lt $suite.Options['MinChecks']) {
-            $status = 'FAIL'
-            $problem = "only $checks checks ran; this suite has at least $($suite.Options['MinChecks']) (coverage shrank)"
-        }
+        $short = if ($status -eq 'PASS') { Get-ValidationCheckProblem $suite.Kind $reported ([int]$suite.Options['MinChecks']) $lines }
+        if ($short) { $status = $short.Status; $problem = $short.Text }
         $entry.Mutations = @(Get-ValidationMutations $lines)
         $missed = @($entry.Mutations | Where-Object { -not $_.Detected })
         $torn = @(Get-ValidationTornMutations $lines)

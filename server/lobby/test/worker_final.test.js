@@ -7,7 +7,7 @@ import { serialize } from 'node:v8';
 
 import * as current from './harness.js';
 import { LIMITS } from '../src/lobby.js';
-import { COUNTERS, SCORE_LIMITS } from '../src/rankings.js';
+import { COUNTERS, SCORE_LIMITS, resolvePolicy } from '../src/rankings.js';
 import { REACHED, expect, openFixture, proveMutants, proveProperties, same, show } from './support/counter_proofs.js';
 import { DurableObjectState } from './support/hibernation.js';
 import {
@@ -430,6 +430,124 @@ function aModifiedBestHoldsNoPlace({ makeLobby }) {
   same(env.host.sql.get('SELECT character FROM unx_scores WHERE score = 500').character, 'clean', 'the character of the entry');
 }
 
+// An account has one score per board: one that is not shown neither blocks nor replaces one that is.
+function anUnverifiedBestHoldsNoPlace({ makeLobby }) {
+  for (const verifiedFirst of [false, true]) {
+    const env = makeLobby();
+    const p = player(env, { character: 'verified' });
+    const record = (character, integrity, score) => {
+      player(env, { client: p.c, character, integrity });
+      env.advance(4000);
+      const { recorded, rank } = ask(p, 'score.record', { board: 0, score }).result;
+      return [recorded, rank];
+    };
+    const verified = () => record('verified', 0, 500);
+    const unverified = () => record('unverified', -1, 900);
+    const answers = verifiedFirst ? [verified(), unverified()] : [unverified(), verified()];
+    same(answers, verifiedFirst ? [[true, 1], [false, 1]] : [[true, 0], [true, 1]], `the answers, the verified one ${verifiedFirst ? 'first' : 'last'}`);
+    env.advance(4000);
+    same(ask(player(env), 'score.range', { board: 0, start: 0, count: 10 }).result.entries.map((e) => e.score), [500], 'the board');
+    same([record('verified', 0, 400), record('verified', 0, 600)], [[false, 1], [true, 1]], 'a lower and a higher one of the verified character');
+  }
+}
+
+// ---- the country totals of a server that counts unverified characters ----
+
+const rankingPolicy = resolvePolicy({ includeUnverified: true });
+// The login of an updated computer whose record has a mark of version 0.3.0.
+function markedLogin(p, mark = 'legacy') {
+  p.env.advance(1000);
+  const answer = ask(p, 'login', { build: 'CUSA00062-1.06', data: { character: { id: p.character, armor: 'health_regen', level: 30, paragon_level: 95, game_mode: 'normal' } },
+    client: { country: 'br', statistics: true, integrity: 1, integrity_rule: 2, mark } });
+  same(answer.status, 'ok', `a login with the mark ${mark}`);
+  p.env.advance(1000);
+  return answer.recovery?.state;
+}
+const totals = (p) => ask(p, 'countryStatsReport').result.current_stats.stats.map((r) => [r.country, r.score_low_bits]);
+
+function whoCountsWithTheUnverified({ makeLobby }) {
+  const env = makeLobby({ rankingPolicy });
+  const [sure, unsure, other] = [player(env, { character: 'sure' }), player(env, { character: 'unsure', integrity: -1 }), player(env, { character: 'other', integrity: -1, country: 'jp' })];
+  const cold = () => {
+    env.host.conns.clear();
+    env.lobby = new env.lobby.constructor(env.host, { rankingPolicy });
+    return totals(secondComputer(env, sure));
+  };
+  const both = (wanted, what) => { same(totals(sure), wanted, what); same(cold(), wanted, `${what}, after a restart`); };
+  same(totals(sure), [], 'the totals before any mission');
+  finish(sure, 3000);
+  finish(unsure, 9000);
+  finish(other, 700);
+  same(totals(sure), [['br', 6000], ['jp', 700]], 'the totals with unverified characters');
+  const late = runId();
+  const began = env.clock.now;
+  same(markedLogin(unsure), 'recovered', 'the login of the marked character');
+  same(totals(sure), [['br', 3000], ['jp', 700]], 'the totals right after a recovery hid earlier missions');
+  same(totals(other), totals(sure), 'the totals another player sees');
+  const run = runId();
+  same(named(unsure, 5000, { run }).reason, 'counted', 'a mission after the recovery');
+  same(totals(sure), [['br', 4000], ['jp', 700]], 'the totals with a mission after the recovery');
+  env.advance(15_000);
+  same(named(unsure, 5000, { run, retry: 1 }).reason, 'duplicate_submission', 'the same mission again');
+  named(unsure, 80_000, { run: late, began });
+  same(totals(sure), [['br', 4000], ['jp', 700]], 'the totals after a resend and a mission from before the recovery');
+  sure.c.call('profile.set', { country: 'de' });
+  finish(sure, 100);
+  same(totals(unsure), [['br', 4000], ['de', 100], ['jp', 700]], 'the totals after a player chose another country');
+  player(env, { client: other.c, character: 'other', integrity: 1 });
+  same(totals(unsure), [['br', 4000], ['de', 100]], 'the totals after a character was marked as modified');
+  const [again] = [secondComputer(env, unsure)];
+  same(markedLogin({ ...again, character: 'unsure' }, 'cheat'), 'marked', 'a cheat after the recovery');
+  both([['br', 3000], ['de', 100]], 'the totals after a cheat of the recovered character');
+}
+
+// How many reports read the totals again.
+function anOrdinaryLoginKeepsTheTotals({ makeLobby }) {
+  const env = makeLobby({ rankingPolicy });
+  const [a, b] = [player(env, { character: 'a' }), player(env, { character: 'b', integrity: -1 })];
+  finish(a, 1000);
+  finish(b, 3000);
+  totals(a);
+  const { sql } = env.host;
+  const all = sql.all;
+  let read = 0;
+  sql.all = (query, ...args) => { read += /FROM unx_country_players t/.test(query); return all(query, ...args); };
+  try {
+    for (let i = 0; i < 5; i++) { player(env, { client: a.c, character: 'a' }); player(env, { client: b.c, character: 'b', integrity: -1 }); totals(a); }
+    same(read, 0, 'readings of the totals after logins that change nothing');
+    markedLogin(b);
+    totals(a);
+    totals(b);
+    same(read, 1, 'readings of the totals after a recovery');
+  } finally { sql.all = all; }
+}
+
+// A login that verifies a character with missions also makes its league membership.
+function aVerifyingLoginMayFail({ makeLobby }) {
+  let position = 0;
+  for (let failed = true; failed; position++) {
+    expect(position < 40, 'the login never succeeds');
+    const env = makeLobby({ log: () => {} });
+    const p = player(env, { character: 'hero', integrity: -1 });
+    finish(p, 1000);
+    const { sql } = env.host;
+    const run = sql.run;
+    let left = position;
+    failed = false;
+    sql.run = (query, ...args) => {
+      if (left-- === 0) { failed = true; throw new Error('disk full'); }
+      return run(query, ...args);
+    };
+    try { player(env, { client: p.c, character: 'hero' }); } catch { /* no answer */ }
+    sql.run = run;
+    same(sql.get(`SELECT COUNT(*) AS n FROM unx_league_groups g LEFT JOIN unx_league_members m ON m.group_id = g.id WHERE m.account IS NULL`).n, 0,
+      `write ${position + 1} of the login failed: groups without a member`);
+    if (failed) player(env, { client: p.c, character: 'hero' });
+    same(leagueXp(p), 1000, `write ${position + 1} failed: league XP after the next login`);
+  }
+  expect(position > 3, 'the login makes no membership');
+}
+
 function ranksOfAPage({ makeLobby }) {
   const env = makeLobby();
   const scores = [900, 900, 800, 700, 700, 700, 600, 500, 500, 400, 300];
@@ -471,6 +589,10 @@ const PROPERTIES = {
   aViewerWithoutALogin: ['a viewer who may play either mode is asked to sign in, not shown a guess', aViewerWithoutALogin],
   othersSeeWhoPlays: ['others see the character a player has in its squad', othersSeeWhoPlays],
   aModifiedBestHoldsNoPlace: ['the score of a character modified since holds no place for the others of its account', aModifiedBestHoldsNoPlace],
+  whoCountsWithTheUnverified: ['the country totals of a server that counts unverified characters follow a recovery', whoCountsWithTheUnverified],
+  anOrdinaryLoginKeepsTheTotals: ['a login that changes nothing leaves the country totals in memory', anOrdinaryLoginKeepsTheTotals],
+  aVerifyingLoginMayFail: ['a login that fails while it joins a league leaves no empty group', aVerifyingLoginMayFail],
+  anUnverifiedBestHoldsNoPlace: ['the score of an unverified character neither blocks nor replaces a verified one', anUnverifiedBestHoldsNoPlace],
   anAnnouncedInvaderKeepsItsLogin: ['an invader keeps its login in its seat, announced or not', anAnnouncedInvaderKeepsItsLogin],
   anAbandonedJoinHandsItsLoginOver: ['a connection that gives up the join of the lost one keeps its login', anAbandonedJoinHandsItsLoginOver],
   refusalsAreExplained: ['a refusal for want of a character says so, to the client and in the totals', refusalsAreExplained],
@@ -548,6 +670,16 @@ const MUTANTS = [
   { id: 'others-see-the-last-login', property: 'othersSeeWhoPlays', symptom: 'whose other computer signed in later: 2', file: 'unx.js',
     edits: [['if (seat) Object.assign(', `if (seat && !${REACHED}) Object.assign(`]] },
   { id: 'modified-best-stays', property: 'aModifiedBestHoldsNoPlace', symptom: 'the best score of the clean character: {"recorded":false', edits: [['      msg.board, att.account, MODIFIED_MARKS);', `      msg.board, att.account, ${REACHED} && 0);`]] },
+  { id: 'recovery-unseen-by-the-totals', property: 'whoCountsWithTheUnverified', symptom: 'right after a recovery hid earlier missions: [["br",6000]', file: 'unx.js',
+    edits: [['if (ruling.hides || (before', `if ((ruling.hides && !${REACHED}) || (before`]] },
+  { id: 'every-login-forgets-the-totals', property: 'anOrdinaryLoginKeepsTheTotals', symptom: 'after logins that change nothing: 5, not 0', file: 'unx.js',
+    edits: [['if (ruling.hides || (before', `if (${REACHED} || (before`]] },
+  { id: 'half-a-league-joined', property: 'aVerifyingLoginMayFail', symptom: 'groups without a member: 1, not 0',
+    edits: [['this.sql.transaction(() => { joined = this.enroll(account, now); });', `if (${REACHED}) joined = this.enroll(account, now);`]] },
+  { id: 'unverified-best-blocks', property: 'anUnverifiedBestHoldsNoPlace', symptom: 'the answers, the verified one last',
+    edits: [['(shown === seen ? best.score >= msg.score : seen)', `(shown === seen || ${REACHED} ? best.score >= msg.score : seen)`]] },
+  { id: 'unverified-replaces-the-verified', property: 'anUnverifiedBestHoldsNoPlace', symptom: 'the answers, the verified one first',
+    edits: [['(shown === seen ? best.score >= msg.score : seen)', `(shown === seen ? best.score >= msg.score : !${REACHED} && seen)`]] },
   { id: 'clock-refuses-a-mission', property: 'aClockThatStepsBack', symptom: 'after the clock stepped back: bad_req, login_required',
     edits: [['return attempts > 0 && this.now()', `return ${REACHED} && this.now()`]] },
   { id: 'any-order-last-character', property: 'anyOrder', symptom: 'given to',

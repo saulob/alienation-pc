@@ -11,7 +11,8 @@
 #endif
 
 static int failures;
-#define CHECK(condition) do { if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
+static int checks;
+#define CHECK(condition) do { ++checks; if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
 
 enum { IMAGE_SIZE = 0x2100000, STUB_BYTES = 1024, CROSS = 13 };
 
@@ -229,6 +230,6 @@ int main(void) {
     installation("CUSA00062-1.06");
     installation("CUSA04430-1.00");
     press_sequence();
-    if (!failures) puts("skip intro tests passed");
+    printf("skip intro tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -113,6 +113,12 @@ void Walk(Reader& r, int depth, Facts* facts, std::string* text, std::optional<u
     }
 }
 
+bool IsValue(const Bytes& b) {
+    Reader r{b, b.size(), 0};
+    Walk(r, 1, nullptr, nullptr, nullptr);
+    return r.ok && r.pos == b.size();
+}
+
 std::string Fingerprint(const Bytes& b) {
     const net::Digest digest = net::sha256(b.data(), b.size());
     return net::hex_encode(digest.data(), digest.size());
@@ -218,9 +224,9 @@ HeroesError Decode(const Bytes& b, Heroes& out) {
     if (format > kFormat) return HeroesError::NewerPort;
     const auto state = [&]() -> std::optional<State> {
         if (!r.U8()) return std::nullopt;
-        const int index = int(r.U32());
-        std::optional<State> s = StateOf(r.Block(), index);
-        if (!s) r.ok = false;
+        const uint32_t index = r.U32();
+        std::optional<State> s = StateOf(r.Block(), int(index));
+        if (!s || index > UINT16_MAX) r.ok = false;
         return s;
     };
     for (uint32_t n = r.U32(); n && r.ok; --n) {
@@ -235,7 +241,9 @@ HeroesError Decode(const Bytes& b, Heroes& out) {
     }
     for (uint32_t n = r.U32(); n && r.ok; --n) {
         const std::string id = Text(r.Block());
-        out.shown.push_back({id, int(r.U32())});
+        const uint32_t index = r.U32();
+        if (index > UINT16_MAX) r.ok = false;
+        out.shown.push_back({id, int(index)});
     }
     for (uint32_t n = format >= 2 ? r.U32() : 0; n && r.ok; --n) {
         WonLevels& won = out.won[Text(r.Block())];
@@ -245,6 +253,7 @@ HeroesError Decode(const Bytes& b, Heroes& out) {
             WonLevels::Mission& mission = won.missions[Text(r.Block())];
             mission.completed = r.U8() != 0;
             mission.levels = r.Block();
+            if (!IsValue(mission.levels)) r.ok = false;
         }
     }
     return r.ok && r.pos == b.size() ? HeroesError::None : HeroesError::Unreadable;
@@ -439,7 +448,7 @@ bool KeepLevels(Container& c, Heroes& heroes, std::vector<std::string>& notes) {
 }
 
 // Takes in what the last writer left: its characters, and those it was shown that are no longer there.
-void Harvest(Heroes& heroes, const std::vector<std::optional<State>>& now, uint32_t writer) {
+void Harvest(Heroes& heroes, const std::vector<std::optional<State>>& now, const std::vector<Bytes>& slots, uint32_t writer) {
     for (const auto& state : now) {
         if (!state) continue;
         Hero& hero = heroes.by_id[state->id];
@@ -460,6 +469,7 @@ void Harvest(Heroes& heroes, const std::vector<std::optional<State>>& now, uint3
         if (hero == heroes.by_id.end() || std::any_of(now.begin(), now.end(), here)) continue;
         // Another character in its place is a build that saw an empty slot; only an emptied slot is the player's decision.
         if (shown.index < int(now.size()) && now[size_t(shown.index)]) continue;
+        if (shown.index < int(slots.size()) && !now[size_t(shown.index)] && slots[size_t(shown.index)] != Bytes{kNil}) continue;
         Hero& h = hero->second;
         const bool hardcore = (h.old_state && h.old_state->hardcore) || (h.new_state && h.new_state->hardcore);
         if (hardcore || writer <= kOldSlotVersion) h.old_state.reset();
@@ -515,7 +525,7 @@ HeroesResult settle_heroes(const Bytes& save, const Bytes& heroes_file, uint32_t
         out.heroes_changed = out.heroes != heroes_file;
         return out;
     }
-    Harvest(heroes, now, writer);
+    Harvest(heroes, now, container->slots, writer);
     forget_deleted();
 
     // The characters only the newer build reads come first; one keeps the slot it has, then the one it had.
@@ -527,18 +537,26 @@ HeroesResult settle_heroes(const Bytes& save, const Bytes& heroes_file, uint32_t
         return (s->version > kOldSlotVersion ? 0 : 2) + (stays ? 0 : 1);
     };
     std::stable_sort(wanted.begin(), wanted.end(), [&](const State* a, const State* b) { return rank(a) < rank(b); });
+    // A slot nobody understands stays as it is: only the game may know what it holds.
+    const auto foreign = [&](int i) {
+        return i >= 0 && i < int(now.size()) && !now[size_t(i)] && container->slots[size_t(i)] != Bytes{kNil};
+    };
     std::vector<const State*> homeless;
     size_t bytes = container->before.size() + container->after.size() + 3 + view.size();
+    for (int i = 0; i < int(now.size()); ++i)
+        if (foreign(i)) bytes += container->slots[size_t(i)].size();
     for (const State* s : wanted) {
-        if (container->file_size <= kGameFile && (bytes += s->slot.size()) > kGameFile) {
+        if (container->file_size <= kGameFile && bytes + s->slot.size() > kGameFile) {
             out.notes.push_back("character " + short_id(s->id) + " does not fit the save; it is kept beside it");
             continue;
         }
-        if (s->index >= 0 && s->index < int(view.size()) && !view[size_t(s->index)]) view[size_t(s->index)] = s;
+        bytes += s->slot.size();
+        if (!foreign(s->index) && s->index >= 0 && s->index < int(view.size()) && !view[size_t(s->index)]) view[size_t(s->index)] = s;
         else homeless.push_back(s);
     }
     for (const State* s : homeless) {
-        const auto free = std::find(view.begin(), view.end(), nullptr);
+        auto free = std::find(view.begin(), view.end(), nullptr);
+        while (free != view.end() && foreign(int(free - view.begin()))) free = std::find(free + 1, view.end(), nullptr);
         if (free != view.end()) *free = s;
         else out.notes.push_back("character " + short_id(s->id) + " waits for a free slot; it is kept beside the save");
     }
@@ -546,11 +564,8 @@ HeroesResult settle_heroes(const Bytes& save, const Bytes& heroes_file, uint32_t
     const int latest = Latest(*container);
     const std::string played = latest >= 0 && latest < int(now.size()) && now[size_t(latest)] ? now[size_t(latest)]->id : std::string();
     std::vector<Bytes> slots;
-    for (size_t i = 0; i < view.size(); ++i) {
-        // A slot nobody understands stays as it is, unless a character needs the place.
-        const bool foreign = i < now.size() && !now[i] && container->slots[i] != Bytes{kNil};
-        slots.push_back(view[i] ? view[i]->slot : foreign ? container->slots[i] : Bytes{kNil});
-    }
+    for (size_t i = 0; i < view.size(); ++i)
+        slots.push_back(view[i] ? view[i]->slot : foreign(int(i)) ? container->slots[i] : Bytes{kNil});
     if (slots.size() > container->slots.size() &&
         std::all_of(slots.begin() + long(container->slots.size()), slots.end(), [](const Bytes& b) { return b == Bytes{kNil}; }))
         slots.resize(container->slots.size());
@@ -577,7 +592,11 @@ std::vector<uint8_t> forget_shown(const Bytes& heroes_file) {
     return Encode(heroes);
 }
 
-std::optional<std::vector<SaveCharacter>> stored_characters(const Bytes& save, const Bytes& heroes_file, std::string* why) {
+std::optional<std::vector<SaveCharacter>> stored_characters(const Bytes& save, const Bytes& heroes_file, std::string* why, uint32_t reader) {
+    if (reader) {
+        const HeroesResult opened = settle_heroes(save, heroes_file, kNewSlotVersion, reader);
+        if (opened.error == HeroesError::None) return stored_characters(opened.save, opened.heroes, why);
+    }
     auto characters = parse_save(save.data(), save.size(), why);
     Heroes heroes;
     if (!characters || heroes_file.empty() || Decode(heroes_file, heroes) != HeroesError::None) return characters;

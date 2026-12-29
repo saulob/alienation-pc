@@ -34,6 +34,9 @@ switched(record-written-in-place
 switched(failed-write-forgotten
     "if (unsaved_) save();"
     "if (unsaved_ && !::MutantOn(\"failed-write-forgotten\")) save();")
+switched(failed-write-forgotten
+    "    if (path_.empty()) return;\n    if (!aside_.empty()) save();"
+    "    if (path_.empty() || ::MutantOn(\"failed-write-forgotten\")) return;\n    if (!aside_.empty()) save();")
 switched(guess-kept-over-a-cheat
     "as_string() != kUnreadableSave) return false;"
     "as_string() != (::MutantOn(\"guess-kept-over-a-cheat\") ? \"\" : kUnreadableSave)) return false;")

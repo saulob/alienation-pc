@@ -18,8 +18,10 @@ using Libraries::AvPlayer::GuestThread;
 using namespace std::chrono_literals;
 
 static int failures;
+static int checks;
 
 static void check(bool ok, const char* what) {
+    ++checks;
     if (!ok) {
         std::printf("FAIL: %s\n", what);
         ++failures;
@@ -65,6 +67,7 @@ static void within(const char* name, F&& body) {
     }
     lock.unlock();
     runner.join();
+    ++checks;
     std::printf("ok: %s\n", name);
 }
 
@@ -144,6 +147,6 @@ int main() {
 
     BufferingTransitionsAreGuarded();
 
-    std::printf(failures ? "%d failure(s)\n" : "all AvPlayer thread tests passed\n", failures);
+    std::printf("AvPlayer threads: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

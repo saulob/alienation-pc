@@ -231,7 +231,7 @@ settings and saves of `user\` on first start; two instances never share a save, 
 
 The game keeps one save, `savedata` with `savedata.dat` (20-byte header `AYE!`, checksum, sizes, version; a Stated-
 serialized payload), under `<profile>/savedata/1/<title id>/`. Writable mounts are committed at unmount, as on the
-console: the guest works on `savedata.aln-work`, the unmount flushes it, writes `savedata.aln-commit` and renames it over
+console: the guest works on `savedata.in-use.aln-work`, the unmount flushes it, names it `savedata.aln-work`, writes `savedata.aln-commit` and renames it over
 `savedata`. At the next mount a work copy with the commit mark is swapped in, one without it (the game stopped before
 unmounting) is dropped. `tests/savedata_tests.c` covers it.
 

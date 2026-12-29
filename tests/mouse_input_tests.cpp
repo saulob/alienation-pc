@@ -1341,7 +1341,7 @@ std::string Mixed(Stage& s) {
                      at + "input reaches the game while it is away, " + Text(*pad));
         }
         NEED((two.buttons & ~(kCross | kTriangle | kL2 | kR2)) == 0, at + "Player 2 has a button it does not press, " + Text(two));
-        NEED((one.buttons & (kR1 | kL1)) == 0 || (one.buttons & kL1) == 0, at + "a button nobody pressed, " + Text(one));
+        NEED((one.buttons & kL1) == 0, at + "L1, which nobody pressed, " + Text(one));
     }
     NEED(quiet > 100, "the mix never left the game");
     if (away) s.ShowGame();

@@ -811,8 +811,16 @@ void TestVersionManagement(const fs::path& scratch) {
     RemoveAllResult removed = RemoveInstalledUpdatesOf(roots, kTestTitle, builds);
     CHECK(removed.base_missing && !removed.ok() && removed.removed == 0 && snapshot() == before);
     RenameFixture(root / "boot.bin.aside", base_paths.image_dir / "boot.bin");
+    const std::string own_sfo = Read(update_paths.app0 / "sce_sys" / "param.sfo");
+    const auto sfo_time = fs::last_write_time(update_paths.app0 / "sce_sys" / "param.sfo");
+    Write(update_paths.app0 / "sce_sys" / "param.sfo", "another game's");
+    before = snapshot();
     removed = RemoveInstalledUpdatesOf(roots, kTestTitle, builds);
-    CHECK(removed.ok() && removed.removed == 1 && removed.base_selected);
+    CHECK(!removed.ok() && removed.foreign && removed.removed == 0 && snapshot() == before);
+    Write(update_paths.app0 / "sce_sys" / "param.sfo", own_sfo);
+    fs::last_write_time(update_paths.app0 / "sce_sys" / "param.sfo", sfo_time);
+    removed = RemoveInstalledUpdatesOf(roots, kTestTitle, builds);
+    CHECK(removed.ok() && !removed.foreign && removed.removed == 1 && removed.base_selected);
     CHECK(!fs::exists(update_paths.app0) && !fs::exists(update_paths.image_dir));
     CHECK(CheckGameFiles(base_paths, builds).state == GameFileState::kValid && LastPreparedBuild(roots, builds) == &base);
     CHECK(dlc_row(dlc_view()) == DlcItemState::kInactive);
@@ -897,7 +905,7 @@ void TestLockedFiles(const fs::path& scratch) {
     CHECK(held != INVALID_HANDLE_VALUE);
     const RemoveAllResult removed = RemoveInstalledUpdatesOf(roots, kTestTitle, builds);
     CloseHandle(held);
-    CHECK(!removed.ok() && removed.removed == 0 && snapshot() == before && LastPreparedBuild(roots, builds) == &update);
+    CHECK(!removed.ok() && !removed.foreign && removed.removed == 0 && snapshot() == before && LastPreparedBuild(roots, builds) == &update);
 
     WriteCompletePackage(roots, update);
     MakeActive(roots, update, 3);
@@ -982,6 +990,7 @@ void TestInstallSource() {
     CHECK(launcher.find("const InstallMessage message = DescribeInstall(*outcome);") != std::string::npos);
     CHECK(launcher.find("DescribeInstall(outcome->status)") == std::string::npos);
     CHECK(launcher.find("RemoveInstalledUpdatesOf(") != std::string::npos);
+    CHECK(launcher.find("SetStatus(DescribeRemoval(removed)") != std::string::npos);
     CHECK(launcher.find("FinishInterruptedRemovals(") != std::string::npos);
     CHECK(launcher.find("FinishInterruptedInstalls(") != std::string::npos);
     CHECK(launcher.find("ActivateInstalledBuild(") != std::string::npos);

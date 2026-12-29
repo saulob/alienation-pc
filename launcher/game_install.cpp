@@ -1096,6 +1096,10 @@ const char* UnsafeDestinationReason(const fs::path& root) {
     if (HasProtectedSegment(root)) {
         return "destination-protected";
     }
+    std::error_code unresolved;
+    if (HasLinkedComponent(root) && !PhysicalPath(root, unresolved)) {
+        return "destination-unresolved";
+    }
     if (HasLinkedComponent(root)) {
         return "destination-link";
     }
@@ -1249,6 +1253,7 @@ RemoveAllResult RemoveInstalledUpdatesOf(const GameRoots& roots, std::string_vie
             ++result.removed;
         } else if (removed.status != RemoveStatus::kNotInstalled) {
             ++result.failed;
+            result.foreign = result.foreign || removed.status == RemoveStatus::kForeignFolder;
         }
         result.kept.insert(result.kept.end(), removed.kept.begin(), removed.kept.end());
         if (!removed.detail.empty() && removed.status != RemoveStatus::kNotInstalled) {
@@ -1866,6 +1871,20 @@ std::string DescribeKeptFiles(const std::vector<fs::path>& kept) {
     return kept.empty() ? std::string() : Tr("Files the port did not install, or that were changed, were kept in ") + Utf8(kept.front()) + ".";
 }
 
+std::string DescribeRemoval(const RemoveAllResult& result) {
+    if (result.base_missing) {
+        return Tr("The base game is not ready, so the update was kept. Install the base game with Reinstall game first.");
+    }
+    if (result.ok()) {
+        return Tr("Installed updates removed") + (result.kept.empty() ? "" : ". " + DescribeKeptFiles(result.kept));
+    }
+    if (result.foreign) {
+        return Tr("The update's folder holds files the port did not install, or is not the update's own. Move them out and "
+                  "try again. The log names them.");
+    }
+    return Tr("Some installed updates could not be removed. Close anything using the game files and try again.");
+}
+
 InstallMessage DescribeInstall(const InstallResult& result) {
     InstallMessage message = DescribeInstall(result.status);
     if (result.status == InstallStatus::kUpdateForOtherTitle) {
@@ -1881,6 +1900,9 @@ InstallMessage DescribeInstall(const InstallResult& result) {
     } else if (result.status == InstallStatus::kExpectedUpdatePackage && result.complete_package) {
         message = {Tr("This is a complete game package"),
                    Tr("It holds the base game and its update together. Use Install game for it.")};
+    } else if (result.reason == "destination-unresolved") {
+        message.text = Tr("A folder above the port's \"game\" folder is a link that leads nowhere or cannot be opened. Connect "
+                          "its drive or repair the link, then try again.");
     }
     if (!result.kept.empty()) {
         message.text += " " + DescribeKeptFiles(result.kept);

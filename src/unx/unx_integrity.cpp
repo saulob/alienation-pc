@@ -6,11 +6,13 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <sstream>
 
 #include "net/crypto.h"
 #include "net/json.h"
 #include "net/online_version.h"
+#include "unx/whole_file.h"
 
 namespace aln::unx {
 namespace {
@@ -20,6 +22,7 @@ constexpr uint32_t kCharacterId = 0xecad18b7; // a slot's id string
 constexpr size_t kMaxPayload = 8u << 20;
 constexpr int kMaxDepth = 24;
 constexpr int kStoreVersion = 1;
+constexpr uint32_t kTurnMs = 1000;
 // Before the id of a recovered character, as one more of the characters: version 0.3.0 writes those back and drops anything
 // else, so a mark beside this entry is newer than the recovery, and a copy of the record from before it has no such entry.
 constexpr std::string_view kRecovered = "recovered ";
@@ -131,20 +134,24 @@ std::filesystem::path HistoryOf(const std::filesystem::path& record) {
     return record.parent_path() / (record.stem().string() + "_history.json");
 }
 
+// unx_integrity_pending-<16 digits>.json: written once, never changed, removed by the game that took it in.
+std::filesystem::path NewAsideOf(const std::filesystem::path& record) {
+    std::random_device random;
+    char name[40];
+    std::snprintf(name, sizeof(name), "_pending-%08x%08x.json", unsigned(random()), unsigned(random()));
+    return record.parent_path() / (record.stem().string() + name);
+}
+
 bool WriteWhole(const std::filesystem::path& file, const std::string& text) {
     const std::filesystem::path temp = file.string() + ".tmp";
     std::error_code ec;
     std::filesystem::create_directories(file.parent_path(), ec);
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        out << text;
-        out.flush();
-        if (!out) return void(out.close()), std::filesystem::remove(temp, ec), false;
-    }
-    std::filesystem::rename(temp, file, ec);
-    if (!ec) return true;
-    std::filesystem::remove(temp, ec);
-    return false;
+    return ReplaceWhole(file, temp, text.data(), text.size(), g_flush_records);
+}
+
+// What a guess never replaces, and what replaces a guess.
+bool SaysMore(const net::Json& record, const net::Json& known) {
+    return known["cause"].as_string() == kUnreadableSave && record["cause"].as_string() != kUnreadableSave;
 }
 
 } // namespace
@@ -196,18 +203,82 @@ std::optional<std::vector<SaveCharacter>> parse_save(const uint8_t* data, size_t
     return out;
 }
 
+// Every game of the profile changes the same files: one after the other, each on what the last one left.
+struct IntegrityStore::Turn {
+    explicit Turn(IntegrityStore& owner, bool take_in = true) : store(owner) {
+        if (store.path_.empty()) return;
+        std::error_code ec;
+        std::filesystem::create_directories(store.path_.parent_path(), ec);
+        const int taken = file_lock_take((store.path_.string() + ".aln-lock").c_str(), kTurnMs, &lock);
+        if (taken == FILE_LOCK_NONE && !std::exchange(store.lock_missing_told_, true))
+            std::printf("Integrity: the profile folder takes no lock (%s); the record is not written, only new marks beside it\n", std::strerror(errno));
+        store.waiting_ = taken != FILE_LOCK_HELD;
+        if (take_in) store.take_in(); // also without a turn: every file is whole at any time
+    }
+    ~Turn() {
+        file_lock_release(&lock);
+        store.waiting_ = false;
+    }
+    Turn(const Turn&) = delete;
+    Turn& operator=(const Turn&) = delete;
+    IntegrityStore& store;
+    FileLock lock = NO_FILE_LOCK;
+};
+
 IntegrityStore::IntegrityStore(std::filesystem::path path) : path_(std::move(path)) {
     if (path_.empty()) return;
+    const Turn turn(*this, false);
     read_history();
+    read_aside();
     read_record();
-    // A known cheat counts whatever became of the record.
+    if (apply_history()) save();
+    settle_causes();
+}
+
+IntegrityStore::IntegrityStore(std::filesystem::path path, OnlyRead) : path_(std::move(path)) {
+    read_history();
+    read_aside();
+    read_record();
+}
+
+// A known cheat counts whatever became of the record.
+bool IntegrityStore::apply_history() {
     bool restored = false;
     for (const auto& [id, record] : past_causes_) {
         flags_[id] |= kIntegrityCheat;
-        restored |= causes_.emplace(id, record).second;
+        const auto [known, added] = causes_.emplace(id, record);
+        if (!added && SaysMore(record, known->second)) known->second = record, restored = true;
+        restored |= added;
     }
-    if (restored) save();
-    else write_history();
+    return restored;
+}
+
+// What another game of this profile wrote since: every mark, cause and recovery either of the two knows stays.
+void IntegrityStore::take_in() {
+    const IntegrityStore disk(path_, OnlyRead{});
+    writable_ = disk.writable_;
+    history_ = disk.history_;
+    history_state_ = disk.history_state_;
+    aside_ = disk.aside_;
+    for (const auto& [id, record] : disk.past_causes_) {
+        const auto [known, added] = past_causes_.emplace(id, record);
+        if (!added && SaysMore(record, known->second)) known->second = record;
+    }
+    if (writable_) {
+        for (const std::string& id : disk.recovered_) {
+            const auto theirs = disk.flags_.find(id);
+            if (recovered_.insert(id).second && !causes_.contains(id) && theirs != disk.flags_.end()) flags_[id] = theirs->second;
+        }
+        for (const auto& [id, flags] : disk.flags_) {
+            const bool from_before = recovered_.contains(id) && !disk.recovered_.contains(id) && !disk.causes_.contains(id);
+            if (!from_before || !flags_.contains(id)) flags_[id] |= flags;
+        }
+        for (const auto& [id, record] : disk.causes_) {
+            const auto [known, added] = causes_.emplace(id, record);
+            if (!added && SaysMore(record, known->second)) known->second = record;
+        }
+    }
+    apply_history();
 }
 
 void IntegrityStore::read_record() {
@@ -240,14 +311,59 @@ void IntegrityStore::read_record() {
 
 // What version 0.3.0 loses when it writes the record again: the causes.
 void IntegrityStore::read_history() {
-    std::ifstream in(HistoryOf(path_), std::ios::binary);
-    std::ostringstream text;
-    text << in.rdbuf();
-    history_ = text.str();
+    const std::optional<std::vector<uint8_t>> bytes = ReadWhole(HistoryOf(path_));
+    history_state_ = History::Damaged;
+    if (!bytes) return;
+    history_.assign(bytes->begin(), bytes->end());
+    if (history_.empty()) history_state_ = History::Known;
     const auto json = net::Json::parse(history_);
     if (!json || !json->is_object()) return;
+    const int64_t version = json->operator[]("version").as_int();
+    if (version > kStoreVersion) history_state_ = History::Newer;
+    else if (version == kStoreVersion && json->operator[]("marks").is_object()) history_state_ = History::Known;
     for (const auto& [id, record] : json->operator[]("marks").members())
         if (record.is_object()) past_causes_[id] = record;
+}
+
+// The marks of a game that ended, or still runs, without a turn. One that cannot be read stays where it is.
+void IntegrityStore::read_aside() {
+    const std::filesystem::path prefix = path_.stem().native() + std::filesystem::path("_pending-").native(), end = ".json";
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(path_.has_parent_path() ? path_.parent_path() : std::filesystem::path{"."}, ec), last; !ec && it != last; it.increment(ec)) {
+        const auto name = it->path().filename().native();
+        if (!name.starts_with(prefix.native()) || !name.ends_with(end.native())) continue;
+        const std::optional<std::vector<uint8_t>> bytes = ReadWhole(it->path());
+        const auto json = bytes ? net::Json::parse(std::string(bytes->begin(), bytes->end())) : std::nullopt;
+        if (!json || !json->is_object() || json->operator[]("version").as_int() != kStoreVersion || !json->operator[]("marks").is_object()) continue;
+        for (const auto& [id, record] : json->operator[]("marks").members()) {
+            if (!record.is_object()) continue;
+            const auto [known, added] = past_causes_.emplace(id, record);
+            if (!added && SaysMore(record, known->second)) known->second = record;
+        }
+        aside_.push_back(it->path());
+    }
+}
+
+void IntegrityStore::keep_aside() {
+    net::Json root = net::Json::Object();
+    root.set("version", kStoreVersion);
+    root.set("marks", Members(unkept_));
+    if (WriteWhole(NewAsideOf(path_), root.dump())) unkept_.clear();
+}
+
+// The process may end at any time without another word: a cause is in the history when this returns, or in a file of its own.
+void IntegrityStore::settle_causes() {
+    if (path_.empty()) return;
+    if (!aside_.empty()) save();
+    if (!write_history()) {
+        if (!unkept_.empty()) keep_aside();
+        return;
+    }
+    unkept_.clear();
+    if (waiting_) return;
+    std::error_code ec;
+    for (const std::filesystem::path& file : aside_) std::filesystem::remove(file, ec);
+    aside_.clear();
 }
 
 bool IntegrityStore::write_history() {
@@ -258,15 +374,24 @@ bool IntegrityStore::write_history() {
     root.set("marks", Members(past_causes_));
     const std::string text = root.dump();
     if (text == history_) return true;
+    if (waiting_ || history_state_ == History::Newer) return false;
+    if (history_state_ == History::Damaged) {
+        const std::filesystem::path damaged = HistoryOf(path_);
+        bool made = false;
+        if (!KeepCopy(damaged, {}, damaged.string() + ".not-readable", {}, &made)) return false;
+        if (made) std::printf("Integrity: %s cannot be read; a copy of it is kept beside it\n", damaged.filename().string().c_str());
+    }
     if (!WriteWhole(HistoryOf(path_), text)) return false;
     history_ = text;
+    history_state_ = History::Known;
     return true;
 }
 
 void IntegrityStore::save() {
     if (path_.empty()) return;
     unsaved_ = true;
-    if (!writable_) return void(unsaved_ = !write_history());
+    if (waiting_) return;
+    if (!writable_) return void(write_history());
     net::Json characters = net::Json::Object();
     for (const auto& [id, flags] : flags_) characters.set(id, flags);
     for (const std::string& id : recovered_) characters.set(std::string(kRecovered) + id, kIntegrityClean);
@@ -279,7 +404,17 @@ void IntegrityStore::save() {
 
 void IntegrityStore::retry() {
     std::lock_guard<std::mutex> lock(mutex_);
+    const Turn turn(*this);
     if (unsaved_) save();
+    settle_causes();
+}
+
+void IntegrityStore::finish() {
+    const std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock || (!unsaved_ && unkept_.empty())) return;
+    const Turn turn(*this);
+    save();
+    settle_causes();
 }
 
 int IntegrityStore::flags(const std::string& character) const {
@@ -303,6 +438,7 @@ bool IntegrityStore::mark(const std::string& character, const std::string& cause
     record.set("version", net::port_version());
     record.set("cause", cause);
     record.set("was", known == flags_.end() || known->second == kIntegrityUnknown ? "unknown" : known->second == kIntegrityClean ? "verified" : "modified");
+    unkept_[character] = record;
     causes_[character] = std::move(record);
     flags_[character] |= kIntegrityCheat;
     write_history(); // before the record: a cause that only the record has goes with the next run of version 0.3.0
@@ -311,9 +447,11 @@ bool IntegrityStore::mark(const std::string& character, const std::string& cause
 
 bool IntegrityStore::mark_cheat(const std::string& character, const std::string& cause) {
     std::lock_guard<std::mutex> lock(mutex_);
+    const Turn turn(*this);
     const auto known = flags_.find(character);
     const bool fresh = known == flags_.end() || !(known->second & kIntegrityCheat);
     if (mark(character, cause)) save();
+    settle_causes();
     return fresh;
 }
 
@@ -338,6 +476,7 @@ std::string IntegrityStore::mark_kind(const std::string& character) const {
 
 bool IntegrityStore::recover(const std::string& character, bool verified) {
     std::lock_guard<std::mutex> lock(mutex_);
+    const Turn turn(*this);
     if (kind_of(character) == kMarkCheat) return false;
     const bool old_mark = kind_of(character) == kMarkLegacy;
     if (old_mark) {
@@ -351,6 +490,7 @@ bool IntegrityStore::recover(const std::string& character, bool verified) {
 
 bool IntegrityStore::observe_new(const std::string& character) {
     std::lock_guard<std::mutex> lock(mutex_);
+    const Turn turn(*this);
     if (!writable_) return false; // a verdict that cannot be kept is not given
     if (!flags_.emplace(character, kIntegrityClean).second) return false;
     save();
@@ -359,10 +499,12 @@ bool IntegrityStore::observe_new(const std::string& character) {
 
 void IntegrityStore::mark_all_known_cheat() {
     std::lock_guard<std::mutex> lock(mutex_);
+    const Turn turn(*this);
     bool changed = false;
     for (const auto& [id, flags] : flags_)
         if (!(flags & kIntegrityCheat)) changed |= mark(id, kUnreadableSave);
     if (changed) save();
+    settle_causes();
 }
 
 std::string short_id(const std::string& character) {

@@ -376,7 +376,9 @@ std::vector<uint8_t> Inflate(const uint8_t* packed, size_t size, size_t inflated
 std::string Installed(const std::string& build) {
     g_laid.clear();
     char detail[160] = "";
-    const int done = aln_text_fix_install((std::string{ALN_SOURCE_DIR} + "/game/prepared/" + build).c_str(), build.c_str(), detail, sizeof(detail));
+    int complete = 1;
+    const int done = aln_text_fix_install((std::string{ALN_SOURCE_DIR} + "/game/prepared/" + build).c_str(), build.c_str(), &complete, detail, sizeof(detail));
+    if (complete != (done > 0)) return "completeness " + std::to_string(complete) + " with " + std::to_string(done);
     return std::to_string(done) + (done < 0 ? std::string{" "} + detail : "");
 }
 using Texts = std::vector<std::pair<uint32_t, std::string>>;

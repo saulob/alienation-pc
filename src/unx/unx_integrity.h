@@ -68,18 +68,30 @@ public:
     bool observe_new(const std::string& character);
     // Every character the store knows gets the cheat mark: a cheating session whose save could not be read.
     void mark_all_known_cheat();
-    // Writes again what an earlier write could not (a locked file, a full disk).
+    // Takes in what another game of this profile wrote, and writes again what an earlier write could not (a full disk).
     void retry();
+    // The game ends: one last try at what is not written, for no longer than one turn.
+    void finish();
     bool writable() const { return writable_; }
     size_t size() const;
 
 private:
+    struct Turn;
+    struct OnlyRead {};
+    enum class History { Known, Damaged, Newer };
+
+    IntegrityStore(std::filesystem::path path, OnlyRead);
     bool mark(const std::string& character, const std::string& cause);
     std::string kind_of(const std::string& character) const;
     void save();
     void read_record();
     void read_history();
+    void read_aside();
     bool write_history();
+    void settle_causes();
+    void keep_aside();
+    bool apply_history();
+    void take_in();
 
     std::filesystem::path path_;
     mutable std::mutex mutex_;
@@ -88,6 +100,11 @@ private:
     std::set<std::string> recovered_;
     std::map<std::string, net::Json> past_causes_;
     std::string history_; // what unx_integrity_history.json has
+    History history_state_ = History::Known;
+    std::map<std::string, net::Json> unkept_;  // causes of this game that no file has yet
+    std::vector<std::filesystem::path> aside_; // unx_integrity_pending-*.json: causes a game could not write in its turn
+    bool waiting_ = false; // no turn: another game has the files, or the folder takes no lock
+    bool lock_missing_told_ = false;
     bool writable_ = true;
     bool unsaved_ = false;
 };

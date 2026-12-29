@@ -296,8 +296,10 @@ extern "C" void aln_cv_run(const void* site, void* command, void* frame, uint64_
 namespace {
 
 int failures;
+int checks;
 #define CHECK(condition)                                                     \
     do {                                                                     \
+        ++checks;                                                            \
         if (!(condition)) {                                                  \
             std::printf("FAIL line %d: %s\n", __LINE__, #condition);         \
             ++failures;                                                      \
@@ -600,6 +602,6 @@ int main() {
     run_probe();
     for (const Site& build : kSites) run_build(build);
 
-    if (!failures) std::puts("custom value guard tests passed");
+    std::printf("custom value guard tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

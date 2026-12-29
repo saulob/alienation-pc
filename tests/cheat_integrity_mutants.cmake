@@ -30,6 +30,9 @@ switched(mark-dropped-when-read
     "        else flags_[id] = ::MutantOn(\"mark-dropped-when-read\") ? 0 : int(flags);")
 # The history keeps the same mark, so both mistakes are made in it too.
 switched(mark-lost-after-restart
+    "    if (path_.empty()) return;\n    if (!aside_.empty()) save();"
+    "    if (path_.empty() || ::MutantOn(\"mark-lost-after-restart\")) return;\n    if (!aside_.empty()) save();")
+switched(mark-lost-after-restart
     "    write_history(); // before the record"
     "    if (!::MutantOn(\"mark-lost-after-restart\")) write_history(); // before the record")
 switched(mark-dropped-when-read

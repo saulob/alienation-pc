@@ -456,10 +456,7 @@ void TestOneLeague(const std::string& url) {
         for (size_t i : {size_t{0}, size_t{1}}) {
             const std::string suffix = "-" + std::to_string(integrity) + std::to_string(i);
             Player other(url, *players[i], suffix.c_str(), integrity);
-            try {
-                Finish(other, 5000);
-            } catch (const std::runtime_error&) {
-            }
+            Finish(other, 5000);
             CHECK_SEEN(LeagueOf(*players[2]) == LeagueOf(*players[1]) && LeagueOf(*players[2]).rows == after.rows, "integrity " + std::to_string(integrity) + " counts");
         }
     }

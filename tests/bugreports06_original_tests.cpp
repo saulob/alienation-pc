@@ -4,6 +4,7 @@
 //   aln-bugreports06-original-tests [--report ALN-M6M8EG]
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <sstream>
 
 #include "bugreports06_engine.h"
@@ -316,7 +317,8 @@ int main(int argc, char** argv) {
         game.step = std::make_unique<GameStep>(*game.engine);
         const auto& site = *std::find_if(std::begin(PhasingScript::Sites), std::end(PhasingScript::Sites), [&](const auto& s) { return game.build == s.build; });
         game.script = std::make_unique<PhasingScript::Script>(site, "the game's", block);
-        for (const Property& property : {Physics, Mutant}) CheckProperty(property.name, [&] { return property.check(game); });
+        std::map<std::string, std::string> baselines;
+        for (const Property& property : {Physics, Mutant}) baselines[property.name] = CheckProperty(property.name, [&] { return property.check(game); });
         const std::pair<Property, CounterProof> proofs[] = {
             {Physics, {"physics-twice", "", "physics updates in"}},
             {Physics, {"physics-once-a-frame", "", "physics updates in"}},
@@ -330,7 +332,7 @@ int main(int argc, char** argv) {
         };
         for (auto [property, proof] : proofs) {
             proof.property = property.name;
-            CheckMutant(proof, {}, [&] {
+            CheckMutant(proof, baselines.at(property.name), [&] {
                 const ActiveMutant mutant{proof.mutant};
                 return property.check(game);
             });

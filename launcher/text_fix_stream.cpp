@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <list>
 #include <string>
 #include <vector>
 
@@ -30,8 +31,6 @@ struct Storage {
     std::vector<unsigned char> payload;
     uint32_t sizes[2] = {0, 0};  // compressed and inflated, as the block's header has them
 };
-
-std::vector<Storage> g_storage;
 
 int Fail(char *detail, size_t size, const std::string &text) {
     if (detail && size) std::snprintf(detail, size, "%s", text.c_str());
@@ -88,9 +87,55 @@ bool Change(std::vector<unsigned char> &text, const TextBlock &block) {
     return changed != 0;
 }
 
+// Packs one language with its new texts; what is in the way otherwise, and then `packed` is not to be used.
+const char *Pack(std::ifstream &file, uint64_t stream_size, const TextBlock &fix, Storage &packed) {
+    const uint64_t capacity = static_cast<uint64_t>(fix.units) * kUnit - ALN_TEXT_FIX_PAYLOAD;
+    uint32_t header[6];
+    if (fix.block + static_cast<uint64_t>(fix.units) * kUnit > stream_size ||
+        !ReadAt(file, fix.block, header, sizeof(header)))
+        return "the localization block cannot be read";
+    const uint32_t id = static_cast<uint32_t>(fix.block / kUnit);
+    if (header[0] != id || header[4] != id || header[5] != kLocalizationType || header[1] != fix.zsize ||
+        header[2] != fix.dsize || header[3] != fix.units)
+        return "unexpected localization block";
+    std::vector<unsigned char> compressed(fix.zsize);
+    if (!ReadAt(file, fix.block + ALN_TEXT_FIX_PAYLOAD, compressed.data(), compressed.size()) ||
+        crc32(0L, compressed.data(), static_cast<uInt>(compressed.size())) != fix.crc)
+        return "localization identity mismatch";
+    std::vector<unsigned char> text(fix.dsize);
+    uLongf inflated = fix.dsize;
+    if (uncompress(text.data(), &inflated, compressed.data(), static_cast<uLong>(compressed.size())) != Z_OK ||
+        inflated != fix.dsize)
+        return "the localization block does not inflate";
+    if (!Change(text, fix)) return "the localization text differs";
+    if (!DeflateInto(text, static_cast<size_t>(capacity), packed.payload)) return "the changed texts do not fit";
+    packed.sizes[0] = static_cast<uint32_t>(packed.payload.size());
+    packed.sizes[1] = static_cast<uint32_t>(text.size());
+    return nullptr;
+}
+
+// The languages left as they are, by their place in the table, under what was in the way.
+struct Left {
+    const char *why;
+    std::string languages;
+};
+
+void Leave(std::vector<Left> &left, const char *why, size_t language) {
+    const auto same = std::ranges::find_if(left, [&](const Left &entry) { return entry.why == std::string(why); });
+    Left &entry = same != left.end() ? *same : left.emplace_back(Left{why, {}});
+    entry.languages += (entry.languages.empty() ? "" : ", ") + std::to_string(language + 1);
+}
+
+std::string Describe(const std::vector<Left> &left) {
+    std::string text;
+    for (const Left &entry : left) text += (text.empty() ? "" : "; ") + std::string(entry.why) + " (" + entry.languages + ")";
+    return text;
+}
+
 }  // namespace
 
-extern "C" int aln_text_fix_install(const char *app0, const char *build_key, char *detail, size_t detail_size) {
+extern "C" int aln_text_fix_install(const char *app0, const char *build_key, int *complete, char *detail, size_t detail_size) {
+    if (complete) *complete = 0;
     const std::vector<TextBlock> blocks = BlocksOf(build_key);
     const size_t count = blocks.size();
     if (!count) return 0;
@@ -101,43 +146,34 @@ extern "C" int aln_text_fix_install(const char *app0, const char *build_key, cha
     if (ec) return Fail(detail, detail_size, "stream.dat cannot be read");
     std::ifstream file(archive, std::ios::binary);
 
-    std::vector<Storage> storage(count);
+    // The overlay keeps pointers to these bytes for as long as the game runs.
+    static std::list<Storage> served;
+    const size_t kept = served.size();
     std::vector<RuntimeFilePatch> patches;
     patches.reserve(count * 2);
+    std::vector<Left> left;
+    size_t changed = 0;
     for (size_t i = 0; i < count; ++i) {
-        const TextBlock &fix = blocks[i];
-        const uint64_t capacity = static_cast<uint64_t>(fix.units) * kUnit - ALN_TEXT_FIX_PAYLOAD;
-        uint32_t header[6];
-        if (fix.block + static_cast<uint64_t>(fix.units) * kUnit > stream_size ||
-            !ReadAt(file, fix.block, header, sizeof(header)))
-            return Fail(detail, detail_size, "the localization block cannot be read");
-        const uint32_t id = static_cast<uint32_t>(fix.block / kUnit);
-        if (header[0] != id || header[4] != id || header[5] != kLocalizationType || header[1] != fix.zsize ||
-            header[2] != fix.dsize || header[3] != fix.units)
-            return Fail(detail, detail_size, "unexpected localization block");
-        std::vector<unsigned char> compressed(fix.zsize);
-        if (!ReadAt(file, fix.block + ALN_TEXT_FIX_PAYLOAD, compressed.data(), compressed.size()) ||
-            crc32(0L, compressed.data(), static_cast<uInt>(compressed.size())) != fix.crc)
-            return Fail(detail, detail_size, "localization identity mismatch");
-        std::vector<unsigned char> text(fix.dsize);
-        uLongf inflated = fix.dsize;
-        if (uncompress(text.data(), &inflated, compressed.data(), static_cast<uLong>(compressed.size())) != Z_OK ||
-            inflated != fix.dsize)
-            return Fail(detail, detail_size, "the localization block does not inflate");
-        if (!Change(text, fix))
-            return Fail(detail, detail_size, "the localization text differs");
-        if (!DeflateInto(text, static_cast<size_t>(capacity), storage[i].payload))
-            return Fail(detail, detail_size, "the fixed localization block does not fit");
-        storage[i].sizes[0] = static_cast<uint32_t>(storage[i].payload.size());
-        storage[i].sizes[1] = static_cast<uint32_t>(text.size());
+        Storage packed;
+        if (const char *why = Pack(file, stream_size, blocks[i], packed)) {
+            Leave(left, why, i);
+            continue;
+        }
+        const Storage &storage = served.emplace_back(std::move(packed));
+        patches.push_back({blocks[i].block + 4, 8, storage.sizes});
+        patches.push_back({blocks[i].block + ALN_TEXT_FIX_PAYLOAD, storage.sizes[0], storage.payload.data()});
+        ++changed;
     }
-    g_storage = std::move(storage);
-    for (size_t i = 0; i < count; ++i) {
-        patches.push_back({blocks[i].block + 4, 8, g_storage[i].sizes});
-        patches.push_back({blocks[i].block + ALN_TEXT_FIX_PAYLOAD, g_storage[i].sizes[0], g_storage[i].payload.data()});
-    }
-    if (runtime_file_overlay("/app0/stream.dat", stream_size, patches.data(), patches.size()) != 0)
+    if (!changed) return Fail(detail, detail_size, Describe(left));
+    if (runtime_file_overlay("/app0/stream.dat", stream_size, patches.data(), patches.size()) != 0) {
+        served.resize(kept);
         return Fail(detail, detail_size, "the file overlay was refused");
-    if (detail && detail_size) std::snprintf(detail, detail_size, "%zu languages%s", count, blocks[0].fix ? ", with the Portuguese voice language texts" : " with league and difficulty names");
-    return static_cast<int>(count);
+    }
+    if (complete) *complete = left.empty();
+    std::string done = std::to_string(changed);
+    if (!left.empty()) done += " of " + std::to_string(count);
+    done += blocks[0].fix ? " languages, with the Portuguese voice language texts" : " languages with league and difficulty names";
+    if (!left.empty()) done += "; as released: " + Describe(left);
+    if (detail && detail_size) std::snprintf(detail, detail_size, "%s", done.c_str());
+    return static_cast<int>(changed);
 }

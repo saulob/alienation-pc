@@ -22,6 +22,9 @@ switched_source(src/unx/unx_integrity.cpp)
 switched(cheat-mark-recovered
     "    if (kind_of(character) == kMarkCheat) return false;\n"
     "    if (::MutantOn(\"cheat-mark-recovered\")) causes_.erase(character), past_causes_.erase(character);\n    if (kind_of(character) == kMarkCheat) return false;\n")
+switched(cheat-mark-recovered
+    "    const IntegrityStore disk(path_, OnlyRead{});\n"
+    "    if (::MutantOn(\"cheat-mark-recovered\")) return;\n    const IntegrityStore disk(path_, OnlyRead{});\n")
 switched(unknown-becomes-verified
     "edited ? kept : verified ? kIntegrityClean"
     "edited ? kept : verified || ::MutantOn(\"unknown-becomes-verified\") ? kIntegrityClean")
@@ -53,8 +56,8 @@ switched(late-mark-called-old
     "recovered_.contains(character) ? kMarkLate"
     "recovered_.contains(character) && !::MutantOn(\"late-mark-called-old\") ? kMarkLate")
 switched(cause-lost-with-the-record
-    "restored |= causes_.emplace(id, record).second;"
-    "if (!::MutantOn(\"cause-lost-with-the-record\")) restored |= causes_.emplace(id, record).second;")
+    "        flags_[id] |= kIntegrityCheat;\n        const auto"
+    "        flags_[id] |= kIntegrityCheat;\n        if (::MutantOn(\"cause-lost-with-the-record\")) continue;\n        const auto")
 switched(old-record-lifts-a-cheat
     "        flags_[id] |= kIntegrityCheat;"
     "        if (::MutantOn(\"old-record-lifts-a-cheat\") && flags_.contains(id) && !flags_[id]) continue;\n        flags_[id] |= kIntegrityCheat;")
@@ -68,8 +71,8 @@ switched(history-not-written
     "bool IntegrityStore::write_history() {\n"
     "bool IntegrityStore::write_history() {\n    if (::MutantOn(\"history-not-written\")) return true;\n")
 switched(mark-lifted-without-an-answer
-    "    else write_history();\n}\n"
-    "    else write_history();\n    if (::MutantOn(\"mark-lifted-without-an-answer\"))\n        for (auto& [id, flags] : flags_)\n            if (kind_of(id) == kMarkLegacy) flags = kIntegrityClean;\n}\n")
+    "(known->second & kIntegrityCheat)) causes_[id] = record;\n    }\n"
+    "(known->second & kIntegrityCheat)) causes_[id] = record;\n    }\n    if (::MutantOn(\"mark-lifted-without-an-answer\"))\n        for (auto& [id, flags] : flags_)\n            if (kind_of(id) == kMarkLegacy) flags = kIntegrityClean;\n")
 switched(new-cheat-not-marked
     "    const bool marked = known != flags_.end()"
     "    if (recovered_.contains(character) && ::MutantOn(\"new-cheat-not-marked\")) return false;\n    const bool marked = known != flags_.end()")

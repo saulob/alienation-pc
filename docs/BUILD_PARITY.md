@@ -148,8 +148,8 @@ says that the room is being made and then lists the players. The players choose 
 - While the room is being made, a second press does nothing and neither a region nor a mission can be chosen. If the room is refused, the connection
   is lost or the squad is left, the offer comes back.
 - Who may join follows the game's saved squad options and the launcher's Hosting Preferences, as with every other squad.
-- "Create Squad" is the port's own text in the 18 text blocks; while waiting 1.00 shows its own words for a room being made. Without room for
-  the words in a text block the offer is left out, and the log says so.
+- "Create Squad" is the port's own text in the 18 text blocks; while waiting 1.00 shows its own words for a room being made. If a language has no
+  room for the words, that language stays as released, the offer is left out in all of them, and the log names it.
 
 They change no save layout. A weapon found with the new chance is an ordinary weapon in every build.
 
@@ -172,8 +172,10 @@ anything to do or to set:
   a slot is free.
 
 The second file is made only once a character has been played in 1.06. A save that cannot be read is first copied to
-`savedata.not-readable-when-opened.aln-kept`, and the characters of the second file come back. The first time this version of the port writes a save of an earlier one, it keeps
-that save as `savedata.from-earlier-version.aln-kept`. Only one running game writes a profile's save at a time. If the disk is full or the file is
+`savedata.not-readable-when-opened.aln-kept`, and the characters of the second file come back. If the second file is the
+damaged one, the copy is `savedata.characters-not-readable.aln-kept`. A later, different damage gets a copy of its own; the first and the
+three latest of each kind stay. If a copy cannot be made, nothing is written. A slot the port does not understand is never used for another character. The first time this version of the port writes a save of an earlier one, it keeps
+that save as `savedata.from-earlier-version.aln-kept`. Only one running game uses a profile's save at a time, to read, write or delete it; another one waits, and is refused after a while. In a folder that takes no lock file the save is only read. What a program without the lock, such as version 0.3.0, saves meanwhile is kept as `savedata.other-game-1.aln-kept` to `-4`: the first and the three latest. If the disk is full or the file is
 read-only, the game is told that saving failed and the last save stays.
 
 CUSA04430 has a save folder of its own and does not take part. An earlier version of the port, or a game on another program, sees the 1.06 form and works as it did
@@ -260,12 +262,12 @@ Two settings the older scripts also hold stay off on purpose: `enable_global_mis
 | Change | Needs | Without it |
 |---|---|---|
 | Leagues | Online Play, the known scripts | League stays closed; nothing else changes |
-| League names of 1.00 | room in the text block of the language | TIER0 to TIER8 |
+| League names of 1.00 | room in the text block of the language | TIER0 to TIER8 in that language |
 | Full league XP in a row | the known row code | the build's own row |
 | Official fixes, with the XP multiplier, hero levels, cores, BESTIARY kills, beacon explosion | the known scripts, all places | the build's own values, and another online protocol |
 | Difficulty levels | the known scripts and the boxes of the difficulty screen | three levels, and another online protocol |
 | STATUS counters of 1.00 | the known scripts and the boxes of the status page | the page as released |
-| Squads on BATTLES of 1.00 | Online Play, the known scripts, "Create Squad" in the text block | a squad is made with a mission only |
+| Squads on BATTLES of 1.00 | Online Play, the known scripts, "Create Squad" in every language | a squad is made with a mission only |
 | Hosting Preferences in those squads | the squads, the sites of the preferences | the game's saved options |
 | Entries of a player who left | the known function in the executable | they stay in the list |
 | Saves of 1.00 and 1.06, integrity of characters, timing, mouse, cheats, ultrawide | nothing of the above | |

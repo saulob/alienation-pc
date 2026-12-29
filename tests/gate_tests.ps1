@@ -135,7 +135,7 @@ try {
 
     $run = Invoke-Gate @('-Filter', 'aln-log-tests', '-BuildDir', (Join-Path $work 'no-build'))
     Check ($run.Code -ne 0 -and $run.Text.Contains('.\tools\test.ps1 -Build') -and $run.Text.Contains('Failed  aln-log-tests')) 'a missing build folder fails the C++ suite with the command that fixes it'
-    Check ($text -notmatch 'New-NotRun') 'no C++ suite can be reported as NOT RUN'
+    Check ($text -notmatch 'New-NotRun') 'no C++ suite is reported as NOT RUN for want of its program'
     $run = Invoke-Gate @('-Filter', 'aln-no-such-suite-tests')
     Check ($run.Code -ne 0 -and $run.Text.Contains("No suite matches 'aln-no-such-suite-tests'") -and $run.Text -notmatch 'Exception|property') 'a filter that matches no suite fails with a plain message'
 
@@ -148,6 +148,7 @@ try {
         $toolchainNinja = 'C:\msys64\clang64\bin\ninja.exe'
         if (Test-Path -LiteralPath $toolchainNinja) { $ninja = [pscustomobject]@{ Source = $toolchainNinja } }
     }
+    if (-not ((Test-Path -LiteralPath $realBinary) -and $ninja)) { Write-Host 'skipped: aln-log-tests.exe is not built or ninja is not installed, so the build scenarios were not checked' }
     if ((Test-Path -LiteralPath $realBinary) -and $ninja) {
         function New-StandInBuild([string]$Name, [bool]$WithBinary, [bool]$Stale, [string]$Make = 'copy') {
             $folder = Join-Path $work $Name

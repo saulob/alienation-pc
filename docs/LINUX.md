@@ -141,6 +141,11 @@ programs the launcher starts (`zenity`, `xdg-open`, `curl`) are not affected. gl
 libraries come from the system; the Vulkan loader must support Vulkan 1.3. `libstdc++` and `libgcc_s` are carried in
 `usr/lib/compat` and used by `AppRun` only when the system's are older than the build needs.
 
+zlib is linked into the program (`libz.a` of `zlib1g-dev`), not taken from the system. The changed scripts and texts are packed
+again at each start and must fit the game's own blocks, and a system whose `libz.so.1` is another implementation, such as
+zlib-ng, packs them to another size. `tools/package-linux.sh` refuses a program that needs the system's libz or gives its own
+to other libraries.
+
 The AppImage needs glibc 2.31 (Ubuntu 20.04) or newer. `tools/package-linux.sh` refuses to package on a system with a
 newer glibc, reads the version needs of every ELF file in the AppDir (found by content) and stops if any needs more
 than 2.31 or if the package carries a part of glibc. It also stops on game data, user data, logs, debug files, local

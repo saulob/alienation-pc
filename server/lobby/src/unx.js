@@ -206,7 +206,7 @@ export class Unx {
     if (!playerId) return this.refused();
     if (att.hero?.row !== hero) att.hero = { row: hero, since: now };
     att.hero = { row: hero, since: att.hero.since, ...(unsettled && { unsettled: true }) };
-    if ((before !== null && before !== after) || (shared !== null && (shared === 1) !== client.statistics)) this.rankings.countries.changed();
+    if (ruling.hides || (before !== null && before !== after) || (shared !== null && (shared === 1) !== client.statistics)) this.rankings.countries.changed();
     this.rankings.count('login_ok');
     if (grant) this.rankings.count('character_recovered');
     if (unsettled) this.rankings.count('character_unsettled');

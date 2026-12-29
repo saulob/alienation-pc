@@ -83,6 +83,8 @@ extern "C" int runtime_online_requested(void) { return online::g_settings.config
 
 extern "C" void runtime_online_leave(void) {
     if (online::g_settings.enabled) online::leave_for_exit();
+    runtime_savedata_finish(3000);
+    runtime_integrity_finish();
 }
 
 extern "C" void runtime_online_pump(void) {

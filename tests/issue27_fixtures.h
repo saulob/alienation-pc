@@ -745,8 +745,9 @@ struct Outcome {
 
 struct Removal {
     bool ok = false;
-    std::string detail;
-    std::vector<fs::path> kept;
+    std::string detail{};
+    std::vector<fs::path> kept{};
+    std::string text{};
 };
 
 struct DataPlace {
@@ -768,6 +769,7 @@ struct Port {
     void (*clean_addon_staging)(const fs::path& dir);
     void (*tell_share_by)(std::function<fs::path(const fs::path&)>);
     DataPlace (*recomp_data)(const fs::path& data, const fs::path& program_folder); // of RECOMPLAUNCHER_DATA
+    Removal (*remove_updates)(const GameRoots&, std::string_view title_id); // every one of a title, as the player asks for it
 };
 
 struct Mutant {
@@ -797,6 +799,10 @@ struct Mutant {
         static auto RemoveUpdate(const aln::GameRoots& roots, const aln::GameBuild& build) {                          \
             return SPACE::RemoveInstalledUpdate(roots, build, issue27::Builds());                                     \
         }                                                                                                             \
+        static auto RemoveUpdates(const aln::GameRoots& roots, std::string_view title_id) {                           \
+            return SPACE::RemoveInstalledUpdatesOf(roots, title_id, issue27::Builds());                               \
+        }                                                                                                             \
+        static auto DescribeUpdatesRemoval(const SPACE::RemoveAllResult& result) { return SPACE::DescribeRemoval(result); }\
         static auto AddAddon(const std::filesystem::path& package, const aln::GameRoots& roots) {                     \
             return SPACE::InstallAddon(package, roots, aln::kDlcTitleId);                                             \
         }                                                                                                             \
@@ -859,6 +865,10 @@ Port PortOf() {
             [](const fs::path& data, const fs::path& program) {
                 const auto found = Api::Recomp(data, program);
                 return DataPlace{found.root, "RecompLauncher", found.error};
+            },
+            [](const GameRoots& roots, std::string_view title_id) {
+                const auto removed = Api::RemoveUpdates(roots, title_id);
+                return Removal{removed.ok(), removed.detail, removed.kept, Api::DescribeUpdatesRemoval(removed)};
             }};
 }
 

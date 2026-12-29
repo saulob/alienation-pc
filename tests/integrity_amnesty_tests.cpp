@@ -9,6 +9,7 @@
 #include "net/online_version.h"
 #include "unx/cheat_listener.h"
 #include "unx/mission_runs.h"
+#include "unx/whole_file.h"
 
 namespace {
 
@@ -453,9 +454,19 @@ std::string EndedBetweenTheFiles() {
     Updated pc;
     pc.Login(Decided("recovered"));
     const std::string clean = Contents(RecordOf(pc));
-    const fs::path blocked = (history ? HistoryOf(pc) : RecordOf(pc)).string() + ".tmp";
-    fs::create_directories(blocked / "in the way");
+    const fs::path blocked = HistoryOf(pc).string() + ".tmp";
+    if (history) {
+      fs::create_directories(blocked / "in the way");
+    } else {
+      // Nothing is written from the record's turn on: a later write of the history would hide the order of the two.
+      const fs::path record = RecordOf(pc).filename().string() + ".tmp";
+      aln::unx::g_file_step = [record, ended = false](const char*, const fs::path& file) mutable {
+        ended = ended || file.filename() == record;
+        return !ended;
+      };
+    }
     CheatIn(pc, kHealthCheat);
+    aln::unx::g_file_step = nullptr;
     if (!history && Contents(RecordOf(pc)) != clean) return "the record was written";
     fs::remove_all(blocked);
     if (!history) Put(RecordOf(pc), RecoveredRecord(1));

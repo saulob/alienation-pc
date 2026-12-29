@@ -10,7 +10,8 @@
 #include <zlib.h>
 
 static int failures, checked;
-#define CHECK(condition) do { if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
+static int checks;
+#define CHECK(condition) do { ++checks; if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
 
 enum { FIELD_ID = 0x39f744e4u, FIELD_TEXT = 0xfc6fa961u, FIELD_BOX = 0xe5e534ebu, FIELD_MESSAGE_ITEM = 0x94ba2d0au,
        VAR_CHOSEN = 0x4157579eu, VAR_OPTIONS_LIST = 0x6998b048u, VAR_PLAYER = 0x5b5eb3f3u };
@@ -432,6 +433,6 @@ static void test_build(const char *build) {
 int main(void) {
     static const char *const builds[] = {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"};
     for (size_t i = 0; i < sizeof(builds) / sizeof(*builds); ++i) test_build(builds[i]);
-    printf("exit game menu tests: %d builds run, %d failures\n", checked, failures);
+    printf("exit game menu tests: %d builds run, %d checks, %d failures\n", checked, checks, failures);
     return failures ? 1 : 0;
 }

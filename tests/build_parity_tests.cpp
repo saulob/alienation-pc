@@ -527,6 +527,24 @@ std::string HooksKeepTheirCode() {
     return {};
 }
 
+/// The patched scripts only fit packed by zlib itself: the Linux program must not take the system's, which may be zlib-ng.
+std::string ZlibIsThePrograms() {
+    if (std::strcmp(zlibVersion(), ZLIB_VERSION) != 0) return std::string{"built for zlib "} + ZLIB_VERSION + ", runs with " + zlibVersion();
+    if (std::strstr(zlibVersion(), "ng")) return std::string{"another deflate packs the scripts: "} + zlibVersion();
+#ifdef __linux__
+    const uintptr_t at = reinterpret_cast<uintptr_t>(zlibVersion());
+    std::ifstream maps("/proc/self/maps");
+    for (std::string line; std::getline(maps, line);) {
+        unsigned long long from = 0, to = 0;
+        if (std::sscanf(line.c_str(), "%llx-%llx", &from, &to) != 2 || at < from || at >= to) continue;
+        return line.find("/aln-build-parity-tests") != std::string::npos ? "" : "zlib comes from " + line.substr(line.find_last_of(' ') + 1);
+    }
+    return "zlib is nowhere";
+#else
+    return {};
+#endif
+}
+
 /// A game start with every patch, in the room the block has and in a room made to the byte.
 std::string EverythingFitsTheBlock() {
     constexpr int kAll = ALN_SCRIPT_EXIT_GAME | ALN_SCRIPT_ONLINE_STATUS | ALN_SCRIPT_STORE_SHORTCUT | ALN_SCRIPT_UNX_EVENT | ALN_SCRIPT_AIM |
@@ -784,61 +802,62 @@ constexpr Property Properties[] = {
     {"the code of the port calls natives that work", NewCodeCallsWorkingNatives},
     {"a packing is reused only for the very same content", PackingsAreReusedExactly},
     {"a quick packing changes nothing a check reads", QuickPackingChangesNothing},
+    {"the program packs with a zlib of its own", ZlibIsThePrograms},
 };
 
 struct Proof {
     const char* mutant;
     const char* symptom;
-    int property;
+    std::string (*check)();
 };
 constexpr Proof Proofs[] = {
-    {"squads-without-the-preferences", "CUSA00062-1.00: the preferences reach 8 of 11 stores", 13},
-    {"without-alien_core_props.collect_distance", "alien_core_props.collect_distance is 1.5", 0},
-    {"without-key_props.collect_distance", "key_props.collect_distance is 1.5", 0},
-    {"without-weapon_collectible_props.suck_distance", "weapon_collectible_props.suck_distance is 1.5", 0},
-    {"without-hazard_mortar_flower_props.mortar_predict_mult_max", "mortar_predict_mult_max is 0.3", 0},
-    {"without-leaper_phasing_props.jump_attack_speed", "jump_attack_speed is 0.85", 0},
-    {"without-health_regen_props.poison_cone_slowdown_multiplier", "poison_cone_slowdown_multiplier is 0.7", 0},
-    {"without-Sniper-Shooter-ranged_attack_interval_min", "ranged_attack_interval_min is 2.0", 0},
-    {"without-flamethrower_spawn_args.proximity_detection_radius_2d", "proximity_detection_radius_2d is 1.0", 0},
-    {"without-Blob-aim_assist_radius", "aim_assist_radius is 0.1", 0},
-    {"without-default_armor_props.paragon_level_cap", "paragon_level_cap is 249", 0},
-    {"CUSA04430-left-as-released", "CUSA04430-1.00: health_regen_props.poison_cone_slowdown_multiplier is 0.7", 0},
-    {"a-value-of-another-build", "alien_core_props.collect_distance is 5.0", 0},
-    {"without-no-shots-trophy-needs-a-played-mission", "the trophy for 0 seconds", 1},
-    {"trophy-never", "no trophy for 6 seconds", 1},
-    {"trophy-for-squads-too", "the trophy for 6 seconds, 0 shots, 2 players", 1},
-    {"trophy-after-a-longer-mission", "no trophy for 6 seconds", 1},
-    {"without-hit-perks-are-for-enemies", "the hit perks for a squad mate", 3},
-    {"hit-perks-never", "no hit perks for an alien", 3},
-    {"hit-perks-at-every-hit", "the hit perks for an alien hit before", 3},
-    {"code-not-checked", "written although other code is at", 2},
-    {"every-build-is-1-00", "is patched as 'CUSA00062-1.04'", 2},
-    {"half-applied", "written although other code is at", 2},
-    {"without-teleport-wait", "CUSA00062-1.00: gone after 13 frames", 5},
-    {"leagues-left-out-at-start", "with Online Play: the league setting is 0", 4},
-    {"leagues-without-online-play", "without Online Play: the league setting is 1", 4},
-    {"without-the-area-circles", "the circle has 6 vertices", 6},
-    {"circles-return-beside", "the script does not go on behind the circle", 6},
-    {"shared-without-comparing", "shared twice", 7},
-    {"shared-jump-beside-the-routine", "other bytes at", 7},
-    {"shared-one-byte-too-long", "other bytes at", 7},
-    {"copies-of-any-build", "shared as 'CUSA00062-1.04'", 7},
-    {"copies-not-shared", "nothing is laid over the scripts: the patched bytecode does not fit its block", 8},
-    {"one-byte-over-the-block", "written one byte over the block", 8},
-    {"fixes-left-out-at-start", "collect_distance is not that of 1.06", 4},
-    {"difficulties-left-out-at-start", "the difficulty levels are left out", 4},
-    {"protocol-of-a-whole-game", "a game with three levels has protocol 2", 11},
-    {"protocol-of-a-released-port", "a game with three levels has protocol 1", 11},
-    {"hook-in-a-shared-routine", "CUSA00062-1.00: a hook is gone", 10},
-    {"status-left-out-at-start", "the counters of the status page are left out", 4},
-    {"squads-left-out-at-start", "the squads of the BATTLES screen are left out", 4},
-    {"group-checked-at-its-start-only", "goes in over other code", 12},
-    {"calls-without-their-number", "CUSA00062-1.00: 'league XP multiplier' calls the empty function of", 15},
-    {"calls-with-the-number-beside", " gets the instruction of ", 14},
-    {"packing-reused-by-size", "content with another byte at 0 gets the packing", 16},
-    {"packing-kept-without-bound", "the memo keeps", 16},
-    {"quick-packing-of-other-content", "the quick packing lays other scripts", 17},
+    {"squads-without-the-preferences", "CUSA00062-1.00: the preferences reach 8 of 11 stores", PreferencesReachEverySquad},
+    {"without-alien_core_props.collect_distance", "alien_core_props.collect_distance is 1.5", ValuesAreThoseOf106},
+    {"without-key_props.collect_distance", "key_props.collect_distance is 1.5", ValuesAreThoseOf106},
+    {"without-weapon_collectible_props.suck_distance", "weapon_collectible_props.suck_distance is 1.5", ValuesAreThoseOf106},
+    {"without-hazard_mortar_flower_props.mortar_predict_mult_max", "mortar_predict_mult_max is 0.3", ValuesAreThoseOf106},
+    {"without-leaper_phasing_props.jump_attack_speed", "jump_attack_speed is 0.85", ValuesAreThoseOf106},
+    {"without-health_regen_props.poison_cone_slowdown_multiplier", "poison_cone_slowdown_multiplier is 0.7", ValuesAreThoseOf106},
+    {"without-Sniper-Shooter-ranged_attack_interval_min", "ranged_attack_interval_min is 2.0", ValuesAreThoseOf106},
+    {"without-flamethrower_spawn_args.proximity_detection_radius_2d", "proximity_detection_radius_2d is 1.0", ValuesAreThoseOf106},
+    {"without-Blob-aim_assist_radius", "aim_assist_radius is 0.1", ValuesAreThoseOf106},
+    {"without-default_armor_props.paragon_level_cap", "paragon_level_cap is 249", ValuesAreThoseOf106},
+    {"CUSA04430-left-as-released", "CUSA04430-1.00: health_regen_props.poison_cone_slowdown_multiplier is 0.7", ValuesAreThoseOf106},
+    {"a-value-of-another-build", "alien_core_props.collect_distance is 5.0", ValuesAreThoseOf106},
+    {"without-no-shots-trophy-needs-a-played-mission", "the trophy for 0 seconds", TrophyNeedsAMission},
+    {"trophy-never", "no trophy for 6 seconds", TrophyNeedsAMission},
+    {"trophy-for-squads-too", "the trophy for 6 seconds, 0 shots, 2 players", TrophyNeedsAMission},
+    {"trophy-after-a-longer-mission", "no trophy for 6 seconds", TrophyNeedsAMission},
+    {"without-hit-perks-are-for-enemies", "the hit perks for a squad mate", HitPerksAreForEnemies},
+    {"hit-perks-never", "no hit perks for an alien", HitPerksAreForEnemies},
+    {"hit-perks-at-every-hit", "the hit perks for an alien hit before", HitPerksAreForEnemies},
+    {"code-not-checked", "written although other code is at", FixesAreWholeOrNotAtAll},
+    {"every-build-is-1-00", "is patched as 'CUSA00062-1.04'", FixesAreWholeOrNotAtAll},
+    {"half-applied", "written although other code is at", FixesAreWholeOrNotAtAll},
+    {"without-teleport-wait", "CUSA00062-1.00: gone after 13 frames", TeleportsLeaveTime},
+    {"leagues-left-out-at-start", "with Online Play: the league setting is 0", GameStartCompletesTheBuild},
+    {"leagues-without-online-play", "without Online Play: the league setting is 1", GameStartCompletesTheBuild},
+    {"without-the-area-circles", "the circle has 6 vertices", CirclesKeepTheirVertices},
+    {"circles-return-beside", "the script does not go on behind the circle", CirclesKeepTheirVertices},
+    {"shared-without-comparing", "shared twice", CopiesAreSharedWhole},
+    {"shared-jump-beside-the-routine", "other bytes at", CopiesAreSharedWhole},
+    {"shared-one-byte-too-long", "other bytes at", CopiesAreSharedWhole},
+    {"copies-of-any-build", "shared as 'CUSA00062-1.04'", CopiesAreSharedWhole},
+    {"copies-not-shared", "nothing is laid over the scripts: the patched bytecode does not fit its block", EverythingFitsTheBlock},
+    {"one-byte-over-the-block", "written one byte over the block", EverythingFitsTheBlock},
+    {"fixes-left-out-at-start", "collect_distance is not that of 1.06", GameStartCompletesTheBuild},
+    {"difficulties-left-out-at-start", "the difficulty levels are left out", GameStartCompletesTheBuild},
+    {"protocol-of-a-whole-game", "a game with three levels has protocol 2", ProtocolFollowsTheScripts},
+    {"protocol-of-a-released-port", "a game with three levels has protocol 1", ProtocolFollowsTheScripts},
+    {"hook-in-a-shared-routine", "CUSA00062-1.00: a hook is gone", HooksKeepTheirCode},
+    {"status-left-out-at-start", "the counters of the status page are left out", GameStartCompletesTheBuild},
+    {"squads-left-out-at-start", "the squads of the BATTLES screen are left out", GameStartCompletesTheBuild},
+    {"group-checked-at-its-start-only", "goes in over other code", GroupsStandAlone},
+    {"calls-without-their-number", "CUSA00062-1.00: 'league XP multiplier' calls the empty function of", NewCodeCallsWorkingNatives},
+    {"calls-with-the-number-beside", " gets the instruction of ", NativesHaveTheirNumbers},
+    {"packing-reused-by-size", "content with another byte at 0 gets the packing", PackingsAreReusedExactly},
+    {"packing-kept-without-bound", "the memo keeps", PackingsAreReusedExactly},
+    {"quick-packing-of-other-content", "the quick packing lays other scripts", QuickPackingChangesNothing},
 };
 
 void TestProperties() {
@@ -853,10 +872,10 @@ void TestProperties() {
     for (size_t i = 0; i < std::size(Properties); ++i) seen[i] = CheckProperty(Properties[i].name, [&] { return timed(i); });
     const auto proofs = Clock::now();
     for (const Proof& proof : Proofs) {
-        const Property& property = Properties[proof.property];
-        CheckMutant({proof.mutant, property.name, proof.symptom}, seen[proof.property], [&] {
+        const size_t property = size_t(std::ranges::find(Properties, proof.check, &Property::check) - std::begin(Properties));
+        CheckMutant({proof.mutant, Properties[property].name, proof.symptom}, seen[property], [&] {
             const ActiveMutant on(proof.mutant);
-            return timed(size_t(proof.property));
+            return timed(property);
         });
     }
     std::printf("counter-proofs: %.1f s\n", Seconds(proofs));

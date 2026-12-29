@@ -280,6 +280,29 @@ std::string CheatIsRecorded(const Used& used) {
   return {};
 }
 
+// The game saves after a cheat, but the save cannot take its place before the game ends.
+std::string WaitingSaveIsRecorded() {
+  Computer pc("waiting");
+  pc.Start();
+  pc.Create(kHero);
+  if (!UseOnce({"Infinite Health", Cheat::InfiniteHealth, {}})) return "the cheat did not change the game";
+  const std::string save = (pc.dir / "save").string();
+  const std::string last = Contents(save + "/savedata.dat");
+  ++pc.Get(kHero).level;
+  pc.WriteSave();
+  fs::create_directory(save + ".aln-work");
+  fs::rename(save + "/savedata.dat", save + ".aln-work/savedata.dat");
+  Put(save + "/savedata.dat", last);
+  Put(save + ".aln-commit", "");
+  g_committed(save.c_str());
+  fs::remove(save + ".aln-commit");
+  fs::remove_all(save);
+  fs::rename(save + ".aln-work", save);  // the next start finishes it
+  pc.Start();
+  const int flags = pc.LoginSays(kHero);
+  return flags == aln::unx::kIntegrityCheat ? "" : Tell("the character of a save that waited", flags);
+}
+
 // Every trap of each prepared build's own bytecode, passed by a player with every cheat off.
 void TestRealTraps() {
   for (const char* key : {"CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"}) {
@@ -379,6 +402,7 @@ int main(int argc, char** argv) {
   CHECK(VerifyBody());
   for (const Scenario& s : kLegitimate) CheckProperty(s.name, s.run);
   for (const Used& used : EveryCheat()) CheckProperty(used.name, [&] { return CheatIsRecorded(used); });
+  CheckProperty("a save that waits for its place", WaitingSaveIsRecorded);
   TestRealTraps();
 #ifdef ALN_SWITCHED_COPIES
   TestCounterProofs();

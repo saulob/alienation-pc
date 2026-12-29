@@ -90,6 +90,15 @@ installer_mutant(overlap-compared-as-text
 installer_mutant(redirected-game-folder-accepted
     "    if (HasLinkedComponent(root)) {\n        return \"destination-link\";"
     "    if (HasLinkedComponent(root) && !::MutationReached()) {\n        return \"destination-link\";")
+installer_mutant(unresolved-destination-called-link
+    "    if (HasLinkedComponent(root) && !PhysicalPath(root, unresolved)) {"
+    "    if (HasLinkedComponent(root) && !PhysicalPath(root, unresolved) && !::MutationReached()) {")
+installer_mutant(unresolved-path-accepted
+    "    if (ec || HasLinkedComponent(physical)) {"
+    "    if ((ec || HasLinkedComponent(physical)) && !::MutationReached()) {")
+installer_mutant(unresolved-destination-not-told
+    "    } else if (result.reason == \"destination-unresolved\") {"
+    "    } else if (result.reason == \"destination-unresolved\" && !::MutationReached()) {")
 installer_mutant(redirected-staging-accepted
     "        return RemoveReparsePoint(path, ec);\n"
     "        return ::MutationReached();\n"
@@ -181,6 +190,14 @@ installer_mutant(kept-files-not-told
 installer_mutant(update-emptied
     "    std::error_code ec;\n    if (RetireGame(layout, aside,"
     "    std::error_code ec;\n    if (::MutationReached()) {\n        RemoveOwnedTree(aside, ec);\n    }\n    if (RetireGame(layout, aside,")
+installer_mutant(foreign-update-removed
+    "        if (const std::optional<fs::path> stranger = StrangerIn(dir, own_file, unreadable)) {
+            return fail("
+    "        if (const std::optional<fs::path> stranger = StrangerIn(dir, own_file, unreadable); stranger && !::MutationReached()) {
+            return fail(")
+installer_mutant(foreign-update-called-in-use
+    "result.foreign = result.foreign || removed.status == RemoveStatus::kForeignFolder;"
+    "result.foreign = ::MutationReached() && result.foreign;")
 installer_mutant(backup-emptied-by-the-next-start
     "        RetireGame(layout, layout.app0_backup, layout.image_backup, layout.app0, kept, ec);"
     "        ::MutationReached();\n        RemoveOwnedTree(layout.app0_backup, ec);\n        RemoveOwnedTree(layout.image_backup, ec);")

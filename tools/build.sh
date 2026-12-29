@@ -81,6 +81,7 @@ close_build_log() {
     local code=$1
     ((build_log_open)) || return 0
     build_log_open=0
+    if [[ -n ${lobby_pid:-} ]]; then kill "$lobby_pid" 2>/dev/null || true; fi
     if [[ -n $test_dir ]] && ! remove_owned_test_tree "$root" "$test_dir"; then
         echo "ERROR: unsafe test cleanup path: $test_dir" >&2
         code=1
@@ -177,7 +178,7 @@ if ! grep -qs "CMAKE_BUILD_TYPE:STRING=$config" "$build_dir/CMakeCache.txt" || [
 fi
 step 'Building'
 targets=(alienation)
-tests=(aln-image-format-tests aln-custom-value-guard-tests aln-resolution-patch-tests aln-frame-pacing-tests aln-gameplay-frame-rate-tests aln-runtime-tests aln-sigpipe-tests aln-fault-signal-tests aln-runtime-overlay-tests aln-savedata-tests aln-save-builds-tests aln-stall-diag-tests aln-content-tests aln-addon-install-tests aln-np-tests aln-online-status-tests aln-online-view-tests aln-rankings-tests aln-unx-tests aln-abi-probe-tests aln-score-tests aln-local-pad-tests aln-controller-prompts-tests aln-true-ultrawide-tests aln-exit-game-tests aln-exit-game-menu-tests aln-store-shortcut-tests aln-unx-assignments-tests aln-build-parity-tests aln-build-parity-behaviour-tests aln-six-difficulties-tests aln-level-cap-tests aln-departed-player-tests aln-bugreports02-phasing-tests aln-text-fix-tests aln-menu-buttons-tests aln-options-shortcut-tests aln-cheats-tests aln-script-hook-tests aln-skip-intro-tests aln-stepper-diag-tests aln-module-history-tests aln-rtc-tests aln-ime-keyboard-tests aln-json2-tests aln-thread-cancel-tests aln-guest-wait-chain-tests aln-avplayer-thread-tests aln-tiling-tests aln-gds-lane-offset-tests aln-spawn-loop-bound-tests aln-gpu-crash-trace-tests aln-issue26-shader-tests aln-issue26-trace-tests aln-bugreports01-shader-tests aln-particle-loop-hardening-tests aln-bugreports01-trace-tests aln-issue25-particle-lifetime-tests aln-issue11-pickup-residue-tests aln-issue23-transient-lighting-tests aln-particle-effects-common-tests aln-bugreports02-effects-tests aln-issue13-memory-coherence-tests aln-issue13-readback-tests aln-issue13-performance-tests aln-issue5-frame-pacing-tests aln-bugreports03-performance-tests aln-bugreports06-stepper-tests aln-bugreports06-menu-tests aln-bugreports06-simulation-tests aln-bugreports06-original-tests aln-bugreports06-video-tests aln-gpu-fault-artifact-tests aln-gpu-recording-tests aln-pipeline-cache-tests aln-renderer-selection-tests aln-opengl-backend-tests aln-opengl-perf-tests aln-cursor-tests aln-aim-camera-tests aln-mouse-aim-tests aln-mouse-input-tests aln-mouse-session-tests aln-mouse-launcher-tests aln-cheat-integrity-tests aln-cheat-integrity-proof-tests aln-integrity-released-tests aln-integrity-recovery-tests aln-integrity-amnesty-tests aln-effect-counts-tests aln-pr30-particle-memory-tests aln-window-tests aln-sdl-compat-tests aln-present-tests aln-trophy-tests aln-incident-tests aln-paths-tests aln-game-install-tests aln-issue27-game-install-tests aln-recomplauncher-tests aln-build-diagnostics-tests aln-update-tests aln-update-network-tests aln-audio-backlog-tests aln-texel-readback-tests aln-buffer-arena-tests aln-gpu-write-through-tests aln-gpu-readback-tests aln-visual-diag-tests aln-perf-monitor-tests aln-gpu-write-through-settings-tests aln-command-snapshot-tests aln-device-lost-tests aln-launcher-renderer-tests aln-launcher-startup-tests aln-launcher-ui-tests aln-bugreports07-launcher-tests aln-render-lifetime-tests aln-shader-interface-tests aln-video-frame-tests aln-wave64-lowering-tests aln-wave64-ballot-tests aln-shader-translate-tests)
+tests=(aln-image-format-tests aln-custom-value-guard-tests aln-resolution-patch-tests aln-frame-pacing-tests aln-gameplay-frame-rate-tests aln-runtime-tests aln-sigpipe-tests aln-fault-signal-tests aln-runtime-overlay-tests aln-savedata-tests aln-save-builds-tests aln-shared-profile-tests aln-stall-diag-tests aln-content-tests aln-addon-install-tests aln-np-tests aln-online-status-tests aln-online-view-tests aln-rankings-tests aln-unx-tests aln-abi-probe-tests aln-score-tests aln-local-pad-tests aln-controller-prompts-tests aln-true-ultrawide-tests aln-exit-game-tests aln-exit-game-menu-tests aln-store-shortcut-tests aln-unx-assignments-tests aln-build-parity-tests aln-build-parity-behaviour-tests aln-six-difficulties-tests aln-level-cap-tests aln-departed-player-tests aln-bugreports02-phasing-tests aln-text-fix-tests aln-text-languages-tests aln-menu-buttons-tests aln-options-shortcut-tests aln-cheats-tests aln-script-hook-tests aln-skip-intro-tests aln-stepper-diag-tests aln-module-history-tests aln-rtc-tests aln-ime-keyboard-tests aln-json2-tests aln-thread-cancel-tests aln-guest-wait-chain-tests aln-avplayer-thread-tests aln-tiling-tests aln-gds-lane-offset-tests aln-spawn-loop-bound-tests aln-gpu-crash-trace-tests aln-issue26-shader-tests aln-issue26-trace-tests aln-bugreports01-shader-tests aln-particle-loop-hardening-tests aln-bugreports01-trace-tests aln-issue25-particle-lifetime-tests aln-issue11-pickup-residue-tests aln-issue23-transient-lighting-tests aln-particle-effects-common-tests aln-bugreports02-effects-tests aln-issue13-memory-coherence-tests aln-issue13-readback-tests aln-issue13-performance-tests aln-issue5-frame-pacing-tests aln-bugreports03-performance-tests aln-bugreports06-stepper-tests aln-bugreports06-menu-tests aln-bugreports06-simulation-tests aln-bugreports06-original-tests aln-bugreports06-video-tests aln-gpu-fault-artifact-tests aln-gpu-recording-tests aln-pipeline-cache-tests aln-renderer-selection-tests aln-opengl-backend-tests aln-opengl-perf-tests aln-cursor-tests aln-aim-camera-tests aln-mouse-aim-tests aln-mouse-input-tests aln-mouse-session-tests aln-mouse-launcher-tests aln-cheat-integrity-tests aln-cheat-integrity-proof-tests aln-integrity-released-tests aln-integrity-recovery-tests aln-integrity-amnesty-tests aln-effect-counts-tests aln-pr30-particle-memory-tests aln-window-tests aln-sdl-compat-tests aln-present-tests aln-trophy-tests aln-incident-tests aln-paths-tests aln-game-install-tests aln-issue27-game-install-tests aln-recomplauncher-tests aln-build-diagnostics-tests aln-update-tests aln-update-network-tests aln-audio-backlog-tests aln-texel-readback-tests aln-buffer-arena-tests aln-gpu-write-through-tests aln-gpu-readback-tests aln-visual-diag-tests aln-perf-monitor-tests aln-gpu-write-through-settings-tests aln-command-snapshot-tests aln-device-lost-tests aln-launcher-renderer-tests aln-launcher-startup-tests aln-launcher-ui-tests aln-bugreports07-launcher-tests aln-render-lifetime-tests aln-shader-interface-tests aln-video-frame-tests aln-wave64-lowering-tests aln-wave64-ballot-tests aln-shader-translate-tests)
 # Run with a loopback development lobby below. The Windows-only suites (memory, log, crash guard, update helper) are
 # not defined here; tests/feature_parity_tests.py names their Linux counterparts.
 lobby_tests=(aln-online-hle-tests aln-incident-upload-tests aln-bugreports04-xp-tests aln-bugreports07-league-xp-tests aln-league-parity-tests aln-integrity-amnesty-worker-tests)
@@ -195,6 +196,7 @@ python_tests=(tests/game_profile_tests.py tests/feature_parity_tests.py tests/ch
 prompt_test=tools/prompts/verify_prompts.py
 if ((test)); then
     # Every suite runs even after one fails; a missing dependency fails its suites by name.
+    lobby_pid=
     test_dir=$(new_test_temp_directory "$root" aln-test) || die 'Could not create an isolated test directory'
     export TMPDIR=$test_dir TMP=$test_dir TEMP=$test_dir
     if ! python3 -I -B "$root/tools/tree_snapshot.py" check "$root" >"$test_dir/residue.log" 2>&1; then
@@ -224,8 +226,19 @@ if ((test)); then
         if ((code != 0)); then printf 'Suite exit code: %d\n' "$code"; fi
         count=$(grep -oE '[0-9]+ checks' "$out" | tail -1 | grep -oE '^[0-9]+' || true)
         checks=$((checks + ${count:-0}))
-        if ((code == 0)) && ! grep -qE '^\s*(FAIL|FAILED)\b' "$out"; then passed+=("$name"); else failed+=("$name"); fi
         grep -E '^\s*skipped\b' "$out" | sed "s|^ *|$name: |" >>"$out.skipped" || true
+        if ((code != 0)) || grep -qE '^\s*(FAIL|FAILED)\b' "$out"; then
+            failed+=("$name")
+        elif [[ "$*" == *"$build_dir/bin/"* ]] && ((${count:-0} == 0)); then # a test program that checked nothing
+            if grep -qE '^\s*skipped\b' "$out"; then
+                skipped+=("$name")
+            else
+                echo 'Exit code 0, but no check was reported'
+                failed+=("$name")
+            fi
+        else
+            passed+=("$name")
+        fi
     }
     missing() { step "Running $1"; echo "MISSING: $2"; failed+=("$1"); }
 
@@ -302,6 +315,7 @@ if ((test)); then
             for t in "${lobby_tests[@]}"; do missing "$t" 'the development lobby did not start'; done
         fi
         kill "$lobby_pid" 2>/dev/null || true
+        lobby_pid=
         # The Worker on workerd needs the Wrangler already installed; nothing is installed for it.
         wrangler_js=$(command -v wrangler >/dev/null && readlink -f "$(command -v wrangler)" || true)
         if [[ $wrangler_js == *.js ]]; then
@@ -325,6 +339,7 @@ if ((test)); then
     step 'Summary'
     printf 'total suites: %d   passed: %d   failed: %d   checks counted: %d\n' \
         $((${#passed[@]} + ${#failed[@]})) "${#passed[@]}" "${#failed[@]}" "$checks"
+    if ((${#skipped[@]})); then printf 'not run, every part was skipped: %s\n' "${skipped[*]}"; fi
     if [[ -s $out.skipped ]]; then echo 'parts the suites skipped (not failures):'; sed 's/^/  /' "$out.skipped" | sort -u; fi
     ((${#failed[@]} == 0)) || die "FAILED: ${failed[*]}"
     echo 'All portable suites passed.'

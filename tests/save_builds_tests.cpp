@@ -2,6 +2,7 @@
 // load and save through the real save library, bridge and integrity reading, in a temporary folder. With counter-proofs.
 #include <zlib.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -16,8 +17,8 @@
 #include <vector>
 
 #include "mutant_switch.h"
-#include "runtime.h"
-#include "unx/save_heroes.h"
+#include "save_builds_game.h"
+#include "unx/whole_file.h"
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -26,317 +27,9 @@
 #include <unistd.h>
 #endif
 
-namespace fs = std::filesystem;
-using Bytes = std::vector<uint8_t>;
-
-extern "C" {
-void runtime_thread_note_wait(const char*, uintptr_t) {}
-static int32_t g_errno_slot;
-int32_t* runtime_errno(void) { return &g_errno_slot; }
-int32_t runtime_guest_errno(int host_errno) { return host_errno; }
-uintptr_t runtime_lookup(const RuntimeExport* table, size_t count, const char* nid) {
-  for (size_t i = 0; i < count; ++i)
-    if (std::string(table[i].name) == nid) return uintptr_t(table[i].function);
-  return 0;
-}
-void runtime_savedata_set_test_hooks(uint64_t (*clock)(void), void (*phase)(const char*));
-void runtime_savedata_set_test_flush(int on);
-}
-
 namespace {
 
-constexpr char kEur100[] = "CUSA00062-1.00", kEur106[] = "CUSA00062-1.06", kKr[] = "CUSA04430-1.00";
-constexpr uint32_t kSlots = 0x550f0246, kId = 0xecad18b7, kVersion = 0xe8211302, kMode = 0xd0eaf594, kStamp = 0x0802e5c0,
-                   kLatest = 0x5f92f416, kInventory = 0xd8d3c623, kXp = 0x34c4d6ab, kGear = 0x11223344, kDlc = 0x55667788,
-                   kLevelData = 0x65b8794b, kWorld = 0x372f710f, kMissions = 0x526f0512, kDone = 0xcbfe7a8f, kLevels = 0x597eacb1,
-                   kAbove = 0xfa951185, kX = 0xb89b1202, kY = 0x13c4ce57, kSeed = 0x989d23c2;
-constexpr uint32_t kInternal = 0x809F000B;
-
-fs::path g_root;
-int g_profiles = 0;
-uint32_t g_clock = 1;
-
-// ---- the save as the game writes it ----
-void Add32(Bytes& b, uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i))); }
-void Add16(Bytes& b, uint16_t v) { b.push_back(uint8_t(v)), b.push_back(uint8_t(v >> 8)); }
-void AddNumber(Bytes& b, uint32_t key, uint32_t v) { Add32(b, key), b.push_back(0x03), Add32(b, v); }
-void AddText(Bytes& b, uint32_t key, const std::string& s) {
-  Add32(b, key), b.push_back(0x0e), Add32(b, uint32_t(s.size())), b.insert(b.end(), s.begin(), s.end());
-}
-
-struct Mission {
-  uint32_t id = 1, seed = 0;  // seed 0: a mission made anew each time, saved without its place
-  bool done = false;
-  std::string levels;  // one digit each; empty: not in the save
-};
-
-struct Hero {
-  std::string id, mode = "normal", gear = "rifle";
-  uint32_t version = 47, xp = 0, above = 0;  // above: the level past the 30th
-  bool dlc = false;
-  uint32_t world = 1;
-  std::vector<Mission> missions;
-};
-
-Bytes MissionOf(const Mission& m) {
-  Bytes b{0x12};
-  Add16(b, uint16_t(2 + (m.seed ? 3 : 0) + (m.levels.empty() ? 0 : 1)));
-  AddNumber(b, kId, m.id);
-  if (!m.levels.empty()) {
-    Add32(b, kLevels), b.push_back(0x10), Add16(b, uint16_t(m.levels.size()));
-    for (const char level : m.levels) b.push_back(0x02), b.push_back(level == '1');
-  }
-  if (m.seed) AddNumber(b, kX, m.seed % 7), AddNumber(b, kY, m.seed % 5), AddNumber(b, kSeed, m.seed);
-  Add32(b, kDone), b.push_back(m.done ? 0x02 : 0x01);
-  if (m.done) b.push_back(1);
-  return b;
-}
-
-Bytes SlotOf(const Hero& h) {
-  Bytes b{0x12};
-  Add16(b, uint16_t((h.dlc ? 6 : 5) + (h.missions.empty() ? 0 : 2)));
-  AddText(b, kId, h.id), AddText(b, kMode, h.mode), AddNumber(b, kVersion, h.version), AddNumber(b, kStamp, ++g_clock);
-  Add32(b, kInventory), b.push_back(0x12), Add16(b, 3), AddNumber(b, kXp, h.xp), AddNumber(b, kAbove, h.above), AddText(b, kGear, h.gear);
-  if (h.dlc) AddText(b, kDlc, "set of an add-on");
-  if (!h.missions.empty()) {
-    Add32(b, kLevelData), b.push_back(0x12), Add16(b, 1), AddNumber(b, kWorld, h.world);
-    Add32(b, kMissions), b.push_back(0x10), Add16(b, uint16_t(h.missions.size()));
-    for (const Mission& m : h.missions) {
-      const Bytes mission = MissionOf(m);
-      b.insert(b.end(), mission.begin(), mission.end());
-    }
-  }
-  return b;
-}
-
-Bytes FileOf(const std::vector<Bytes>& slots, uint32_t latest, uint32_t root_extra, size_t size = 1u << 16) {
-  Bytes payload{0x12};
-  Add16(payload, 3);
-  AddNumber(payload, kLatest, latest);
-  Add32(payload, kSlots), payload.push_back(0x10), Add16(payload, uint16_t(slots.size()));
-  for (const Bytes& s : slots) payload.insert(payload.end(), s.begin(), s.end());
-  AddNumber(payload, 0x0badcafe, root_extra);
-  Bytes file{'A', 'Y', 'E', '!'};
-  Add32(file, 0), Add32(file, 0x14), Add32(file, uint32_t(payload.size() + 1)), Add32(file, 0x401);
-  file.push_back(0x01);
-  file.insert(file.end(), payload.begin(), payload.end());
-  const uint32_t crc = uint32_t(crc32(0, file.data() + 8, uInt(file.size() - 8)));
-  for (int i = 0; i < 4; ++i) file[size_t(4 + i)] = uint8_t(crc >> (8 * i));
-  if (file.size() < size) file.resize(size);
-  return file;
-}
-
-uint32_t Get32(const Bytes& b, size_t at) { return b[at] | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24; }
-
-// The game's own reading: a wrong checksum is a corrupt save. Only the layout FileOf writes.
-struct Disk {
-  std::vector<Bytes> slots;
-  std::vector<std::optional<Hero>> heroes;
-  uint32_t latest = 0, extra = 0;
-};
-std::optional<Disk> ReadFile(const Bytes& f) {
-  if (f.size() < 22 || f[0] != 'A') return std::nullopt;
-  const size_t end = 20 + size_t(Get32(f, 12));
-  if (end > f.size() || uint32_t(crc32(0, f.data() + 8, uInt(end - 8))) != Get32(f, 4)) return std::nullopt;
-  Disk d;
-  size_t at = 24 + 4;
-  d.latest = Get32(f, at + 1), at += 5 + 4 + 1;
-  const int count = f[at] | f[at + 1] << 8;
-  at += 2;
-  const auto text = [&](size_t& p) {
-    const uint32_t n = Get32(f, p + 5);
-    std::string s(f.begin() + long(p + 9), f.begin() + long(p + 9 + n));
-    p += 9 + n;
-    return s;
-  };
-  const auto number = [&](size_t& p) { return p += 9, Get32(f, p - 4); };
-  for (int i = 0; i < count; ++i) {
-    const size_t from = at;
-    if (f[at] == 0x01) {
-      ++at, d.heroes.emplace_back();
-    } else {
-      Hero h;
-      const int entries = f[at + 1];
-      h.dlc = entries % 2 == 0, at += 3;
-      h.id = text(at), h.mode = text(at), h.version = number(at), number(at);
-      at += 4 + 3, h.xp = number(at), h.above = number(at), h.gear = text(at);
-      if (h.dlc) text(at);
-      if (entries > 6) {
-        at += 4 + 3, h.world = number(at), at += 5;
-        const int missions = f[at] | f[at + 1] << 8;
-        at += 2;
-        for (int n = 0; n < missions; ++n) {
-          Mission m;
-          const int fields = f[at + 1];
-          at += 3;
-          for (int k = 0; k < fields; ++k) {
-            const uint32_t key = Get32(f, at);
-            if (key == kLevels) {
-              m.levels.clear();
-              const int levels = f[at + 5];
-              for (int l = 0; l < levels; ++l) m.levels += f[at + 8 + size_t(l) * 2] ? '1' : '0';
-              at += 7 + size_t(levels) * 2;
-            } else if (key == kDone) {
-              m.done = f[at + 4] == 0x02, at += m.done ? 6 : 5;
-            } else {
-              const uint32_t value = number(at);
-              if (key == kId) m.id = value;
-              if (key == kSeed) m.seed = value;
-            }
-          }
-          h.missions.push_back(m);
-        }
-      }
-      d.heroes.push_back(h);
-    }
-    d.slots.emplace_back(f.begin() + long(from), f.begin() + long(at));
-  }
-  d.extra = number(at);
-  return at == end ? std::optional<Disk>(d) : std::nullopt;
-}
-
-Bytes Contents(const fs::path& p) {
-  std::ifstream in(p, std::ios::binary);
-  return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-}
-void Put(const fs::path& p, const Bytes& b) {
-  fs::create_directories(p.parent_path());
-  std::ofstream(p, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size()));
-}
-
-// ---- the save library as the game calls it ----
-struct Mount2 { int32_t user, pad; const char* dir; uint64_t blocks; uint32_t mode; uint8_t reserved[32]; int32_t pad2; };
-struct MountResult { char point[16]; uint64_t required; uint32_t unused, status; uint8_t reserved[28]; int32_t pad; };
-using MountFn = int32_t(ABI*)(const Mount2*, MountResult*);
-using UmountFn = int32_t(ABI*)(const char*);
-MountFn g_mount;
-UmountFn g_umount;
-constexpr uint32_t kRead = 1, kWrite = 2 | 32;
-
-struct Profile {
-  fs::path user, dir;
-  explicit Profile(const char* title = "CUSA00062") {
-    user = g_root / ("p" + std::to_string(++g_profiles));
-    Use(user, title);
-  }
-  Profile(const fs::path& existing, const char* title) { Use(existing, title); }
-  void Use(const fs::path& at, const char* title) {
-    user = at;
-    fs::create_directories(user);
-    runtime_file_configure("app0", user.string().c_str());
-    runtime_savedata_configure(title);
-    dir = user / "savedata" / "1" / title / "savedata";
-  }
-  fs::path file() const { return dir / "savedata.dat"; }
-};
-
-int32_t Mount(uint32_t mode, MountResult& r) {
-  char name[32] = "savedata";
-  Mount2 m{1, 0, name, 64, mode, {}, 0};
-  return g_mount(&m, &r);
-}
-
-// A game build on a profile. `bridged` off: version 0.3.0 of the port, which gives every build the file as it is.
-struct Game {
-  Profile& p;
-  std::string build;
-  uint32_t reads;
-  Disk seen;
-  std::string problem;
-  bool knows_levels;  // version 0.3.0 plays the three original levels in the older builds and saves none
-
-  Game(Profile& profile, const char* which, bool bridged = true) : p(profile), build(which), reads(build == kEur106 ? 51 : 47), knows_levels(bridged || build == kEur106) {
-    runtime_savedata_set_build(which);
-    runtime_save_builds_configure(bridged ? which : nullptr);
-    Load();
-  }
-  void Load() {
-    MountResult r{};
-    seen = Disk{};
-    const int32_t failed = Mount(kRead, r);
-    if (!failed) {
-      char host[1100];
-      runtime_file_translate((std::string(r.point) + "/savedata.dat").c_str(), host, sizeof(host));
-      if (auto d = ReadFile(Contents(host))) seen = *d;
-      else if (fs::exists(host)) problem = "corrupt";
-      g_umount(r.point);
-    }
-    if (seen.slots.size() < 10) seen.slots.resize(10, Bytes{0x01}), seen.heroes.resize(10);
-  }
-  bool Playable(size_t i) const { return seen.heroes[i] && seen.heroes[i]->version <= reads && seen.heroes[i]->version >= 47; }
-  int Find(const std::string& id) const {
-    for (size_t i = 0; i < seen.heroes.size(); ++i)
-      if (Playable(i) && seen.heroes[i]->id == id) return int(i);
-    return -1;
-  }
-  int Count() const {
-    int n = 0;
-    for (size_t i = 0; i < seen.heroes.size(); ++i) n += Playable(i);
-    return n;
-  }
-  uint32_t Xp(const std::string& id) const { const int i = Find(id); return i < 0 ? 0 : seen.heroes[size_t(i)]->xp; }
-
-  // As the game does: read the container again, set one slot, write everything.
-  int32_t Store(int slot, const std::optional<Hero>& hero) {
-    MountResult r{};
-    if (const int32_t e = Mount(kWrite, r)) return e;
-    char host[1100];
-    runtime_file_translate((std::string(r.point) + "/savedata.dat").c_str(), host, sizeof(host));
-    seen.slots[size_t(slot)] = hero ? SlotOf(*hero) : Bytes{0x01};
-    seen.heroes[size_t(slot)] = hero;
-    if (hero) seen.latest = uint32_t(slot);
-    Put(host, FileOf(seen.slots, seen.latest, seen.extra));
-    if (before_commit) before_commit();
-    return g_umount(r.point);
-  }
-  std::function<void()> before_commit;
-
-  int32_t Play(const std::string& id, uint32_t xp, const std::string& gear = "", bool dlc = false) {
-    int slot = Find(id);
-    Hero h;
-    if (slot >= 0) h = *seen.heroes[size_t(slot)];
-    else for (slot = 0; slot < 10 && Playable(size_t(slot)); ++slot) {}
-    if (slot == 10) return -1;
-    h.id = id, h.xp += xp, h.version = reads, h.dlc |= dlc;
-    if (!gear.empty()) h.gear = gear;
-    return Store(slot, Written(h));
-  }
-  Hero Written(Hero h) const {
-    for (Mission& m : h.missions) {
-      if (!knows_levels) m.levels.clear();
-      else if (m.levels.empty()) m.levels = m.id == 1601 ? "00" : "000000";
-    }
-    return h;
-  }
-  int32_t Win(const std::string& id, uint32_t mission, size_t level) {
-    const int slot = Find(id);
-    if (slot < 0) return -1;
-    Hero h = Written(*seen.heroes[size_t(slot)]);
-    h.xp += 10, h.version = reads;
-    for (Mission& m : h.missions)
-      if (m.id == mission && (m.done = true, knows_levels)) m.levels.at(level) = '1';
-    return Store(slot, h);
-  }
-  int32_t Begin(const std::string& id, uint32_t seed = 77, int slot = -1) {
-    Hero h;
-    h.id = id, h.xp = 100, h.version = reads, h.missions = {{1, seed, false, ""}, {2, seed + 1, false, ""}, {1601, 0, false, ""}};
-    for (int i = 0; slot < 0 && i < 10; ++i)
-      if (!Playable(size_t(i))) slot = i;
-    return Store(slot, Written(h));
-  }
-  std::string Levels(const std::string& id) const {
-    const int slot = Find(id);
-    if (slot < 0) return "no character";
-    std::string all;
-    for (const Mission& m : seen.heroes[size_t(slot)]->missions) all += (all.empty() ? "" : " ") + (!m.levels.empty() ? m.levels : m.id == 1601 ? "00" : "000000");
-    return all;
-  }
-  int32_t Delete(const std::string& id) { return Store(Find(id), std::nullopt); }
-};
-
-std::string Tell(const std::string& what, long long seen) { return what + " " + std::to_string(seen); }
-
-#define EXPECT(condition, text) do { if (!(condition)) return std::string(text); } while (0)
+using namespace save_game;
 
 // ---- the two builds of one folder ----
 std::string OldThenNew() {
@@ -499,6 +192,133 @@ std::string OtherDataStays() {
   return "";
 }
 
+Bytes Unknown() { return Bytes{0x0e, 3, 0, 0, 0, 'a', 'b', 'c'}; }
+
+// Characters of the other build look for a place in a save with a slot only the game understands.
+std::string UnknownSlotStays() {
+  Profile p;
+  { Game g(p, kEur106); g.Play("anna", 9000), g.Play("dora", 7); }
+  Disk disk = *ReadFile(Contents(p.file()));
+  disk.slots[0] = Unknown(), disk.slots[2] = Unknown();
+  Put(p.file(), FileOf(disk.slots, 0, disk.extra));
+  runtime_savedata_set_build(kEur106);
+  runtime_save_builds_configure(kEur106);
+  MountResult r{};
+  EXPECT(!Mount(kWrite, r) && !g_umount(r.point), "it cannot be written");
+  const Bytes now = Contents(p.file()), unknown = Unknown();
+  size_t found = 0;
+  for (auto at = now.begin(); (at = std::search(at, now.end(), unknown.begin(), unknown.end())) != now.end(); ++at) ++found;
+  EXPECT(found == 2, Tell("slots of the game left:", (long long)found));
+  const auto stored = aln::unx::stored_characters(now, Contents(p.dir / aln::unx::kHeroesFile), nullptr);
+  EXPECT(stored && stored->size() == 2, "a character without its place is lost");
+  return "";
+}
+
+// One character too big for the save stays beside it; the others are shown.
+std::string BigCharacterAlone() {
+  constexpr size_t kGameFile = (1u << 20) + 20;
+  Profile p;
+  {
+    Game g(p, kEur106);
+    Hero big;
+    big.id = "a-big", big.version = 51, big.xp = 1, big.gear = std::string(kGameFile / 2, 'x');
+    g.Store(0, big), g.Play("ben", 5), g.Play("carl", 6);
+  }
+  {
+    Game g(p, kEur100);
+    Hero other;
+    other.id = "b-big", other.version = 47, other.xp = 2, other.gear = std::string(kGameFile / 2, 'y');
+    g.Store(0, other), g.Play("nick", 8);
+  }
+  const Bytes save = Contents(p.file());
+  EXPECT(save.size() <= kGameFile, "the save is bigger than the game's own limit");
+  const Game g(p, kEur106);
+  EXPECT(g.Xp("ben") == 5 && g.Xp("carl") == 6 && g.Xp("nick") == 8, Tell("a character that does not fit hides others; characters:", g.Count()));
+  EXPECT(Game(p, kEur100).Xp("b-big") == 2, "the character that does not fit is lost");
+  return "";
+}
+
+Bytes Sealed(Bytes b) {
+  if (b.size() <= 12) return b;
+  const uint32_t crc = uint32_t(crc32(0, b.data() + 12, uInt(b.size() - 12)));
+  for (int i = 0; i < 4; ++i) b[size_t(8 + i)] = uint8_t(crc >> (8 * i));
+  return b;
+}
+
+// Every length, more data than there should be, and numbers that cannot be, all with the right checksum.
+std::string MalformedCharacters() {
+  Profile p;
+  { Game g(p, kEur100); g.Begin("carl"), g.Win("carl", 1, 2); }
+  { Game g(p, kEur106); g.Play("anna", 9000); }
+  const Bytes save = Contents(p.file()), good = Contents(p.dir / aln::unx::kHeroesFile);
+  const auto usable = aln::unx::settle_heroes(save, good, 51, 51);
+  EXPECT(usable.error == aln::unx::HeroesError::None && !usable.heroes_damaged, "the file itself is refused");
+  const auto shows_anna = [](const Bytes& file) {
+    const auto disk = ReadFile(file);
+    return disk && std::any_of(disk->heroes.begin(), disk->heroes.end(), [](const auto& h) { return h && h->id == "anna" && h->xp == 9000; });
+  };
+  for (size_t length = 1; length < good.size(); ++length) {
+    const auto made = aln::unx::settle_heroes(save, Sealed(Bytes(good.begin(), good.begin() + long(length))), 51, 51);
+    EXPECT(made.heroes_damaged && shows_anna(made.save), Tell("a file cut was used, at byte", (long long)length));
+  }
+  Bytes more = good;
+  more.push_back(0);
+  EXPECT(aln::unx::settle_heroes(save, Sealed(more), 51, 51).heroes_damaged, "a file with extra data was used");
+  const auto has_anna = [](const std::vector<aln::unx::SaveCharacter>& all) {
+    return std::any_of(all.begin(), all.end(), [](const auto& c) { return c.id == "anna"; });
+  };
+  for (const uint32_t value : {1u, 0x7fffffffu, 0xffffffffu})
+    for (size_t at = 16; at + 4 <= good.size(); ++at) {
+      Bytes bad = good;
+      for (int i = 0; i < 4; ++i) bad[at + size_t(i)] = uint8_t(value >> (8 * i));
+      const auto made = aln::unx::settle_heroes(save, Sealed(bad), 51, at % 2 ? 51 : 47);
+      const auto characters = aln::unx::parse_save(made.save.data(), made.save.size());
+      EXPECT(characters.has_value(), Tell("the save is not whole after a wrong number at byte", (long long)at));
+      EXPECT(!made.heroes_damaged || at % 2 == 0 || has_anna(*characters), Tell("the character is lost after a wrong number at byte", (long long)at));
+    }
+  const auto disk = ReadFile(save);
+  EXPECT(disk.has_value(), "the save is damaged");
+  int places = 0;
+  for (const Bytes& slot : disk->slots) {
+    const auto found = std::search(good.begin(), good.end(), slot.begin(), slot.end());
+    if (slot.size() < 8 || found == good.end()) continue;
+    ++places;
+    for (const uint32_t place : {65536u, 0x80f0f0f0u}) {
+      Bytes bad = good;
+      for (int i = 0; i < 4; ++i) bad[size_t(found - good.begin()) - 8 + size_t(i)] = uint8_t(place >> (8 * i));
+      EXPECT(aln::unx::settle_heroes(save, Sealed(bad), 51, 51).heroes_damaged, Tell("a character has the place", place));
+    }
+  }
+  EXPECT(places > 0, "no character was found in the file");
+  const Bytes levels{0x10, 6, 0, 2, 0, 2, 0, 2, 1};
+  const auto kept = std::find_end(good.begin(), good.end(), levels.begin(), levels.end());
+  EXPECT(kept != good.end(), "no levels were found in the file");
+  Bytes bad = good;
+  bad[size_t(kept - good.begin()) + 1] = 7;
+  EXPECT(aln::unx::settle_heroes(save, Sealed(bad), 51, 51).heroes_damaged, "levels of the wrong length were used");
+  return "";
+}
+
+// The first eight bytes and the checksum are right, the place of a character is not a place.
+std::string ImpossiblePlaces() {
+  Profile p;
+  { Game g(p, kEur106); g.Play("anna", 9000); }
+  const Bytes save = Contents(p.file()), good = Contents(p.dir / aln::unx::kHeroesFile);
+  int refused = 0;
+  for (size_t at = 20; at + 4 <= good.size(); ++at) {
+    if (Get32(good, at) != 0) continue;
+    Bytes bad = good;
+    for (int i = 0; i < 4; ++i) bad[at + size_t(i)] = i == 3 ? 0x80 : 0xf0;
+    const uint32_t crc = uint32_t(crc32(0, bad.data() + 12, uInt(bad.size() - 12)));
+    for (int i = 0; i < 4; ++i) bad[size_t(8 + i)] = uint8_t(crc >> (8 * i));
+    const auto made = aln::unx::settle_heroes(save, bad, 51, 51);
+    EXPECT(made.save == save, Tell("the save was changed by a wrong value at", (long long)at));
+    refused += made.heroes_damaged;
+  }
+  EXPECT(refused > 0, "no wrong place was refused");
+  return "";
+}
+
 // ---- other versions of the port ----
 std::string OlderPortWritesOver() {
   Profile p;
@@ -560,6 +380,127 @@ std::string DamagedSave() {
   return "";
 }
 
+fs::path CopyOfDamage(const Profile& p, int number, const char* reason = ".not-readable-when-opened") {
+  return p.dir.string() + reason + (number > 1 ? "-" + std::to_string(number) : "") + ".aln-kept";
+}
+int CopiesBeside(const Profile& p) {
+  int copies = 0;
+  for (const auto& e : fs::directory_iterator(p.dir.parent_path())) copies += e.path().filename().string().find("not-readable") != std::string::npos;
+  return copies;
+}
+
+// Ten different damages. An empty folder of the first copy's name and one the player put a file in are nobody's to count or remove.
+std::string DamagedAgain() {
+  Profile p;
+  fs::create_directories(CopyOfDamage(p, 1));
+  { Game g(p, kEur106); g.Play("anna", 9000); }
+  Bytes bad;
+  for (int time = 2; time <= 11; ++time) {
+    bad = Contents(p.file());
+    bad[size_t(40 + time)] ^= 0x55;
+    Put(p.file(), bad);
+    if (time == 5) Put(CopyOfDamage(p, 4) / "my notes.txt", Bytes{'x'});
+    { Game g(p, kEur106); EXPECT(g.problem == "corrupt", "a damaged save was read"); EXPECT(!g.Play("fresh", 1), Tell("the game cannot save after damage", time)); }
+    EXPECT(Contents(CopyOfDamage(p, time) / "savedata.dat") == bad, Tell("no copy is kept of damage", time));
+    EXPECT(Game(p, kEur106).Xp("anna") == 9000, "the character did not come back");
+  }
+  EXPECT(fs::exists(CopyOfDamage(p, 4) / "my notes.txt") && fs::exists(CopyOfDamage(p, 1)), "a folder of the player is gone");
+  EXPECT(fs::exists(CopyOfDamage(p, 2)), "the first copy is gone");
+  EXPECT(fs::exists(CopyOfDamage(p, 9)) && fs::exists(CopyOfDamage(p, 10)), "a late copy is gone");
+  EXPECT(CopiesBeside(p) == 6, Tell("copies kept:", CopiesBeside(p)));
+  Put(p.file(), bad);
+  EXPECT(!Game(p, kEur106).Play("fresh", 1) && !fs::exists(CopyOfDamage(p, 12)), "the same damage is kept twice");
+  return "";
+}
+
+struct FailingStep {
+  FailingStep(const char* step, const std::string& in_path) {
+    aln::unx::g_file_step = [=](const char* now, const fs::path& file) { return std::string(now) != step || file.string().find(in_path) == std::string::npos; };
+  }
+  ~FailingStep() { aln::unx::g_file_step = nullptr; }
+};
+
+std::string DamagedWithoutRoom() {
+  for (const char* step : {"write", "replace"})
+    for (const bool beside : {false, true}) {
+      Profile p;
+      { Game g(p, kEur100); g.Play("carl", 10); }
+      { Game g(p, kEur106); g.Play("anna", 9000); }
+      const fs::path file = beside ? p.dir / aln::unx::kHeroesFile : p.file(), other = beside ? p.file() : p.dir / aln::unx::kHeroesFile;
+      const fs::path kept = CopyOfDamage(p, 1, beside ? ".characters-not-readable" : ".not-readable-when-opened");
+      const Bytes untouched = Contents(other);
+      Bytes bad = Contents(file);
+      bad[beside ? bad.size() / 2 : 40] ^= 0x55;
+      Put(file, bad);
+      uint32_t error = 0;
+      {
+        const FailingStep full(step, ".aln-kept");
+        error = uint32_t(Game(p, kEur106).Play("late", 1));
+      }
+      EXPECT(error == kInternal && Contents(file) == bad && Contents(other) == untouched, "a damaged file was replaced without a copy of it");
+      EXPECT(!fs::exists(kept) && !fs::exists(kept.string() + ".aln-tmp"), "half a copy is left");
+      Put(kept.string() + ".aln-tmp/savedata.dat", Bytes{'h', 'a', 'l', 'f'});
+      EXPECT(!Game(p, kEur106).Play("late", 1), "it cannot be saved once there is room again");
+      EXPECT(Contents(kept / file.filename()) == bad, "no copy is kept once there is room again");
+      EXPECT(Game(p, kEur106).Xp("anna") == 9000, "the character is lost");
+    }
+  return "";
+}
+
+// There, but not to be read now: no save may begin as if the file were not there.
+std::string FilesThatCannotBeRead() {
+  for (const char* name : {aln::unx::kHeroesFile, "savedata.dat"})
+    for (const char* build : {kEur106, kEur100}) {
+      Profile p;
+      { Game g(p, kEur100); g.Play("carl", 10); }
+      { Game g(p, kEur106); g.Play("anna", 9000); }
+      const Bytes save = Contents(p.file()), beside = Contents(p.dir / aln::unx::kHeroesFile);
+      runtime_savedata_set_build(build);
+      runtime_save_builds_configure(build);
+      MountResult r{};
+      uint32_t error = 0;
+      {
+        const FailingStep busy("read", name);
+        error = uint32_t(Mount(kWrite, r));
+      }
+      if (!error) g_umount(r.point);
+      EXPECT(error == kInternal, std::string("the save was opened although this cannot be read: ") + name);
+      EXPECT(Contents(p.file()) == save && Contents(p.dir / aln::unx::kHeroesFile) == beside, "a file that cannot be read was replaced");
+      EXPECT(CopiesBeside(p) == 0, "a file that cannot be read now counts as damaged");
+      const Game g(p, kEur106);
+      EXPECT(g.Xp("anna") == 9000 && g.Xp("carl") == 10, "a character is lost");
+    }
+  return "";
+}
+
+std::string FilesInUseOrNoFiles() {
+  Profile p;
+  { Game g(p, kEur100); g.Play("carl", 10); }
+  { Game g(p, kEur106); g.Play("anna", 9000); }
+  const fs::path beside = p.dir / aln::unx::kHeroesFile;
+  const Bytes save = Contents(p.file()), heroes = Contents(beside);
+#ifdef _WIN32
+  const HANDLE held = CreateFileW(beside.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+  EXPECT(held != INVALID_HANDLE_VALUE, "the test cannot hold the file");
+  const bool refused = Game(p, kEur100).Play("carl", 1) != 0;
+  CloseHandle(held);
+  EXPECT(refused, "a save with a file in use was written");
+#else
+  fs::permissions(beside, fs::perms::none);
+  const bool refused = Game(p, kEur100).Play("carl", 1) != 0;  // the superuser reads it all the same
+  if (refused) fs::permissions(beside, fs::perms::owner_read | fs::perms::owner_write);
+#endif
+  if (refused) EXPECT(Contents(p.file()) == save && Contents(beside) == heroes, "a save with a file in use was changed");
+  { const Game g(p, kEur106); EXPECT(g.Xp("anna") == 9000 && g.Xp("carl") >= 10, "a character is lost"); }
+  Profile q;
+  { Game g(q, kEur106); g.Play("anna", 9000); }
+  const Bytes before = Contents(q.file());
+  fs::remove(q.dir / aln::unx::kHeroesFile);
+  fs::create_directories(q.dir / aln::unx::kHeroesFile / "in the way");
+  EXPECT(uint32_t(Game(q, kEur106).Play("anna", 1)) == kInternal && Contents(q.file()) == before, "a folder in the place of the file did not stop the write");
+  return "";
+}
+
 std::string DamagedBeside() {
   Profile p;
   { Game g(p, kEur100); g.Play("carl", 10); }
@@ -572,6 +513,8 @@ std::string DamagedBeside() {
   EXPECT(made.error == aln::unx::HeroesError::None && !made.heroes_damaged, "the damaged file was not made again");
   const auto trusted = aln::unx::settle_heroes(Contents(p.file()), bad, 51, 51);
   EXPECT(trusted.heroes_damaged, "a damaged file was trusted");
+  const fs::path kept = p.dir.parent_path() / "savedata.characters-not-readable.aln-kept";
+  EXPECT(Contents(kept / aln::unx::kHeroesFile) == bad, "no copy of the damaged characters is kept");
   return "";
 }
 
@@ -581,7 +524,7 @@ std::string FailedWrites() {
   const Bytes save = Contents(p.file()), beside = Contents(p.dir / aln::unx::kHeroesFile);
   // A folder in the place of the temporary file: the write fails as on a full disk.
   Game g(p, kEur100);
-  const fs::path work = p.dir.string() + ".aln-work";
+  const fs::path work = p.dir.string() + ".in-use.aln-work";
   g.before_commit = [&] { fs::create_directories(work / (std::string(aln::unx::kHeroesFile) + ".aln-tmp") / "full"); };
   EXPECT(uint32_t(g.Play("carl", 1)) == kInternal, "a failed write was reported as saved");
   EXPECT(Contents(p.file()) == save && Contents(p.dir / aln::unx::kHeroesFile) == beside, "a failed write changed the save");
@@ -660,7 +603,43 @@ std::string TwoGamesAtOnce() {
   return "";
 }
 
+bool LockIsFree(const Profile& p) {
+  const std::string path = p.dir.string() + ".one-game-at-a-time-writes.aln-lock";
+#ifdef _WIN32
+  HANDLE held = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+  if (held == INVALID_HANDLE_VALUE) return false;
+  CloseHandle(held);
+  return true;
+#else
+  const int held = open(path.c_str(), O_RDWR | O_CREAT, 0644);
+  const bool free = held >= 0 && flock(held, LOCK_EX | LOCK_NB) == 0;
+  if (held >= 0) close(held);
+  return free;
+#endif
+}
+
+// 1.00 reads its view of the save in the folder another game would write in; 1.06 reads the save itself.
+std::string ReadingHoldsTheSave() {
+  Profile p;
+  { Game g(p, kEur106); g.Play("anna", 9000); }
+  runtime_savedata_set_build(kEur100);
+  runtime_save_builds_configure(kEur100);
+  MountResult r{};
+  EXPECT(!Mount(kRead, r), "1.00 cannot read the save");
+  EXPECT(!LockIsFree(p), "another game can write in the folder 1.00 reads from");
+  EXPECT(!g_umount(r.point) && LockIsFree(p), "the save stays held after it was read");
+  runtime_save_builds_configure(kEur106);
+  EXPECT(!Mount(kRead, r) && !LockIsFree(p), "another game can replace the save 1.06 reads");
+  EXPECT(!g_umount(r.point) && LockIsFree(p), "the save stays held after it was read");
+  EXPECT(Game(p, kEur106).Xp("anna") == 9000, "the character is lost");
+  return "";
+}
+
 // ---- integrity ----
+std::vector<aln::unx::SaveCharacter> Opened(const Profile& p) {
+  auto c = aln::unx::stored_characters(Contents(p.file()), Contents(p.dir / aln::unx::kHeroesFile), nullptr, aln::unx::g_save_reader);
+  return c ? *c : std::vector<aln::unx::SaveCharacter>{};
+}
 std::vector<aln::unx::SaveCharacter> Stored(const Profile& p) {
   auto c = aln::unx::stored_characters(Contents(p.file()), Contents(p.dir / aln::unx::kHeroesFile), nullptr);
   return c ? *c : std::vector<aln::unx::SaveCharacter>{};
@@ -709,6 +688,53 @@ std::string MarksStay() {
     EXPECT(read.flags("carl") == -1, Tell("the unknown character has the flags", read.flags("carl")));
     EXPECT(Stored(p).size() == 3, Tell("characters:", (long long)Stored(p).size()));
   }
+  return "";
+}
+
+/// A session with a cheat, in which the port itself changes a character nobody plays: levels it gives back after version
+/// 0.3.0, or a character that goes on from its state of 1.00.
+std::string OpeningIsNoChange() {
+  for (const bool levels : {true, false}) {
+    Profile p;
+    const char* build = levels ? kEur100 : kEur106;
+    if (levels) {
+      { Game g(p, kEur100); g.Begin("ben"), g.Win("ben", 1, 2), g.Begin("anna", 90); }
+      { Game old(p, kEur100, false); old.Play("ben", 1); }
+    } else {
+      { Game g(p, kEur100); g.Play("ben", 100), g.Play("anna", 1); }
+      { Game g(p, kEur106); g.Play("ben", 0); }
+      { Game g(p, kEur100); g.Play("ben", 400); }
+    }
+    runtime_save_builds_configure(build);
+    aln::unx::IntegrityStore store(p.user / "unx_integrity.json");
+    aln::unx::SessionTracker cheating(store);
+    cheating.mounted("savedata", Opened(p));
+    cheating.cheat_used("god mode");
+    { Game g(p, build); g.Play("anna", 5); }
+    cheating.saved("savedata", Opened(p));
+    EXPECT(store.flags("anna") == aln::unx::kIntegrityCheat, "the character of a cheat is not marked");
+    EXPECT(store.flags("ben") == -1, Tell(levels ? "levels given back" : "going on from 1.00", store.flags("ben")) + " marks a character nobody played");
+    { Game g(p, build); g.Play("ben", 5); }
+    cheating.saved("savedata", Opened(p));
+    EXPECT(store.flags("ben") == aln::unx::kIntegrityCheat, "a character played with a cheat is not marked");
+  }
+  runtime_save_builds_configure(nullptr);
+  return "";
+}
+
+/// As in the game, where each write of the record is flushed before it takes the place of the last one.
+std::string FlushedRecord() {
+  const fs::path folder = g_root / "flushed", file = folder / "unx_integrity.json";
+  aln::unx::g_flush_records = true;
+  {
+    aln::unx::IntegrityStore store(file);
+    store.observe_new("ben");
+    store.mark_cheat("anna", "god mode");
+  }
+  aln::unx::g_flush_records = false;
+  const aln::unx::IntegrityStore again(file);
+  EXPECT(again.writable() && again.flags("anna") == aln::unx::kIntegrityCheat && again.flags("ben") == aln::unx::kIntegrityClean, "the flushed record is not whole");
+  for (const auto& e : fs::directory_iterator(folder)) EXPECT(e.path().extension() != ".tmp", "a temporary file is left");
   return "";
 }
 
@@ -945,12 +971,23 @@ constexpr Property kProperties[] = {
     {"a file of a newer version of the port", NewerPort},
     {"a damaged or cut save", DamagedSave},
     {"a damaged file beside the save", DamagedBeside},
+    {"a save damaged again and again", DamagedAgain},
+    {"a damaged file and no room for its copy", DamagedWithoutRoom},
+    {"files that cannot be read now", FilesThatCannotBeRead},
+    {"a file in use, a folder in its place", FilesInUseOrNoFiles},
+    {"malformed characters beside the save", MalformedCharacters},
+    {"a slot only the game understands", UnknownSlotStays},
+    {"a character too big for the save", BigCharacterAlone},
+    {"places outside the save", ImpossiblePlaces},
     {"no room to write", FailedWrites},
     {"a read-only save file", ReadOnlyFile},
     {"a stop at every step of a save", StoppedAnywhere},
     {"two games at once", TwoGamesAtOnce},
+    {"reading a save", ReadingHoldsTheSave},
     {"integrity sees every state of a character", IntegrityFollows},
+    {"what opening a save changes is no cheat", OpeningIsNoChange},
     {"marked, recovered and unknown characters", MarksStay},
+    {"an integrity record flushed to the disk", FlushedRecord},
     {"an old copy of the save or of the file beside it", OldCopiesPutBack},
     {"difficulty levels survive an older version of the port", LevelsSurviveAnOlderPort},
     {"difficulty levels stay with their character", LevelsStayWithTheirCharacter},
@@ -975,6 +1012,21 @@ constexpr Proof kProofs[] = {
     {"damaged-file-trusted", DamagedBeside, "damaged file"},
     {"hidden-state-not-in-the-fingerprint", IntegrityFollows, "looks unchanged"},
     {"unreadable-save-not-kept", DamagedSave, "no copy of the damaged save"},
+    {"damaged-characters-not-kept", DamagedBeside, "no copy of the damaged characters"},
+    {"only-the-first-damage-kept", DamagedAgain, "no copy is kept of damage 3"},
+    {"copies-without-end", DamagedAgain, "copies kept: 11"},
+    {"first-copy-goes", DamagedAgain, "the first copy is gone"},
+    {"folder-of-the-player-goes", DamagedAgain, "a folder of the player is gone"},
+    {"same-damage-kept-twice", DamagedAgain, "the same damage is kept twice"},
+    {"replaced-without-a-copy", DamagedWithoutRoom, "was replaced without a copy"},
+    {"unreadable-is-absent", FilesThatCannotBeRead, "the save was opened although this cannot be read"},
+    {"extra-data-accepted", MalformedCharacters, "a file with extra data was used"},
+    {"any-place-accepted", MalformedCharacters, "a character has the place 65536"},
+    {"levels-of-any-length", MalformedCharacters, "levels of the wrong length were used"},
+    {"unknown-slot-written-over", UnknownSlotStays, "slots of the game left: 0"},
+    {"unknown-slot-is-a-deletion", UnknownSlotStays, "a character without its place is lost"},
+    {"big-character-hides-the-rest", BigCharacterAlone, "hides others"},
+    {"opening-counts-as-a-change", OpeningIsNoChange, "marks a character nobody played"},
     {"characters-lost-with-the-save", DamagedSave, "did not come back"},
     {"newer-port-written-over", NewerPort, "did not stop the write"},
     {"rest-form-skipped", NewThenOld, "an older version of the port does not find"},

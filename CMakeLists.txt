@@ -32,6 +32,13 @@ if (NOT WIN32)
     set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fno-pie>")
     add_link_options(-no-pie)
+    # The patched scripts and texts have to fit the game's own blocks, and another deflate (zlib-ng as the system's libz)
+    # packs them bigger. Hidden, so that the system's drivers keep their own.
+    find_library(ALN_STATIC_ZLIB NAMES libz.a REQUIRED)
+    set(ZLIB_LIBRARY "${ALN_STATIC_ZLIB}")
+    set(ZLIB_LIBRARY_RELEASE "${ALN_STATIC_ZLIB}")
+    set(ZLIB_LIBRARY_DEBUG "${ALN_STATIC_ZLIB}")
+    add_link_options("LINKER:--exclude-libs,libz.a")
 else()
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fstack-protector-strong>")
 endif()
@@ -1099,6 +1106,7 @@ add_executable(aln-controller-prompts-tests EXCLUDE_FROM_ALL tests/controller_pr
     launcher/controller_prompts_style.c launcher/controller_prompts_data.c)
 target_include_directories(aln-controller-prompts-tests PRIVATE launcher)
 target_compile_options(aln-controller-prompts-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-controller-prompts-tests PRIVATE ZLIB::ZLIB)
 
 # Focused tests of True Ultrawide: aspect math, the video side fill, the menu layout, video placement and pause cover patches
 # on the prepared builds and the overlay the guest reads (tools/test.ps1, tools/build.sh --test); not part of the default build.
@@ -1138,20 +1146,51 @@ target_compile_options(aln-savedata-tests PRIVATE -Wall -Wextra -Werror)
 # Characters of builds that share one save folder (tools/test.ps1 -Filter GameBuildParity), on switched copies.
 set(SAVE_BUILDS_COPIES ${CMAKE_BINARY_DIR}/generated/save_builds)
 add_custom_command(OUTPUT ${SAVE_BUILDS_COPIES}/save_heroes.cpp ${SAVE_BUILDS_COPIES}/runtime_save_builds.cpp
+        ${SAVE_BUILDS_COPIES}/unx/whole_file.h
     COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${SAVE_BUILDS_COPIES}
             -P ${CMAKE_SOURCE_DIR}/tests/save_builds_mutants.cmake
     DEPENDS tests/save_builds_mutants.cmake tests/switches.cmake tests/mutants.cmake src/unx/save_heroes.cpp
-            src/runtime_save_builds.cpp
+            src/runtime_save_builds.cpp src/unx/whole_file.h
     COMMENT "Generating the save compatibility counter-proofs"
     VERBATIM)
 add_executable(aln-save-builds-tests EXCLUDE_FROM_ALL tests/save_builds_tests.cpp ${SAVE_BUILDS_COPIES}/save_heroes.cpp
-    ${SAVE_BUILDS_COPIES}/runtime_save_builds.cpp src/unx/unx_integrity.cpp src/runtime_savedata.c src/runtime_file.c
+    ${SAVE_BUILDS_COPIES}/runtime_save_builds.cpp ${SAVE_BUILDS_COPIES}/unx/whole_file.h src/unx/unx_integrity.cpp
+    src/runtime_savedata.c src/runtime_file.c
     $<$<BOOL:${WIN32}>:src/compat_win.c>)
-target_include_directories(aln-save-builds-tests PRIVATE src tests)
-set_target_properties(aln-save-builds-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_compile_options(aln-save-builds-tests PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(aln-save-builds-tests PRIVATE aln_net ZLIB::ZLIB
-    $<IF:$<BOOL:${WIN32}>,bcrypt;-pthread,Threads::Threads;${CMAKE_DL_LIBS}>)
+# Several games of one profile, each a process (tools/test.ps1 -Filter Post030Review), on switched copies.
+set(SHARED_PROFILE_COPIES ${CMAKE_BINARY_DIR}/generated/shared_profile)
+add_custom_command(OUTPUT ${SHARED_PROFILE_COPIES}/runtime_savedata.c ${SHARED_PROFILE_COPIES}/unx_integrity.cpp
+        ${SHARED_PROFILE_COPIES}/unx/whole_file.h
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${SHARED_PROFILE_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/shared_profile_mutants.cmake
+    DEPENDS tests/shared_profile_mutants.cmake tests/switches.cmake tests/mutants.cmake src/runtime_savedata.c
+            src/unx/unx_integrity.cpp src/unx/whole_file.h
+    COMMENT "Generating the shared profile counter-proofs"
+    VERBATIM)
+add_executable(aln-shared-profile-tests EXCLUDE_FROM_ALL tests/shared_profile_tests.cpp
+    ${SHARED_PROFILE_COPIES}/runtime_savedata.c ${SHARED_PROFILE_COPIES}/unx_integrity.cpp
+    ${SHARED_PROFILE_COPIES}/unx/whole_file.h src/unx/save_heroes.cpp src/runtime_save_builds.cpp src/runtime_file.c
+    $<$<BOOL:${WIN32}>:src/compat_win.c>)
+foreach(target aln-save-builds-tests aln-shared-profile-tests)
+    target_include_directories(${target} PRIVATE src tests)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(${target} PRIVATE aln_net ZLIB::ZLIB
+        $<IF:$<BOOL:${WIN32}>,bcrypt;-pthread,Threads::Threads;${CMAKE_DL_LIBS}>)
+endforeach()
+# The installer of the game's texts on made-up games of 18 languages (tools/test.ps1 -Filter Post030Review).
+set(TEXT_LANGUAGES_COPY ${CMAKE_BINARY_DIR}/generated/text_languages/text_fix_stream.cpp)
+add_custom_command(OUTPUT ${TEXT_LANGUAGES_COPY}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/generated/text_languages
+            -P ${CMAKE_SOURCE_DIR}/tests/text_languages_mutants.cmake
+    DEPENDS tests/text_languages_mutants.cmake tests/switches.cmake tests/mutants.cmake launcher/text_fix_stream.cpp
+    COMMENT "Generating the text languages counter-proofs"
+    VERBATIM)
+add_executable(aln-text-languages-tests EXCLUDE_FROM_ALL tests/text_languages_tests.cpp ${TEXT_LANGUAGES_COPY})
+target_include_directories(aln-text-languages-tests PRIVATE tests src launcher)
+set_target_properties(aln-text-languages-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-text-languages-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-text-languages-tests PRIVATE ZLIB::ZLIB)
 # ALN-VECBNJ: the stall watchdog over the real save data layer on a controlled clock (tools/test.ps1).
 add_executable(aln-stall-diag-tests EXCLUDE_FROM_ALL tests/stall_diag_tests.c src/boot_diagnostic.c
     src/runtime_savedata.c src/runtime_file.c $<$<BOOL:${WIN32}>:src/compat_win.c>)

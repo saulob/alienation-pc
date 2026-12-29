@@ -132,11 +132,17 @@ check_appdir() { # dir [the AppImage file, whose runtime is an ELF too]
         grep -a -q -F -- '--enable-gpl' "$lib" && problem "a GPL FFmpeg: ${lib#"$dir"/}"
     done
     # DT_RPATH, not DT_RUNPATH: a host LD_LIBRARY_PATH (Steam's runtime) must not replace the bundled libraries.
-    readelf -d "$dir/usr/bin/alienation" | grep -q '(RPATH).*\[\$ORIGIN/\.\./lib\]' ||
+    local dynamic
+    dynamic=$(readelf -d "$dir/usr/bin/alienation")
+    grep -q '(RPATH).*\[\$ORIGIN/\.\./lib\]' <<<"$dynamic" ||
         problem 'usr/bin/alienation does not carry DT_RPATH $ORIGIN/../lib'
-    readelf -d "$dir/usr/bin/alienation" | grep -q '(RUNPATH)' && problem 'usr/bin/alienation carries a DT_RUNPATH'
+    grep -q '(RUNPATH)' <<<"$dynamic" && problem 'usr/bin/alienation carries a DT_RUNPATH'
+    grep -q '(NEEDED).*\[libz\.so' <<<"$dynamic" && problem "usr/bin/alienation packs the scripts with the system's libz"
+    readelf --dyn-syms -W "$dir/usr/bin/alienation" | awk '$7 != "UND" && $8 == "deflate" {found = 1} END {exit !found}' &&
+        problem 'usr/bin/alienation gives its own zlib to the libraries of the system'
     for lib in "$dir"/usr/lib/*.so*; do
-        readelf -d "$lib" | grep -q '(RUNPATH)' && problem "${lib#"$dir"/} carries a DT_RUNPATH"
+        dynamic=$(readelf -d "$lib")
+        grep -q '(RUNPATH)' <<<"$dynamic" && problem "${lib#"$dir"/} carries a DT_RUNPATH"
     done
     local missing
     missing=$(env -u LD_LIBRARY_PATH ldd "$dir/usr/bin/alienation" | grep 'not found' || true)
@@ -316,8 +322,11 @@ manifest=$licenses/SYSTEM-PACKAGES.txt
     echo "  tsl robin-map 1.2.1 (MIT) robin-map/"
     echo "  Vulkan Memory Allocator 3.4.0 (MIT) VulkanMemoryAllocator/"
     echo "  Vulkan headers 1.4.350.1 (Apache-2.0 OR MIT) vulkan-headers/"
+    echo "  zlib $(dpkg-query -W -f='${Version}' zlib1g-dev) (Zlib) system/zlib1g-dev/"
     echo "  LLVM compiler-rt builtins from the Clang 20 toolchain (Apache-2.0 WITH LLVM-exception) compiler-rt/"
 } > "$manifest"
+mkdir -p "$licenses/system/zlib1g-dev"
+install -m644 /usr/share/doc/zlib1g-dev/copyright "$licenses/system/zlib1g-dev/copyright"
 for lib in $(cd "$appdir/usr/lib" && ls -- *.so* compat/*.so* 2>/dev/null | sed 's|.*/||' | sort -u); do
     path=${owners[$lib]:-}
     [[ -n $path ]] || continue

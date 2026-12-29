@@ -1005,17 +1005,7 @@ private:
         if (build_) {
             Log("active game build: %s (%s)", build_->label, BuildMetadataText(*build_, alias_).c_str());
         }
-        if (removed.base_missing) {
-            launcher_->SetStatus(Tr("The base game is not ready, so the update was kept. Install the base game with "
-                                    "Reinstall game first."),
-                                 8.0);
-            return;
-        }
-        const std::string done = Tr("Installed updates removed") + (removed.kept.empty() ? "" : ". " + DescribeKeptFiles(removed.kept));
-        launcher_->SetStatus(removed.ok() ? done
-                                          : Tr("Some installed updates could not be removed. Close anything using the "
-                                               "game files and try again."),
-                             removed.ok() ? 6.0 : 8.0);
+        launcher_->SetStatus(DescribeRemoval(removed), removed.ok() ? 6.0 : 8.0);
     }
 
     static const char* ProvenanceText(InstallProvenance provenance) {

@@ -139,6 +139,7 @@ struct RemoveAllResult {
     std::string detail;         // for the log, not the UI
     std::vector<std::filesystem::path> kept;
     bool base_selected = false; // the title's base build is the active build afterwards
+    bool foreign = false;       // an update was kept for what is in its folder, not for being in use
     bool base_missing = false;  // nothing was removed: the title's base is not ready to return to
     bool ok() const { return failed == 0 && !base_missing; }
 };
@@ -186,5 +187,6 @@ InstallMessage DescribeInstall(InstallStatus status);
 InstallMessage DescribeInstall(const InstallResult& result);
 // Tells where the player's files are, empty when there were none.
 std::string DescribeKeptFiles(const std::vector<std::filesystem::path>& kept);
+std::string DescribeRemoval(const RemoveAllResult& result);
 
 } // namespace aln

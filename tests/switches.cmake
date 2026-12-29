@@ -11,8 +11,16 @@ function(switched id old new)
     set(SWITCHED "${text}" PARENT_SCOPE)
 endfunction()
 
+# A C source asks the test's `int mutant_on(const char *id)` instead of MutantOn.
+function(write_switched_c output)
+    write_whole("${output}" "int mutant_on(const char *id);\n${SWITCHED}")
+endfunction()
+
 function(write_switched output)
-    set(text "#include \"mutant_switch.h\"\n${SWITCHED}")
+    write_whole("${output}" "#include \"mutant_switch.h\"\n${SWITCHED}")
+endfunction()
+
+function(write_whole output text)
     if(EXISTS "${output}")
         file(READ "${output}" before)
         if(before STREQUAL text)

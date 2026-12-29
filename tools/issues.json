@@ -271,14 +271,14 @@
           "description": "the production installer behind linked home and data folders, hidden overlaps, unsafe and foreign folders, permissions, interruptions, data folder choice, file dialogs, the player's files in the port's folders, installations and add-ons of earlier versions, the lists of installed files, mount lists, messages and log lines, on synthetic games of the three builds; RecompLauncher's setup step behind linked folders and its data folder kept apart from the program's; also junctions and simulated network shares",
           "platforms": ["Windows"],
           "minChecks": 6300,
-          "mutations": 49
+          "mutations": 54
         },
         {
           "target": "aln-issue27-game-install-tests",
           "description": "the production installer behind linked home and data folders, hidden overlaps, unsafe and foreign folders, permissions, interruptions, data folder choice, file dialogs, the player's files in the port's folders, installations and add-ons of earlier versions, the lists of installed files, mount lists, messages and log lines, on synthetic games of the three builds; RecompLauncher's setup step behind linked folders and its data folder kept apart from the program's; also AppImage folders, real and simulated bind mounts, names the dialog programs cut, other, full and read-only disks",
           "platforms": ["Linux"],
           "minChecks": 6400,
-          "mutations": 61
+          "mutations": 66
         },
         {
           "target": "aln-game-install-tests",
@@ -306,14 +306,14 @@
           "description": "the production installer behind linked home and data folders, hidden overlaps, unsafe and foreign folders, permissions, interruptions, data folder choice, file dialogs, the player's files in the port's folders, installations and add-ons of earlier versions, the lists of installed files, mount lists, messages and log lines, on synthetic games of the three builds; RecompLauncher's setup step behind linked folders and its data folder kept apart from the program's; also junctions and simulated network shares",
           "platforms": ["Windows"],
           "minChecks": 6300,
-          "mutations": 49
+          "mutations": 54
         },
         {
           "target": "aln-issue27-game-install-tests",
           "description": "the production installer behind linked home and data folders, hidden overlaps, unsafe and foreign folders, permissions, interruptions, data folder choice, file dialogs, the player's files in the port's folders, installations and add-ons of earlier versions, the lists of installed files, mount lists, messages and log lines, on synthetic games of the three builds; RecompLauncher's setup step behind linked folders and its data folder kept apart from the program's; also AppImage folders, real and simulated bind mounts, names the dialog programs cut, other, full and read-only disks",
           "platforms": ["Linux"],
           "minChecks": 6400,
-          "mutations": 61
+          "mutations": 66
         },
         {
           "target": "aln-game-install-tests",

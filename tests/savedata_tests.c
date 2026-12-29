@@ -125,8 +125,8 @@ static void guest_read(const char *point, char *out, size_t size) {
 }
 static int no_leftovers_of(const char *user, const char *name) {
     char path[700];
-    const char *suffixes[] = {".aln-work", ".aln-old", ".aln-commit"};
-    for (int i = 0; i < 3; ++i) {
+    const char *suffixes[] = {".aln-work", ".in-use.aln-work", ".aln-old", ".aln-commit"};
+    for (int i = 0; i < 4; ++i) {
         char leaf[64]; snprintf(leaf, sizeof(leaf), "%s%s", name, suffixes[i]);
         save_path(user, leaf, path, sizeof(path));
         if (exists(path)) return 0;
@@ -193,6 +193,18 @@ static void test_recovery(void) {
     snprintf(inner, sizeof(inner), "%s/savedata.dat", work);
     write_text(inner, "partial");
     CHECK(mount_save("savedata", MODE_RDONLY, &r) == 0);
+    guest_read(r.point.data, text, sizeof(text));
+    CHECK(!strcmp(text, "second"));
+    CHECK(save_umount(&r.point) == 0 && no_leftovers(user_a));
+
+    /* The same of this version, whose copy has a name of its own; version 0.3.0's stays another game's until then. */
+    char mine[700];
+    save_path(user_a, "savedata.in-use.aln-work", mine, sizeof(mine));
+    make_dir(mine);
+    snprintf(inner, sizeof(inner), "%s/savedata.dat", mine);
+    write_text(inner, "partial");
+    CHECK(mount_save("savedata", MODE_RDWR, &r) == 0);
+    CHECK(exists(mine) && !exists(work));
     guest_read(r.point.data, text, sizeof(text));
     CHECK(!strcmp(text, "second"));
     CHECK(save_umount(&r.point) == 0 && no_leftovers(user_a));
@@ -326,8 +338,8 @@ static void test_local_players(void) {
         snprintf(expected, sizeof(expected), "local player %d", u + 1);
         read_text(file, text, sizeof(text));
         CHECK(!strcmp(text, expected));
-        for (int s = 0; s < 3; ++s) {
-            static const char *const kLeftovers[3] = {"aln-work", "aln-old", "aln-commit"};
+        for (int s = 0; s < 4; ++s) {
+            static const char *const kLeftovers[4] = {"aln-work", "in-use.aln-work", "aln-old", "aln-commit"};
             snprintf(leaf, sizeof(leaf), "%s/savedata/%d/CUSA00062/savedata.%s", user_a, u + 1, kLeftovers[s]);
             CHECK(!exists(leaf));
         }
@@ -460,7 +472,7 @@ static void test_mount_failures_are_logged(void) {
         CHECK(chmod(locked, 0500) == 0);
         CHECK(logged_mount(8, &dir, MODE_RDWR | MODE_CREATE, &r, log, sizeof(log)) == ERR_INTERNAL);
         char expected[64];
-        snprintf(expected, sizeof(expected), "cannot create its folder (host error %d: ", EACCES);
+        snprintf(expected, sizeof(expected), "it at the same time (host error %d: ", EACCES);
         CHECK(strstr(log, expected) != NULL);
         CHECK(chmod(locked, 0755) == 0);
     }
@@ -628,7 +640,7 @@ static void test_commit_failures(void) {
     MountResult r;
     use_profile(user_a);
     save_path(user_a, "EXPLOSION/savedata.dat", file, sizeof(file));
-    save_path(user_a, "EXPLOSION.aln-work", sabotage_path, sizeof(sabotage_path));
+    save_path(user_a, "EXPLOSION.in-use.aln-work", sabotage_path, sizeof(sabotage_path));
     use_fake_clock(NULL, break_sync);
     CHECK(mount_save("EXPLOSION", MODE_RDWR, &r) == 0);
     guest_write(r.point.data, "lost");
@@ -874,6 +886,25 @@ static void test_saves_of_other_builds(void) {
     read_text(path, text, sizeof(text));
     CHECK(!strcmp(text, "level 2 of 1.00"));
     CHECK(no_leftovers(user));
+
+    /* Stopped while a kept copy was replaced: before the new one had its name, and before the earlier one was removed. */
+    for (int named = 0; named < 2; ++named) {
+        const char *latest = named ? "level 63 of 1.06" : "level 62 of 1.06";
+        char kept[800], earlier[800];
+        save_path(user, "savedata.from-CUSA00062-1.06.aln-kept", kept, sizeof(kept));
+        save_path(user, "savedata.from-CUSA00062-1.06.aln-kept.aln-old", earlier, sizeof(earlier));
+        save_as("CUSA00062-1.06", latest);
+        if (named) {
+            char inner[860];
+            make_dir(earlier);
+            snprintf(inner, sizeof(inner), "%s/savedata.dat", earlier);
+            write_text(inner, "level 61 of 1.06");
+        } else {
+            CHECK(rename(kept, earlier) == 0);
+        }
+        save_as("CUSA00062-1.00", "level 3 of 1.00");
+        CHECK(!exists(earlier) && kept_is(user, "CUSA00062-1.06", latest));
+    }
 
     CHECK(mount_save("savedata.from-x.aln-kept", MODE_RDONLY, &r) == ERR_PARAMETER);
     CHECK(mount_save("savedata.aln-work", MODE_RDONLY, &r) == ERR_PARAMETER);

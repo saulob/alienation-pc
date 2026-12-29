@@ -22,7 +22,8 @@ typedef struct {
 #include "online_status_text.inc"
 
 static int failures;
-#define CHECK(condition) do { if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
+static int checks;
+#define CHECK(condition) do { ++checks; if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
 
 enum { VAR_PROMPT_DELAY = 0x68687b7cu, VAR_STATUS_TAG = 0xcfa877dcu, VAR_ONLINE = 0xbfded186u, VAR_PLAYER = 0x5b5eb3f3u,
        VAR_STATUS_ICON = 0x437ff122u, VAR_STATUS_BOX = 0x3c7ca6a4u, VAR_RESPONSE_TIMEOUT = 0x5390fe42u,
@@ -914,6 +915,6 @@ int main(void) {
         test_script(builds[i], 1);
         test_script(builds[i], 0);
     }
-    printf("%s (%d failures)\n", failures ? "FAILED" : "online status tests passed", failures);
+    printf("online status tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

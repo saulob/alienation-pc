@@ -288,6 +288,14 @@ try {
     if ($aliases.Count) { Check ($answers.Count -eq $aliases.Count -and @($answers | Where-Object { $_.Edition -ne 'Core' }).Count -eq 0 -and (Select-PowerShells $answers[0] $answers).All.Count -eq 1) "every installed pwsh, aliases included, answers and counts once ($($aliases.Count) paths)" }
     else { Write-Host 'skipped: PowerShell 7 is not installed, so its real aliases were not checked' }
 
+    # What a count says of a suite that ended with 0.
+    Check ((Get-ValidationChecks @('3 checks', 'more', 'all: 12 checks, 0 failures')) -eq 12 -and (Get-ValidationChecks @('0 checks')) -eq 0 -and (Get-ValidationChecks @('passed', 'checks: many')) -eq -1 -and (Get-ValidationChecks @()) -eq -1) 'the last count is the one of the suite'
+    foreach ($case in @(@('exe', 5, 0, '', ''), @('exe', 5, 5, '', ''), @('exe', 4, 5, '', 'FAIL'), @('exe', -1, 0, '', 'FAIL'), @('exe', 0, 0, '', 'FAIL'), @('hle', -1, 1, '', 'FAIL'), @('linux', -1, 1, '', 'FAIL'), @('linux', 0, 0, 'skipped: no game', 'NOT RUN'),
+            @('exe', 0, 3, 'skipped: no game', 'FAIL'), @('exe', 2, 3, 'skipped: no game', 'FAIL'), @('exe', 2, 0, 'skipped: no game', ''), @('script', -1, 0, '', ''), @('python', -1, 0, '', ''), @('node', -1, 3, '', 'FAIL'), @('node', -1, 0, '', ''))) {
+        $found = Get-ValidationCheckProblem $case[0] $case[1] $case[2] @('a line', $case[3])
+        Check ("$(if ($found) { $found.Status })" -ceq $case[4]) "$($case[0]) with $($case[1]) checks of $($case[2]) and '$($case[3])' is '$($case[4])', not '$(if ($found) { $found.Status })'"
+    }
+
     $suites = @((New-ValidationSuite 1 's' 'a (Windows PowerShell 5.1)' 'a (Windows PowerShell 5.1)' 'a' $five), (New-ValidationSuite 2 's' 'a (PowerShell 7.7.1)' 'a (PowerShell 7.7.1)' 'a7' $seven), (New-ValidationSuite 3 's' 'b' 'b'))
     Start-Validation $work $reports ([ordered]@{ Project = 'Test'; Version = '1' }) (New-ValidationSelection '' 0 3 3) $suites
     Complete-TestSuite $suites[0] 'PASS' @('4 checks') 0 4

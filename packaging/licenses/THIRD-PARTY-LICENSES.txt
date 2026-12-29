@@ -140,6 +140,7 @@ OpenSSL (libcrypto 3, libssl 3)
 FFmpeg (libavcodec, libavformat, libavutil, libswscale, libswresample)
                             LGPL-2.1-or-later                          licenses/system/ffmpeg (the game's videos; the
                                                                         same LGPL configuration as on Windows)
+zlib                        Zlib (compiled in)                         licenses/system/zlib1g-dev
 libstdc++, libgcc_s         GPL-3.0-or-later WITH GCC-exception-3.1    (fallback copies in usr/lib/compat, used only
                                                                         when the system's are older)
 

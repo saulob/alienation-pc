@@ -606,6 +606,11 @@ Competitive services need to know that a character was not touched by cheats. Th
   The file stays version 1, so version 0.3.0 reads the flags of it and drops the causes when it writes it again; they are kept in
   `unx_integrity_history.json` too and put back. The log has the cause too (`a cheat took effect (cheat_no_clip)`,
   `sent to the Worker as modified (cheat_no_clip, version ...)`). The cause stays on this PC; the login says only that there is one (`mark`).
+- Several games of one profile take turns at both files (`unx_integrity.json.aln-lock`): each reads what the others wrote before it writes, so
+  no mark, cause or recovery is lost. A game that waits for more than a second, or whose folder takes no lock, writes a new mark to a file of its
+  own, `unx_integrity_pending-<16 digits>.json`; every game reads those, and the next one with a turn takes them into the record and removes them. Other
+  changes wait for the next save, login or the end of the game. Each write reaches the disk before it takes the place of the last one. A history that cannot be read is copied to
+  `unx_integrity_history.json.not-readable.aln-kept` before a new one is written; one of a newer version is left alone.
 - The login carries the flags (`clean`, `cheat`, `unknown`); the Worker merges them (see above) and `competitive(flags)` is true only
   for a character with no mark at all. Cheats are still locked off while Online play is on, and nothing here bans or
   blocks offline play.

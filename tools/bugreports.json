@@ -649,7 +649,7 @@
         {
           "target": "server/lobby/test/worker_final.test.js",
           "description": "who a mission, a seat and an invasion belong to: a login kept in its seat over an eviction and a deploy, the client of 0.3.0 without a login, an account with several characters, an invader, a host and a viewer without a login, twelve random sessions of four computers with lost answers, late messages and restarts, every write failing once, refusals with their reason, ranks of every page",
-          "mutations": 31,
+          "mutations": 36,
           "minChecks": 5700
         },
         {
@@ -1378,7 +1378,7 @@
           "target": "aln-build-parity-tests",
           "description": "each value a later update corrected, read through the game's own code in each prepared build, before and after the port's patches; the script patches of a game start on each installed stream.dat, with and without Online Play; the settings, difficulties and port sites of each build; only known code is changed, whole or not at all; the 41 area circles; routines the scripts hold twice shared whole, once, and entered at their start only; every patch together in the room of each block, to the byte; the level curve; five groups of changes, each checked, written and left out on its own; the hosting preferences in every squad; the natives with a number, by each executable, and that no code the port adds calls their empty functions; a packing reused only for the very same content, and a quick packing that changes nothing a check reads",
           "mutations": 47,
-          "minChecks": 178
+          "minChecks": 179
         },
         {
           "target": "aln-build-parity-behaviour-tests",
@@ -1466,8 +1466,8 @@
         {
           "target": "aln-save-builds-tests",
           "description": "1.00 and 1.06 on one save: each build finds its own characters after any change of build, a hundred changes, progress made in the older build, deletions, hardcore, ten characters, marked, recovered and unknown ones, damaged, cut and old copies, a full disk, a read-only file, a stop at every step, two games at once, older and newer versions of the port; the completed difficulty levels version 0.3.0 leaves out come back to the same character in the same campaign, and to no other; hero levels up to 301 stay what they are",
-          "mutations": 27,
-          "minChecks": 58
+          "mutations": 42,
+          "minChecks": 84
         },
         {
           "target": "aln-savedata-tests",
@@ -1527,14 +1527,14 @@
           "description": "the production installer behind linked home and data folders, hidden overlaps, unsafe and foreign folders, permissions, interruptions, data folder choice, file dialogs, the player's files in the port's folders, installations and add-ons of earlier versions, the lists of installed files, mount lists, messages and log lines, on synthetic games of the three builds; RecompLauncher's setup step behind linked folders and its data folder kept apart from the program's; also junctions and simulated network shares",
           "platforms": ["Windows"],
           "minChecks": 6300,
-          "mutations": 49
+          "mutations": 54
         },
         {
           "target": "aln-issue27-game-install-tests",
           "description": "the production installer behind linked home and data folders, hidden overlaps, unsafe and foreign folders, permissions, interruptions, data folder choice, file dialogs, the player's files in the port's folders, installations and add-ons of earlier versions, the lists of installed files, mount lists, messages and log lines, on synthetic games of the three builds; RecompLauncher's setup step behind linked folders and its data folder kept apart from the program's; also AppImage folders, real and simulated bind mounts, names the dialog programs cut, other, full and read-only disks",
           "platforms": ["Linux"],
           "minChecks": 6400,
-          "mutations": 61
+          "mutations": 66
         },
         {
           "target": "aln-game-install-tests",
@@ -1549,6 +1549,286 @@
           "target": "aln-recomplauncher-tests",
           "arguments": ["--issue27"],
           "description": "RecompLauncher's data folder, also behind a link, and its setup step through the same installer"
+        }
+      ]
+    },
+    {
+      "name": "Post030Review",
+      "title": "Review of every change since version 0.3.0: saves, integrity, score boards, several games at once, texts, the installer, the Linux program's zlib and the test runner",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-save-builds-tests",
+          "description": "1.00 and 1.06 on one save: each build finds its own characters after any change of build, a hundred changes, progress made in the older build, deletions, hardcore, ten characters, marked, recovered and unknown ones, damaged, cut and old copies, a full disk, a read-only file, a stop at every step, two games at once, older and newer versions of the port; the completed difficulty levels version 0.3.0 leaves out come back to the same character in the same campaign, and to no other; hero levels up to 301 stay what they are",
+          "mutations": 42,
+          "minChecks": 84
+        },
+        {
+          "target": "aln-shared-profile-tests",
+          "description": "several games of one profile at once, each a process of its own: 1.00 and 1.06 writing, reading, deleting and mounting one save, the first save of a profile, a game killed while it holds the save, the wait that ends in a refusal, marks written before the next game, three writers and a reader, turns on the integrity record, a recovery and other games, newer and damaged records and histories, a failure at each step of a write, games that end before their turn, marks that wait in files of their own, folders without a lock, two ways to one save, a program without the lock, a save that waits for its place, the copies kept for another build and of a damaged history",
+          "mutations": 31,
+          "minChecks": 59
+        },
+        {
+          "target": "aln-savedata-tests",
+          "description": "the save layer below it: one copy of an earlier version's save is kept, one game writes at a time; create, overwrite, interruption, recovery and profiles",
+          "minChecks": 430
+        },
+        {
+          "target": "aln-stall-diag-tests",
+          "description": "the stall watchdog over the real save layer, whose lock a reader of a view now keeps",
+          "minChecks": 30
+        },
+        {
+          "target": "aln-cheat-integrity-tests",
+          "description": "a character is marked as modified only by a cheat that changed the game: mouse aiming, installed traps and cheats switched on without an effect mark nothing, real cheats still do, per character, over restarts, imports, damaged and unreadable saves, in each build",
+          "minChecks": 1000
+        },
+        {
+          "target": "aln-cheat-integrity-proof-tests",
+          "description": "the same on changed copies of the trap handler and the integrity record; each change has to be noticed",
+          "mutations": 9,
+          "minChecks": 1000
+        },
+        {
+          "target": "aln-integrity-released-tests",
+          "description": "version 0.3.0 on its own sources from the history of this repository: which characters it marked as modified without a cheat, by mission, menu, seat, Online play and restart, through each cheat hook of the three builds, and that its integrity record and its login are the same for such a character and for one with any of the 11 cheats",
+          "minChecks": 1400
+        },
+        {
+          "target": "aln-integrity-recovery-tests",
+          "description": "characters marked by version 0.3.0 stay marked, an unknown one is never verified by playing, and every mark made since keeps the cheat, the version and what the character was before: over restarts, failed writes, damaged records, another computer and four threads",
+          "mutations": 16,
+          "minChecks": 1200
+        },
+        {
+          "target": "aln-integrity-amnesty-tests",
+          "description": "the one recovery of characters version 0.3.0 marked, on the player's computer: the old mark goes only when the Worker says so and only for its character, each of the 11 cheats marks a recovered character for good and keeps its cause, old copies of the record and another run of 0.3.0 lift nothing: one to four local players, every hook of the three builds with every cheat off, mouse aiming, failed writes, damaged, lost and later records with each of the 11 cheats, an end between two writes, every state the two files can come back in, when a mission began: paused from 1 second to 10 days, over levels, resends and slow answers, at the two places the scripts of each build begin and end one, a cheat while the Worker answers, four threads",
+          "mutations": 31,
+          "minChecks": 3500
+        },
+        {
+          "target": "aln-issue27-game-install-tests",
+          "description": "the production installer behind linked home and data folders, hidden overlaps, unsafe and foreign folders, permissions, interruptions, data folder choice, file dialogs, the player's files in the port's folders, installations and add-ons of earlier versions, the lists of installed files, mount lists, messages and log lines, on synthetic games of the three builds; RecompLauncher's setup step behind linked folders and its data folder kept apart from the program's; also junctions and simulated network shares",
+          "platforms": ["Windows"],
+          "minChecks": 6300,
+          "mutations": 54
+        },
+        {
+          "target": "aln-issue27-game-install-tests",
+          "description": "the production installer behind linked home and data folders, hidden overlaps, unsafe and foreign folders, permissions, interruptions, data folder choice, file dialogs, the player's files in the port's folders, installations and add-ons of earlier versions, the lists of installed files, mount lists, messages and log lines, on synthetic games of the three builds; RecompLauncher's setup step behind linked folders and its data folder kept apart from the program's; also AppImage folders, real and simulated bind mounts, names the dialog programs cut, other, full and read-only disks",
+          "platforms": ["Linux"],
+          "minChecks": 6400,
+          "mutations": 66
+        },
+        {
+          "target": "aln-game-install-tests",
+          "description": "installations, versions and the removal of updates: an update kept for what is in its folder is told apart from one in use",
+          "minChecks": 200
+        },
+        {
+          "target": "aln-build-parity-tests",
+          "description": "each value a later update corrected, read through the game's own code in each prepared build, before and after the port's patches; the script patches of a game start on each installed stream.dat, with and without Online Play; the settings, difficulties and port sites of each build; only known code is changed, whole or not at all; the 41 area circles; routines the scripts hold twice shared whole, once, and entered at their start only; every patch together in the room of each block, to the byte; the level curve; five groups of changes, each checked, written and left out on its own; the hosting preferences in every squad; the natives with a number, by each executable, and that no code the port adds calls their empty functions; a packing reused only for the very same content, and a quick packing that changes nothing a check reads",
+          "mutations": 47,
+          "minChecks": 179
+        },
+        {
+          "target": "aln-text-fix-tests",
+          "description": "the port's change of the game's text block, which the league names go through too",
+          "minChecks": 45
+        },
+        {
+          "target": "aln-text-languages-tests",
+          "description": "the installer of the new texts on made-up games of 18 languages: one language, several or all without room, room to the byte, blocks and texts that are not the known ones, packing that fails, texts installed again, a refused overlay, regional names: each language whole or as released",
+          "mutations": 11,
+          "minChecks": 22
+        },
+        {
+          "target": "aln-build-parity-behaviour-tests",
+          "description": "the league and difficulty names of all 18 languages in the older builds against those of 1.06, and the changed pieces of their scripts",
+          "mutations": 88,
+          "minChecks": 143
+        },
+        {
+          "target": "server/lobby/test/worker_final.test.js",
+          "description": "who a mission, a seat and an invasion belong to: a login kept in its seat over an eviction and a deploy, the client of 0.3.0 without a login, an account with several characters, an invader, a host and a viewer without a login, twelve random sessions of four computers with lost answers, late messages and restarts, every write failing once, refusals with their reason, ranks of every page",
+          "mutations": 36,
+          "minChecks": 5700
+        },
+        {
+          "target": "server/lobby/test/rankings.test.js",
+          "description": "the rules of the rankings, unchanged",
+          "minChecks": 0,
+          "minTests": 31
+        },
+        {
+          "target": "server/lobby/test/integrity_amnesty.test.js",
+          "description": "the Worker recovers a marked character once: every combination of flags, only the Worker's own proof, no deadline from one day to ten years, several computers and a new cheat of any of them in every order, a mission that began before it or from 0 seconds to 24 hours after it over nine kinds of connection, in co-op and as an invader, the same bytes of version 0.3.0 for both, one character of one account, clients of 0.3.0 and of now, no mission, kill, score, league, tier or country total from before, invasions, any order of missions, marks, recoveries, cheats, restarts and rollbacks against a list, every write of the login and of the migration failing once, deploys and rollbacks with the Workers of 0.3.0 and before the recovery, no walk through a table",
+          "mutations": 67,
+          "minChecks": 6400
+        },
+        {
+          "target": "aln-league-parity-tests",
+          "lobby": true,
+          "description": "the game's own login, rankings, mission summary, League screen and map in each prepared build: the leagues open, the screen asks at once and every minute, the map keeps its focus, no other setting is switched on; one group of the three builds on a loopback lobby with XP above 32 bits, a new connection, cheats and a lost server",
+          "mutations": 14,
+          "minChecks": 57
+        },
+        {
+          "target": "aln-six-difficulties-tests",
+          "description": "the six difficulty levels in CUSA00062 1.00 and CUSA04430, through each build's own code: what a level adds to the aliens and needs to open beside 1.06, the rows, reasons and icons of the difficulty screen, keyboard and controller focus on the last choice, names in every language, the two levels of the Ark Ship, a win at a locked level, saves with none, three, six and more levels; the kills, shots and accuracy of the status page of 1.00 beside CUSA04430 and the place of their boxes, with either page's layout unknown; the screen's layout with PlayStation and Xbox prompts at four widths, and other layouts refused",
+          "mutations": 36,
+          "minChecks": 53
+        },
+        {
+          "target": "aln-bugreports06-menu-tests",
+          "description": "the game's own frame rate calls at its start, in menus, on loading screens and in missions of each prepared build: 30 or 60 as the one Frame rate setting says over a thousand transitions, menu times of 100 ms to 60 s, 17 frame limits with and without frame generation as on a Steam Deck, the report's menus at half speed before and at normal speed now, and the log line that names what holds the frames back",
+          "mutations": 14,
+          "minChecks": 80
+        },
+        {
+          "target": "aln-bugreports06-original-tests",
+          "description": "the game's own code of each prepared build over one to four steps a frame: its game step, component dispatcher and physics component update with their order, count and step length, and the Phasing Mutant's own script with its states, glow and sounds, the same however the steps are grouped",
+          "mutations": 9,
+          "minChecks": 43
+        },
+        {
+          "target": "aln-bugreports06-simulation-tests",
+          "description": "several steps in one frame through each prepared build's stepper and controller code: a modelled mission with the same buttons in the same steps is the same at every frame rate, clicks, double clicks, wheel, held buttons, purchases, grenades and four controllers count once, two computers at different rates stay together, effects are worked on once a frame, and nothing of the game but the stepper's clock is written",
+          "mutations": 27,
+          "minChecks": 123
+        },
+        {
+          "target": "aln-mouse-input-tests",
+          "description": "the mouse, the keyboard and up to four virtual controllers through the real window, F1 menu and pad code: every input bound to every action, devices taking turns and all at once, focus, minimise, resize, display and scale changes, touch and trackpad, clicks kept by F1 and the text dialog, the F1 page drawn at ten sizes and three scales, two threads, and the game's own controls tables of each build naming what every button does (R2 shoots, R1 is melee); the cost of a frame with the mouse off and on",
+          "mutations": 30,
+          "minChecks": 52
+        },
+        {
+          "target": "aln-wave64-ballot-tests",
+          "description": "the 22 shaders of the prepared builds whose masks are taken inside a branch, and 17 small programs, run as 64-lane waves and as 32-lane subgroups in several orders: a mask is left out only where no lane can read it, a complete one costs its barriers, and an incomplete one is named",
+          "mutations": 33
+        },
+        {
+          "target": "aln-local-pad-tests",
+          "description": "the mouse's bound actions reach player 1 beside the controller, the right stick and its keys go to the video core, nothing while a menu is open or the window is away, nothing asked while the mouse is off",
+          "minChecks": 100
+        },
+        {
+          "target": "aln-controller-prompts-tests",
+          "description": "the generated prompt images and scenes: every length, checksum and place against the table, for three builds",
+          "minChecks": 100
+        },
+        {
+          "target": "aln-menu-buttons-tests",
+          "description": "Confirm and Cancel per build",
+          "minChecks": 20
+        },
+        {
+          "target": "aln-exit-game-tests",
+          "description": "the Exit Game patch and its rows",
+          "minChecks": 60
+        },
+        {
+          "target": "aln-exit-game-menu-tests",
+          "description": "the same rows in the real menus of each prepared build",
+          "minChecks": 30
+        },
+        {
+          "target": "aln-store-shortcut-tests",
+          "description": "the shortcut that leads to no store",
+          "minChecks": 30
+        },
+        {
+          "target": "aln-skip-intro-tests",
+          "description": "the intro and its input",
+          "minChecks": 40
+        },
+        {
+          "target": "aln-online-status-tests",
+          "description": "the network status box",
+          "minChecks": 50
+        },
+        {
+          "target": "aln-module-history-tests",
+          "description": "module names and call sites of a crash report",
+          "minChecks": 40
+        },
+        {
+          "target": "aln-custom-value-guard-tests",
+          "description": "the guard of a destroyed script value",
+          "minChecks": 30
+        },
+        {
+          "target": "aln-image-format-tests",
+          "description": "the boot image and content profile",
+          "minChecks": 15
+        },
+        {
+          "target": "aln-avplayer-thread-tests",
+          "description": "the video threads and the end of a film",
+          "minChecks": 1
+        },
+        {
+          "target": "aln-sdl-compat-tests",
+          "description": "the controller defaults of SDL",
+          "minChecks": 90
+        },
+        {
+          "target": "aln-window-tests",
+          "description": "the size and place of the window",
+          "minChecks": 60
+        },
+        {
+          "target": "aln-crash-guard-tests",
+          "description": "crash reports of programs that crash",
+          "platforms": ["Windows"],
+          "minChecks": 30
+        },
+        {
+          "target": "aln-log-tests",
+          "description": "the log with closed streams, and its dumps",
+          "platforms": ["Windows"],
+          "minChecks": 10
+        },
+        {
+          "target": "aln-fault-signal-tests",
+          "description": "the Linux handler of a crash",
+          "platforms": ["Linux"],
+          "minChecks": 20
+        },
+        {
+          "target": "aln-particle-effects-common-tests",
+          "description": "the guest keeps the newest dispatch arguments, in every order of the events",
+          "mutations": 8,
+          "minChecks": 43
+        },
+        {
+          "target": "aln-issue25-particle-lifetime-tests",
+          "arguments": ["--bugreports06"],
+          "description": "the game's particle shaders with one to four steps in a frame, their dispatch arguments mirrored by the production code",
+          "mutations": 6,
+          "minChecks": 2059
+        },
+        {
+          "target": "tests/validation_tests.ps1",
+          "description": "the rules and reports of tools/test.ps1: a suite that says it passed without a check is no pass"
+        },
+        {
+          "target": "tests/issue_selection_tests.ps1",
+          "description": "the registry and this selection on a copied tree with stand-in programs: exit codes, missing and shrunken counts, surviving counter-proofs, timeouts, interruption"
+        },
+        {
+          "target": "tests/gate_tests.ps1",
+          "description": "the gate over a whole run: failures, skipped parts, missing tools"
+        },
+        {
+          "target": "tests/release_inputs_tests.ps1",
+          "description": "what a release is made of: the Linux libz.a, its version and licence"
+        },
+        {
+          "target": "tests/ubuntubuild_tests.ps1",
+          "description": "the Linux build environment and the AppImage packaging script on stand-in tools"
         }
       ]
     }

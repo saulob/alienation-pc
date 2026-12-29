@@ -300,6 +300,25 @@ function Get-ValidationMutations([string[]]$Lines) {
     return @($found.Values)
 }
 
+# The last count a suite reported; -1 when it reported none.
+function Get-ValidationChecks([string[]]$Lines) {
+    $checks = -1
+    foreach ($line in $Lines) { if ($line -match '(\d+) checks') { $checks = [int]$Matches[1] } }
+    return $checks
+}
+
+# What the count says of a suite that ended with 0; nothing when it is enough. A test program that never says how many checks
+# ran may have run none. One whose parts were all skipped, for want of a game or a tool, did not run.
+function Get-ValidationCheckProblem([string]$Kind, [int]$Checks, [int]$MinChecks, [string[]]$Lines) {
+    $problem = { param($Status, $Text) [pscustomobject]@{ Status = $Status; Text = $Text } }
+    if ($Kind -in 'exe', 'hle', 'linux' -and $Checks -le 0) {
+        $skipped = @($Lines | Where-Object { $_ -match '^\s*skipped\b' })
+        if ($skipped.Count -and $MinChecks -le 0) { return & $problem 'NOT RUN' "nothing was checked: $($skipped[0].Trim())" }
+        return & $problem 'FAIL' 'exit code 0, but no check was reported'
+    }
+    if ($MinChecks -gt 0 -and $Checks -lt $MinChecks) { return & $problem 'FAIL' "only $([Math]::Max($Checks, 0)) checks ran; this suite has at least $MinChecks (coverage shrank)" }
+}
+
 # Records another message of the program tore: what they said is lost, so they never pass unnoticed.
 function Get-ValidationTornMutations([string[]]$Lines) {
     return @($Lines | Where-Object { $_ -cmatch "MUTATION $script:MutationOutcomes " -and ($_ -cnotmatch $script:MutationRecord -or $_ -cmatch 'GPU \[[\w.]+\] <\w+>') })

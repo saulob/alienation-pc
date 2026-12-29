@@ -71,12 +71,36 @@ switched(levels-written-over-the-save
 switched(levels-over-the-limit
     "if (c.file_size <= kGameFile && bytes + with"
     "if (!::MutantOn(\"levels-over-the-limit\") && c.file_size <= kGameFile && bytes + with")
+switched(unknown-slot-written-over
+    "return i >= 0 && i < int(now.size()) && !now[size_t(i)]"
+    "return !::MutantOn(\"unknown-slot-written-over\") && i >= 0 && i < int(now.size()) && !now[size_t(i)]")
+switched(unknown-slot-is-a-deletion
+    "if (shown.index < int(slots.size()) && !now"
+    "if (!::MutantOn(\"unknown-slot-is-a-deletion\") && shown.index < int(slots.size()) && !now")
+switched(big-character-hides-the-rest
+    "bytes + s->slot.size() > kGameFile) {"
+    "(::MutantOn(\"big-character-hides-the-rest\") ? bytes += s->slot.size() : bytes + s->slot.size()) > kGameFile) {")
+switched(opening-counts-as-a-change
+    "    if (reader) {"
+    "    if (reader && !::MutantOn(\"opening-counts-as-a-change\")) {")
+switched(extra-data-accepted
+    "return r.ok && r.pos == b.size() ? HeroesError::None"
+    "return r.ok && (r.pos == b.size() || ::MutantOn(\"extra-data-accepted\")) ? HeroesError::None")
+switched(levels-of-any-length
+    "if (!IsValue(mission.levels)) r.ok = false;"
+    "if (!IsValue(mission.levels) && !::MutantOn(\"levels-of-any-length\")) r.ok = false;")
+switched(any-place-accepted
+    "if (!s || index > UINT16_MAX) r.ok = false;"
+    "if (!s || (index > UINT16_MAX && !::MutantOn(\"any-place-accepted\"))) r.ok = false;")
 write_switched(${OUTPUT_DIR}/save_heroes.cpp)
 
 switched_source(src/runtime_save_builds.cpp)
 switched(unreadable-save-not-kept
-    "    if (fs::exists(kept, ec)) return;"
-    "    if (fs::exists(kept, ec) || ::MutantOn(\"unreadable-save-not-kept\")) return;")
+    "        if (!KeepUnreadable(dir, \"savedata.dat\""
+    "        if (!::MutantOn(\"unreadable-save-not-kept\") && !KeepUnreadable(dir, \"savedata.dat\"")
+switched(damaged-characters-not-kept
+    "        if (!KeepUnreadable(dir, aln::unx::kHeroesFile"
+    "        if (!::MutantOn(\"damaged-characters-not-kept\") && !KeepUnreadable(dir, aln::unx::kHeroesFile")
 switched(characters-lost-with-the-save
     "const Bytes later = aln::unx::forget_shown(heroes);"
     "const Bytes later = ::MutantOn(\"characters-lost-with-the-save\") ? heroes : aln::unx::forget_shown(heroes);")
@@ -90,3 +114,27 @@ switched(failed-write-ignored
     "    if (made.heroes_changed && !Write(beside, made.heroes)) return -1;"
     "    if (made.heroes_changed && !Write(beside, made.heroes)) return ::MutantOn(\"failed-write-ignored\") ? 0 : -1;")
 write_switched(${OUTPUT_DIR}/runtime_save_builds.cpp)
+
+switched_source(src/unx/whole_file.h)
+switched(only-the-first-damage-kept
+    "ReadWhole(part.empty() ? copy : copy / part) == damaged) return true;"
+    "(ReadWhole(part.empty() ? copy : copy / part) == damaged || ::MutantOn(\"only-the-first-damage-kept\"))) return true;")
+switched(same-damage-kept-twice
+    "std::filesystem::exists(part.empty() ? copy : copy / part, ec) &&"
+    "!::MutantOn(\"same-damage-kept-twice\") && std::filesystem::exists(part.empty() ? copy : copy / part, ec) &&")
+switched(copies-without-end
+    "i + kKeptCopies <= copies.size() + 1;"
+    "i + kKeptCopies <= copies.size() + 1 && !::MutantOn(\"copies-without-end\");")
+switched(first-copy-goes
+    "std::filesystem::remove_all(copies[i].second, ec);"
+    "std::filesystem::remove_all(copies[::MutantOn(\"first-copy-goes\") ? 0 : i].second, ec);")
+switched(folder-of-the-player-goes
+    "return !IsOwnCopy(copy.second, part, own); });"
+    "return !IsOwnCopy(copy.second, part, own) && !::MutantOn(\"folder-of-the-player-goes\"); });")
+switched(replaced-without-a-copy
+    "        std::filesystem::remove_all(temp, ec);\n        return false;"
+    "        std::filesystem::remove_all(temp, ec);\n        return ::MutantOn(\"replaced-without-a-copy\");")
+switched(unreadable-is-absent
+    "if (ec || !StepWorks(\"read\", file)) return std::nullopt;"
+    "if ((ec || !StepWorks(\"read\", file)) && ::MutantOn(\"unreadable-is-absent\")) return std::vector<uint8_t>{};\n    if (ec || !StepWorks(\"read\", file)) return std::nullopt;")
+write_switched(${OUTPUT_DIR}/unx/whole_file.h)

@@ -33,14 +33,18 @@ function Read-IssueRegistry([string]$Path) {
     return $records
 }
 
-# A suite is a test target, or one test file of the lobby Worker or all of them (its npm test), which Node.js runs.
+# A suite is a test target, a PowerShell test script (on Windows, with every interpreter), or one test file of the lobby Worker or all of them (its npm test), which Node.js runs.
 $script:WorkerTestPattern = '^server/lobby/test/[a-z0-9_]+\.test\.js$'
 $script:WorkerTests = 'server/lobby/test'
 
+$script:ScriptTestPattern = '^tests/[a-z0-9_]+_tests\.ps1$'
+
+function Test-ScriptTarget([string]$Target) { return $Target -cmatch $script:ScriptTestPattern }
 function Test-WorkerTarget([string]$Target) { return $Target -cmatch $script:WorkerTestPattern -or $Target -ceq $script:WorkerTests }
 
 function Get-RegisteredKind($Suite) {
     if (Test-WorkerTarget $Suite.Target) { if ($Suite.Platform -eq 'Linux') { return 'linux-node' } else { return 'node' } }
+    if (Test-ScriptTarget $Suite.Target) { return 'script' }
     if ($Suite.Platform -eq 'Linux') { return 'linux' }
     if ($Suite.Lobby) { return 'hle' }
     return 'exe'
@@ -54,8 +58,9 @@ function Get-RegisteredSuites($Record, [string]$Where) {
     foreach ($platform in $platforms) {
         foreach ($row in @(Get-IssueField $Record 'suites' @())) {
             $target = "$(Get-IssueField $row 'target')"
-            if ($target -cnotmatch '^aln-[a-z0-9-]+-tests$' -and -not (Test-WorkerTarget $target)) { throw "${Where}: '$target' is not a test target" }
-            $on = @(Get-IssueField $row 'platforms' $platforms)
+            if ($target -cnotmatch '^aln-[a-z0-9-]+-tests$' -and -not (Test-WorkerTarget $target) -and -not (Test-ScriptTarget $target)) { throw "${Where}: '$target' is not a test target" }
+            $on = @(Get-IssueField $row 'platforms' $(if (Test-ScriptTarget $target) { 'Windows' } else { $platforms }))
+            if ((Test-ScriptTarget $target) -and $on -contains 'Linux') { throw "${Where}: $target runs on Windows only" }
             if (-not $on.Count -or @($on | Where-Object { $platforms -notcontains $_ }).Count) { throw "${Where}: $target runs on '$($on -join ', ')'" }
             $arguments = @(Get-IssueField $row 'arguments' @())
             $key = (@($platform, $target) + $arguments) -join "`n"
@@ -98,6 +103,8 @@ function Get-RegisteredIssues([string]$Path, [int[]]$Numbers) {
                 }
                 $seen[$key].MinChecks = [Math]::Max($seen[$key].MinChecks, $suite.MinChecks)
                 $seen[$key].Mutations = [Math]::Max($seen[$key].Mutations, $suite.Mutations)
+                $seen[$key].MinTests = [Math]::Max($seen[$key].MinTests, $suite.MinTests)
+                $seen[$key].Lobby = $seen[$key].Lobby -or $suite.Lobby
                 $seen[$key].Issues += $issue.Number
             }
         }

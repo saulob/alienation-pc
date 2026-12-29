@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <deque>
+#include <map>
 
 #include "aln_mouse_input.h"
 #include "bugreports06_engine.h"
@@ -461,8 +462,9 @@ int main(int argc, char** argv) {
             }
             CHECK_SEEN(found == 1, Text("bit %d is %d buttons of the game", bit, found));
         }
+        std::map<std::string, std::string> baselines;
         for (const Property& property : {Same, Once, Pads, Together, PerFrame, Clock}) {
-            CheckProperty(property.name, [&] { return property.check(game); });
+            baselines[property.name] = CheckProperty(property.name, [&] { return property.check(game); });
         }
         const std::pair<Property, CounterProof> proofs[] = {
             {Same, {"damage-twice", "", "damage: "}},
@@ -495,7 +497,7 @@ int main(int argc, char** argv) {
         };
         for (auto [property, proof] : proofs) {
             proof.property = property.name;
-            CheckMutant(proof, {}, [&] {
+            CheckMutant(proof, baselines.at(property.name), [&] {
                 const ActiveMutant mutant{proof.mutant};
                 return property.check(game);
             });

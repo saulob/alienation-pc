@@ -4,6 +4,7 @@
 // completed difficulty levels of a character of the older builds, which version 0.3.0 of the port leaves out when it saves.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -34,8 +35,12 @@ HeroesResult settle_heroes(const std::vector<uint8_t>& save, const std::vector<u
 // The new game a build starts after a save that nothing can read: the characters kept beside it come back with the next save.
 std::vector<uint8_t> forget_shown(const std::vector<uint8_t>& heroes);
 
-// Every character of a save, the hidden ones too, for the integrity bookkeeping.
+// The newest slot the running build reads; 0 while saves are not shared between builds.
+inline std::atomic<uint32_t> g_save_reader{0};
+
+// Every character of a save, the hidden ones too, for the integrity bookkeeping. With a `reader`, as that build gets them on
+// opening the save: what only the opening changes is no change a player or a cheat made.
 std::optional<std::vector<SaveCharacter>> stored_characters(const std::vector<uint8_t>& save, const std::vector<uint8_t>& heroes,
-                                                            std::string* why);
+                                                            std::string* why, uint32_t reader = 0);
 
 } // namespace aln::unx

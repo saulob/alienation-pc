@@ -152,7 +152,7 @@ try {
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
     $second = 'ALN-93LGF5', 'ALN-F7ALZY', 'ALN-SWWCCQ', 'ALN-DWGVBQ', 'ALN-YYXTWD'
     $third = 'ALN-NSELDD', 'ALN-C7FG6B', 'ALN-39TDJL', 'ALN-5SDHA5'
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'BugReports06', 'BugReports07', 'ALN-B2J5JN', 'ALN-M6M8EG', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery', 'CharacterIntegrityAmnesty', 'GameBuildParity', 'LeagueBuildParity', 'PR32') + $second + $third) } | Sort-Object)
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'BugReports06', 'BugReports07', 'ALN-B2J5JN', 'ALN-M6M8EG', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery', 'CharacterIntegrityAmnesty', 'GameBuildParity', 'LeagueBuildParity', 'PR32', 'Post030Review') + $second + $third) } | Sort-Object)
     Check ($tickets.Count -eq 6 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
@@ -166,12 +166,18 @@ try {
         Check ($ticket -eq 'ALN-92UYZJ' -or $names.Count -eq $own.Count) "$ticket runs nothing else: $($names -join '|')"
         Check ($own[0].Mutations -eq $expected -and $own[1].Mutations -eq $written['wait'] + $between) "with the counter-proofs of the shaders it lists: $($own[0].Mutations) of $expected, $($own[1].Mutations)"
     }
-    foreach ($target in @((Read-ReportRegistry $reports).Keys | ForEach-Object { (Get-RegisteredReport $reports $_).Suites } | ForEach-Object { $_.Target } | Select-Object -Unique)) {
+    $registeredSuites = @((Read-ReportRegistry $reports).Keys | ForEach-Object { (Get-RegisteredReport $reports $_).Suites })
+    foreach ($target in @($registeredSuites | ForEach-Object { $_.Target } | Select-Object -Unique)) {
         if ($target -like 'server/*') {
             Check ((Test-Path -LiteralPath (Join-Path $root $target)) -and $gate.Contains("'server\lobby (npm test)'") -and $linux.Contains('"test/*.test.js"')) "bug reports: $target is a Worker test of both full test runs"
             continue
         }
-        Check ($cmake.Contains("add_executable($target ") -and $gate -match "(?:@\(|'(?:exe|hle)' )'$target'" -and $linux -match "[( ]$target[ )]") "bug reports: $target is a CMake target of both full test runs"
+        if (Test-ScriptTarget $target) {
+            Check ($gate.Contains("'$($target -replace '/', '\')'")) "bug reports: $target is a script of the Windows test run"
+            continue
+        }
+        $on = @($registeredSuites | Where-Object { $_.Target -eq $target } | ForEach-Object { $_.Platform })
+        Check ($cmake.Contains("add_executable($target ") -and ($on -notcontains 'Windows' -or $gate -match "(?:@\(|'(?:exe|hle)' )'$target'") -and ($on -notcontains 'Linux' -or $linux -match "[( ]$target[ )]")) "bug reports: $target is a CMake target of the full test run of its platforms"
     }
     Check ((Read-Text (Join-Path $root 'tests\spawn_loop_bound_tests.cpp')).Contains('"--bugreports01"') -and $shaders.Contains('"--first-mission"')) 'their programs take the selectors'
     # --- the second lot: effects that stay or end too soon, and enemies out of sight
@@ -347,7 +353,7 @@ try {
     # The name of a changed copy: letters and digits, with single dots, hyphens and underscores between them.
     $id = '[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*'
     $rows = @{
-        'aln-build-parity-tests' = 'tests\build_parity_tests.cpp', "(?m)^    \{`"($id)`", `"[^\n{]*, \d{1,2}\},"
+        'aln-build-parity-tests' = 'tests\build_parity_tests.cpp', "(?m)^    \{`"($id)`", `"[^\n{]*, (?:\d{1,2}|[A-Z]\w*)\},"
         'aln-build-parity-behaviour-tests' = 'tests\build_parity_behaviour_tests.cpp', "(?m)^    \{`"($id)`", `"[^\n{]*, \d{1,2}\},"
         'aln-six-difficulties-tests' = 'tests\six_difficulties_tests.cpp', "(?m)^    \{`"($id)`", `"[^\n]*, \d{1,2}\},"
         'aln-level-cap-tests' = 'tests\level_cap_tests.cpp', "(?m)^    \{`"($id)`", `"[^\n]*, \d{1,2}\},"
@@ -377,6 +383,21 @@ try {
         foreach ($suite in $whole.Suites | Where-Object { $written.ContainsKey($_.Target) }) { Check ($suite.Mutations -gt 0 -and $suite.Mutations -eq $written[$suite.Target]) "$($suite.Target) counts every changed copy: $($suite.Mutations) of $($written[$suite.Target])" }
     }
 
+    # --- the review of everything since version 0.3.0
+    $review = Get-RegisteredReport $reports 'post030review'
+    $scripts = @($review.Suites | Where-Object { (Get-RegisteredKind $_) -eq 'script' } | ForEach-Object { $_.Target }) -join '|'
+    Check ($review.Name -ceq 'Post030Review' -and $review.GameBuilds.Count -eq 3 -and $scripts -ceq 'tests/validation_tests.ps1|tests/issue_selection_tests.ps1|tests/gate_tests.ps1|tests/release_inputs_tests.ps1|tests/ubuntubuild_tests.ps1') "Post030Review runs the tests of the runner too: $scripts"
+    $counted = @{
+        'aln-save-builds-tests' = $written['aln-save-builds-tests']
+        'aln-shared-profile-tests' = [regex]::Matches((Read-Text (Join-Path $root 'tests\shared_profile_tests.cpp')), $rows['aln-save-builds-tests'][1]).Count
+        'aln-build-parity-tests' = $written['aln-build-parity-tests']
+        'server/lobby/test/worker_final.test.js' = [regex]::Matches([regex]::Match(((Read-Text (Join-Path $root 'server\lobby\test\worker_final.test.js')) -replace "`r"), '(?ms)^const MUTANTS = \[\n(.*?)^\];').Groups[1].Value, "(?m)^  \{ id: '").Count
+    }
+    foreach ($target in $counted.Keys) {
+        $found = @($review.Suites | Where-Object { $_.Target -eq $target })
+        Check ($found.Count -eq 2 -and $counted[$target] -gt 0 -and @($found | Where-Object { $_.Mutations -ne $counted[$target] }).Count -eq 0) "$target counts every changed copy on both platforms: $($found[0].Mutations) of $($counted[$target])"
+    }
+
     # --- the effects' counters on pages of their own (PR #30)
     $memory = Get-RegisteredReport $reports 'pr30particlememory'
     $names = Get-SuiteNames $memory.Suites
@@ -397,7 +418,7 @@ try {
         'server/lobby/test/integrity.test.js', 'server/lobby/test/integrity_recovery.test.js', 'server/lobby/test/country_totals.test.js', 'server/lobby/test/worker_rollback.test.js'
     Check ($marks.Name -ceq 'CharacterIntegrityRecovery' -and $marks.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "CharacterIntegrityRecovery has exactly its suites, on both platforms: $($names -join '|')"
     $written = @{
-        'aln-integrity-recovery-tests' = [regex]::Matches((Read-Text (Join-Path $root 'tests\integrity_recovery_mutants.cmake')), '(?m)^switched\(').Count
+        'aln-integrity-recovery-tests' = @([regex]::Matches((Read-Text (Join-Path $root 'tests\integrity_recovery_mutants.cmake')), '(?m)^switched\(([\w-]+)') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique).Count
         'server/lobby/test/integrity_recovery.test.js' = [regex]::Matches((Read-Text (Join-Path $root 'server\lobby\test\integrity_recovery.test.js')), "(?m)^  \{ id: '").Count
     }
     $amnesty = Get-RegisteredReport $reports 'characterintegrityamnesty'
@@ -406,7 +427,7 @@ try {
         @('integrity', 'integrity_recovery', 'country_totals', 'worker_rollback', 'compatibility', 'invasion', 'invasion_admission', 'invasion_cancel', 'invasion_encounters', 'abuse', 'metrics' | ForEach-Object { "server/lobby/test/$_.test.js" })
     Check ($amnesty.Name -ceq 'CharacterIntegrityAmnesty' -and $amnesty.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "CharacterIntegrityAmnesty has exactly its suites, on both platforms: $($names -join '|')"
     Check ((@($amnesty.Suites | Where-Object { $_.Lobby } | ForEach-Object { $_.Target } | Select-Object -Unique) -join '|') -ceq 'aln-integrity-amnesty-worker-tests') 'the one that signs in gets a lobby of its own'
-    $written['aln-integrity-amnesty-tests'] = [regex]::Matches((Read-Text (Join-Path $root 'tests\integrity_amnesty_mutants.cmake')), '(?m)^switched\(').Count
+    $written['aln-integrity-amnesty-tests'] = @([regex]::Matches((Read-Text (Join-Path $root 'tests\integrity_amnesty_mutants.cmake')), '(?m)^switched\(([\w-]+)') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique).Count
     $written['server/lobby/test/integrity_amnesty.test.js'] = [regex]::Matches((Read-Text (Join-Path $root 'server\lobby\test\integrity_amnesty.test.js')), "(?m)^  \{ id: '").Count
     foreach ($part in 'cost', 'scale') { $written["server/lobby/test/integrity_amnesty_$part.test.js"] = [regex]::Matches((Read-Text (Join-Path $root "server\lobby\test\integrity_amnesty_$part.test.js")), "(?m)^  \{ id: '").Count }
     foreach ($suite in $marks.Suites[1], $marks.Suites[7], $amnesty.Suites[0], $amnesty.Suites[1], $amnesty.Suites[2], $amnesty.Suites[3]) { Check ($suite.Mutations -gt 0 -and $suite.Mutations -eq $written[$suite.Target]) "$($suite.Target) counts every changed copy: $($suite.Mutations) of $($written[$suite.Target])" }
@@ -456,8 +477,13 @@ try {
     Check ((Get-RegistryProblem "{ `"issues`": [ { `"number`": `"26 GPU`", `"suites`": [ $suite ] } ] }") -like '*is not an issue number') 'only numbers are issues'
     Check ((Get-RegistryProblem '{ "issues": [ { "number": 26, "suites": [ { "target": "alienation" } ] } ] }') -like '*is not a test target') 'only test targets are suites'
     Check ((Get-RegistryProblem '{ "issues": [ { "number": 26, "suites": [ { "target": "aln-a-tests", "platforms": ["Mac"] } ] } ] }') -like "*runs on 'Mac'") 'only Windows and Linux are platforms'
+    Check ((Get-RegistryProblem '{ "issues": [ { "number": 26, "suites": [ { "target": "tests/a_tests.ps1", "platforms": ["Windows", "Linux"] } ] } ] }') -like '*runs on Windows only') 'a test script has no Linux'
+    foreach ($odd in 'tests/../a_tests.ps1', 'tests/a.ps1', 'tools/a_tests.ps1', 'tests\\a_tests.ps1') { Check ((Get-RegistryProblem "{ `"issues`": [ { `"number`": 26, `"suites`": [ { `"target`": `"$odd`" } ] } ] }") -like '*is not a test target') "'$odd' is no test script" }
     Check ((Get-RegistryProblem '{ not json') -like '*cannot be read*') 'a damaged registry is refused'
     $file = Join-Path $work 'registry.json'
+    Write-Text $file '{ "issues": [ { "number": 4, "suites": [ { "target": "tests/a_tests.ps1" }, { "target": "aln-a-tests" } ] } ] }'
+    $names = @((Get-RegisteredIssue $file 4).Suites | ForEach-Object { "$($_.Platform) $($_.Target) $(Get-RegisteredKind $_)" }) -join '|'
+    Check ($names -eq 'Windows tests/a_tests.ps1 script|Windows aln-a-tests exe|Linux aln-a-tests linux') "a test script is a suite of Windows: $names"
     Write-Text $file '{ "issues": [ { "number": 3, "suites": [ { "target": "aln-a-tests" }, { "target": "aln-a-tests" }, { "target": "aln-a-tests", "arguments": ["--b"] }, { "target": "aln-c-tests", "platforms": ["Linux"] } ] } ] }'
     $names = @((Get-RegisteredIssue $file 3).Suites | ForEach-Object { "$($_.Platform) $($_.Target) $($_.Arguments -join ' ')".Trim() }) -join '|'
     Check ($names -eq 'Windows aln-a-tests|Windows aln-a-tests --b|Linux aln-a-tests|Linux aln-a-tests --b|Linux aln-c-tests') "a suite named twice runs once, other arguments are another suite, a platform can be left out: $names"
@@ -513,6 +539,7 @@ try {
     Write-Text (Join-Path $bin 'suite.cmd') (@('@echo off', 'if "%~2"=="aln-b-tests" goto b', $proofs,
             "if `"%~1`"==`"survives`" (echo MUTATION SURVIVED two ^| $second kept) else if not `"%~1`"==`"forgets`" if not `"%~1`"==`"baseline`" echo MUTATION DETECTED two ^| $second broken",
             "if `"%~1`"==`"baseline`" echo MUTATION BASELINE FAILED two ^| $second not run",
+            'if "%~1"=="silent" (echo every seat was kept& exit /b 0)',
             'if "%~1"=="fails" (echo FAIL: a.cpp:7: seats stay assigned& echo 9 checks, 1 failures& exit /b 1)', 'if "%~1"=="slow" exit /b 124', 'echo 10 checks, 0 failures', 'exit /b 0',
             ':b', 'echo arguments %~3', 'echo 7 checks, 0 failures', 'exit /b 0') -join "`r`n")
     function Write-Binaries { foreach ($name in 'aln-a-tests', 'aln-b-tests') { Write-Text (Join-Path $built "$name.cmd") "@echo off`r`necho $name>>`"%MARKS%\windows.txt`"`r`ncall `"$bin\suite.cmd`" `"%FAKE_WINDOWS%`" $name %*`r`n" } }
@@ -608,6 +635,27 @@ try {
         $run = Invoke-Runner @('-Issue', '26') 'forgets'
         Check ($run.Code -eq 1 -and $run.Lines -contains 'Reason  only 1 of 2 counter-proofs ran' -and $run.Lines -contains 'Checks 34 | Mutations 3/4 (1 not executed)') "so does one that did not run: $($run.Text)"
 
+        # A program that ends with 0 and never says that it checked anything has not passed, on either platform.
+        $run = Invoke-Runner @('-Issue', '26') 'silent' 'silent'
+        Check ($run.Code -eq 1 -and (Get-Statuses $run) -eq 'FAIL PASS FAIL PASS' -and $run.Json.suites[0].reason -eq 'exit code 0, but no check was reported' -and $run.Json.suites[2].reason -eq $run.Json.suites[0].reason) "a silent program fails on both: $($run.Text)"
+        $program = Join-Path $built 'aln-log-tests.cmd'
+        $rules = Join-Path $tree 'tools\_validation.ps1'
+        $rule = Read-Text $rules
+        foreach ($case in @(@('PASS', 'echo 10 checks, 0 failures'), @('FAIL', 'echo log tests passed'), @('FAIL', 'echo 0 checks, 0 failures'), @('NOT RUN', "echo skipped CUSA00062-1.06: not prepared`r`necho 0 checks, 0 failures"),
+                @('PASS', "echo skipped CUSA00062-1.06: not prepared`r`necho 4 checks, 0 failures"), @('FAIL', "echo 10 checks, 0 failures`r`nexit /b 3"), @('FAIL', "echo FAIL: seats stay assigned`r`necho 10 checks, 1 failures"), @('FAIL', "echo the first part`r`nexit /b -1073741819"))) {
+            Write-Text $program "@echo off`r`n$($case[1])`r`n"
+            $run = Invoke-Runner @('-Filter', 'aln-log-tests', '-NoBuild')
+            Check ((Get-Statuses $run) -ceq $case[0] -and $run.Code -eq $(if ($case[0] -eq 'PASS') { 0 } else { 1 })) "'$($case[1])' is $($case[0]): $($run.Text)"
+        }
+        $condition = "if (`$Kind -in 'exe', 'hle', 'linux' -and `$Checks -le 0) {"
+        Check ($rule.Contains($condition)) 'the rule is found'
+        Write-Text $rules $rule.Replace($condition, 'if ($false) {')
+        Write-Text $program "@echo off`r`necho log tests passed`r`n"
+        $run = Invoke-Runner @('-Filter', 'aln-log-tests', '-NoBuild')
+        Check ((Get-Statuses $run) -ceq 'PASS') "counter-proof: without the rule the silent program passes: $($run.Text)"
+        Write-Text $rules $rule
+        Remove-Item -LiteralPath $program
+
         # Linux that cannot run is not validated, whatever Windows did.
         $run = Invoke-Runner @('-Issue', '26') '' 'none'
         Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Issue #26 | Windows PASS | Linux NOT VALIDATED' -and $run.Lines -contains 'Failed  Linux' -and $run.Lines -contains 'Not run  2 suites') "without UbuntuBuild the issue does not pass: $($run.Text)"
@@ -665,7 +713,7 @@ try {
 
         $history = Read-Text $historyFile | ConvertFrom-Json
         $keys = @($history.runs.PSObject.Properties | ForEach-Object { $_.Name })
-        Check (@($keys | Where-Object { $_ -match '^(issue=(26|28|26\+29|27\+28)|filter=League01)\|' }).Count -eq $keys.Count -and @($history.suites.PSObject.Properties | Where-Object { $_.Name -notmatch ' \((Windows|Linux)\)' }).Count -eq 0) "each selection and platform has its own history: $($keys -join ', ')"
+        Check (@($keys | Where-Object { $_ -match '^(issue=(26|28|26\+29|27\+28)|filter=(League01|aln-log-tests))\|' }).Count -eq $keys.Count -and @($history.suites.PSObject.Properties | Where-Object { $_.Name -notmatch ' \((Windows|Linux)\)' -and $_.Name -ne 'aln-log-tests' }).Count -eq 0) "each selection and platform has its own history: $($keys -join ', ')"
 
         # -Filter still selects by text in the whole table, and never the Linux half.
         $run = Invoke-Runner @('-Filter', 'issue #26', '-List')

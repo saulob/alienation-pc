@@ -18,6 +18,10 @@ static int read_all(const char *path, char *out, size_t size) {
     return 1;
 }
 
+static int checks;
+/* No output while the log has the standard streams: the exit code names the check. */
+#define CHECK(condition, code) do { ++checks; if (!(condition)) return code; } while (0)
+
 int main(void) {
     char log[4200], text[8192];
     AlnTestTemp fixture;
@@ -28,21 +32,22 @@ int main(void) {
     char dump[4200];
     snprintf(dump, sizeof(dump), "%s\\alienation_041.dmp", dir);
     HANDLE stale = CreateFileA(dump, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (stale == INVALID_HANDLE_VALUE) return 11;
+    CHECK(stale != INVALID_HANDLE_VALUE, 11);
     CloseHandle(stale);
     char second[4200];
     snprintf(second, sizeof(second), "%s\\alienation_050_2.dmp", dir);
     stale = CreateFileA(second, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (stale == INVALID_HANDLE_VALUE) return 11;
+    CHECK(stale != INVALID_HANDLE_VALUE, 11);
     CloseHandle(stale);
 
+    const int console = _dup(1); /* the log takes the numbers of the three closed below */
     fflush(NULL);
     _close(0);
     _close(1);
     _close(2);
-    if (!runtime_log_start(dir, NULL, log, sizeof(log))) return 2;
-    if (!strstr(log, "alienation_051.log")) return 12;
-    if (_fileno(stdin) < 0 || _fileno(stdout) < 0 || _fileno(stderr) < 0) return 3;
+    CHECK(runtime_log_start(dir, NULL, log, sizeof(log)), 2);
+    CHECK(strstr(log, "alienation_051.log"), 12);
+    CHECK(_fileno(stdin) >= 0 && _fileno(stdout) >= 0 && _fileno(stderr) >= 0, 3);
 
     printf("stdout line\n");
     fprintf(stderr, "stderr line\n");
@@ -52,29 +57,30 @@ int main(void) {
     fflush(NULL);
     runtime_log_flush();
 
-    if (!read_all(log, text, sizeof(text))) return 4;
-    if (!strstr(text, "stdout line") || !strstr(text, "stderr line") ||
-        !strstr(text, "raw stdout") || !strstr(text, "raw stderr") ||
-        !strstr(text, "direct line")) return 5;
+    CHECK(read_all(log, text, sizeof(text)), 4);
+    CHECK(strstr(text, "stdout line") && strstr(text, "stderr line") &&
+          strstr(text, "raw stdout") && strstr(text, "raw stderr") && strstr(text, "direct line"), 5);
 
     /* The game process continues the launcher's log once the launcher let go of it. */
     runtime_log_release();
     char continued[4200], missing[4200];
-    if (!runtime_log_continue(log, continued, sizeof(continued)) || strcmp(continued, log)) return 7;
+    CHECK(runtime_log_continue(log, continued, sizeof(continued)) && !strcmp(continued, log), 7);
     printf("game line\n");
     fflush(NULL);
     runtime_log_flush();
-    if (!read_all(log, text, sizeof(text))) return 8;
+    CHECK(read_all(log, text, sizeof(text)), 8);
     const char *launcher_line = strstr(text, "stdout line"), *game_line = strstr(text, "game line");
-    if (!launcher_line || !game_line || game_line < launcher_line) return 9;
-    if (runtime_log_continue("C:\\aln-missing-folder\\none.log", missing, sizeof(missing))) return 10;
+    CHECK(launcher_line && game_line && game_line > launcher_line, 9);
+    CHECK(!runtime_log_continue("C:\\aln-missing-folder\\none.log", missing, sizeof(missing)), 10);
 
     runtime_log_set_detailed(0);
     runtime_log_mark_clean_exit();
     runtime_log_finalize();
-    if (GetFileAttributesA(log) != INVALID_FILE_ATTRIBUTES) return 6;
+    CHECK(GetFileAttributesA(log) == INVALID_FILE_ATTRIBUTES, 6);
 
     fclose(stdout);
     fclose(stderr);
-    return aln_test_temp_remove(&fixture, ALN_SOURCE_DIR) ? 0 : 1;
+    CHECK(aln_test_temp_remove(&fixture, ALN_SOURCE_DIR), 1);
+    const int length = snprintf(text, sizeof(text), "log tests: %d checks, 0 failures\n", checks);
+    return _write(console, text, (unsigned)length) == length ? 0 : 13;
 }
