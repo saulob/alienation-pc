@@ -42,6 +42,7 @@ one forbidden item or damage one thing.
 
     tools/package-linux.sh            # in UbuntuBuild or another Ubuntu 20.04
     tools/package-linux.sh --verify squashfs-root    # an AppDir, e.g. from --appimage-extract
+    tools/package-linux.sh --verify-appimage dist/<name>.AppImage    # a finished AppImage, read without starting it
 
 `tools\package-release.ps1` runs it through `tools/package-release-linux.sh` in the shared WSL2 distribution `UbuntuBuild`
 (Ubuntu 20.04, the glibc 2.31 baseline), or in the one `-WslDistro` names, and writes
@@ -69,10 +70,10 @@ optional), with these assets next to each other:
 The SHA-256 is trusted from the GitHub asset digest first and from the `.sha256` asset otherwise. A release without one of
 them is never installed. Drafts and prereleases are ignored. Release notes: `docs\releases\v<version>.md`.
 
-The notes' SHA-256 and VirusTotal tables list the ZIP, the AppImage, `alienation.exe` and `trg-updater.exe`, and say
-"Pending" until the final files exist. Each VirusTotal link is the file report
-(`https://www.virustotal.com/gui/file/<sha256>`) of a hash the SHA-256 table lists; `tests\release_contract_tests.py`
-refuses any other VirusTotal link and any placeholder in place of a hash. The checks each file needs before publishing are in [RELEASE_SECURITY.md](RELEASE_SECURITY.md).
+The notes' SHA-256 and VirusTotal tables list the ZIP and the AppImage, nothing else, and say "Pending" until the final
+files exist. Each VirusTotal link is the file report (`https://www.virustotal.com/gui/file/<sha256>`) of the hash in its
+row; `tests\release_contract_tests.py` refuses another file, another link, a placeholder in place of a hash, and a hash that
+is not the one of the package in `dist\`. The checks before publishing are in [RELEASE_SECURITY.md](RELEASE_SECURITY.md).
 
 ## RecompLauncher
 

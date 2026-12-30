@@ -69,7 +69,7 @@ try {
     Check ($build -match 'not the reviewed \$RUNTIME_SHA256') 'a runtime built or given with another hash is refused'
     Check ($build -match 'ALN_APPIMAGE_RUNTIME' -and $build -notmatch 'TSR_|DCP_|OSL_') 'the build script takes the reviewed runtime through ALN_APPIMAGE_RUNTIME only'
     $package = Read-Source 'tools\package-linux.sh'
-    Check ($package -match '(?s)--runtime-file "\$runtime".*--check "\$dist/\$name\.AppImage\.new"\s+verify_embedded_runtime "\$dist/\$name\.AppImage\.new" "\$runtime"') 'the written AppImage is checked against the pinned runtime file'
+    Check ($package -match '(?s)--runtime-file "\$runtime".*--check "\$dist/\$name\.AppImage\.new"\s+verify_embedded_runtime "\$dist/\$name\.AppImage\.new"' -and $package -match 's/\^RUNTIME_SHA256=//p') 'the written AppImage is checked against the pinned runtime'
     Check ($package -match '\.digest_md5' -and $package -match '\.upd_info' -and $package -match '\.sha256_sig' -and $package -match '\.sig_key') 'only the sections appimagetool fills may differ'
     foreach ($file in 'tools\package-linux.sh', 'tools\package-release-linux.sh') {
         Check ((Read-Source $file) -match "--exclude '/cache'|\|cache\|") "$file keeps cache\ out of the mirror and the package"

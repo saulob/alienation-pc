@@ -304,7 +304,7 @@ Write-Host "  SHA-256:  $hash"
 foreach ($program in 'alienation.exe', 'trg-updater.exe') {
     Write-Host ("  {0} SHA-256: {1}" -f $program, (Get-FileHash -LiteralPath (Join-Path $stage $program) -Algorithm SHA256).Hash.ToLowerInvariant())
 }
-Write-Host '  VirusTotal: scan the ZIP, both programs and the AppImage on their own (docs\RELEASE_SECURITY.md)'
+Write-Host '  VirusTotal: this ZIP and the AppImage, the two files players download (docs\RELEASE_SECURITY.md)'
 Write-Host "  Symbols:  $symbols (not in the package)"
 Write-Host "  Loader:   $(Format-Size (Get-Item -LiteralPath $loader).Length) built, $(Format-Size (Get-Item -LiteralPath (Join-Path $stage 'alienation.exe')).Length) packaged"
 Write-Host "  DLLs:     $($dlls.Count), $(Format-Size $dllBytes)"

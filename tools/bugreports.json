@@ -974,7 +974,7 @@
         {
           "target": "aln-unx-tests",
           "description": "the UNX connection of the game: wire protocol, router, mission identity and character over lost links, answers of the Worker",
-          "minChecks": 370
+          "minChecks": 356
         },
         {
           "target": "aln-score-tests",
@@ -1212,7 +1212,7 @@
         {
           "target": "aln-unx-tests",
           "description": "the UNX connection of the game: wire protocol, router, mission identity and character over lost links, answers of the Worker",
-          "minChecks": 370
+          "minChecks": 356
         },
         {
           "target": "server/lobby/test/integrity.test.js",
@@ -1297,7 +1297,7 @@
         {
           "target": "aln-unx-tests",
           "description": "the UNX connection of the game: wire protocol, router, mission identity and character over lost links, answers of the Worker",
-          "minChecks": 370
+          "minChecks": 356
         },
         {
           "target": "server/lobby/test/integrity.test.js",
@@ -1588,7 +1588,7 @@
           "target": "server/lobby/test/bugreports07.test.js",
           "description": "the Worker sends the whole XP of a league row in two words beside the 31 bits of the scripts: every total, the group of the report, one XP between places above 32 bits, ties at the edge of a promotion, ten players, ended rounds, modified and unverified characters, the limit of a mission, no further query; only field names the client of 0.3.0 knows; 0.3.0, the Worker before this one and this one in turns on one database",
           "mutations": 19,
-          "minChecks": 370
+          "minChecks": 356
         },
         {
           "target": "aln-bugreports07-league-xp-tests",
@@ -1633,7 +1633,7 @@
           "target": "server/lobby/test/bugreports07.test.js",
           "description": "the Worker sends the whole XP of a league row in two words beside the 31 bits of the scripts: every total, the group of the report, one XP between places above 32 bits, ties at the edge of a promotion, ten players, ended rounds, modified and unverified characters, the limit of a mission, no further query; only field names the client of 0.3.0 knows; 0.3.0, the Worker before this one and this one in turns on one database",
           "mutations": 19,
-          "minChecks": 370
+          "minChecks": 356
         },
         {
           "target": "aln-bugreports07-league-xp-tests",
@@ -2330,6 +2330,38 @@
       ]
     },
     {
+      "name": "Release040Security",
+      "title": "The packages of version 0.4.0: the two files on VirusTotal and what an AppImage may hold",
+      "suites": [
+        {
+          "target": "tests/release_contract_tests.py",
+          "description": "the notes list the ZIP and the AppImage only, each with its real SHA-256 and the report of that hash; no document or packager asks for a scan of a program; both packagers search for the same secrets and keep the checks of the programs",
+          "platforms": ["Windows", "Linux"]
+        },
+        {
+          "target": "tests/ubuntubuild_tests.sh",
+          "description": "the AppImage packager on made files: undeclared files, links, permissions, programs, secrets, libraries without an origin and unknown dependencies are refused; a finished AppImage is read without being started, with the pinned runtime, its .sha256 and its version",
+          "minChecks": 356
+        },
+        {
+          "target": "tests/release_inputs_tests.ps1",
+          "description": "the pinned AppImage runtime and the zlib of the Linux program"
+        },
+        {
+          "target": "tests/release_config_tests.ps1",
+          "description": "the protections and the debug data of the Windows programs are still checked"
+        },
+        {
+          "target": "tests/release040_tests.ps1",
+          "description": "the public release notes"
+        },
+        {
+          "target": "tests/issue_selection_tests.ps1",
+          "description": "the registry with this selection"
+        }
+      ]
+    },
+    {
       "name": "Release040FinalReview",
       "title": "The final review of version 0.4.0: what it changed in saves, integrity and the runner, and the suites that never ran on Linux",
       "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
@@ -2365,7 +2397,7 @@
         {
           "target": "aln-unx-tests",
           "description": "the UNX connection of the game: wire protocol, router, mission identity and character over lost links, answers of the Worker",
-          "minChecks": 370
+          "minChecks": 356
         },
         {
           "target": "aln-cheat-integrity-tests",

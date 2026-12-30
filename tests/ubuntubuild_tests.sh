@@ -11,19 +11,38 @@ unset "${!UB_@}" WSL_DISTRO_NAME ALN_APPIMAGE_RUNTIME ALN_WSL_BUILD_DIR XDG_CACH
 export LC_ALL=C.UTF-8
 
 work=$(new_test_temp_directory "$root" aln-ubuntubuild) || { echo 'FAIL: no isolated test directory' >&2; exit 1; }
-trap 'remove_owned_test_tree "$root" "$work" || { echo "FAIL: $work was not removed" >&2; exit 1; }' EXIT
+drop_made_links() { # work: only the links this test makes, which the cleanup would refuse
+    local link
+    for link in "$1/release AppDir/.DirIcon" "$1/release AppDir/usr/share/licenses/AlienationPC/link"; do
+        [[ ! -L $link ]] || rm -f -- "$link"
+    done
+}
+trap 'drop_made_links "$work"; remove_owned_test_tree "$root" "$work" || { echo "FAIL: $work was not removed" >&2; exit 1; }' EXIT
 checks=0 failures=0
+scenario='' said='' status=''
+problems_found() {
+    local found
+    found=$(sed -n 's/.*release check failed (\([0-9]*\) problem(s)).*/\1/p' <<<"$said")
+    echo "${found:-0}"
+}
+explain() { # the command of the failed check
+    printf '    checked: %.600s\n' "$*"
+    head -n 5 -- "$work/check.log" | sed 's/^/    /'
+    [[ -n $scenario ]] || return 0
+    printf '    scenario: %s | exit code %s | %s problem(s)\n' "$scenario" "$status" "$(problems_found)"
+    sed -n '1,40s/^/    | /p' <<<"$said"
+}
 check() { # description command...
     local what=$1
     shift
     checks=$((checks + 1))
-    "$@" >/dev/null 2>&1 || { failures=$((failures + 1)); echo "FAIL: $what"; }
+    "$@" >"$work/check.log" 2>&1 || { failures=$((failures + 1)); echo "FAIL: $what"; explain "$@"; }
 }
 check_not() { # description command...
     local what=$1
     shift
     checks=$((checks + 1))
-    if "$@" >/dev/null 2>&1; then failures=$((failures + 1)); echo "FAIL: $what"; fi
+    if "$@" >"$work/check.log" 2>&1; then failures=$((failures + 1)); echo "FAIL: $what"; explain not "$@"; fi
 }
 sha_of() { sha256sum <"$1" | cut -d' ' -f1; }
 no_parts() { [[ -z $(find "$1" -name '*.part*' -o -name '*.new*') ]]; }
@@ -619,41 +638,75 @@ check_not 'no script writes below the shared folders by name' grep -n '/var/lib/
 
 # --- what a release may name of the build machine: tools/package-linux.sh --verify on a made AppDir, built by root
 appdir="$work/release AppDir"
-notes=$appdir/usr/share/doc/AlienationPC
+texts=usr/share/licenses/AlienationPC
+notes=$appdir/$texts
 cp "$root/recomplauncher.json" "$tree/"
 cat >"$work/bin/readelf" <<'EOF'
 #!/usr/bin/env bash
-[[ $1 != -d ]] || echo ' 0x000000000000000f (RPATH) Library rpath: [$ORIGIN/../lib]'
+case "$1 ${!#}" in
+    -d*/usr/bin/alienation) echo ' 0x000000000000000f (RPATH) Library rpath: [$ORIGIN/../lib]'
+        printf ' 0x0000000000000001 (NEEDED) Shared library: [%s]\n' libbundled.so.1 libstdc++.so.6 libc.so.6 ${FAKE_NEEDED:-} ;;
+    -d*) echo " 0x000000000000000f (RPATH) Library rpath: [${FAKE_RPATH:-\$ORIGIN}]" ;;
+    -h*) printf '  Start of section headers:          %s (bytes into file)\n  Size of section headers:           8 (bytes)\n  Number of section headers:         2\n' "${FAKE_SECTIONS:-0}" ;;
+    -S*) echo '  [ 1] .digest_md5       PROGBITS        0000000000000000 000010 000010 00  WA  0   0  1' ;;
+esac
 EOF
-printf '#!/usr/bin/env bash\necho "not a dynamic executable"\n' >"$work/bin/ldd"
-chmod +x "$work/bin/readelf" "$work/bin/ldd"
-new_appdir() {
+printf '#!/usr/bin/env bash\necho "ldd $*" >>"$FAKE_LOG"\necho "not a dynamic executable"\n' >"$work/bin/ldd"
+cat >"$work/bin/unsquashfs" <<'EOF'
+#!/usr/bin/env bash
+echo "unsquashfs $*" >>"$FAKE_LOG"
+while (($#)); do [[ $1 == -dest ]] && dest=$2; shift; done
+cp -r "$FAKE_IMAGE" "$dest"
+EOF
+chmod +x "$work/bin/readelf" "$work/bin/ldd" "$work/bin/unsquashfs"
+# A Windows drive gives every file of the checkout the executable bit: the made AppDir takes no mode from it.
+chmod 755 "$tree/recomplauncher.json"
+umask 022
+new_appdir() { # scenario
     local leaf
+    scenario=${1-} said='' status=''
     rm -rf "$appdir"
     for leaf in AppRun {,usr/share/applications/}io.github.saulob.alienation_pc.desktop \
         usr/share/metainfo/io.github.saulob.alienation_pc.appdata.xml {,usr/share/icons/hicolor/256x256/apps/}alienation-pc.png \
         usr/bin/alienation usr/bin/assets/launcher/{header-art,sponsor-heart}.png usr/lib/libbundled.so.1 \
+        usr/lib/compat/libstdc++.so.6 \
         usr/share/licenses/AlienationPC/{THIRD-PARTY-LICENSES.txt,NotoSansTC/LICENSE-NotoSansTC.txt} \
         usr/share/licenses/AlienationPC/{boost,robin-map,VulkanMemoryAllocator,vulkan-headers,compiler-rt}/LICENSE \
         usr/share/doc/AlienationPC/README.txt; do
         mkdir -p "$(dirname -- "$appdir/$leaf")" && echo placeholder >"$appdir/$leaf"
     done
-    cp "$tree/recomplauncher.json" "$appdir/"
+    command -p install -m 644 "$tree/recomplauncher.json" "$appdir/recomplauncher.json"
+    chmod 755 "$appdir/AppRun" "$appdir/usr/bin/alienation" "$appdir/usr/lib/libbundled.so.1" "$appdir/usr/lib/compat/libstdc++.so.6"
+    command -p ln -s alienation-pc.png "$appdir/.DirIcon" 2>/dev/null
+    printf '%s (made 1.0)\n  Licence text: x\n' libbundled.so.1 libstdc++.so.6 >"$notes/SYSTEM-PACKAGES.txt"
+    echo '    <release version="9.9.9" date="2026-01-01"/>' >"$appdir/usr/share/metainfo/io.github.saulob.alienation_pc.appdata.xml"
 }
 verify() { HOME=$1 UB_RUN_ID=test bash "$tree/tools/package-linux.sh" --verify "$appdir" 2>&1; }
+run_verify() { said=$(verify "$1"); status=$?; }
 refused() { grep -qF -- "local path or stale name '$2' in $1" <<<"$said"; }
-failed_with() { grep -qF "release check failed ($1 problem(s))" <<<"$said"; }
+outcome() { # exit-code problems
+    [[ $status == "$1" && $(problems_found) == "$2" ]] ||
+        { echo "expected exit code $1 with $2 problem(s), got exit code $status with $(problems_found)"; return 1; }
+}
+
+report=$(scenario='a made one' status=1 said=$'  unexpected file: x\nERROR: release check failed (1 problem(s))'
+    check 'never holds' outcome 0 0)
+check 'a failed check names its scenario, both outcomes and what the verifier said' eval '[[ $report == "FAIL: never holds"* &&
+    $report == *"expected exit code 0 with 0 problem(s), got exit code 1 with 1"*"scenario: a made one"*"unexpected file: x"* ]]'
+new_appdir 'the made AppDir as it is'
+run_verify /root
+check 'the made AppDir passes as it is' outcome 0 0
 
 # The folder names the launcher removes from logs, as they lie in its read-only data.
 linked=$(tr -d '\r' <"$root/launcher/log_scrubber.cpp" | grep -E '^constexpr std::string_view k(Profile|LinkedPlayer)Roots\[\]' |
     grep -o '"[^"]*"' | tr -d '"')
 check 'the launcher names /var/roothome/' grep -qx '/var/roothome/' <<<"$linked"
-new_appdir
+new_appdir 'the names the launcher removes, built by root'
 printf '%s\0' $linked >"$appdir/usr/bin/alienation"
-said=$(verify /root)
-check 'an executable holding them is clean when root built it' test "$? ${said##*$'\n'}" = '0 AppDir is clean'
+run_verify /root
+check 'an executable holding them is clean when root built it' test "$status ${said##*$'\n'}" = '0 AppDir is clean'
 
-new_appdir
+new_appdir 'real paths of the build machine'
 declare -A homes=([source]='/root/.cargo/registry/src/lib.rs' [ended]='/root\0next' [last]='built in /root' [quoted]='HOME="/root"'
     [sibling]='/root-old/notes' [dotted]='/root.cache/x' [beside]='/var/roothome/\0/root/x')
 declare -A stale=([checkout]="$tree/gpu/file.cpp" [editor]=VisualStudio [debug]="DEBUG_"'SAULO' [old]=gow3 [title]='God of War'
@@ -662,43 +715,200 @@ for name in "${!homes[@]}"; do printf '%b' "${homes[$name]}" >"$notes/$name"; do
 for name in "${!stale[@]}"; do printf '%s' "${stale[$name]}" >"$notes/$name"; done
 printf '%s\0' $linked >"$notes/launcher"
 printf '/srv/rootfs\0/rootless\0rootabaga' >"$notes/words"
-said=$(verify /root)
-check 'real paths stop the release' test $? = 1
-for name in "${!homes[@]}"; do check "the home of the build machine is refused: $name" refused "usr/share/doc/AlienationPC/$name" /root; done
+run_verify /root
+check 'real paths stop the release' test "$status" = 1
+for name in "${!homes[@]}"; do check "the home of the build machine is refused: $name" refused "$texts/$name" /root; done
 for name in "${!stale[@]}"; do
     needle=${stale[$name]}
     [[ $name != checkout ]] || needle=$tree
-    check "still refused: $name" refused "usr/share/doc/AlienationPC/$name" "$needle"
+    check "still refused: $name" refused "$texts/$name" "$needle"
 done
-check 'and nothing else: longer names that only begin like the home folder pass' failed_with $((${#homes[@]} + ${#stale[@]}))
+check 'and nothing else: longer names that only begin like the home folder pass' outcome 1 $((${#homes[@]} + ${#stale[@]}))
 
 for leaf in usr/bin/alienation usr/lib/libbundled.so.1; do
-    new_appdir
+    new_appdir "a source path in $leaf"
     printf '%s\0' $linked /root/.cargo/registry/src/zlib/inflate.c >"$appdir/$leaf"
-    said=$(verify /root)
+    run_verify /root
     check "a source path of a built-in dependency is refused in $leaf, beside those names" refused "$leaf" /root
+    check "$leaf: and nothing else" outcome 1 1
 done
 
-new_appdir
+new_appdir 'a HOME ending in a slash'
 printf '/root/.config' >"$notes/slash"
-said=$(verify /root/)
-check 'a HOME ending in a slash is the same folder' refused usr/share/doc/AlienationPC/slash /root
-new_appdir
+run_verify /root/
+check 'a HOME ending in a slash is the same folder' refused "$texts/slash" /root
+check 'and is the only problem' outcome 1 1
+new_appdir 'a home folder with accents and pattern characters'
 printf '/home/José a.b+c (1)/x' >"$notes/exact"
 printf '/home/José aXb+c (1)/x' >"$notes/other"
-said=$(verify '/home/José a.b+c (1)')
-check 'a home folder with accents and pattern characters is found' refused usr/share/doc/AlienationPC/exact '/home/José a.b+c (1)'
-check 'and only as it is written' failed_with 1
+run_verify '/home/José a.b+c (1)'
+check 'a home folder with accents and pattern characters is found' refused "$texts/exact" '/home/José a.b+c (1)'
+check 'and only as it is written' outcome 1 1
 
-new_appdir
+new_appdir 'a game file, symbols, a changed manifest and no AppRun'
 echo x >"$appdir/usr/bin/eboot.bin"
 echo x >"$appdir/usr/bin/alienation.debug"
 echo x >>"$appdir/recomplauncher.json"
 rm "$appdir/AppRun"
-said=$(verify /root)
+run_verify /root
 for reason in 'forbidden name: usr/bin/eboot.bin' 'forbidden file type: usr/bin/alienation.debug' 'recomplauncher.json differs' 'missing: AppRun'; do
     check "the other protections stay: $reason" grep -qF -- "$reason" <<<"$said"
 done
+check 'the other protections stay: and nothing else' outcome 1 7
+
+# The packager runs on Linux only, and under MSYS the many processes of these cases take minutes.
+if [[ $OSTYPE == linux* ]]; then
+# --- only the declared files, each in its place, without secrets and with a recorded origin
+problem_is() { # description expected-problem [count]
+    check "$1: $2" grep -qxF -- "  $2" <<<"$said"
+    check "$1: and nothing else" outcome 1 "${3:-1}"
+}
+declare -A extra=(['a tool in the root']=helper ['a second program']=usr/bin/helper ['a script beside the program']=usr/bin/run.sh
+    ['another image of the launcher']=usr/bin/assets/launcher/other.png ['a file in a new folder']=opt/tool
+    ['another document']=usr/share/doc/AlienationPC/NOTES.txt ['a hidden file']=usr/lib/.cache
+    ['a library without the name of one']=usr/lib/plugin ['another library in compat']=usr/lib/compat/libother.so.1)
+record_origin() { printf '%s (made 1.0)\n' "$1" >>"$notes/SYSTEM-PACKAGES.txt"; }
+for name in "${!extra[@]}"; do
+    new_appdir "$name"
+    mkdir -p "$(dirname -- "$appdir/${extra[$name]}")" && echo placeholder >"$appdir/${extra[$name]}"
+    record_origin "${extra[$name]##*/}"
+    run_verify /root
+    check "$name is refused" grep -qxF -- "  unexpected file: ${extra[$name]}" <<<"$said"
+    check "$name: and nothing else" outcome 1 1
+done
+new_appdir 'a library the system provides'
+echo placeholder >"$appdir/usr/lib/libvulkan.so.1"
+record_origin libvulkan.so.1
+run_verify /root
+check 'a library the system provides is refused' grep -qxF '  unexpected file: usr/lib/libvulkan.so.1' <<<"$said"
+check 'a library the system provides: and nothing else' outcome 1 1
+
+new_appdir 'a library nobody recorded'
+echo placeholder >"$appdir/usr/lib/libnew.so.2"
+run_verify /root
+problem_is 'a library nobody recorded' 'no origin in SYSTEM-PACKAGES.txt: usr/lib/libnew.so.2'
+scenario='no list of origins'
+rm "$notes/SYSTEM-PACKAGES.txt" "$appdir/usr/lib/libnew.so.2"
+run_verify /root
+check 'without the list no library has an origin' outcome 1 2
+
+new_appdir 'an undeclared dependency'
+FAKE_NEEDED=libsurprise.so.3 run_verify /root
+problem_is 'an undeclared dependency' 'usr/bin/alienation needs libsurprise.so.3, which is neither bundled nor a library of the system'
+scenario='a library that searches the build machine'
+FAKE_RPATH=/opt/build/lib run_verify /root
+problem_is 'a library that searches the build machine' 'usr/lib/libbundled.so.1 looks for libraries outside its own folder'
+
+for magic in '\177ELF' 'MZ\220\0'; do
+    new_appdir 'a program among the licences'
+    printf "$magic" >"$notes/LICENSE.txt"
+    run_verify /root
+    if [[ $magic == MZ* ]]; then what="Windows program: $texts/LICENSE.txt"; else what="unexpected program or library: $texts/LICENSE.txt"; fi
+    check "a program among the licences: $what" grep -qxF -- "  $what" <<<"$said"
+    check 'a program among the licences: and nothing else' outcome 1 1
+done
+
+declare -A secrets=([github]="ghp_$(printf 'a%.0s' {1..36})" [fine]="github_pat_$(printf 'b%.0s' {1..40})" [aws]="AKIA$(printf 'C%.0s' {1..16})"
+    [key]='-----BEGIN RSA PRIVATE KEY-----' [admin]='ADMIN_TOKEN=x')
+new_appdir 'secrets and text that resembles them'
+for name in "${!secrets[@]}"; do printf 'x\0%s\0y' "${secrets[$name]}" >"$notes/$name"; done
+printf 'ghp_short AKIAshort -----BEGIN PUBLIC KEY-----' >"$notes/words"
+run_verify /root
+for name in "${!secrets[@]}"; do check "a secret is refused: $name" grep -qxF -- "  secret or token in $texts/$name" <<<"$said"; done
+check 'and text that only resembles one passes' outcome 1 "${#secrets[@]}"
+check_not 'and no secret is printed' grep -qE 'ghp_a|github_pat_b|AKIAC' <<<"$said"
+
+# Some file systems have no Unix modes or links: there the checks below say so instead of passing.
+new_appdir 'unsafe permissions'
+chmod 777 "$appdir/usr/bin/alienation"
+chmod 755 "$appdir/usr/share/doc/AlienationPC/README.txt"
+if [[ $(stat -c %a "$appdir/usr/bin/alienation" "$appdir/usr/share/doc/AlienationPC/README.txt" | tr '\n' ' ') == '777 755 ' ]]; then
+    run_verify /root
+    problem_is 'a program anyone can change' 'unsafe permissions (777): usr/bin/alienation' 2
+    problem_is 'a text that can be started' 'unexpected executable permission (755): usr/share/doc/AlienationPC/README.txt' 2
+    chmod 4755 "$appdir/usr/bin/alienation"
+    chmod 644 "$appdir/usr/share/doc/AlienationPC/README.txt"
+    run_verify /root
+    problem_is 'a program that takes the rights of its owner' 'unsafe permissions (4755): usr/bin/alienation'
+else
+    echo 'skipped: permissions in the AppDir (this file system has no Unix modes)'
+fi
+new_appdir 'a link out of the AppDir'
+command -p ln -s /etc/hostname "$notes/link" 2>/dev/null
+if [[ -L $appdir/.DirIcon && -L $notes/link ]]; then
+    run_verify /root
+    problem_is 'a link out of the AppDir' "unexpected symbolic link: $texts/link"
+else
+    echo 'skipped: links in the AppDir (this file system makes none)'
+fi
+
+# --- a finished AppImage is read, never started: --verify-appimage on a made file
+new_appdir 'a finished AppImage'
+export FAKE_IMAGE=$appdir FAKE_SECTIONS=48
+image="$work/release files/AlienationPC-v9.9.9-x86_64.AppImage"
+mkdir -p "$(dirname -- "$image")"
+make_image() { # digest runtime-end
+    printf 'runtime-16-bytes%s%s' "$1" "$2" >"$image"
+    printf 'the file system' >>"$image"
+    (cd "$(dirname -- "$image")" && sha256sum "${image##*/}" | sed 's/ \*/  /' >"${image##*/}.sha256")
+}
+{ printf runtime-16-bytes; head -c 16 /dev/zero; printf '%032d' 7; } >"$work/pinned-runtime"
+sed -i "s/^RUNTIME_SHA256=.*/RUNTIME_SHA256=$(sha_of "$work/pinned-runtime")/" "$PATCH_DIR/baseline.env"
+verify_image() { HOME=/root UB_RUN_ID=test bash "$tree/tools/package-linux.sh" --verify-appimage "$image" 2>&1; }
+run_verify_image() { said=$(verify_image); status=$?; }
+make_image 0123456789abcdef "$(printf '%032d' 7)"
+: >"$FAKE_LOG"
+run_verify_image
+check 'an AppImage with the pinned runtime and declared files passes' outcome 0 0
+check 'and says what it checked' grep -qF "$(cat "$image.sha256")" <<<"$said"
+check 'its files start where the runtime ends' grep -qE '^unsquashfs .*-offset 64 ' "$FAKE_LOG"
+check_not 'and neither it nor its program is started' grep -qE '^ldd |--appimage' "$FAKE_LOG"
+scenario='another runtime'
+make_image 0123456789abcdef "$(printf '%032d' 8)"
+run_verify_image
+check 'another runtime is refused, with a correct .sha256' grep -qF 'the runtime embedded in the AppImage is not the pinned runtime' <<<"$said"
+check 'another runtime: nothing else is reached' outcome 1 0
+scenario='a changed file'
+make_image 0123456789abcdef "$(printf '%032d' 7)"
+echo x >>"$image"
+run_verify_image
+check 'a file changed after its .sha256 is refused' grep -qF 'missing or does not match the AppImage' <<<"$said"
+check 'a changed file: nothing else is reached' outcome 1 0
+scenario='an undeclared file in a finished AppImage'
+make_image 0123456789abcdef "$(printf '%032d' 7)"
+echo placeholder >"$appdir/usr/bin/helper"
+run_verify_image
+check 'a file nobody declared is refused in a finished AppImage' grep -qxF '  unexpected file: usr/bin/helper' <<<"$said"
+check 'an undeclared file in a finished AppImage: and nothing else' outcome 1 1
+rm "$appdir/usr/bin/helper"
+scenario='another version'
+sed -i 's/9\.9\.9/9.9.8/' "$appdir/usr/share/metainfo/io.github.saulob.alienation_pc.appdata.xml"
+run_verify_image
+check 'and so is one that holds another version' grep -qF 'does not hold version 9.9.9' <<<"$said"
+check 'another version: the only problem' outcome 1 0
+
+# --- the cleanup of a test folder stays inside it and says why it refuses
+own="$work/cleanup/own" other="$work/cleanup/other"
+mkdir -p "$own" "$other" && echo keep >"$other/keep"
+check_not 'the folder of another run is refused' remove_owned_test_tree "$root" "$own" "$other"
+command -p ln -s "$other" "$own/out"
+said=$(remove_owned_test_tree "$root" "$own" 2>&1)
+check 'a link out of the folder is refused with its rule and path' test "$? $said" = "1 cleanup refused, it holds a link, .git or .claude: $own/out"
+check_not 'a folder reached through a link is refused' remove_owned_test_tree "$root" "$own/out"
+rm -f -- "$own/out"
+mkdir "$own/.claude"
+check_not 'a folder holding .claude is refused' remove_owned_test_tree "$root" "$own"
+rmdir -- "$own/.claude"
+echo x >"$own/read-only" && chmod 400 "$own/read-only"
+said=$(rm() { return 1; }; remove_owned_test_tree "$root" "$own" 2>&1)
+check 'a failed removal is reported' test "$? $said" = "1 cleanup refused, the removal failed: $own"
+check 'its own folder is removed, read-only file and all, without ALN_RUN_OWNER' eval 'unset ALN_RUN_OWNER; remove_owned_test_tree "$root" "$own" && [[ ! -e $own ]]'
+check 'and nothing outside it was touched' test "$(cat "$other/keep")" = keep
+drop_made_links "$work"
+check 'the suite leaves no link its cleanup would refuse' test -z "$(find -P "$work" -type l -print)"
+else
+    echo 'skipped: declared files and finished AppImage (the AppImage packager runs on Linux only)'
+fi
 
 echo "UbuntuBuild integration: $checks checks, $failures failures"
 ((failures == 0))

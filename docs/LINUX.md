@@ -149,7 +149,9 @@ to other libraries.
 The AppImage needs glibc 2.31 (Ubuntu 20.04) or newer. `tools/package-linux.sh` refuses to package on a system with a
 newer glibc, reads the version needs of every ELF file in the AppDir (found by content) and stops if any needs more
 than 2.31 or if the package carries a part of glibc. It also stops on game data, user data, logs, debug files, local
-paths, `DEBUG_SAULO`, a GPL FFmpeg, an invalid desktop entry or AppStream file, or an unresolved library.
+paths, `DEBUG_SAULO`, a GPL FFmpeg, an invalid desktop entry or AppStream file, or an unresolved library. Only the files of
+its own list may be in the AppDir: any other file, a link, a program among the texts, unsafe permissions, a secret, or a
+library that `SYSTEM-PACKAGES.txt` does not name also stops it.
 
 ### FUSE and the AppImage runtime
 
@@ -178,8 +180,8 @@ The released upstream runtime stops when FUSE fails, so the project builds its o
   (`$UB_RUNTIME_STORE`), a new build. `tools/package-release.ps1` keeps a copy in the ignored
   `cache/appimage-runtime/runtime-x86_64` and hands it over; when it is missing or damaged it asks
   `tools/import-appimage-runtime.sh` for one from that store or a WSL packaging cache of this project or a sibling port.
-- `tools/package-linux.sh` then checks that the bytes in front of the written AppImage's file system equal the pinned
-  runtime, apart from the sections `appimagetool` fills (`.digest_md5`, `.upd_info`, `.sha256_sig`, `.sig_key`).
+- `tools/package-linux.sh` then checks that the bytes in front of the written AppImage's file system have the pinned
+  SHA-256 once the sections `appimagetool` fills (`.digest_md5`, `.upd_info`, `.sha256_sig`, `.sig_key`) are zero again.
 
 What makes a runtime acceptable is the same for every source, in the Linux scripts and on Windows:
 
@@ -230,7 +232,7 @@ in a checkout on a Windows drive start them with `bash` (`bash tools/build.sh`),
 | `packaging/linux/test-deps.sh CHECKOUT` | prepares the Python environment and the Node.js that `--test` needs; run once, needs network access; `--test` stops before building when one is missing; `--wrangler` (UbuntuBuild) adds the Wrangler of the Worker-on-workerd suite; `--node-only` prepares only Node.js, with `--offline` from the shared download cache alone |
 | `tools/test-linux-targets.sh nodejs [--fetch]` | the same for the Node.js of the lobby suites of `tools\test.ps1`, which asks for it before it builds anything and uses the network only with `-Build` |
 | `tests/ubuntubuild_tests.sh` | checks these scripts themselves with synthetic files and fake commands: no build, network or shared environment; part of `--test` and, on Windows, of `tools\test.ps1 -Filter UbuntuBuild` |
-| `tools/package-linux.sh` | builds Release in `build/cmake/linux-release`, refuses a RelWithDebInfo or stale build, then writes `dist/AlienationPC-v<version>-x86_64.AppImage` and `.sha256`; debug symbols in `dist/<name>-symbols/`, not packaged |
+| `tools/package-linux.sh` | builds Release in `build/cmake/linux-release`, refuses a RelWithDebInfo or stale build, then writes `dist/AlienationPC-v<version>-x86_64.AppImage` and `.sha256`; debug symbols in `dist/<name>-symbols/`, not packaged; `--verify-appimage FILE` checks a finished AppImage with `unsquashfs`, without starting it |
 | `packaging/linux/smoke-test.sh FILE` | starts the AppImage's launcher on a virtual display three ways (extracted, `--appimage-extract-and-run`, the file itself) and checks it stays open and keeps its data beside the file |
 | `tools\package-release.ps1` (Windows) | the Windows ZIP and the AppImage in one run; the AppImage is built in the WSL2 distribution `UbuntuBuild` (`-WslDistro` picks another Ubuntu 20.04 one) |
 

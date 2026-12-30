@@ -7,6 +7,7 @@
 #   tools/package-linux.sh --skip-build package the existing Release build/cmake/linux-release/bin/alienation
 #   tools/package-linux.sh --out-dir DIR  write the AppImage, .sha256 and symbols to DIR instead of dist/
 #   tools/package-linux.sh --verify DIR check an existing AppDir
+#   tools/package-linux.sh --verify-appimage FILE  check a finished AppImage and its .sha256 without starting any of it
 #
 # The official AppImage is always Release. A RelWithDebInfo or stale build is refused before anything is staged.
 #
@@ -19,14 +20,15 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/tools/_linux_env.sh"
 require_ub_run
-skip_build=0 clean=0 verify_dir= out_dir=
+skip_build=0 clean=0 verify_dir= verify_file= out_dir=
 while (($#)); do
     case $1 in
         --skip-build) skip_build=1 ;;
         --clean) clean=1 ;;
         --out-dir) out_dir=${2:?--out-dir needs a folder}; shift ;;
         --verify) verify_dir=$(cd -- "${2:?--verify needs a folder}" && pwd) || exit 2; shift ;;
-        -h|--help) sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --verify-appimage) verify_file=$(readlink -e -- "${2:?--verify-appimage needs a file}") || { echo "No AppImage at $2" >&2; exit 2; }; shift ;;
+        -h|--help) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -59,7 +61,24 @@ compat_libs='^(libstdc\+\+|libgcc_s)\.so'
 
 forbidden_names='^(game|user|user_data|user_data\.migrating|online-instances|logs|cache|build|prepared|extracted|image|trophy|sce_sys|sce_module|eboot\.bin|param\.sfo|alienation\.ini|boot\.bin|content\.bin|image\.json|imports\.json|symbols)$'
 forbidden_patterns='\.(pkg|pdb|debug|log|dmp|ini|bin|self|sprx|prx|elf|cpk|sfo|json|trp|spv|pipeline_cache|o|a|tmp|bak|sav|py|ps1|c|cpp|h)$'
+# The secrets tools/check-release-folder.ps1 refuses on Windows.
+secret_patterns=('ADMIN_TOKEN' 'CLOUDFLARE_API_TOKEN' 'CF_API_TOKEN' 'ghp_[A-Za-z0-9]{30,}' 'github_pat_[A-Za-z0-9_]{30,}'
+                 'gho_[A-Za-z0-9]{30,}' '-----BEGIN [A-Z ]*PRIVATE KEY-----' 'AKIA[0-9A-Z]{16}' 'xox[baprs]-[A-Za-z0-9-]{10,}')
 glibc_parts='^(ld-linux.*|libc|libm|libdl|libpthread|librt|libresolv|libutil|libmvec|libanl|libnsl|libBrokenLocale|libthread_db|libnss_.*)\.so'
+
+# The only files and links an AppDir may hold.
+allowed_path() { # relative path
+    case $1 in
+        AppRun | "$desktop_file" | "$metainfo" | alienation-pc.png | .DirIcon | recomplauncher.json | usr/bin/alienation | \
+        usr/bin/assets/launcher/header-art.png | usr/bin/assets/launcher/sponsor-heart.png | \
+        "usr/share/applications/$desktop_file" | usr/share/icons/hicolor/256x256/apps/alienation-pc.png | \
+        usr/share/doc/AlienationPC/README.txt | usr/share/licenses/AlienationPC/*) return 0 ;;
+        usr/lib/compat/*) [[ ${1#usr/lib/compat/} =~ ${compat_libs}[.0-9]*$ ]] ;;
+        usr/lib/*) [[ $1 =~ ^usr/lib/[A-Za-z0-9_+.-]+\.so(\.[0-9]+)*$ && ! ${1#usr/lib/} =~ $excluded ]] ;;
+        *) return 1 ;;
+    esac
+}
+is_library_path() { [[ $1 =~ ^usr/lib/(compat/)?[^/]+\.so(\.[0-9]+)*$ ]]; }
 
 newer_than() { [[ $1 != "$2" && $(printf '%s\n' "$1" "$2" | sort -V | tail -1) == "$1" ]]; }
 is_elf() { [[ $(head -c 4 -- "$1" | od -An -tx1 | tr -d ' ') == 7f454c46 ]]; }
@@ -85,18 +104,29 @@ check_glibc() { # label root files...
 }
 
 check_appdir() { # dir [the AppImage file, whose runtime is an ELF too]
-    local dir=$1 problems=0 item rel name needle needles found home home_pattern files=()
+    local dir=$1 problems=0 item rel name needle needles found home home_pattern secrets magic mode files=()
+    local origins=$dir/usr/share/licenses/AlienationPC/SYSTEM-PACKAGES.txt
     problem() { echo "  $*" >&2; problems=$((problems + 1)); }
     needles=("$root" VisualStudio DEBUG_SAULO gow3 'God of War' referencias-ps4)
     # The home folder ends where letters and digits stop: /root is not in /var/roothome/, a folder the launcher names.
     home=${HOME:-/nonexistent-home}
     home=${home%/}
     home_pattern=$(LC_ALL=C sed 's/[^^]/[&]/g; s/\^/\\^/g' <<<"$home")'([^[:alnum:]]|$)'
+    secrets=$(IFS='|'; echo "${secret_patterns[*]}")
     while IFS= read -r -d '' item; do
         rel=${item#"$dir"/}
         name=$(basename -- "$item")
         [[ $name =~ $forbidden_names ]] && problem "forbidden name: $rel"
         [[ $name =~ $glibc_parts ]] && problem "glibc must come from the player's system: $rel"
+        if [[ ! -d $item || -L $item ]]; then allowed_path "$rel" || problem "unexpected file: $rel"; fi
+        if [[ -L $item ]]; then
+            [[ $rel == .DirIcon && $(readlink -- "$item") == alienation-pc.png ]] || problem "unexpected symbolic link: $rel"
+        else
+            mode=$(stat -c %a -- "$item")
+            ((8#$mode & 8#7002)) && problem "unsafe permissions ($mode): $rel"
+            [[ -f $item && $rel != AppRun && $rel != usr/bin/alienation ]] && ((8#$mode & 8#111)) && ! is_library_path "$rel" &&
+                problem "unexpected executable permission ($mode): $rel"
+        fi
         [[ -f $item && ! -L $item ]] && files+=("$item")
         # RecompLauncher reads /recomplauncher.json from the AppImage: the one JSON file it may hold.
         if [[ $rel != usr/share/licenses/* && $rel != usr/share/doc/* && $rel != recomplauncher.json && -f $item &&
@@ -104,8 +134,14 @@ check_appdir() { # dir [the AppImage file, whose runtime is an ELF too]
             problem "forbidden file type: $rel"
         fi
         if [[ -f $item && ! -L $item ]]; then
-            [[ $(head -c 4 -- "$item" | od -An -tx1 | tr -d ' ') == 7f434e54 ]] && problem "PS4 package: $rel"
-            [[ $(head -c 4 -- "$item" | od -An -tx1 | tr -d ' ') == 4f153d1d ]] && problem "PS4 SELF: $rel"
+            magic=$(head -c 4 -- "$item" | od -An -tx1 | tr -d ' ')
+            case $magic in
+                7f434e54) problem "PS4 package: $rel" ;;
+                4f153d1d) problem "PS4 SELF: $rel" ;;
+                4d5a*) problem "Windows program: $rel" ;;
+                7f454c46) [[ $rel == usr/bin/alienation ]] || is_library_path "$rel" || problem "unexpected program or library: $rel" ;;
+            esac
+            LC_ALL=C grep -a -q -E -e "$secrets" -- "$item" && problem "secret or token in $rel"
             found=
             for needle in "${needles[@]}"; do
                 grep -a -q -F -- "$needle" "$item" && { found=$needle; break; }
@@ -150,10 +186,27 @@ check_appdir() { # dir [the AppImage file, whose runtime is an ELF too]
     for lib in "$dir"/usr/lib/*.so*; do
         dynamic=$(readelf -d "$lib")
         grep -q '(RUNPATH)' <<<"$dynamic" && problem "${lib#"$dir"/} carries a DT_RUNPATH"
+        grep '(RPATH)' <<<"$dynamic" | grep -v -q -F '[$ORIGIN]' && problem "${lib#"$dir"/} looks for libraries outside its own folder"
     done
-    local missing
-    missing=$(env -u LD_LIBRARY_PATH ldd "$dir/usr/bin/alienation" | grep 'not found' || true)
-    [[ -z $missing ]] || problem "unresolved libraries: $missing"
+    # Every bundled library has a recorded origin, and what a program needs is bundled or comes from the player's system.
+    for lib in "$dir"/usr/lib/*.so* "$dir"/usr/lib/compat/*.so*; do
+        [[ -f $lib ]] || continue
+        awk -v name="${lib##*/}" '$1 == name {found = 1} END {exit !found}' "$origins" 2>/dev/null ||
+            problem "no origin in SYSTEM-PACKAGES.txt: ${lib#"$dir"/}"
+    done
+    for item in "$dir/usr/bin/alienation" "$dir"/usr/lib/*.so* "$dir"/usr/lib/compat/*.so*; do
+        [[ -f $item ]] || continue
+        while read -r name; do
+            [[ -z $name || $name =~ $excluded || -f $dir/usr/lib/$name || -f $dir/usr/lib/compat/$name ]] ||
+                problem "${item#"$dir"/} needs $name, which is neither bundled nor a library of the system"
+        done < <(readelf -d "$item" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')
+    done
+    # ldd starts the dynamic loader on the program, so a finished AppImage is checked without it.
+    if [[ -z $verify_file ]]; then
+        local missing
+        missing=$(env -u LD_LIBRARY_PATH ldd "$dir/usr/bin/alienation" | grep 'not found' || true)
+        [[ -z $missing ]] || problem "unresolved libraries: $missing"
+    fi
     echo "glibc needed by each ELF (baseline $max_glibc):"
     check_glibc 'the AppDir:' "$dir" "${files[@]}"
     (($# < 2)) || check_glibc 'the AppImage runtime:' "$(dirname -- "$2")" "$2"
@@ -161,30 +214,55 @@ check_appdir() { # dir [the AppImage file, whose runtime is an ELF too]
     echo 'AppDir is clean'
 }
 
-# The runtime at the front of the AppImage is the reviewed one: its bytes up to the file system equal the runtime file,
-# apart from the sections appimagetool fills (digest, update information, signature).
-verify_embedded_runtime() { # appimage runtime
-    local appimage=$1 runtime=$2 size offset work section start length masked=0
-    size=$(stat -c %s -- "$runtime")
-    offset=$("$appimage" --appimage-offset)
-    [[ $offset == "$size" ]] || die "the AppImage's file system starts at $offset, the pinned runtime is $size bytes"
-    work=$(mktemp -d)
-    head -c "$size" -- "$appimage" > "$work/embedded"
-    cp -- "$runtime" "$work/pinned"
-    # readelf -S -W: name, type, address, then the file offset and size in hexadecimal.
-    while read -r section start length; do
-        for copy in embedded pinned; do
-            dd if=/dev/zero of="$work/$copy" bs=1 seek=$((16#$start)) count=$((16#$length)) conv=notrunc status=none
-        done
-        masked=$((masked + 1))
-    done < <(readelf -S -W -- "$work/pinned" | awk '{for (i = 1; i < NF - 3; i++) if ($i == ".digest_md5" || $i == ".upd_info" ||
-        $i == ".sha256_sig" || $i == ".sig_key") print $i, $(i + 3), $(i + 4)}')
-    ((masked > 0)) || { rm -rf -- "$work"; die 'the pinned runtime has none of the sections appimagetool fills'; }
-    cmp -s -- "$work/embedded" "$work/pinned" || { rm -rf -- "$work"; die 'the runtime embedded in the AppImage is not the pinned runtime'; }
-    rm -rf -- "$work"
-    echo "Embedded runtime: the pinned runtime ($(sha256sum -- "$runtime" | cut -d' ' -f1)), $size bytes"
+# The file system of an AppImage starts where the ELF of its runtime ends: the section header table is last.
+appimage_offset() { # appimage
+    readelf -h -W -- "$1" | awk -F: '/Start of section headers/ {start = $2 + 0} /Size of section headers/ {size = $2 + 0}
+        /Number of section headers/ {count = $2 + 0} END {print start + size * count}'
 }
 
+# The runtime at the front of the AppImage is the reviewed one: with the sections appimagetool fills (digest, update
+# information, signature) set back to zero, its bytes have the pinned SHA-256. Nothing is started.
+verify_embedded_runtime() { # appimage
+    local appimage=$1 offset work start length actual pinned
+    pinned=$(sed -n 's/^RUNTIME_SHA256=//p' "$root/patches/appimage-runtime/baseline.env")
+    [[ $pinned =~ ^[0-9a-f]{64}$ ]] || die 'patches/appimage-runtime/baseline.env pins no RUNTIME_SHA256'
+    offset=$(appimage_offset "$appimage")
+    ((offset > 0 && offset < $(stat -c %s -- "$appimage"))) || die "$(basename -- "$appimage") has no runtime in front of a file system"
+    work=$(mktemp -d)
+    head -c "$offset" -- "$appimage" > "$work/runtime"
+    # readelf -S -W: name, type, address, then the file offset and size in hexadecimal.
+    while read -r start length; do
+        ((16#$start + 16#$length <= offset)) || continue
+        dd if=/dev/zero of="$work/runtime" bs=1 seek=$((16#$start)) count=$((16#$length)) conv=notrunc status=none
+    done < <(readelf -S -W -- "$appimage" | awk '{for (i = 1; i < NF - 3; i++) if ($i == ".digest_md5" || $i == ".upd_info" ||
+        $i == ".sha256_sig" || $i == ".sig_key") print $(i + 3), $(i + 4)}')
+    actual=$(sha256sum < "$work/runtime" | cut -d' ' -f1)
+    rm -rf -- "$work"
+    [[ $actual == "$pinned" ]] || die 'the runtime embedded in the AppImage is not the pinned runtime'
+    echo "Embedded runtime: the pinned runtime ($pinned), $offset bytes"
+}
+
+verify_appimage() { # appimage
+    local appimage=$1 name=${1##*/} release
+    [[ $name =~ ^AlienationPC-v([0-9]+\.[0-9]+\.[0-9]+)-x86_64\.AppImage$ ]] || die "$name is not the name of a release AppImage"
+    release=${BASH_REMATCH[1]}
+    [[ -f $appimage.sha256 && $(<"$appimage.sha256") == "$(sha256sum < "$appimage" | cut -d' ' -f1)  $name" ]] ||
+        die "$name.sha256 is missing or does not match the AppImage"
+    command -v unsquashfs >/dev/null || die 'unsquashfs is missing (squashfs-tools)'
+    verify_embedded_runtime "$appimage"
+    verify_work=$(mktemp -d)
+    trap 'rm -rf -- "$verify_work"' EXIT
+    unsquashfs -no-progress -processors 2 -offset "$(appimage_offset "$appimage")" -dest "$verify_work/AppDir" "$appimage" >/dev/null ||
+        die "$name holds no readable file system"
+    check_appdir "$verify_work/AppDir" "$appimage"
+    grep -q "<release version=\"$release\" " "$verify_work/AppDir/$metainfo" || die "$name does not hold version $release"
+    printf 'APPIMAGE VERIFIED (read only, nothing was started)\n  %s\n' "$(<"$appimage.sha256")"
+}
+
+if [[ -n $verify_file ]]; then
+    verify_appimage "$verify_file"
+    exit 0
+fi
 if [[ -n $verify_dir ]]; then
     check_appdir "$verify_dir"
     exit 0
@@ -372,7 +450,7 @@ ARCH=x86_64 "$tool" --appimage-extract-and-run --runtime-file "$runtime" "$appdi
     >"$work/appimagetool.log" 2>&1 || { cat "$work/appimagetool.log" >&2; die 'appimagetool failed'; }
 chmod 755 "$dist/$name.AppImage.new"
 bash tools/build-appimage-runtime.sh --check "$dist/$name.AppImage.new"
-verify_embedded_runtime "$dist/$name.AppImage.new" "$runtime"
+verify_embedded_runtime "$dist/$name.AppImage.new"
 
 step 'Checking the contents of the written AppImage'
 rm -rf "$work/written"
