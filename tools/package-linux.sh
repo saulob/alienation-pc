@@ -85,9 +85,13 @@ check_glibc() { # label root files...
 }
 
 check_appdir() { # dir [the AppImage file, whose runtime is an ELF too]
-    local dir=$1 problems=0 item rel name needles files=()
+    local dir=$1 problems=0 item rel name needle needles found home home_pattern files=()
     problem() { echo "  $*" >&2; problems=$((problems + 1)); }
-    needles=("$root" "${HOME:-/nonexistent-home}" VisualStudio DEBUG_SAULO gow3 'God of War' referencias-ps4)
+    needles=("$root" VisualStudio DEBUG_SAULO gow3 'God of War' referencias-ps4)
+    # The home folder ends where letters and digits stop: /root is not in /var/roothome/, a folder the launcher names.
+    home=${HOME:-/nonexistent-home}
+    home=${home%/}
+    home_pattern=$(LC_ALL=C sed 's/[^^]/[&]/g; s/\^/\\^/g' <<<"$home")'([^[:alnum:]]|$)'
     while IFS= read -r -d '' item; do
         rel=${item#"$dir"/}
         name=$(basename -- "$item")
@@ -102,9 +106,12 @@ check_appdir() { # dir [the AppImage file, whose runtime is an ELF too]
         if [[ -f $item && ! -L $item ]]; then
             [[ $(head -c 4 -- "$item" | od -An -tx1 | tr -d ' ') == 7f434e54 ]] && problem "PS4 package: $rel"
             [[ $(head -c 4 -- "$item" | od -An -tx1 | tr -d ' ') == 4f153d1d ]] && problem "PS4 SELF: $rel"
+            found=
             for needle in "${needles[@]}"; do
-                grep -a -q -F -- "$needle" "$item" && { problem "local path or stale name '$needle' in $rel"; break; }
+                grep -a -q -F -- "$needle" "$item" && { found=$needle; break; }
             done
+            if [[ -z $found ]] && LC_ALL=C grep -a -q -E -- "$home_pattern" "$item"; then found=$home; fi
+            [[ -z $found ]] || problem "local path or stale name '$found' in $rel"
         fi
     done < <(find "$dir" -mindepth 1 -print0)
     [[ -f $dir/recomplauncher.json && ! -L $dir/recomplauncher.json ]] ||

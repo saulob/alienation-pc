@@ -2306,6 +2306,30 @@
       ]
     },
     {
+      "name": "Release040AppImageFix",
+      "title": "The AppImage of version 0.4.0: /var/roothome/, a folder name in the launcher, is no path of the build machine's /root",
+      "suites": [
+        {
+          "target": "tests/ubuntubuild_tests.sh",
+          "description": "the release check of the AppImage packager on a made AppDir: the launcher's folder names pass, the build machine's home, checkout and stale names are refused in the program and its libraries",
+          "minChecks": 314
+        },
+        {
+          "target": "tests/release_contract_tests.py",
+          "description": "both packagers forbid the same names and search for the same markers",
+          "platforms": ["Windows", "Linux"]
+        },
+        {
+          "target": "tests/release_inputs_tests.ps1",
+          "description": "what the Linux package is made of"
+        },
+        {
+          "target": "tests/issue_selection_tests.ps1",
+          "description": "the registry with this selection"
+        }
+      ]
+    },
+    {
       "name": "Release040FinalReview",
       "title": "The final review of version 0.4.0: what it changed in saves, integrity and the runner, and the suites that never ran on Linux",
       "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],

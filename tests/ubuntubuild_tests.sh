@@ -617,5 +617,88 @@ check_not 'no script upgrades or removes packages, or stops a distribution' grep
 check_not 'only ci-deps.sh selects the default compiler' grep -n 'update-alternatives' "$root"/tools/*.sh "$root/packaging/linux/test-deps.sh"
 check_not 'no script writes below the shared folders by name' grep -n '/var/lib/ubuntu-build' "$root"/tools/*.sh "$root"/tools/*.ps1 "$root"/packaging/linux/*.sh
 
+# --- what a release may name of the build machine: tools/package-linux.sh --verify on a made AppDir, built by root
+appdir="$work/release AppDir"
+notes=$appdir/usr/share/doc/AlienationPC
+cp "$root/recomplauncher.json" "$tree/"
+cat >"$work/bin/readelf" <<'EOF'
+#!/usr/bin/env bash
+[[ $1 != -d ]] || echo ' 0x000000000000000f (RPATH) Library rpath: [$ORIGIN/../lib]'
+EOF
+printf '#!/usr/bin/env bash\necho "not a dynamic executable"\n' >"$work/bin/ldd"
+chmod +x "$work/bin/readelf" "$work/bin/ldd"
+new_appdir() {
+    local leaf
+    rm -rf "$appdir"
+    for leaf in AppRun {,usr/share/applications/}io.github.saulob.alienation_pc.desktop \
+        usr/share/metainfo/io.github.saulob.alienation_pc.appdata.xml {,usr/share/icons/hicolor/256x256/apps/}alienation-pc.png \
+        usr/bin/alienation usr/bin/assets/launcher/{header-art,sponsor-heart}.png usr/lib/libbundled.so.1 \
+        usr/share/licenses/AlienationPC/{THIRD-PARTY-LICENSES.txt,NotoSansTC/LICENSE-NotoSansTC.txt} \
+        usr/share/licenses/AlienationPC/{boost,robin-map,VulkanMemoryAllocator,vulkan-headers,compiler-rt}/LICENSE \
+        usr/share/doc/AlienationPC/README.txt; do
+        mkdir -p "$(dirname -- "$appdir/$leaf")" && echo placeholder >"$appdir/$leaf"
+    done
+    cp "$tree/recomplauncher.json" "$appdir/"
+}
+verify() { HOME=$1 UB_RUN_ID=test bash "$tree/tools/package-linux.sh" --verify "$appdir" 2>&1; }
+refused() { grep -qF -- "local path or stale name '$2' in $1" <<<"$said"; }
+failed_with() { grep -qF "release check failed ($1 problem(s))" <<<"$said"; }
+
+# The folder names the launcher removes from logs, as they lie in its read-only data.
+linked=$(tr -d '\r' <"$root/launcher/log_scrubber.cpp" | grep -E '^constexpr std::string_view k(Profile|LinkedPlayer)Roots\[\]' |
+    grep -o '"[^"]*"' | tr -d '"')
+check 'the launcher names /var/roothome/' grep -qx '/var/roothome/' <<<"$linked"
+new_appdir
+printf '%s\0' $linked >"$appdir/usr/bin/alienation"
+said=$(verify /root)
+check 'an executable holding them is clean when root built it' test "$? ${said##*$'\n'}" = '0 AppDir is clean'
+
+new_appdir
+declare -A homes=([source]='/root/.cargo/registry/src/lib.rs' [ended]='/root\0next' [last]='built in /root' [quoted]='HOME="/root"'
+    [sibling]='/root-old/notes' [dotted]='/root.cache/x' [beside]='/var/roothome/\0/root/x')
+declare -A stale=([checkout]="$tree/gpu/file.cpp" [editor]=VisualStudio [debug]="DEBUG_"'SAULO' [old]=gow3 [title]='God of War'
+    [research]=referencias-ps4)
+for name in "${!homes[@]}"; do printf '%b' "${homes[$name]}" >"$notes/$name"; done
+for name in "${!stale[@]}"; do printf '%s' "${stale[$name]}" >"$notes/$name"; done
+printf '%s\0' $linked >"$notes/launcher"
+printf '/srv/rootfs\0/rootless\0rootabaga' >"$notes/words"
+said=$(verify /root)
+check 'real paths stop the release' test $? = 1
+for name in "${!homes[@]}"; do check "the home of the build machine is refused: $name" refused "usr/share/doc/AlienationPC/$name" /root; done
+for name in "${!stale[@]}"; do
+    needle=${stale[$name]}
+    [[ $name != checkout ]] || needle=$tree
+    check "still refused: $name" refused "usr/share/doc/AlienationPC/$name" "$needle"
+done
+check 'and nothing else: longer names that only begin like the home folder pass' failed_with $((${#homes[@]} + ${#stale[@]}))
+
+for leaf in usr/bin/alienation usr/lib/libbundled.so.1; do
+    new_appdir
+    printf '%s\0' $linked /root/.cargo/registry/src/zlib/inflate.c >"$appdir/$leaf"
+    said=$(verify /root)
+    check "a source path of a built-in dependency is refused in $leaf, beside those names" refused "$leaf" /root
+done
+
+new_appdir
+printf '/root/.config' >"$notes/slash"
+said=$(verify /root/)
+check 'a HOME ending in a slash is the same folder' refused usr/share/doc/AlienationPC/slash /root
+new_appdir
+printf '/home/José a.b+c (1)/x' >"$notes/exact"
+printf '/home/José aXb+c (1)/x' >"$notes/other"
+said=$(verify '/home/José a.b+c (1)')
+check 'a home folder with accents and pattern characters is found' refused usr/share/doc/AlienationPC/exact '/home/José a.b+c (1)'
+check 'and only as it is written' failed_with 1
+
+new_appdir
+echo x >"$appdir/usr/bin/eboot.bin"
+echo x >"$appdir/usr/bin/alienation.debug"
+echo x >>"$appdir/recomplauncher.json"
+rm "$appdir/AppRun"
+said=$(verify /root)
+for reason in 'forbidden name: usr/bin/eboot.bin' 'forbidden file type: usr/bin/alienation.debug' 'recomplauncher.json differs' 'missing: AppRun'; do
+    check "the other protections stay: $reason" grep -qF -- "$reason" <<<"$said"
+done
+
 echo "UbuntuBuild integration: $checks checks, $failures failures"
 ((failures == 0))
