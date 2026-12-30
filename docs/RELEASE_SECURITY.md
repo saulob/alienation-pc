@@ -82,7 +82,15 @@ by asking players to add an exclusion.
 
 ## v0.4.0 AppImage record
 
-VirusTotal, SHA-256 `21bbc78c95e5e7bf96fc99fc971cb80b209b5ee538ec22be88bfcd7c674afc29`: 1 of 64 engines, Microsoft, `Trojan:Script/Wacatac.B!ml`.
+This record is about an AppImage built before publication and replaced afterwards. The published packages are others, both
+passed the VirusTotal verification of the project owner, and the result below does not describe them:
+
+| Published file | SHA-256 |
+| --- | --- |
+| `AlienationPC-v0.4.0-windows-x64.zip` | `fc5412e3e6e5acae2a6617a09bd0ec9ff40f14632e38f2711a15348cbe52bad6` |
+| `AlienationPC-v0.4.0-x86_64.AppImage` | `7e667e0f83fe481892241b37371743470acd050a7d8a8db290eafc2ca54ac5a2` |
+
+VirusTotal of the replaced AppImage, SHA-256 `21bbc78c95e5e7bf96fc99fc971cb80b209b5ee538ec22be88bfcd7c674afc29`: 1 of 64 engines, Microsoft, `Trojan:Script/Wacatac.B!ml`.
 
 What a comparison with the AppImage of v0.3.0 shows, read without starting either file:
 
