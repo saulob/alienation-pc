@@ -2,6 +2,8 @@
  * port's libScePad and libSceUserService, the way the game's user manager and pad binder use them (docs/ONLINE.md
  * "Local co-op"): user 1 from the start, a LOGIN event when a controller first takes a slot, scePadOpen per logged-in
  * user, OPTIONS on another controller to join, up to four players. */
+#include "aln_aim_world.h"
+#include "aln_mouse_binds.h"
 #include "runtime.h"
 #include "aln_noclip_input.h"
 #include "aln_pad_axes.h"
@@ -48,6 +50,26 @@ int alngpu_session_always_focused(void) { return session_always_focused; }
 uint32_t alngpu_options_shortcut_buttons(void) { return aln_options_shortcut(options_shortcut)->buttons; }
 static int visual_diag_key=SDL_SCANCODE_F3;
 int alngpu_visual_diag_key(void) { return visual_diag_key; }
+static int mouse_aims;
+static uint8_t mouse_stick_x, mouse_stick_y;
+static int world_known, world_given;
+int aim_world_read(AlnAimWorld *out) {
+    if (world_known) { memset(out,0,sizeof(*out)); out->player[0]=42.f; }
+    return world_known;
+}
+static int in_play=1, play_given, keys_given;
+static uint8_t host_x_given, host_y_given;
+int aim_in_play(void) { return in_play; }
+int alngpu_mouse_aim_stick(const AlnAimWorld *world, int play, int keys, uint8_t *x, uint8_t *y) {
+    world_given=world ? (world->player[0]==42.f ? 1 : -1) : 0;
+    play_given=play; keys_given=keys; host_x_given=*x; host_y_given=*y;
+    if (mouse_aims && !keys) { *x=mouse_stick_x; *y=mouse_stick_y; }
+    return mouse_aims;
+}
+static uint32_t mouse_held;
+static int mouse_on=1;
+int alngpu_mouse_enabled(void) { return mouse_on; }
+uint32_t alngpu_mouse_buttons(int in_play) { (void)in_play; return mouse_held; }
 static int reset_requests, reset_accept=1;
 int script_noclip_request_ground_reset(void) { ++reset_requests; return reset_accept; }
 void alngpu_choice_set_input(uint32_t (*buttons)(void)) { (void)buttons; }
@@ -294,6 +316,92 @@ static void key_stick_tests(void) {
     uint8_t held=71;
     aln_key_axis(&held,false,false);
     CHECK(held==71);
+}
+
+/* Player 1's right stick goes to the video core as the gamepad and the keys leave it, never while a menu is open or the
+ * window is away; which of the two aims is decided there. */
+static void mouse_aim_tests(Virtual v, int32_t handle, int32_t other) {
+    const Sticks centre={128,128,128,128}, aimed={128,128,218,37};
+    CHECK(same_sticks(sticks(handle),centre));
+    mouse_aims=1; mouse_stick_x=218; mouse_stick_y=37;
+    CHECK(same_sticks(sticks(handle),aimed) && same_sticks(sticks(other),centre));
+    CHECK(world_given==0 && play_given==1 && !keys_given); /* no mission camera: the fixed origin */
+    world_known=1;
+    CHECK(same_sticks(sticks(handle),aimed) && world_given==1);
+    world_known=0;
+    in_play=0;
+    CHECK(same_sticks(sticks(handle),aimed) && play_given==0);
+    in_play=1;
+
+    CHECK(SDL_SetJoystickVirtualAxis(v.joystick,SDL_GAMEPAD_AXIS_RIGHTX,-32768));
+    SDL_UpdateJoysticks();
+    CHECK(same_sticks(sticks(handle),aimed) && host_x_given==0 && host_y_given==128 && !keys_given);
+    CHECK(SDL_SetJoystickVirtualAxis(v.joystick,SDL_GAMEPAD_AXIS_RIGHTX,0));
+    SDL_UpdateJoysticks();
+
+    bool *keyboard=(bool*)SDL_GetKeyboardState(NULL);
+    keyboard[SDL_SCANCODE_UP]=true;
+    CHECK(same_sticks(sticks(handle),(Sticks){128,128,128,0}) && keys_given);
+    keyboard[SDL_SCANCODE_UP]=false;
+    CHECK(same_sticks(sticks(handle),aimed) && !keys_given);
+
+    overlay_captures=1;
+    CHECK(same_sticks(sticks(handle),centre));
+    overlay_captures=0;
+    CHECK(same_sticks(sticks(handle),aimed));
+    SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","0");
+    window_unfocused=1;
+    CHECK(same_sticks(sticks(handle),centre));
+    window_unfocused=0;
+    SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","1");
+    CHECK(same_sticks(sticks(handle),aimed));
+    mouse_on=0; play_given=-1;
+    CHECK(same_sticks(sticks(handle),centre) && play_given==-1);
+    mouse_on=1;
+    mouse_aims=0;
+    CHECK(same_sticks(sticks(handle),centre));
+}
+
+static uint8_t r2_of(int32_t handle) {
+    uint8_t state[120];
+    memset(state,0xcc,sizeof(state));
+    CHECK(((Read)pad("scePadReadState"))(handle,state)==0);
+    return state[9];
+}
+
+/* The mouse's bound actions reach player 1 only, beside the controller's, with the triggers fully down. */
+static void mouse_button_tests(Virtual v, int32_t handle, int32_t other) {
+    static const uint32_t ps[ALN_MOUSE_ACTIONS]={0,0x4000u,0x2000u,0x8000u,0x1000u,0x400u,0x800u,0x100u,0x200u,0x2u,0x4u,
+        0x8u,0x100000u,0x100000u,0x10u,0x40u,0x80u,0x20u};
+    const uint32_t r1=0x800u, r2=0x200u;
+    CHECK(buttons(handle,NULL)==0 && r2_of(handle)==0);
+    for (int action=1;action<ALN_MOUSE_ACTIONS;++action) {
+        mouse_held=1u<<action;
+        CHECK(buttons(handle,NULL)==ps[action] && buttons(other,NULL)==0);
+    }
+    mouse_held=(1u<<ALN_MOUSE_R2)|(1u<<ALN_MOUSE_R1);
+    CHECK(buttons(handle,NULL)==(r1|r2) && r2_of(handle)==255);
+
+    mouse_held=1u<<ALN_MOUSE_R2;
+    press(v,SDL_GAMEPAD_BUTTON_SOUTH,true);
+    CHECK(buttons(handle,NULL)==(r2|BTN_CROSS));
+    mouse_held=1u<<ALN_MOUSE_CROSS; /* both hold Cross: letting go of one keeps it */
+    CHECK(buttons(handle,NULL)==BTN_CROSS);
+    mouse_held=0;
+    CHECK(buttons(handle,NULL)==BTN_CROSS);
+    press(v,SDL_GAMEPAD_BUTTON_SOUTH,false);
+
+    mouse_held=1u<<ALN_MOUSE_R2;
+    overlay_captures=1;
+    CHECK(buttons(handle,NULL)==0);
+    overlay_captures=0;
+    SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","0");
+    window_unfocused=1;
+    CHECK(buttons(handle,NULL)==0);
+    window_unfocused=0;
+    SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","1");
+    mouse_held=0;
+    CHECK(buttons(handle,NULL)==0);
 }
 
 /* Issue #2 diagnostics: the lines the runtime logs, and the real classifier fed synthetic pad reads. */
@@ -1053,7 +1161,7 @@ static void noclip_reset_tests(Virtual a, int32_t p1, Virtual b, int32_t p2) {
     CHECK(buttons(p2,NULL)==0);
 
     /* Home asks once, needs a release, and leaves the game's buttons alone. */
-    if (SDL_WasInit(SDL_INIT_VIDEO)) {
+    {
         reset_requests=0;
         CHECK(set_home(true));
         CHECK(buttons(p1,NULL)==0 && reset_requests==1);
@@ -1086,8 +1194,10 @@ int main(int argc, char **argv) {
         printf("local pad tests: SDL gamepad subsystem unavailable (%s)\n",SDL_GetError());
         return 1;
     }
-    if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
-        printf("local pad tests: SDL video subsystem unavailable (%s)\n",SDL_GetError());
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        printf("FAIL local pad tests: SDL's dummy video did not start (%s)\n",SDL_GetError());
+        return 1;
+    }
     runtime_pad_set_diag_sink(diag_sink);
     CHECK(((Init)pad("scePadInit"))()==0);
 
@@ -1168,6 +1278,8 @@ int main(int argc, char **argv) {
     left_stick(b,0,0);
     left_stick_tests(b,p2);
     key_stick_tests();
+    mouse_aim_tests(a,p1,p2);
+    mouse_button_tests(a,p1,p2);
     diag_tests();
     pad_trace_batch_tests();
     pad_trace_throttle_tests();

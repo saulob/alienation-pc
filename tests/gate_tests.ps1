@@ -21,10 +21,13 @@ function Check([bool]$Passed, [string]$Name) {
     }
 }
 
-# The gate's timing history goes to this test's folder unless a test names another file; its output is redirected, so it
-# draws no progress line unless ALN_TEST_ANIMATE says so.
+# The timing history and the reports of these runs go to this test's folder. Text is what the terminal shows, Log the whole
+# validation.log. The output is redirected, so nothing is redrawn unless ALN_TEST_ANIMATE says so.
+$script:gateRuns = 0
 function Invoke-Gate([string[]]$Arguments, [string]$Path = $env:PATH, [string]$WorkDir = $root, [hashtable]$Environment = @{}) {
-    $settings = @{ PATH = $Path; ALN_TEST_HISTORY = (Join-Path $work 'history.json'); ALN_TEST_ANIMATE = $null }
+    $script:gateRuns++
+    $reports = Join-Path $work "reports-$script:gateRuns"
+    $settings = @{ PATH = $Path; ALN_TEST_HISTORY = (Join-Path $work 'history.json'); ALN_TEST_ANIMATE = $null; ALN_VALIDATION_ROOT = $reports }
     foreach ($name in $Environment.Keys) { $settings[$name] = $Environment[$name] }
     $saved = @{}
     foreach ($name in $settings.Keys) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
@@ -32,7 +35,10 @@ function Invoke-Gate([string[]]$Arguments, [string]$Path = $env:PATH, [string]$W
     try {
         foreach ($name in $settings.Keys) { [Environment]::SetEnvironmentVariable($name, $settings[$name]) }
         $text = & $shell -NoProfile -ExecutionPolicy Bypass -File $gate @Arguments *>&1 | Out-String
-        return [pscustomobject]@{ Code = $LASTEXITCODE; Text = $text }
+        $code = $LASTEXITCODE
+        $file = Join-Path $reports 'run_001\validation.log'
+        $log = if (Test-Path -LiteralPath $file) { [IO.File]::ReadAllText($file) } else { '' }
+        return [pscustomobject]@{ Code = $code; Text = $text; Log = $log; Reports = $reports }
     } finally {
         foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
         Pop-Location
@@ -73,15 +79,20 @@ try {
            $fromRoot.Text.Contains('aln-content-tests (256 DLC)') -and $fromRoot.Text.Contains('aln-content-tests (queue full)')) 'the DLC group and all runtime variants are listed'
     Check ($fromRoot.Text.Contains('tests\gate_tests.ps1') -and $fromRoot.Text.Contains('repository hygiene')) 'the gate checks itself and the repository'
 
+    $listed = Invoke-Gate @('-Filter', 'ValidationRunner', '-List')
+    Check ($listed.Code -eq 0 -and $listed.Text.Contains('tests\progress_tests.ps1') -and $listed.Text.Contains('tests\validation_tests.ps1') -and $listed.Text.Contains('tests\gate_tests.ps1') -and
+           $listed.Text -notmatch '(?m)^\s+(aln-|server)') 'the filter ValidationRunner selects the tests of this script and no test binary'
+    Check (-not (Test-Path -LiteralPath $listed.Reports) -and -not (Test-Path -LiteralPath $fromRoot.Reports)) '-List writes no report'
+
     $failing = Join-Path $work 'failing'
     New-StandInNpm $failing @('simulated failing tests') 1
     $run = Invoke-Gate @('-Filter', $workerSuite) "$failing;$env:PATH"
-    Check ($run.Code -ne 0 -and $run.Text -match 'FAIL' -and $run.Text.Contains('simulated failing tests')) 'a failing npm test fails the gate and shows its output'
+    Check ($run.Code -ne 0 -and $run.Text -match '(?m)^FAIL  0/1 suites' -and $run.Log.Contains('simulated failing tests')) 'a failing npm test fails the gate and its output is in the log'
 
     $passing = Join-Path $work 'passing'
     New-StandInNpm $passing @('# tests 7', '# pass 7', '# fail 0', '# cancelled 0') 0
     $run = Invoke-Gate @('-Filter', $workerSuite) "$passing;$env:PATH"
-    Check ($run.Code -eq 0 -and $run.Text -match '7 tests, 7 pass') 'a passing npm test passes the gate with its count'
+    Check ($run.Code -eq 0 -and $run.Text -match '(?m)^PASS  1/1 suites \| 7 checks' -and $run.Text -notmatch '# pass 7' -and $run.Log.Contains('# pass 7')) 'a passing npm test passes the gate with its count, and only the log has its output'
 
     $lying = Join-Path $work 'lying'
     New-StandInNpm $lying @('# tests 7', '# pass 5', '# fail 2', '# cancelled 0') 0
@@ -123,8 +134,8 @@ try {
     }
 
     $run = Invoke-Gate @('-Filter', 'aln-log-tests', '-BuildDir', (Join-Path $work 'no-build'))
-    Check ($run.Code -ne 0 -and $run.Text.Contains('.\tools\test.ps1 -Build') -and $run.Text.Contains('FAILED: aln-log-tests')) 'a missing build folder fails the C++ suite with the command that fixes it'
-    Check ($text -notmatch 'New-NotRun') 'no C++ suite can be reported as NOT RUN'
+    Check ($run.Code -ne 0 -and $run.Text.Contains('.\tools\test.ps1 -Build') -and $run.Text.Contains('Failed  aln-log-tests')) 'a missing build folder fails the C++ suite with the command that fixes it'
+    Check ($text -notmatch 'New-NotRun') 'no C++ suite is reported as NOT RUN for want of its program'
     $run = Invoke-Gate @('-Filter', 'aln-no-such-suite-tests')
     Check ($run.Code -ne 0 -and $run.Text.Contains("No suite matches 'aln-no-such-suite-tests'") -and $run.Text -notmatch 'Exception|property') 'a filter that matches no suite fails with a plain message'
 
@@ -137,6 +148,7 @@ try {
         $toolchainNinja = 'C:\msys64\clang64\bin\ninja.exe'
         if (Test-Path -LiteralPath $toolchainNinja) { $ninja = [pscustomobject]@{ Source = $toolchainNinja } }
     }
+    if (-not ((Test-Path -LiteralPath $realBinary) -and $ninja)) { Write-Host 'skipped: aln-log-tests.exe is not built or ninja is not installed, so the build scenarios were not checked' }
     if ((Test-Path -LiteralPath $realBinary) -and $ninja) {
         function New-StandInBuild([string]$Name, [bool]$WithBinary, [bool]$Stale, [string]$Make = 'copy') {
             $folder = Join-Path $work $Name
@@ -162,57 +174,58 @@ try {
             }
             return $folder
         }
+        $passed = '(?m)^\s+aln-log-tests\s+PASS\s'
         $built = 'Building 1 test target\(s\) incrementally: aln-log-tests'
 
         $current = New-StandInBuild 'current' $true $false
         $dry = & $ninja.Source -C $current -n -k 0 aln-log-tests 2>&1 | Out-String
         Check ($dry.Contains('Re-running CMake') -and -not ($dry -match '(?m)^\[\d+/\d+\].*aln-log-tests')) 'the stand-in reproduces a dry run that only shows the CMake regeneration'
         $run = Invoke-Gate @('-Filter', 'aln-log-tests', '-BuildDir', $current)
-        Check ($run.Code -eq 0 -and $run.Text -match 'PASS\s+aln-log-tests' -and $run.Text -notmatch 'NOT RUN\s+aln-log-tests') 'a current binary runs although the dry run only shows the CMake regeneration'
-        Check ($run.Text.Contains('all 1 selected test binaries are current') -and $run.Text -notmatch $built) 'a current binary is not built again'
+        Check ($run.Code -eq 0 -and $run.Log -match $passed -and $run.Text -notmatch 'Not run') 'a current binary runs although the dry run only shows the CMake regeneration'
+        Check ($run.Log.Contains('All 1 selected test binaries are current') -and $run.Log -notmatch $built) 'a current binary is not built again'
         Check ([IO.File]::GetLastWriteTime((Join-Path $current 'bin\aln-log-tests.exe')).Year -eq 2001) 'a current binary is left untouched'
         Check (-not (Test-Path -LiteralPath (Join-Path $current 'build.plan.ninja'))) 'the gate leaves no plan file behind'
-        Check ($run.Text -notmatch "`r(?!`n)" -and $run.Text -notmatch '\x1b') 'redirected output gets plain lines, no redrawn progress line'
-        Check ($run.Text.Contains('==> Timing') -and $run.Text.Contains('Slowest suites') -and $run.Text.Contains('Building test targets: nothing to build')) 'the timing summary names the build time and the slowest suites'
+        Check ($run.Text -notmatch "`r(?!`n)" -and $run.Text -notmatch '\x1b' -and @($run.Text -split "\r?\n" | Where-Object { $_ }).Count -le 4) 'redirected output is a few plain lines, nothing redrawn'
+        Check ($run.Log.Contains('Slowest suites') -and $run.Log.Contains('Building test targets: nothing to build') -and -not $run.Text.Contains('Slowest')) 'the timing in the log names the build time and the slowest suites'
 
         $missing = New-StandInBuild 'missing' $false $false
         $run = Invoke-Gate @('-Filter', 'aln-log-tests', '-BuildDir', $missing, '-NoBuild')
-        Check ($run.Code -ne 0 -and $run.Text.Contains('no test binary') -and $run.Text.Contains('.\tools\test.ps1 -Build') -and $run.Text -notmatch 'NOT RUN\s+aln-log-tests') '-NoBuild: a missing test binary fails the gate and names -Build'
+        Check ($run.Code -ne 0 -and $run.Text.Contains('no test binary') -and $run.Text.Contains('.\tools\test.ps1 -Build') -and $run.Text -notmatch 'Not run') '-NoBuild: a missing test binary fails the gate and names -Build'
         Check (-not (Test-Path -LiteralPath (Join-Path $missing 'bin\aln-log-tests.exe'))) '-NoBuild compiles nothing'
 
         $run = Invoke-Gate @('-List', '-BuildDir', $missing)
         Check ($run.Code -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $missing 'bin\aln-log-tests.exe'))) '-List builds nothing'
 
         $run = Invoke-Gate @('-Filter', 'aln-log-tests', '-BuildDir', $missing)
-        Check ($run.Code -eq 0 -and $run.Text -match $built -and $run.Text -match 'PASS\s+aln-log-tests') 'a missing test binary is built, then run'
+        Check ($run.Code -eq 0 -and $run.Log -match $built -and $run.Log -match $passed) 'a missing test binary is built, then run'
         Check (-not (Test-Path -LiteralPath (Join-Path $missing 'bin\aln-other-tests.exe'))) 'only the selected test targets are built'
 
         $stale = New-StandInBuild 'stale' $true $true
         $run = Invoke-Gate @('-Filter', 'aln-log-tests', '-BuildDir', $stale, '-NoBuild')
         Check ($run.Code -ne 0 -and $run.Text.Contains('older than its sources') -and $run.Text.Contains('.\tools\test.ps1 -Build')) '-NoBuild: a binary older than its sources fails the gate and names -Build'
         $run = Invoke-Gate @('-Filter', 'aln-log-tests', '-BuildDir', $stale)
-        Check ($run.Code -eq 0 -and $run.Text -match $built -and $run.Text -match 'PASS\s+aln-log-tests') 'a binary older than its sources is rebuilt, then run'
+        Check ($run.Code -eq 0 -and $run.Log -match $built -and $run.Log -match $passed) 'a binary older than its sources is rebuilt, then run'
         Check ([IO.File]::GetLastWriteTime((Join-Path $stale 'bin\aln-log-tests.exe')).Year -gt 2001) 'the rebuilt binary is the new one'
 
         $broken = New-StandInBuild 'broken' $true $true 'fail'
         $run = Invoke-Gate @('-Filter', 'aln-log-tests', '-BuildDir', $broken)
-        Check ($run.Code -ne 0 -and $run.Text.Contains('FAIL  build of the test targets') -and $run.Text.Contains('stand-in compiler error')) 'a build failure fails the gate with the compiler output'
-        Check ($run.Text.Contains('did not build, so its old binary was not run') -and $run.Text -notmatch 'PASS\s+aln-log-tests' -and $run.Text -notmatch '\d+ checks, 0 failures') 'the old binary of a target that did not build is never run'
+        Check ($run.Code -ne 0 -and $run.Text.Contains('Failed  build of the test targets') -and $run.Log.Contains('stand-in compiler error')) 'a build failure fails the gate, with the compiler output in the log'
+        Check ($run.Log.Contains('did not build, so its old binary was not run') -and $run.Text.Contains('Not built  1 suite') -and $run.Log -notmatch $passed -and $run.Log -notmatch '\d+ checks, 0 failures') 'the old binary of a target that did not build is never run'
 
         $empty = New-StandInBuild 'empty' $false $false 'noop'
         $run = Invoke-Gate @('-Filter', 'aln-log-tests', '-BuildDir', $empty)
         Check ($run.Code -ne 0 -and $run.Text.Contains('did not build')) 'a build that succeeds without a current binary still fails the suite'
 
-        # Timing history: invalid file, then a comparable run; a forced progress line counts the selected suites.
+        # Timing history: invalid file, then a comparable run; a forced progress area counts the selected suites.
         $history = Join-Path $work 'timings-invalid.json'
         Set-Content -LiteralPath $history -Value '{ not json' -Encoding ascii
         $run = Invoke-Gate @('-Filter', 'aln-log-tests', '-BuildDir', $current) -Environment @{ ALN_TEST_HISTORY = $history }
-        Check ($run.Code -eq 0 -and $run.Text.Contains('Timing history: the file was not readable as JSON')) 'an invalid history file is reported and the run goes on'
+        Check ($run.Code -eq 0 -and $run.Log.Contains('Timing history: the file was not readable as JSON')) 'an invalid history file is reported and the run goes on'
         $saved = Get-Content -Raw -LiteralPath $history | ConvertFrom-Json
         Check ($null -ne $saved.suites.'aln-log-tests' -and $saved.schema -eq 1) 'the run replaces it with a valid history'
         $run = Invoke-Gate @('-Filter', 'aln-log-tests', '-BuildDir', $current) -Environment @{ ALN_TEST_HISTORY = $history; ALN_TEST_ANIMATE = '1' }
-        Check ($run.Code -eq 0 -and $run.Text.Contains('Previous comparable run:')) 'the second identical run is compared with the first'
-        Check ($run.Text.Contains("`r") -and $run.Text.Contains('0/1 suites | aln-log-tests')) 'a forced progress line names the suite and the selected count'
+        Check ($run.Code -eq 0 -and $run.Log.Contains('Previous comparable run:')) 'the second identical run is compared with the first'
+        Check ($run.Text -match 'Running    aln-log-tests' -and $run.Text.Contains('0/1 | PASS 0 | FAIL 0')) 'a forced progress area names the suite and the selected count'
     }
 } finally {
     Remove-TestTempDirectory $fixture

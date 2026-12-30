@@ -7,8 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int failures;
-#define CHECK(condition) do { if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
+static int checks, failures;
+#define CHECK(condition) do { ++checks; if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
 
 enum { IMAGE_SIZE = 0x2800000, STUB_BYTES = 1024 };
 
@@ -207,6 +207,6 @@ int main(void) {
         printf("%d check(s) failed\n", failures);
         return 1;
     }
-    printf("stepper diagnostic tests passed\n");
+    printf("stepper diagnostic tests passed, %d checks\n", checks);
     return 0;
 }

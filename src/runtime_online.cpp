@@ -61,11 +61,20 @@ extern "C" void runtime_online_configure(const char* settings_file, const char* 
     online::score_install();
     online::matching2_configure();
     online::load_pending_join(user_dir ? user_dir : "user");
-    online::start_presence();
-    std::printf("Online: on as %s, build %s, protocol %d, lobby %s, UDP port %s, UPnP %s\n", s.online_id.c_str(), build,
-                net::kOnlineProtocolVersion, s.config.lobby.empty() ? "not set" : s.config.lobby.c_str(),
+    std::printf("Online: on as %s, build %s, lobby %s, UDP port %s, UPnP %s\n", s.online_id.c_str(), build,
+                s.config.lobby.empty() ? "not set" : s.config.lobby.c_str(),
                 s.config.udp_port ? std::to_string(s.config.udp_port).c_str() : "3658 or any free one",
                 s.config.upnp ? "on" : "off");
+}
+
+extern "C" void runtime_online_scripts_ready(int corrections, int levels) {
+    online::Settings& s = online::g_settings;
+    if (!s.enabled) return;
+    s.simulation = {corrections != 0, levels != 0};
+    const int protocol = net::online_protocol(s.build, s.simulation);
+    const bool whole = protocol == net::online_protocol(s.build);
+    std::printf("Online: protocol %d%s\n", protocol, whole ? "" : "; this game lacks a part of the port's changes and meets only games that lack it too");
+    online::start_presence();
 }
 
 extern "C" int runtime_online_active(void) { return online::g_settings.enabled ? 1 : 0; }
@@ -74,6 +83,8 @@ extern "C" int runtime_online_requested(void) { return online::g_settings.config
 
 extern "C" void runtime_online_leave(void) {
     if (online::g_settings.enabled) online::leave_for_exit();
+    runtime_savedata_finish(3000);
+    runtime_integrity_finish();
 }
 
 extern "C" void runtime_online_pump(void) {

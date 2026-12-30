@@ -6,7 +6,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <optional>
 #include <string>
+#include <utility>
 
 namespace AlnPresent {
 
@@ -62,6 +65,60 @@ inline std::uint32_t ImageCount(std::uint32_t surface_min, std::uint32_t surface
     }
     return count;
 }
+
+/// Work for the swap thread; the caller locks. A flip takes the place of one that still waits, so a display, frame limit
+/// or layer slower than the game shows fewer frames and never holds the game back.
+template <typename Work>
+class SwapQueue {
+public:
+    /// The flip that will not be shown any more, if one was waiting.
+    std::optional<Work> PushFlip(Work work) {
+        for (Entry& entry : entries) {
+            if (entry.flip) {
+                return std::exchange(entry.work, std::move(work));
+            }
+        }
+        entries.push_back({std::move(work), true});
+        return std::nullopt;
+    }
+
+    /// Refused while anything is queued or running.
+    bool PushRedraw(Work work) {
+        if (busy || !entries.empty()) {
+            return false;
+        }
+        entries.push_back({std::move(work), false});
+        return true;
+    }
+
+    Work Take() {
+        Entry entry = std::move(entries.front());
+        entries.pop_front();
+        busy = true;
+        return std::move(entry.work);
+    }
+
+    void Finished() {
+        busy = false;
+    }
+
+    bool Empty() const {
+        return entries.empty();
+    }
+
+    std::size_t Size() const {
+        return entries.size();
+    }
+
+private:
+    struct Entry {
+        Work work;
+        bool flip;
+    };
+
+    std::deque<Entry> entries;
+    bool busy = false;
+};
 
 /// A swapchain acquire or present result as the frame sees it. OutOfDate also covers a lost surface.
 enum class SwapResult { Success, Suboptimal, OutOfDate, Failure };

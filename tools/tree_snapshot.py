@@ -89,6 +89,10 @@ def snapshot(root):
             'warnings': sorted(set(w for w in (warning1, warning2) if w))}
 
 
+def read_snapshot(path):
+    return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
 def differences(before, after):
     result = []
     a, b = before['files'], after['files']
@@ -131,9 +135,12 @@ def main():
         Path(sys.argv[3]).write_text(json.dumps(data, ensure_ascii=True, indent=2) + '\n', encoding='utf-8')
         for warning in data['warnings']:
             print(f'git warning: {warning}')
+        if len(sys.argv) > 4:
+            changes = describe_changes(sys.argv[5], read_snapshot(sys.argv[4]), data)
+            print('\n'.join(changes))
+            return bool(changes)
     elif sys.argv[1] == 'compare':
-        before = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
-        after = json.loads(Path(sys.argv[3]).read_text(encoding='utf-8'))
+        before, after = read_snapshot(sys.argv[2]), read_snapshot(sys.argv[3])
         changes = describe_changes(sys.argv[4], before, after) if len(sys.argv) > 4 else differences(before, after)
         print('\n'.join(changes))
         return bool(changes)

@@ -12,6 +12,9 @@ namespace aln::online {
 
 // The integrity flags of a character id as this PC knows them, -1 unknown (runtime_integrity.cpp).
 void unx_set_integrity_source(int (*flags)(const std::string& character));
+// What a login says of a character's mark, and what the Worker decided about it (unx_router.h ClientFacts).
+void unx_set_integrity_recovery(std::string (*mark)(const std::string& character),
+                                void (*decided)(const std::string& character, const net::Json& recovery));
 
 // An online-mission event the lobby pushed ("unx.event"): queued for every connection whose Battles map is viewing online
 // missions and sent to the game, in order, by that connection's thread.
@@ -19,6 +22,9 @@ void unx_mission_event(const std::string& event, const net::Json& data);
 
 // True once Online play is on, the lobby is signed in and its hello offers the "unx" service (runtime_matching2.cpp).
 bool unx_service_ready();
+
+// The character the game signed in with last; empty before its first login.
+std::string unx_character();
 
 // Installs the NpScore hooks (runtime_score.cpp).
 void score_install();

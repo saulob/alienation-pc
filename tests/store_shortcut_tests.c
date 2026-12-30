@@ -14,7 +14,8 @@
 #include "ultrawide_script.h"
 
 static int failures, checked;
-#define CHECK(condition) do { if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
+static int checks;
+#define CHECK(condition) do { ++checks; if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
 
 enum { VAR_INPUT = 0x46c04ca8u, VAR_MACHINE_NAME = 0x4d8a5b4cu, FIELD_TRIANGLE = 0x0789cd9bu, MAX_DIFF = 64 };
 
@@ -293,6 +294,7 @@ static void test_build(const char *build) {
         free(original.data);
         return;
     }
+    printf("GAME BUILD %s read\n", build);
     if (s->guide_store) test_removed(&original, s);
     else test_absent(&original, s);
     ++checked;
@@ -314,6 +316,6 @@ int main(void) {
     static const char *const builds[] = {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"};
     test_table();
     for (size_t i = 0; i < sizeof(builds) / sizeof(*builds); ++i) test_build(builds[i]);
-    printf("store shortcut tests: %d builds run, %d failures\n", checked, failures);
+    printf("store shortcut tests: %d builds run, %d checks, %d failures\n", checked, checks, failures);
     return failures ? 1 : 0;
 }

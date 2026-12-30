@@ -2,7 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); return 1; } } while (0)
+static int checks;
+#define CHECK(cond) do { ++checks; if (!(cond)) { fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); return 1; } } while (0)
 
 static int contains(const char *file, const char *text) {
     char path[1024];
@@ -47,6 +48,6 @@ int main(void) {
     CHECK(contains("src/loader.c", "aln_content_profile_parse"));
     CHECK(contains("src/loader.c", "ALN_BOOT_MAGIC"));
     CHECK(contains("launcher/game_files.cpp", "aln_content_profile_parse"));
-    puts("image format tests passed");
+    printf("image format tests: %d checks, 0 failures\n", checks);
     return 0;
 }

@@ -54,7 +54,7 @@ FEATURES = (
     'SMAA', 'FSR', 'Texture filtering', 'Online', 'Friends', 'Online status', 'Matching2', 'P2P',
     'Sessions and invitations', 'Local co-op', 'Voice-Over Language text fix',
     'Install Game', 'Install Update', 'Remove Update', 'DLC', 'Store shortcut removal', 'Unlock UNX Assignments Early',
-    'Infinite Health', 'Infinite Ammo', 'Infinite Rush', 'Fast Cooldowns', 'Add 10 Ability Points',
+    'Leagues', 'Official fixes', 'Difficulty levels', 'Infinite Health', 'Infinite Ammo', 'Infinite Rush', 'Fast Cooldowns', 'Add 10 Ability Points',
     'Level Up (+1 Level)', 'Add XP Multiplier (+1x)', 'Damage Multiplier', 'Movement Speed', 'No Clip', 'Stealth Mode',
     'Options menu shortcut', 'Build diagnostics', 'Bug reports',
 )
@@ -70,7 +70,7 @@ PLATFORM_CHEATS = ('Infinite Health', 'Infinite Ammo', 'Infinite Rush', 'Fast Co
 # Features whose note is shown even when SUPPORTED: the notes that differ between builds.
 NOTED = ('Save', 'Xbox prompts', 'Xbox prompts in every language', 'Asian Menu Buttons', 'Local co-op',
          'Voice-Over Language text fix', 'Install Game', 'Install Update', 'Remove Update', 'DLC',
-         'Store shortcut removal', 'No Clip', 'Stealth Mode')
+         'Store shortcut removal', 'Leagues', 'Official fixes', 'Difficulty levels', 'No Clip', 'Stealth Mode')
 
 _RUNTIME = 'runtime and renderer, no guest patch'
 _EXIT_MENUS = 'tests/exit_game_menu_tests.c runs the real menu bytecode'
@@ -87,6 +87,14 @@ _STORE_NONE = (UNAVAILABLE, STATIC, 'nothing to remove: this build\'s UPGRADES s
 
 _UNX_ASSIGNMENTS = ('not a cheat: lowers the world level constants of the Assignments tab, its getBounties request and, on 1.06, its '
                     'entry check; no save or character is touched; needs Online On; tests/unx_assignments_script_tests.cpp')
+
+_LEAGUES_OWN = 'the game\'s own League screens; tests/league_parity_tests.cpp'
+_LEAGUES_ON = 'the build\'s own League screens, which its scripts keep switched off, switched on by the port, with the XP multiplier of a division; tests/league_parity_tests.cpp'
+_FIXES_OWN = 'the reference: every value is the build\'s own; tests/build_parity_tests.cpp'
+_LEVELS_OWN = 'the reference: the game\'s own six levels; tests/six_difficulties_tests.cpp'
+_LEVELS = ('the three levels of the build and Expert, Master and Legend of 1.06 beside them, two on the Ark Ship; '
+           'tests/six_difficulties_tests.cpp; docs/BUILD_PARITY.md')
+_FIXES = '%s; tests/build_parity_tests.cpp; docs/BUILD_PARITY.md'
 
 _CHEAT = ('script sites checked on the real bytecode by tests/patch_site_tests.py, handlers run by '
           'tests/script_hook_tests.cpp; Off under Online Play')
@@ -107,7 +115,7 @@ def _cheats(noclip):
 
 
 def _common(save, prompts, languages, menu_buttons, install_update, remove_update, dlc, online, local_coop,
-            noclip, text_fix=_TEXT_FIX_NONE, store=_STORE_NONE):
+            noclip, text_fix=_TEXT_FIX_NONE, store=_STORE_NONE, leagues=_LEAGUES_ON, fixes=_FIXES_OWN, levels=_LEVELS):
     return {
         'Boot': (SUPPORTED, MANUAL, 'boot image of this build'),
         'Save': (SUPPORTED, MANUAL, save),
@@ -148,6 +156,9 @@ def _common(save, prompts, languages, menu_buttons, install_update, remove_updat
         'DLC': dlc,
         'Store shortcut removal': store,
         'Unlock UNX Assignments Early': (SUPPORTED, HEADLESS, _UNX_ASSIGNMENTS),
+        'Leagues': (SUPPORTED, HEADLESS, leagues),
+        'Official fixes': (SUPPORTED, HEADLESS, fixes),
+        'Difficulty levels': (SUPPORTED, STATIC, levels),
         **_cheats(noclip),
         'Options menu shortcut': (SUPPORTED, HEADLESS, 'L3 + R3, Back + D-pad Up, L1 + D-pad Up, R1 + D-pad Up or Off; '
                                   'tests/options_shortcut_tests.cpp'),
@@ -162,7 +173,7 @@ _MENU_ON = 'Off: Cross confirms, Circle cancels; On: the reverse, through the en
 
 PARITY = {
     'CUSA00062-1.00': _common(
-        'user\\savedata\\CUSA00062', '7 textures, 2 scenes, 4 glyph atlases',
+        'user\\savedata\\CUSA00062, shared with 1.06; each build keeps its own state of a character', '7 textures, 2 scenes, 4 glyph atlases',
         _LATIN + ' share the 3 redrawn atlases; tests/prompt_language_tests.py',
         (UNAVAILABLE, STATIC, 'Cross always confirms: the menu scripts compare with Cross and ask no engine getter'),
         (SUPPORTED, HEADLESS, 'base of the 1.06 update; ' + _INSTALL),
@@ -171,9 +182,10 @@ PARITY = {
                     'natives: the 1.06 update added both; installed DLC stays on disk as Inactive; tests/patch_site_tests.py '
                     'and tests/addon_install_tests.cpp'),
         'lobby key CUSA00062-1.00', (UNAVAILABLE, STATIC, _NO_LOCAL_COOP),
-        _NOCLIP + '; this build has no fall_through drop to skip'),
+        _NOCLIP + '; this build has no fall_through drop to skip',
+        fixes=_FIXES % 'the values and checks of the later updates'),
     'CUSA00062-1.06': _common(
-        'user\\savedata\\CUSA00062, shared with 1.00', '7 textures, 2 scenes, 8 glyph atlases',
+        'user\\savedata\\CUSA00062, shared with 1.00; each build keeps its own state of a character', '7 textures, 2 scenes, 8 glyph atlases',
         _ASIAN + '; every font redrawn; tests/prompt_language_tests.py',
         (SUPPORTED, HEADLESS, _MENU_ON + '; native Off; tests/menu_buttons_tests.c'),
         (SUPPORTED, HEADLESS, 'laid over CUSA00062 1.00; ' + _INSTALL),
@@ -185,7 +197,8 @@ PARITY = {
         (SUPPORTED, MANUAL, '2 players confirmed in game, a save per user; 3-4 headless only; offline only; '
                     'tests/local_pad_tests.c'),
         _NOCLIP + '; its fall_through drop skipped; crossing confirmed in game on Windows',
-        store=(SUPPORTED, HEADLESS, 'the Y PlayStation Store prompt of UPGRADES / STATUS; tests/store_shortcut_tests.c')),
+        store=(SUPPORTED, HEADLESS, 'the Y PlayStation Store prompt of UPGRADES / STATUS; tests/store_shortcut_tests.c'),
+        leagues=_LEAGUES_OWN, levels=_LEVELS_OWN),
     'CUSA04430-1.00': _common(
         'user\\savedata\\CUSA04430', '7 textures, 2 scenes, 8 glyph atlases',
         _ASIAN + '; every font redrawn; tests/prompt_language_tests.py',
@@ -197,7 +210,8 @@ PARITY = {
                     'tests/patch_site_tests.py and tests/addon_install_tests.cpp'),
         'lobby key CUSA04430-1.00', (UNAVAILABLE, STATIC, _NO_LOCAL_COOP),
         _NOCLIP + '; its fall_through drop skipped',
-        (SUPPORTED, HEADLESS, 'Portuguese (Brasil, Portugal) "Inglês" without the cut letter; tests/text_fix_tests.c')),
+        (SUPPORTED, HEADLESS, 'Portuguese (Brasil, Portugal) "Inglês" without the cut letter; tests/text_fix_tests.c'),
+        fixes=_FIXES % 'the values and checks it lacks of the later updates'),
 }
 
 # Package forms that are not builds of their own: each runs as its build, with the build's executable as the proof.
@@ -258,6 +272,9 @@ PLATFORM_FEATURES = {
     'Stealth Mode': (_S, _S, _S, 'Stealth Mode', 'the same script traps; CUSA00062 1.06 confirmed in game on Windows, '
                      '1.00 and ASIA/KR headless only'),
     'Unlock UNX Assignments Early': (_S, _S, _S, 'Unlock UNX Assignments Early', 'the same script patch'),
+    'Leagues': (_S, _S, _S, 'Leagues', 'the same script patch and the same leagues'),
+    'Official fixes': (_S, _S, _S, 'Official fixes', 'the same script patch'),
+    'Difficulty levels': (_S, _S, _S, 'Difficulty levels', 'the same script and menu layout patches'),
     'Options menu controller shortcut': (_S, _S, _S, 'Options menu shortcut', 'the same SDL controller layer'),
     'Complete package form': (_S, _S, _S, ALL_BUILDS, 'runs as CUSA00062 1.06; an update over it is refused'),
     'Online Play': (_S, _S, _S, 'Online', 'one lobby protocol and online version on every platform'),

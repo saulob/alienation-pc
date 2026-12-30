@@ -37,6 +37,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/texture_cache/image_view.h"
+#include "video_core/texture_cache/metadata_dispatch.h"
 #include "video_core/texture_cache/texel_readback.h"
 #include "video_core/texture_cache/texture_cache.h"
 
@@ -459,62 +460,38 @@ void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
     if (!draw_pipe || !size) {
         return;
     }
-    // Draws write the same buffers over and over: an entry for the range only moves on.
-    const u64 position = draw_pipe->Head();
-    const VAddr end = address + size;
-    for (auto& write : pending_writes) {
-        if (address <= write.end && write.begin <= end) {
-            write.begin = std::min(write.begin, address);
-            write.end = std::max(write.end, end);
-            write.position = position;
-            pending_min = std::min(pending_min, address);
-            pending_max = std::max(pending_max, end);
-            return;
-        }
-    }
-    pending_writes.push_back({address, end, position});
-    pending_min = std::min(pending_min, address);
-    pending_max = std::max(pending_max, end);
+    pending_writes.Note(address, size, draw_pipe->Head());
 }
 
-bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
-    if (pending_writes.empty() || address >= pending_max || address + size <= pending_min) {
-        return false;
+const PreparedStage* Rasterizer::FindPreparedStage(const Shader::Info& stage, const PreparedDraw* prepared) const {
+    if (!prepared || AlnToggle::Disabled(AlnToggle::PreparedResources)) {
+        return nullptr;
     }
-    // Now and then drop entries whose writes the recording thread has done: the bounds shrink.
-    if ((++pending_checks & 63) == 0) {
-        std::erase_if(pending_writes, [&](const PendingWrite& write) {
-            return draw_pipe->Reached(write.position);
-        });
-        pending_min = ~VAddr{0};
-        pending_max = 0;
-        for (const auto& write : pending_writes) {
-            pending_min = std::min(pending_min, write.begin);
-            pending_max = std::max(pending_max, write.end);
+    for (u32 i = 0; i < prepared->num_stages; ++i) {
+        const auto& candidate = prepared->stages[i];
+        if (&candidate.program->info == &stage && candidate.num_buffers == stage.buffers.size()) {
+            return &candidate;
         }
     }
-    const VAddr end = address + size;
-    for (const auto& write : pending_writes) {
-        if (address < write.end && write.begin < end && !draw_pipe->Reached(write.position)) {
-            return true;
-        }
-    }
-    return false;
+    return nullptr;
 }
 
-void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
+void Rasterizer::NoteStageWrites(const Shader::Info& stage, const PreparedStage* prepared_stage) {
+    for (u32 index = 0; index < stage.buffers.size(); ++index) {
+        const auto& desc = stage.buffers[index];
+        if (desc.IsSpecial() || !desc.is_written) {
+            continue;
+        }
+        const auto vsharp = prepared_stage ? prepared_stage->buffer_sharps[index] : desc.GetSharp(stage);
+        if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
+            continue;
+        }
+        NotePendingGpuWrite(vsharp.base_address, memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize()));
+    }
+}
+
+void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedStage* prepared_stage,
                            boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out) {
-    const PreparedStage* prepared_stage = nullptr;
-    if (prepared && !AlnToggle::Disabled(AlnToggle::PreparedResources)) {
-        for (u32 i = 0; i < prepared->num_stages; ++i) {
-            const auto& candidate = prepared->stages[i];
-            if (&candidate.program->info == &stage &&
-                candidate.num_buffers == stage.buffers.size()) {
-                prepared_stage = &candidate;
-                break;
-            }
-        }
-    }
     const u64 alignment = std::max<u64>(instance.StorageMinAlignment(),
                                         instance.UniformMinAlignment());
     const auto copy = [&](u32 index, const void* source, VAddr address, u64 size) {
@@ -544,18 +521,16 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         const auto vsharp = prepared_stage ? prepared_stage->buffer_sharps[index]
                                            : desc.GetSharp(stage);
         const VAddr address = vsharp.base_address;
-        if (address == 0 || vsharp.GetSize() == 0) {
+        if (address == 0 || vsharp.GetSize() == 0 || desc.is_written) {
             continue;
         }
         const u64 size = memory->ClampRangeSize(address, vsharp.GetSize());
-        if (desc.is_written) {
-            NotePendingGpuWrite(address, size);
-            continue;
-        }
         // The stream path of BufferCache::ObtainBuffer, taken here: small, read-only, not
         // written by the GPU (now or by work still queued for the recording thread).
         if (size == 0 || size > VideoCore::BufferCache::STREAM_THRESHOLD ||
-            buffer_cache.IsRegionGpuModified(address, size) || PendingWriteOverlaps(address, size)) {
+            !pending_writes.GuestMemoryIsCurrent(
+                address, size, [this](u64 position) { return draw_pipe->Reached(position); },
+                [this](VAddr begin, u64 bytes) { return buffer_cache.IsRegionGpuModified(begin, bytes); })) {
             continue;
         }
         copy(index, nullptr, address, size);
@@ -597,12 +572,22 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     u32 num_stages = 0;
     u32 size = sizeof(DrawPacket) + AlignPacket(num_blocks * sizeof(u16)) +
                num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);
+    const bool use_ring = constant_ring && !AlnToggle::Disabled(AlnToggle::ConstantRing);
+    // Every write of the packet is noted before any constant is copied: one stage may read what a later one writes.
+    pending_writes.BeginPacket();
+    if (use_ring) {
+        for (const auto* stage : stages) {
+            if (stage) {
+                NoteStageWrites(*stage, FindPreparedStage(*stage, used_prepared));
+            }
+        }
+    }
     for (const auto* stage : stages) {
         if (stage) {
             auto& ring = rings[num_stages];
             ring.clear();
-            if (constant_ring && !AlnToggle::Disabled(AlnToggle::ConstantRing)) {
-                CollectRingBindings(*stage, used_prepared, ring);
+            if (use_ring) {
+                CollectRingBindings(*stage, FindPreparedStage(*stage, used_prepared), ring);
             }
             ++num_stages;
             size += sizeof(PacketStage) +
@@ -685,7 +670,9 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         out += sizeof(AmdGpu::Regs);
     }
     dirty.Clear();
+    AlnCopyPool::FlushBatch();
     draw_pipe->Commit(static_cast<u32>(out - start));
+    pending_writes.EndPacket(draw_pipe->Head());
     PrintPipeStats();
 }
 
@@ -711,6 +698,7 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     u8* out = draw_pipe->Begin(total);
     *reinterpret_cast<TaskPacket*>(out) = {PacketKind::Task, size, task};
     std::memcpy(out + sizeof(TaskPacket), data, size);
+    AlnCopyPool::FlushBatch();
     draw_pipe->Commit(total);
     return true;
 }
@@ -1333,6 +1321,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
                                         u32 size) {
     scheduler.PopPendingOperations();
     const u32 offset = 0;
+    buffer_cache.NoteDispatchArgs(address);
 
     if (!BindResources(pipeline)) {
         return;
@@ -1365,7 +1354,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     const vk::Pipeline handle = pipeline->Handle();
     const vk::Buffer args = buffer->Handle();
     const u64 args_offset = base;
-    pipeline->TraceUse(Common::GpuTrace::IndirectGroups);
+    pipeline->TraceUse(Common::GpuTrace::PackIndirect(address + offset));
     const bool bind_pipeline = scheduler.GetBoundState().BindComputePipeline(handle);
     if (draw_profile.Due()) {
         draw_profile.Add(UsesGds(cs) ? AlnDrawLoad::Kind::GdsDispatch : AlnDrawLoad::Kind::Dispatch, cs.pgm_hash, 0, 0);
@@ -1424,6 +1413,7 @@ std::string MissionName() {
 
 void Rasterizer::EndRecordedCommand() {
     scheduler.KickRecording();
+    buffer_cache.PollReadbacks();
     if (AlnToggle::Disabled(AlnToggle::EarlySubmit)) {
         return;
     }
@@ -1432,6 +1422,7 @@ void Rasterizer::EndRecordedCommand() {
     if (early_submit.OnCommand(scheduler.CurrentTick(), readback_wait_ns,
                                [] { return AlnEarlySubmit::Clock::now(); })) {
         const auto begin = AlnEarlySubmit::Clock::now();
+        buffer_cache.CaptureReadbacks();
         scheduler.Flush();
         const auto spent = std::uint64_t(
             std::chrono::duration_cast<std::chrono::nanoseconds>(AlnEarlySubmit::Clock::now() - begin).count());
@@ -1459,6 +1450,8 @@ void Rasterizer::OnSubmit() {
     }
     texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
+    buffer_cache.MirrorDispatchArgs();
+    buffer_cache.EndReadbackSubmission();
     runtime.TickFrame();
     buffer_cache.RetireMigratedArenas();
     for (const auto& line : visual_diag.OnSubmit(
@@ -1868,8 +1861,13 @@ void Rasterizer::JoinBindHelper(void* context) {
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
-    if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
-        IsComputeImageClear(pipeline)) {
+    using Count = AlnVisualDiag::Count;
+    const auto replaced = IsComputeImageCopy(pipeline)    ? Count::ReplacedImageCopies
+                          : IsComputeMetaClear(pipeline)  ? Count::ReplacedMetadataClears
+                          : IsComputeImageClear(pipeline) ? Count::ReplacedImageClears
+                                                          : Count::Num;
+    if (replaced != Count::Num) {
+        AlnVisualDiag::Add(replaced);
         return false;
     }
 
@@ -2329,31 +2327,12 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
     // intended to be consumed and in such rare cases (e.g. HTile introspection, CRAA) we
     // will need its full emulation anyways.
     const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
-
-    // Assume if a shader reads metadata, it is a copy shader.
-    for (const auto& desc : info.buffers) {
-        const VAddr address = desc.GetSharp(info).base_address;
-        if (!desc.IsSpecial() && !desc.is_written && texture_cache.IsMeta(address)) {
-            return false;
-        }
+    const auto address_of = [&info](const Shader::BufferResource& desc) { return desc.GetSharp(info).base_address; };
+    const auto kind = VideoCore::NoteMetadataDispatch(info, address_of, texture_cache);
+    if (kind == VideoCore::MetadataDispatch::Reused) {
+        AlnVisualDiag::Add(AlnVisualDiag::Count::MetadataReused);
     }
-
-    // Metadata surfaces are tiled and thus need address calculation to be written properly.
-    // If a shader wants to encode HTILE, for example, from a depth image it will have to compute
-    // proper tile address from dispatch invocation id. This address calculation contains an xor
-    // operation so use it as a heuristic for metadata writes that are probably not clears.
-    if (!info.has_bitwise_xor) {
-        // Assume if a shader writes metadata without address calculation, it is a clear shader.
-        for (const auto& desc : info.buffers) {
-            const VAddr address = desc.GetSharp(info).base_address;
-            if (!desc.IsSpecial() && desc.is_written && texture_cache.ClearMeta(address)) {
-                // Assume all slices were updates
-                LOG_TRACE(Render_Vulkan, "Metadata update skipped");
-                return true;
-            }
-        }
-    }
-    return false;
+    return kind == VideoCore::MetadataDispatch::Clear;
 }
 
 bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
@@ -3455,6 +3434,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
     if (!is_gds) {
         texture_cache.ClearMeta(address);
         if (!buffer_cache.IsRegionGpuModified(address, num_bytes)) {
+            buffer_cache.WaitPendingReads(address, num_bytes);
             u32* buffer = std::bit_cast<u32*>(address);
             std::fill(buffer, buffer + (num_bytes / sizeof(u32)), value);
             return;
@@ -3486,6 +3466,7 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {
             // Both buffers were not transferred to GPU yet. Can safely copy in host memory.
+            buffer_cache.WaitPendingReads(dst, num_bytes);
             std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
             return;
         }
@@ -3556,6 +3537,9 @@ bool Rasterizer::GuestBulkWrite(VAddr dst, const void* src, int value, u64 size,
         !IsGpuSideThread() && OverwriteGpuPages(dst, src, value, size)) {
         return true;
     }
+    if (buffer_cache.CanDeferGuestWrite(dst, size) && DeferGuestWrite(dst, src, value, size)) {
+        return true;
+    }
     if (!write_through) {
         return false;
     }
@@ -3603,6 +3587,27 @@ bool Rasterizer::OverwriteGpuPages(VAddr dst, const void* src, int value, u64 si
     return true;
 }
 
+bool Rasterizer::DeferGuestWrite(VAddr dst, const void* src, int value, u64 size) {
+    namespace WriteThrough = VideoCore::GuestWriteThrough;
+    const auto path = WriteThrough::Choose(dst, src, size, IsGpuSideThread(), [&](VAddr addr, u64 bytes) {
+        return buffer_cache.IsRegionGpuModified(addr, bytes);
+    });
+    if (path != WriteThrough::Path::WriteThrough || !IsMapped(dst, size) ||
+        memory->ClampRangeSize(dst, size) != size) {
+        return false;
+    }
+    const auto bytes = WriteThrough::CaptureBytes(src, value, size);
+    texture_cache.ResolveReadbacks(dst, size, false, VideoCore::ReadbackSource::CpuWrite);
+    if (!buffer_cache.DeferGuestWrite(dst, bytes)) {
+        return false;
+    }
+    texture_cache.InvalidateMemory(dst, size);
+    auto& stats = AlnWriteThroughStats::counters;
+    stats.deferred_writes.fetch_add(1, std::memory_order_relaxed);
+    stats.deferred_write_bytes.fetch_add(size, std::memory_order_relaxed);
+    return true;
+}
+
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks) {
     DrainDrawPipe();
     if (!InvalidateGuestRange(addr, 8, assume_locks, VideoCore::BufferReadback::WriteFault)) {
@@ -3640,16 +3645,14 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
         // Memory range wrapped the address space, cannot be mapped.
         return false;
     }
-    const auto range = decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
-
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
-    return boost::icl::contains(mapped_ranges, range);
+    return mapped_ranges.Contains(addr, size);
 }
 
 void Rasterizer::MapMemory(VAddr addr, u64 size) {
     {
         std::scoped_lock lock{mapped_ranges_mutex};
-        mapped_ranges += decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+        mapped_ranges.Add(addr, size);
     }
 }
 
@@ -3663,7 +3666,7 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     texture_cache.UnmapMemory(addr, size);
     {
         std::scoped_lock lock{mapped_ranges_mutex};
-        mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+        mapped_ranges.Subtract(addr, size);
     }
 }
 

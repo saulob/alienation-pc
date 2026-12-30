@@ -7,7 +7,8 @@
 #include <string.h>
 
 static int failures;
-#define CHECK(condition) do { if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
+static int checks;
+#define CHECK(condition) do { ++checks; if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
 
 enum { IMAGE_SIZE = 0x1800000 };
 
@@ -145,6 +146,6 @@ int main(void) {
     unverified();
     environment();
     loader_wiring();
-    printf("menu buttons tests: %d failures\n", failures);
+    printf("menu buttons tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

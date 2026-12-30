@@ -182,6 +182,8 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     if (const u32 bounded = Optimization::BoundSpawnAppendLoops(program)) {
         std::printf("%s\n", Optimization::SpawnLoopBoundNotice(info.pgm_hash, bounded).c_str());
     }
+    Common::ShaderCrash::SetPass("OrderWaveAppends");
+    Optimization::OrderWaveAppends(program, runtime_info, profile);
     if (info.sw_stage == SwStage::Fragment && profile.needs_integer_interpolation_fix) {
         Common::ShaderCrash::SetPass("InterpolatedIntegerPass");
         Shader::Optimization::InterpolatedIntegerPass(program);

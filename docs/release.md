@@ -40,11 +40,20 @@ one forbidden item or damage one thing.
 
 ## Linux AppImage
 
-    tools/package-linux.sh            # on Ubuntu 20.04 or WSL
+    tools/package-linux.sh            # in UbuntuBuild or another Ubuntu 20.04
     tools/package-linux.sh --verify squashfs-root    # an AppDir, e.g. from --appimage-extract
+    tools/package-linux.sh --verify-appimage dist/<name>.AppImage    # a finished AppImage, read without starting it
 
-`tools\package-release.ps1` runs it in the `AlnFocalBuild` WSL distribution (glibc 2.31 baseline, unchanged) and writes
-`AlienationPC-v<version>-x86_64.AppImage` and `.AppImage.sha256`. See [LINUX.md](LINUX.md).
+`tools\package-release.ps1` runs it through `tools/package-release-linux.sh` in the shared WSL2 distribution `UbuntuBuild`
+(Ubuntu 20.04, the glibc 2.31 baseline), or in the one `-WslDistro` names, and writes
+`AlienationPC-v<version>-x86_64.AppImage` and `.AppImage.sha256`. It never falls back to another distribution: when the
+chosen one cannot be used, the Windows package is still made and the release is reported as not prepared.
+
+The AppImage starts with the reviewed runtime: its SHA-256 must be the one pinned in
+`patches/appimage-runtime/baseline.env`, whatever cache it came from, and a manifest beside it must name the same pins but
+may be missing. [LINUX.md](LINUX.md#building) has the environments, the shared caches and this contract in full.
+
+`tools\test.ps1 -Filter UbuntuBuild` checks all of this without building, packaging or starting a distribution.
 
 ## Publishing a release
 
@@ -61,10 +70,10 @@ optional), with these assets next to each other:
 The SHA-256 is trusted from the GitHub asset digest first and from the `.sha256` asset otherwise. A release without one of
 them is never installed. Drafts and prereleases are ignored. Release notes: `docs\releases\v<version>.md`.
 
-The notes' SHA-256 and VirusTotal tables list the ZIP, the AppImage, `alienation.exe` and `trg-updater.exe`, and say
-"Pending" until the final files exist. Each VirusTotal link is the file report
-(`https://www.virustotal.com/gui/file/<sha256>`) of a hash the SHA-256 table lists; `tests\release_contract_tests.py`
-refuses any other VirusTotal link and any placeholder in place of a hash. The checks each file needs before publishing are in [RELEASE_SECURITY.md](RELEASE_SECURITY.md).
+The notes' SHA-256 and VirusTotal tables list the ZIP and the AppImage, nothing else, and say "Pending" until the final
+files exist. Each VirusTotal link is the file report (`https://www.virustotal.com/gui/file/<sha256>`) of the hash in its
+row; `tests\release_contract_tests.py` refuses another file, another link, a placeholder in place of a hash, and a hash that
+is not the one of the package in `dist\`. The checks before publishing are in [RELEASE_SECURITY.md](RELEASE_SECURITY.md).
 
 ## RecompLauncher
 
@@ -84,9 +93,9 @@ nothing changes.
 
 Updating from older releases:
 
-| Installed | Built-in updater with the v0.3.0 ZIP |
+| Installed | Built-in updater with the ZIP of v0.2.1 or later |
 | --- | --- |
-| v0.2.0 | installs it; `recomplauncher.json` is the one JSON file it accepts, at the release root |
+| v0.2.0 or later | installs it; `recomplauncher.json` is the one JSON file it accepts, at the release root |
 | v0.1.0, v0.1.1 | refuses it with "The update archive contains a protected path: AlienationPC-v0.3.0-windows-x64/recomplauncher.json." The refusal happens while unpacking into its staging folder, so the installed game, settings and saves are untouched. These players download the ZIP once by hand and extract it over their folder (the release notes must say so); the updater they get then accepts later releases. |
 | AppImage, any version | installs it; the AppImage is replaced as one file |
 

@@ -157,10 +157,26 @@ function Get-DurationEstimate($History, [string]$Name) {
     return [pscustomobject]@{ Seconds = (Get-Median $own); Known = $true; Previous = $own[$own.Count - 1] }
 }
 
-# The same selection only: a full run, or the same filter with the same number of suites.
-function Get-RunKey([string]$Filter, [int]$Suites) {
-    if (-not $Filter) { return 'full|{0} suites' -f $Suites }
-    return 'filter={0}|{1} suites' -f $Filter, $Suites
+# Options that change how much a suite does; the plain run keeps the keys it always had.
+function Get-RunVariant([bool]$NoGameData, [bool]$Packages, [bool]$DlcPackages) {
+    $parts = @(if ($NoGameData) { 'no game data' }; if ($Packages) { 'packages' }; if ($DlcPackages) { 'dlc packages' })
+    if (-not $parts.Count) { return '' }
+    return ' [{0}]' -f ($parts -join ', ')
+}
+
+# How many script suites each interpreter runs: a run with others is not comparable.
+function Get-ShellVariant([string[]]$Labels) {
+    $parts = @($Labels | Where-Object { $_ } | Group-Object | Sort-Object Name | ForEach-Object { '{0} x{1}' -f $_.Name.Trim(' ()'.ToCharArray()), $_.Count })
+    if (-not $parts.Count) { return '' }
+    return ' [{0}]' -f ($parts -join ', ')
+}
+
+# The same selection only: a full run, the same issues or the same filter, with the same number of suites and the same variant.
+function Get-RunKey([string]$Filter, [int]$Suites, [string]$Variant = '', [int[]]$Issue = @()) {
+    $issues = @($Issue | Where-Object { $_ })
+    if ($issues.Count) { return 'issue={0}|{1} suites{2}' -f ($issues -join '+'), $Suites, $Variant }
+    if (-not $Filter) { return 'full|{0} suites{1}' -f $Suites, $Variant }
+    return 'filter={0}|{1} suites{2}' -f $Filter, $Suites, $Variant
 }
 
 function Get-PreviousRun($History, [string]$Key) {

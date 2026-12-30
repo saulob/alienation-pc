@@ -62,6 +62,8 @@ PLAYING
   launcher's Controls page lists the keys. For a controller the log reports as
   "joystick without a gamepad mapping", add an SDL GameControllerDB line for
   its GUID to user/gamecontrollerdb.txt.
+- Mouse aiming (player 1, off by default): turn Mouse Aiming on in the
+  launcher's Controls page or in the F1 menu's Controls page.
 - Online co-op (2 to 4 players): turn Online play On in the launcher's Online
   page, run the Connection test once, add friends with their Friend Code, then
   use the game's own squad menus (Create Squad, Join Squad, Invite friends).

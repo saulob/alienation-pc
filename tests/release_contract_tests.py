@@ -5,6 +5,7 @@ both packagers, the FFmpeg pin, the release notes and the names of the tracked f
 Usage: python tests/release_contract_tests.py
 """
 from pathlib import Path
+import hashlib
 import re
 import subprocess
 import sys
@@ -149,6 +150,9 @@ def check_packagers():
                       re.search(r"forbidden_names='\^\((.*?)\)\$'", linux).group(1).split('|'))
     check(names_windows == names_linux, f'the packagers forbid different names: {sorted(names_windows ^ names_linux)}')
     check('alienation.ini' in names_windows, 'the settings file is not forbidden in a package')
+    secrets_windows = re.findall(r"'([^']+)'", re.search(r'\$SecretPatterns = @\((.*?)\) \|', checker, re.S).group(1))
+    secrets_linux = re.findall(r"'([^']+)'", re.search(r'(?m)^secret_patterns=\((.*?)\)$', linux, re.S).group(1))
+    check(secrets_windows == secrets_linux and len(secrets_linux) > 5, 'the packagers search for different secrets')
     for word in ('DEBUG_SAULO', 'VisualStudio'):
         check(word in checker and word in linux, f'a packager does not search for {word}')
     built_windows = set(re.findall(r"^\s+'([\w-]+)'\s+= '", re.search(r'\$BuiltInLicenses = \[ordered\]@\{(.*?)\n\}',
@@ -314,6 +318,132 @@ def check_virustotal(text, name):
     check(virustotal_problems('| `x.zip` | SHA256_WINDOWS_ZIP |') != [], 'a SHA-256 placeholder is accepted')
 
 
+PROGRAMS = re.compile(r'alienation\.exe|trg-updater', re.I)
+
+
+def package_names(release):
+    return f'AlienationPC-v{release}-windows-x64.zip', f'AlienationPC-v{release}-x86_64.AppImage'
+
+
+def section_rows(text, heading):
+    """The table rows of one section as lists of cells, or None without the section."""
+    section = re.search(rf'(?ms)^## {re.escape(heading)}\n(.*?)(?=^## |\Z)', text)
+    if not section:
+        return None
+    rows = [[cell.strip() for cell in line.strip().strip('|').split('|')] for line in section.group(1).splitlines()
+            if line.startswith('|')]
+    return [row for row in rows[1:] if not set(''.join(row)) <= set('-: ')]
+
+
+def package_table_problems(text, release, built=None):
+    """Both tables of the notes list the two downloads and nothing else: a pending file has no link, another one its real
+    SHA-256 and the report of that hash. `built` holds the SHA-256 of the packages at hand."""
+    problems, listed = [], {}
+    names = sorted(f'`{name}`' for name in package_names(release))
+    for heading in ('SHA-256', 'VirusTotal'):
+        rows = section_rows(text, heading)
+        if rows is None:
+            problems.append(f'no {heading} section')
+            continue
+        if sorted(row[0] for row in rows) != names:
+            problems.append(f'the {heading} table does not list exactly the ZIP and the AppImage: {[row[0] for row in rows]}')
+        for row in rows:
+            digest = re.fullmatch(r'`([0-9a-f]{64})`', row[1]) if len(row) > 1 else None
+            links = VIRUSTOTAL_FILE.findall(' '.join(row[2:]))
+            if not digest and (row[1:2] != ['Pending'] or links):
+                problems.append(f'{heading}: {row[0]} has neither a SHA-256 nor Pending')
+            if digest and heading == 'VirusTotal' and links != [digest.group(1)]:
+                problems.append(f'VirusTotal: {row[0]} does not link the report of its own SHA-256')
+            value = digest.group(1) if digest else None
+            if listed.setdefault(row[0], value) != value:
+                problems.append(f'the tables give {row[0]} two hashes')
+            real = (built or {}).get(row[0].strip('`'))
+            if value and real and value != real:
+                problems.append(f'{row[0]} in dist has SHA-256 {real}, not the one in the notes')
+    return problems
+
+
+def built_packages(release):
+    found = {}
+    for name in package_names(release):
+        package = ROOT / 'dist' / name
+        if package.is_file():
+            with package.open('rb') as stream:
+                found[name] = hashlib.file_digest(stream, 'sha256').hexdigest() if hasattr(hashlib, 'file_digest') else \
+                    hashlib.sha256(stream.read()).hexdigest()
+    return found
+
+
+def check_package_tables(text, current):
+    for problem in package_table_problems(text, current, built_packages(current)):
+        check(False, f'docs/releases/v{current}.md: {problem}')
+
+    windows, linux = package_names('9.9.9')
+    first, second, other = 'a' * 63 + 'b', 'c' * 63 + 'd', 'e' * 63 + '1'
+    link = 'https://www.virustotal.com/gui/file/'
+    ready = ('## VirusTotal\n\n| File | SHA-256 | Result | VirusTotal |\n| --- | --- | --- | --- |\n'
+             f'| `{windows}` | `{first}` | Pending | [VirusTotal]({link}{first}) |\n'
+             f'| `{linux}` | `{second}` | 1 of 64 engines | [VirusTotal]({link}{second}?nocache=1) |\n\n'
+             f'## SHA-256\n\n| File | SHA-256 |\n| --- | --- |\n| `{windows}` | `{first}` |\n| `{linux}` | `{second}` |\n')
+    pending = re.sub(r'\[VirusTotal\]\([^)]*\)', 'Pending', re.sub(r'`[0-9a-f]{64}`', 'Pending', ready))
+    real = {windows: first, linux: second}
+    check(package_table_problems(ready, '9.9.9', real) == [], 'the two packages with their hashes and reports are refused')
+    check(package_table_problems(pending, '9.9.9', real) == [], 'two pending packages are refused')
+    last = f'| `{linux}` | `{second}` |\n'
+    mistakes = {
+        'a third row for a program': ready + f'| `alienation.exe` | `{other}` |\n',
+        'a third row in the VirusTotal table': ready.replace('\n\n## SHA-256', f'\n| `trg-updater.exe` | `{other}` | 0 | '
+                                                             f'[VirusTotal]({link}{other}) |\n\n## SHA-256'),
+        'a missing AppImage': ready.replace(last, ''),
+        'a package named twice': ready + last,
+        'the package of another version': ready.replace('v9.9.9-windows', 'v9.9.8-windows'),
+        'the report of the other package': ready.replace(f'{link}{first}', f'{link}{second}'),
+        'a row without its report': ready.replace(f'[VirusTotal]({link}{first})', 'passed'),
+        'two hashes for one file': ready.replace(last, f'| `{linux}` | `{other}` |\n'),
+        'a hash of no file': ready.replace(first, other),
+        'a shortened hash': ready.replace(f'`{first}`', f'`{first[:12]}`'),
+        'a link of a pending file': pending.replace('| Pending | Pending | Pending |', f'| Pending | Pending | {link}{first} |', 1),
+        'no VirusTotal section': ready.replace('## VirusTotal', '## Scans'),
+        'no SHA-256 section': ready.replace('## SHA-256', '## Hashes'),
+    }
+    for name, text in mistakes.items():
+        check(text not in (ready, pending) and package_table_problems(text, '9.9.9', real) != [], f'notes with {name} are accepted')
+
+
+def program_scan_problems(sources):
+    """No document or packager asks for a scan of a program inside the ZIP."""
+    problems = []
+    for name, text in sources.items():
+        lines = text.splitlines()
+        if name.endswith('.md'):
+            rows = [row for heading in ('VirusTotal', 'Release report') for row in section_rows(text, heading) or []]
+            asked = [' '.join(row) for row in rows]
+            asked += [' '.join(part.split()) for part in text.split('\n\n') if 'VirusTotal tables list' in part]
+        else:
+            asked = [line for line in lines if 'VirusTotal' in line]
+        problems += [f'{name}: {line}' for line in asked if PROGRAMS.search(line) or
+                     re.search(r'(?i)\b(programs|executables)\b', line)]
+    return problems
+
+
+def check_scanned_files():
+    names = ('docs/RELEASE_SECURITY.md', 'docs/release.md', 'tools/package.ps1', 'tools/package-release.ps1',
+             'tools/package-linux.sh', 'tools/package-release-linux.sh')
+    sources = {name: read(name) for name in names}
+    problems = program_scan_problems(sources)
+    check(not problems, f'a program inside the ZIP is to be scanned on its own: {problems}')
+    security = section_rows(sources['docs/RELEASE_SECURITY.md'], 'VirusTotal') or []
+    check([row[0] for row in security] == [f'`{name}`' for name in package_names('<version>')],
+          'docs/RELEASE_SECURITY.md does not list exactly the ZIP and the AppImage for VirusTotal')
+    check("'  VirusTotal: " in sources['tools/package.ps1'], 'tools/package.ps1 no longer says which files go to VirusTotal')
+    for name, old, new in (
+            ('docs/RELEASE_SECURITY.md', '| Linux AppImage | | |', '| Linux AppImage | | |\n| `alienation.exe` | | |'),
+            ('docs/release.md', 'list the ZIP and the AppImage', 'list the ZIP, the AppImage and `trg-updater.exe`'),
+            ('tools/package.ps1', 'VirusTotal: this ZIP', 'VirusTotal: both programs, this ZIP')):
+        changed = {name: sources[name].replace(old, new)}
+        check(changed[name] != sources[name] and program_scan_problems(changed) != [], f'{name} may ask for a program again')
+
+
 def check_release_notes(current):
     notes = ROOT / 'docs' / 'releases' / f'v{current}.md'
     check(notes.is_file(), f'no release notes in docs/releases/v{current}.md')
@@ -322,13 +452,14 @@ def check_release_notes(current):
         for name in (f'AlienationPC-v{current}-windows-x64.zip', f'AlienationPC-v{current}-x86_64.AppImage'):
             check(name in text, f'the release notes do not name {name}')
         check_virustotal(text, f'docs/releases/v{current}.md')
+        check_package_tables(text, current)
         check(('Known issues' in text or 'Known limitations' in text) and 'No game files' in text,
               'the release notes lack known issues or the no-game-files note')
 
 
 def check_release_programs():
     """The Windows programs link without a PE time stamp and are staged without symbols, checked before the ZIP is
-    written; the packager prints the hashes of the ZIP and both programs, and RELEASE_SECURITY.md lists all four files."""
+    written; the packager prints the hashes of the ZIP and both programs, and RELEASE_SECURITY.md keeps their local checks."""
     cmake = read('CMakeLists.txt')
     windows = re.search(r'if \(WIN32\)\n(.*?)\nelse\(\)', cmake[cmake.index('add_executable(alienation '):], re.S)
     check(windows is not None and 'target_link_options(alienation PRIVATE' in windows.group(1) and
@@ -360,7 +491,8 @@ def check_release_programs():
           'tools/package.ps1 does not print the hashes of both programs')
     security = read('docs/RELEASE_SECURITY.md')
     for name in ('AlienationPC-v<version>-windows-x64.zip', '`alienation.exe`', '`trg-updater.exe`',
-                 'AlienationPC-v<version>-x86_64.AppImage', '--no-insert-timestamp', '--strip-all', 'no debug link'):
+                 'AlienationPC-v<version>-x86_64.AppImage', '--no-insert-timestamp', '--strip-all', 'no debug link',
+                 'package.ps1 -VerifyOnly', 'package-linux.sh --verify-appimage'):
         check(name in security, f'docs/RELEASE_SECURITY.md does not name {name}')
     check(re.search(r'\bpack(ing|er)?\b.*obfuscat', security, re.S) is not None,
           'docs/RELEASE_SECURITY.md does not rule out packing and obfuscation')
@@ -403,6 +535,7 @@ def main():
     check_update_infrastructure()
     check_ffmpeg()
     check_release_notes(current)
+    check_scanned_files()
     check_release_programs()
     for text in failures:
         print(f'FAILED: {text}')

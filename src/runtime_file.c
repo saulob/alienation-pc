@@ -10,13 +10,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include "disk_sync.h"
+#include "long_path.h"
+#include "long_path_dir.h"
 #ifdef _WIN32
 #include <windows.h>
 /* 64-bit sizes and times; directories are never opened as CRT descriptors. */
@@ -52,8 +54,8 @@ typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Li
 /* A game file the guest reads with byte ranges replaced and possibly past its end; the host file is never written. */
 typedef struct { uint64_t offset, size; const unsigned char *data; } OverlayPatch;
 typedef struct { char guest[512]; uint64_t length; OverlayPatch *patches; size_t count; } Overlay;
-typedef struct { int used, host; Listing *dir; size_t position; char path[512]; const Overlay *overlay; } File;
-typedef struct { char guest[64]; char host[512]; } Mount;
+typedef struct { int used, host; Listing *dir; size_t position; char path[1024]; const Overlay *overlay; } File;
+typedef struct { char guest[64]; char host[720]; } Mount; /* a work copy of a save below the longest user folder */
 #define MAX_OVERLAYS 4
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
@@ -64,14 +66,15 @@ static uint64_t bytes_read;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 
 int runtime_file_mount(const char *guest,const char *host) {
+    if (strlen(guest)>=sizeof(mounts[0].guest) || strlen(host)>=sizeof(mounts[0].host)) return -1;
     pthread_mutex_lock(&lock);
     for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,guest)) {
-        snprintf(mounts[i].host,sizeof(mounts[i].host),"%s",host);
+        strcpy(mounts[i].host,host);
         pthread_mutex_unlock(&lock); return 0;
     }
-    if (mount_count==MAX_MOUNTS || strlen(guest)>=64 || strlen(host)>=512) { pthread_mutex_unlock(&lock); return -1; }
-    snprintf(mounts[mount_count].guest,64,"%s",guest);
-    snprintf(mounts[mount_count].host,512,"%s",host);
+    if (mount_count==MAX_MOUNTS) { pthread_mutex_unlock(&lock); return -1; }
+    strcpy(mounts[mount_count].guest,guest);
+    strcpy(mounts[mount_count].host,host);
     ++mount_count;
     pthread_mutex_unlock(&lock);
     return 0;
@@ -83,11 +86,15 @@ void runtime_file_unmount(const char *guest) {
     }
     pthread_mutex_unlock(&lock);
 }
-static char user_root[512]="user";
+static char user_root[ALN_FOLDER_PATH_MAX+1]="user";
 const char *runtime_file_user_dir(void) { return user_root; }
-void runtime_file_configure(const char *app0,const char *user) {
+int runtime_file_configure(const char *app0,const char *user) {
     char path[600];
-    snprintf(user_root,sizeof(user_root),"%s",user);
+    if (strlen(user)>ALN_FOLDER_PATH_MAX || strlen(app0)>ALN_FOLDER_PATH_MAX) {
+        printf("Runtime: a game or user folder of more than %d bytes cannot be used\n",ALN_FOLDER_PATH_MAX);
+        return -1;
+    }
+    strcpy(user_root,user);
     runtime_file_mount("/app0",app0);
     runtime_file_mount("/hostapp",app0);
     const char *writable[]={"temp0","download0","data"};
@@ -98,6 +105,7 @@ void runtime_file_configure(const char *app0,const char *user) {
         char guest[32]; snprintf(guest,sizeof(guest),"/%s",writable[i]);
         runtime_file_mount(guest,path);
     }
+    return 0;
 }
 #ifndef _WIN32
 /* The PS4 file system ignores case, Linux's does not: a path component that does not exist is replaced by the
@@ -198,6 +206,7 @@ static int translate(const char *guest,char *out,size_t size) {
     /* Guest paths use '/'; reject backslashes and colons to prevent Windows separator or ADS escapes. */
     if (strchr(guest,'\\') || strchr(guest,':')) return EACCES;
     char buffer[1024];
+    if (strlen(guest)+sizeof("/app0/")>sizeof(buffer)) return ENAMETOOLONG;
     absolute_guest_path(guest,buffer,sizeof(buffer));
     for (const char *p=buffer;(p=strstr(p,".."));p+=2)
         if ((p==buffer || p[-1]=='/') && (p[2]==0 || p[2]=='/')) return EACCES;
@@ -256,7 +265,7 @@ static Listing *list_directory(const char *path) {
         l->offsets[l->count]=bytes;
 #ifdef _WIN32
         /* MinGW's dirent has no d_type. */
-        char child[1100]; HostStat entry;
+        char child[1300]; HostStat entry;
         snprintf(child,sizeof(child),"%s/%s",path,e->d_name);
         l->types[l->count]=host_stat(child,&entry) ? 0 : S_ISDIR(entry.st_mode) ? 4 : S_ISREG(entry.st_mode) ? 8 : 0;
 #else
@@ -606,7 +615,7 @@ static int64_t do_rename(const char *from,const char *to) {
     if (e) return -e;
 #ifdef _WIN32
     /* POSIX rename replaces an existing target; the CRT's fails. */
-    return MoveFileExA(a,b,MOVEFILE_REPLACE_EXISTING) ? 0 : -compat_errno_from_win32(GetLastError());
+    return compat_replace_file(a,b,0) ? -errno : 0;
 #else
     return rename(a,b) ? -errno : 0;
 #endif
@@ -635,7 +644,7 @@ static int64_t do_truncate(const char *guest,int64_t length) {
     return truncate(path,length) ? -errno : 0;
 #endif
 }
-static int64_t do_fsync(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return fsync(h) ? -errno : 0; }
+static int64_t do_fsync(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return disk_sync(h) ? -errno : 0; }
 static int64_t do_access(const char *guest,int mode) {
     char path[1024];
     int e=translate(guest,path,sizeof(path));

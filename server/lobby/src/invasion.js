@@ -2,8 +2,8 @@
 // description says whether invasion is allowed and how many invaders the squad has, one invader at most, Normal mode
 // only. The game's host still runs its own admission; this module keeps the lobby from seating an invader the host
 // would refuse and from seating two invaders at once.
+import { INTEGRITY_NOW, RECOVERIES, unsettledBy } from './recovery.js';
 import { competitive } from './unx.js';
-
 
 export const INVASION_CAPABILITY = { version: 1 };
 
@@ -61,31 +61,31 @@ export function invasionOf(room, members, isPublic) {
   return { state, invadable };
 }
 
-// The character the account last signed in to UNX with, as the competitive services judge it.
-export function characterOf(sql, account) {
-  const row = sql.get(`SELECT c.integrity AS integrity, c.mode AS mode, c.level AS level FROM unx_players p
-    JOIN unx_characters c ON c.account = p.account AND c.character = p.character WHERE p.account = ?`, account);
-  return row ?? null;
+// Every character a connection may be playing: the one of its own login (`hero`), or without one all of the account's.
+export function charactersOf(sql, account, hero) {
+  const columns = `SELECT ${INTEGRITY_NOW} AS integrity, c.mode, c.level, c.rowid AS row, x.unsettled FROM unx_characters c ${RECOVERIES} WHERE c.account = ?`;
+  const rows = hero ? sql.all(`${columns} AND c.rowid = ?`, account, hero.row) : sql.all(columns, account);
+  return rows.map((c) => ({ integrity: unsettledBy(hero, c) ? c.integrity | 1 : c.integrity, mode: c.mode, level: c.level }));
 }
 
-// Why the lobby refuses to seat this account as the room's invader, or null. Called inside room.join, which a Durable
-// Object runs to the end before the next message: two invaders asking at once are seated one after the other.
-export function invaderRefusal(sql, account, room, members, isPublic) {
+// Why the lobby refuses to seat a player as the room's invader, or null; `characters` and hostCharacters() are those each
+// side may be playing, and all of them have to allow it. Called inside room.join, which a Durable Object runs to the end
+// before the next message: two invaders asking at once are seated one after the other.
+export function invaderRefusal(characters, hostCharacters, room, members, isPublic) {
   if (!isPublic) return 'not_public';
   const description = readDescription(JSON.parse(room.bin_ext));
   if (!description) return 'invasion_unknown';
   if (!description.invasionAllowed) return 'invasion_disabled';
   if (description.invaders >= MAX_INVADERS || members.some((m) => m.role === INVADER)) return 'invader_present';
-  const character = characterOf(sql, account);
-  if (!character || !competitive(character.integrity)) return 'not_eligible';
-  if (character.mode !== 'normal') return 'not_normal';
-  if (character.mode !== modeOf(JSON.parse(room.ints))) return 'mode_mismatch';
+  if (!characters.length || !characters.every((c) => competitive(c.integrity))) return 'not_eligible';
+  if (characters.some((c) => c.mode !== 'normal')) return 'not_normal';
+  if (modeOf(JSON.parse(room.ints)) !== 'normal') return 'mode_mismatch';
   if (squadTooLarge(room, members)) return 'squad_size';
   if (HOST_LEVEL_BUILDS.has(room.build)) {
-    const owner = members.find((m) => m.member === room.owner) ?? members[0];
-    const host = owner ? characterOf(sql, owner.account) : null;
-    if (!host) return 'host_unknown';
-    if (character.level > host.level + 1) return 'level_gap';
+    const level = Math.max(...characters.map((c) => c.level));
+    const gaps = new Set(hostCharacters().map((host) => level > host.level + 1));
+    if (gaps.size !== 1) return 'host_unknown';
+    if (gaps.has(true)) return 'level_gap';
   }
   return null;
 }

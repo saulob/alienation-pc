@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -153,6 +154,16 @@ private:
     unsigned next_ = 0;
     Clock::time_point start_{};
     Clock::duration period_{};
+};
+
+// A new frame shown between two vblanks takes the place of the next repeat: the rate on screen stays the cadence.
+class LateFrame {
+public:
+    void Shown() { shown_.store(true, std::memory_order_relaxed); }
+    bool TakesRepeat() { return shown_.exchange(false, std::memory_order_relaxed); }
+
+private:
+    std::atomic<bool> shown_{false};
 };
 
 inline std::string ModeName(int setting) {

@@ -51,7 +51,7 @@ by `tests/unx_static_tests.py`); **ASSUMED** is an inference.
 | Connection, load balancer | `getServerIP` | yes, locally | answers the virtual endpoint |
 | Login, player id | `login` | yes (Worker) | result `{id}`; the game keeps it as its player id |
 | Player data (level, paragon) | `updateOwnPlayerData` | yes | the logged-in character's level and paragon level |
-| Other players | `getOtherPlayerData` | yes | name, country, armor, level of players who share statistics |
+| Other players | `getOtherPlayerData` | yes | name, country, armor, level of players who share statistics; in a room, of the character its connection signed in with |
 | Global statistics | `getGlobalStats` | yes, but never asked | the 1.06 scripts handle the answer and never send the request |
 | Friends, blocked users | `submitFriends`, `submitBlockedUsers` | answered `ok` locally, dropped | friends stay with the lobby and nothing served uses the game's list; it never travels to the Worker, and the answer stops the script's upload retries |
 | UNX assignments / bounties | `getBounties` | yes (replacement rotation, see Assignments) | the original catalogue lived on the discontinued server |
@@ -59,7 +59,7 @@ by `tests/unx_static_tests.py`); **ASSUMED** is an inference.
 | Global and weekly missions | `getGlobalMissions`, `startGlobalMission`, `completeGlobalMission` | no | same |
 | Online missions | `createOnlineMission`, `updateOnlineMission`, `joinOnlineMission`, `leaveOnlineMission`, `startViewingOnlineMissions`, `stopViewingOnlineMissions`, events `onlineMissionAvailable/Created/Updated/Deleted` | yes (Worker) | one record per public lobby room, see Online missions; `getOnlineMissions` and the mission statistics are not served |
 | Country ranking | `subscribeToCountryStatsReports`, `unsubscribeFromCountryStatsReports`, event `countryStatsReport` | yes (Worker) | totals of the missions players submitted, per chosen country |
-| Leagues (1.06 only) | `getCurrentLeagueGroupData`, `joinLeague`, `submitMissionEndStats` | yes (Worker) | groups of ten, seven-day rounds on the Worker's clock, ranked by the XP of finished missions |
+| Leagues | `getCurrentLeagueGroupData`, `joinLeague`, `submitMissionEndStats` | yes (Worker) | groups of ten, seven-day rounds on the Worker's clock, ranked by the XP of finished missions |
 | Ark Ship and Invasion boards (NpScore) | `sceNpScoreRecordScoreAsync`, `...GetRankingByRangeAsync`, `...GetFriendsRankingAsync`, `...GetRankingByNpIdAsync`, `...GetBoardInfoAsync`, request and poll calls | yes (Worker) | `src/score/np_score.cpp`; the two game-data calls are still answered "signed out" |
 | TSS configuration | `sceNpTssGetDataAsync` | no | |
 
@@ -67,8 +67,25 @@ A refused request is answered `bad_req` exactly as the original server refused a
 and carries on. No feature is ever reported as working that is not. Reset periods, reward values, challenge
 definitions and ranking categories live on the original server and were not invented.
 
-1.00 and the KR build use the same protocol and field hashes; they lack `league_tier` (leagues, weekly missions, `tss_*`
-and the league XP reward arrived with 1.06's free update, CONFIRMED by the in-game patch note).
+1.00 and the KR build use the same protocol and field hashes; they lack `league_tier` (weekly missions, `tss_*` and the league
+XP reward arrived with 1.06's free update).
+
+**Leagues in each build** (CONFIRMED in the scripts). All three builds hold the League screens, the League row, the three
+requests above and the submission of a mission's XP, so players of every build are in a league on the Worker and in the
+launcher's Leagues tab.
+
+| Build | In-game League screens | Why |
+|---|---|---|
+| CUSA00062 1.06 | available: the League tab of the rankings and the screen after a mission, while signed in to the online services | no switch in the scripts; the update's patch notes list leagues as added |
+| CUSA00062 1.00 | available with the port, as in 1.06 | the scripts register `global_settings.enable_league = false`, their only assignment of it; the port makes it true |
+| CUSA04430 1.00 | available with the port, as in 1.06 | the same switch |
+
+With the switch off the scripts skip the league request after signing in, the League tab and the screen after a mission. With
+Online Play on, `launcher/build_parity_script.c` sets it in the script block in memory. In 1.00 it also makes the open League
+screen ask at once instead of after 30 seconds, keeps the `Summary` parameter when that screen closes and lets the map read its
+new focus after it, as the later builds do. The log says `Leagues: switched on in this build`. The Worker knows no
+difference between the builds. Checked on the scripts of each build and a local lobby, not by playing
+([BUILD_PARITY.md](BUILD_PARITY.md)).
 
 ## Connection lifecycle (CONFIRMED in the 1.06 scripts)
 
@@ -98,6 +115,12 @@ The table's AVERAGE XP column prints `score` and the ranking sorts by `score_rat
 XP per counted player (`score` rounded down); only the kill totals are sums. `score_ratio` as an average is a replacement
 rule: its original definition is not in the client. `previous_stats` is the newest snapshot at least five minutes old; snapshots are taken at most every ten minutes.
 
+A report does not read every mission. The Worker keeps the sums of each country and character (`server/lobby/src/country_totals.js`,
+in `unx_country_players`, with the last `unx_runs` row summed in `meta` as `country_runs`) and adds only the missions after that
+row, then shares the finished rows with every subscriber until a mission arrives or a player begins or ceases to take part. The
+figures are the same as from all missions, at once and not after a delay. The first report after a deploy sums the whole history,
+in steps that are each kept; missions a Worker of 0.3.0 stored meanwhile are added the same way.
+
 ### Country map selection
 
 The Country screen does not compute a country from the cursor's position. Its render script draws the map into a
@@ -120,19 +143,76 @@ not explained.
 
 ## Mission statistics and leagues
 
-- `submitMissionEndStats` `{score, aliens_killed, league_group_id}` is sent by the result screen when a mission killed at
-  least one alien; `score` is the XP the mission paid. The answer is the league data below. The scripts never send
-  `joinLeague`: playing a mission joins a round.
-- **Mission identity.** The script resends a failed submission up to three times with `retry_count` raised (CONFIRMED in the
-  bytecode). The game port gives each first submission a random 128-bit run id and reuses it for the resends, over a new
-  connection too (`mission_run_id`, `src/unx/unx_router.cpp`); the Worker keeps `(account, run)` unique in `unx_runs`. The
-  statistics never identify a mission: two missions with the same score and kills count twice, a resend counts once.
+- `submitMissionEndStats` `{score, aliens_killed, league_group_id}` is sent by the result screen of a mission with valid
+  statistics that paid XP or killed at least one alien; `score` is the XP the mission paid. Nothing else of the mission is
+  sent or asked: not its difficulty, World Level, mode or whether it was completed, so a mission that was left or failed
+  sends its XP too (CONFIRMED in the scripts of all three builds). Only that screen sends it, and until then the XP is only in
+  the running game: a mission whose game ends before the result screen (closed, crashed, the computer switched off) is in no
+  league and no country statistic, as in the original. The hero keeps the levels of its last autosave. The answer is the
+  league data below. The scripts never send `joinLeague`: playing a mission joins a round.
+- **Limits.** The scripts add a mission's XP up in a signed 32-bit number and stop at 2,147,483,647, and that is the most the
+  Worker accepts (`MISSION_LIMITS`, `server/lobby/src/rankings.js`), with as many kills
+  (0.3.0's Worker: 100,000). There is no lower limit in the scripts to use instead: an enemy's XP grows with its level and is
+  multiplied, and an Ark Ship run has no last floor. The Worker of 0.3.0 and earlier refused more than 10,000,000 XP, which long missions of high-level characters pass on any difficulty. The difficulty itself
+  (the last digit of the matchmaking value: in 1.06 0 ROOKIE, 1 PROFESSIONAL, 2 VETERAN, 3 EXPERT, 4 MASTER, 5 LEGEND; on the
+  Ark Ship 0 VETERAN and any other LEGEND; 1.00 and KR as released have only the first three, as EASY, NORMAL and HARD) only decides the level of the enemies,
+  whose XP grows with it. A league's stored sums go on (they are exact up to 2^53 - 1, where the queries stop them): places,
+  ties, promotions and the log's note use the whole sum, and the League screen shows it whole.
+- **League XP past 2,147,483,647.** The script VM's integers are signed 32-bit numbers and the wire's have 32 bits, but the
+  scripts have long integers as well: decimal texts, made by `longint_new({high, low})` and `longint_add` and printed by
+  `pretty_format_number` with the separators of the language. The country statistics use them, and so does the League row of
+  every prepared build: it hands `score` to `pretty_format_number` when it is made and to `longint_add` while it counts up.
+  The scripts have no limit for a league's sum; how the original server sent one above 31 bits is not known. So a row's `score` stops at
+  2,147,483,647, and a sum that reaches it is also sent as `score_high_bits` and `score_low_bits`, the names of the country
+  statistics. The Router gives the scripts such a sum as its decimal text (`src/unx/league_score.h`), in the
+  running and in ended rounds and after a mission; the launcher's Leagues tab reads the same words. Every other row stays a
+  plain number. This is automatic and only a matter of display: places, ties, promotions, rewards, the limit of a mission,
+  levels, saves and the database are as before.
+- **The place of the XP in a row.** The row draws the XP to the left from its right edge, next to the name. 1.06 and CUSA04430
+  shrink the name and the XP to their boxes when a row is made, but not again while the XP counts up after a mission; 1.00
+  does neither, and its two boxes overlap a little. A long XP then ran into a long name. The port calls the game's own fitting
+  routine in those places (`launcher/league_row_script.c`), in every build. An XP that fits keeps its size. The largest sum,
+  9,007,199,254,740,991, fits beside the longest name: at 0.46 to 0.86 of the size, depending on the font (a line of at least 13
+  pixels at 720p and 20 at 1080p); ten digits are drawn at 0.75 or more. The menus are laid out in units of the screen's height,
+  so this holds at every resolution and aspect ratio. There is no setting for it. The tests lay the row out and measure it; they draw no picture.
+- **Older versions.** A client of 0.3.0 knows the two names, ignores them in a row and keeps showing 2,147,483,647. An updated
+  client with an older Worker shows what that sends: 2,147,483,647, or up to 4,294,967,295 from the Worker of 0.3.0. It
+  cannot know the sum behind such a number and leaves it as it is; the log then says `capped by an older lobby`. Words that do
+  not fit their `score`, or a sum above 2^53 - 1, are ignored. The Worker can be rolled back at any time: nothing is stored
+  differently.
+- **Mission identity.** The script sends a refused submission again after five seconds, up to three times with `retry_count`
+  raised, and then gives the mission up (CONFIRMED in the bytecode). The game port gives each first submission a random
+  128-bit run id and reuses it for the resends, over a new connection and between the resends of another mission too
+  (`MissionRuns`, `src/unx/mission_runs.h`); the Worker keeps `(account, run)` unique in `unx_runs`. The statistics never
+  identify a mission: two missions with the same score and kills count twice, a resend counts once.
+- **Character.** The port names the `character` of a mission, a level and a board score beside the game's request; a resend
+  names the one that finished the mission, whoever is signed in by then. Without a name (0.3.0) it is the character the
+  connection signed in with. That login is stored with the connection's room seat (`members.admission`), so the connection that
+  retakes the seat, or gives up the invader join it was taken with, has it, also after the Worker was evicted or deployed. Without a login it is the only character the account
+  has ever had. The Worker never takes the account's last one: where neither decides, or a resend may be
+  older than a change of the character on that connection, the mission is refused with `login_required`, and a level is
+  answered with the code `link_lost`, on which the client ends the UNX connection and the game signs in again. A name has to
+  be a character that signed in with the same account. A stored mission stays with its character whoever sends it again.
+- **A lobby that does not answer.** The scripts forget a mission whose connection ends, so the port reports a mission without
+  an answer as refused while attempts are left, and the game sends it again under the same id; the connection ends with the last.
+- **What the Worker cannot know.** XP, kills, level and the integrity marks come from the player's computer, and the request
+  has no level, difficulty or duration. The Worker checks their type and range, the attempt (the scripts make four), that a
+  mission has XP or kills, the account, the character, its marks, the identity of the mission and the request rate. A modified
+  client that reports possible figures is not told apart; only a server that plays or observes the mission could do that. The
+  /admin page counts what such a client may cause: missions sent again with other figures, refused, and without a known character.
+  They are totals for a person to look at; nothing is refused or removed because of them.
+- **Answers.** Beside `status` and `result`, which the game reads, the Worker's answer has a `reason` for the port's log and a
+  `note` in words. Accepted: `counted`, `counted_without_xp`, `duplicate_submission`, `character_not_verified`,
+  `duplicate_mismatch` (a stored mission sent again with other figures; the first ones stay), `character_modified`, `before_recovery`,
+  `start_unknown`, `mark_unsettled`, `statistics_private`. Refused (`bad_req`): `missing_data`, `missing_run`, `invalid_run`,
+  `missing_field`, `invalid_field_type`, `invalid_xp`, `invalid_kills`, `invalid_retry`, `empty_mission`, `no_login`,
+  `login_required`, `unknown_character`, `rate_limited`.
 - League data: `{current?: {id, tier_index, starts_at, end_time, members_promote, members_remain, members_demote},
   concluded: [...]}`; a member is `{id, score}` (the player id of the login), names come from `getOtherPlayerData`. The
-  client orders each zone by score and adds the promotion rewards itself (weekly XP multiplier and bullet colour), so the
+  1.06 client shows each zone in the order received (its `sort` comes from the position, not from the score) and adds the promotion rewards itself (weekly XP multiplier and bullet colour), so the
   Worker sends no rewards and invents none. The result carries no `current` for a player who is not in a league, which the
   game shows as NO ACTIVE LEAGUE with its "play a mission to join" text.
-- A league member row is `{id, user_id, country, score}` (`rankings.js` `leagueView`): the row renderer
+- A league member row is `{id, user_id, country, score}`, with `score_high_bits` and `score_low_bits` from 2,147,483,647 XP on (`rankings.js` `leagueView`): the row renderer
   (`AN.Menu.Items.League_Item`) prints `data.user_id` as the name, `data.country` as the flag (a 16-bit region as for the profile,
   or a string; 0 is the unknown flag) and `data.score` as the XP, and `data.rewards` only when present. A row without `user_id`
   and `country` was the 0.2.2 answer.
@@ -360,7 +440,8 @@ of the error the game prints for a broken record).
 
 A character is **verified** (marked clean by the PC that watched it being made, no cheat since), **unknown** (every save from
 before the integrity record: nobody can vouch for it) or **modified** (a cheat or an editor touched it). The login carries the
-flags (`unx_characters.integrity`: 1 cheat, 2 editor, 4 unknown). Modified marks are only ever added; unknown is a lack of
+flags (`unx_characters.integrity`: 1 cheat, 2 editor, 4 unknown). Modified marks are only ever added, except those of version
+0.3.0, which are recovered once (`unx_recoveries`, [below](#recovery-of-the-marks-of-version-030)); unknown is a lack of
 knowledge, so a later login that reports the character clean lifts it, and a verified character is never made unknown again by a
 PC that did not see it created (`mergeIntegrity` in `unx.js`).
 
@@ -372,7 +453,8 @@ PC that did not see it created (`mergeIntegrity` in `unx.js`).
   the rankings; modified ones are excluded whatever it says.
 - Every figure is computed from the stored runs and scores joined with the character's integrity **as it is now**, so a
   character marked modified after the fact disappears from the league standings (past rounds too), the country totals and
-  every board at once. Nothing is deleted and no promotion already granted is taken back.
+  every board at once. Nothing is deleted and no promotion already granted is taken back. After a recovery only what is newer
+  than it counts.
 - A player who keeps `unx_statistics` off takes no part: their missions and scores are not stored for the rankings, and
   anything stored before is hidden. Offline play, local trophies and ordinary multiplayer are not touched.
 - Limits of client-side tracking: the marks come from the player's own PC. A save edited outside the game, a modified
@@ -420,7 +502,10 @@ The Worker's `unx_players.country` is the player's country; the launcher and the
 - Missions keep the country of the profile when they were played (`unx_runs.country`), so a change moves nothing.
 - The game's reading of a mission is logged with its reason (`UNX: submitMissionEndStats -> ok (..); counted: league round N,
   country br`, `not counted: the character is marked as modified`, `saved but not counted: the character is not verified...`,
-  `not counted: statistics are not shared`, `already counted (a resend)`).
+  `not counted: statistics are not shared`, `already counted (a resend)`), its XP, kills, attempt and `reason`. A line
+  `UNX missions so far: ...` follows whenever a mission is counted, first refused or given up: missions finished, counted, lost
+  and open, submissions, XP counted and not counted, and how often each reason came. A bug report keeps the newest one, also
+  when its log is cut.
 - The localized names exist in all three builds for the 60 codes (`tests/unx_static_tests.py`).
 
 ## Score boards (NpScore)
@@ -476,8 +561,10 @@ The Worker's `unx_players.country` is the player's country; the launcher and the
    issuer, session and account id are removed before forwarding.
 4. **Worker** (`server/lobby/src/unx.js` and `rankings.js`, tables `unx_players`, `unx_characters` (migration 7), the
    ranking tables of migration 8 (`unx_league_groups`, `unx_league_members`, `unx_scores`, `unx_country_snapshots`,
-   `unx_counters`) and `unx_runs` of migration 9; nothing is altered or dropped. `unx_country_totals`,
-   `unx_country_players`, `unx_submissions` and the score column of `unx_league_members` are superseded and no longer
+   `unx_country_players`, `unx_counters`) and `unx_runs` of migration 9; nothing is altered or dropped.
+   Schema 20 adds an index of the league members by account, so that finding a player's past leagues does not read those
+   of everyone. `unx_country_totals`,
+   `unx_submissions` and the score column of `unx_league_members` are superseded and no longer
    used). One player per lobby
    account, one row per `(account, character id)`. Requests are limited per account and per address; a limited request
    answers `bad_req` with `limited` and never closes the lobby socket that carries rooms and invitations.
@@ -498,11 +585,13 @@ Competitive services need to know that a character was not touched by cheats. Th
 - A character is identified by the id string the game stores in its save slot (`<number>-<ISO time>-<online name>`),
   never by the save as a whole, so one modified character does not invalidate the others.
 - After every save commit the host reads the save (CRC checked; anything it does not fully understand is refused) and
-  fingerprints each character slot. A cheat that took effect (the cheat hook fired) marks the characters whose slot
-  changed in that save, and characters created in that session. An unreadable save in a cheating session marks every
+  fingerprints each character slot. A cheat that took effect (a cheat hook that changed the game) marks the characters whose
+  slot changed in that save, and characters created in that session. Passing a cheat hook with the cheats off changes
+  nothing and marks nothing, and neither does mouse aiming, which only reads where the player stands. An unreadable save in a cheating session marks every
   character this PC vouched for.
 - A character first seen being created while the PC watched, with no cheat, is **clean**. Every other character, such as
-  all saves from before this feature, is **unknown**: history is not proof. Cheat marks are only ever added.
+  all saves from before this feature, is **unknown**: history is not proof. Cheat marks are only ever added, except those of
+  version 0.3.0 (below).
 - "Watched" means the save was read at the mount of this process: its characters are the baseline, a save that does not exist
   yet is an empty baseline, and a read that fails keeps the earlier baseline. The save format has two array tags (0x10 and
   0x11); a save with a tag the parser does not know is not read at all, no character in it can be verified, and the log says
@@ -510,12 +599,104 @@ Competitive services need to know that a character was not touched by cheats. Th
 - The log names a character by eight hex digits (`short_id`, an FNV-1a of the id, also computed by the Worker): `baseline of
   this save`, `character X verified`, `character X marked modified`, `character X stays unknown`, `character X is sent to the
   Worker as ...`, and the Worker's answer to the login (`UNX: login -> ok; character X is verified, so its missions count`).
+- Beside a mark the record keeps what caused it, once per character: `"marks": {"<id>": {"by": 2, "version", "cause", "was"}}`.
+  `cause` is the setting of the cheat (`cheat_no_clip`), `menu_action` or `unreadable_save`; `was` is `verified`, `unknown` or
+  `modified` (an older mark without a cause); `by` counts up when what makes a mark changes. The first cause stays, a damaged
+  one is ignored. The flags alone say that a character is modified; a cause only says that the mark is not one of version 0.3.0.
+  The file stays version 1, so version 0.3.0 reads the flags of it and drops the causes when it writes it again; they are kept in
+  `unx_integrity_history.json` too and put back. The log has the cause too (`a cheat took effect (cheat_no_clip)`,
+  `sent to the Worker as modified (cheat_no_clip, version ...)`). The cause stays on this PC; the login says only that there is one (`mark`).
+- Several games of one profile take turns at both files (`unx_integrity.json.aln-lock`): each reads what the others wrote before it writes, so
+  no mark, cause or recovery is lost. A game that waits for more than a second, or whose folder takes no lock, writes a new mark to a file of its
+  own, `unx_integrity_pending-<16 digits>.json`; every game reads those, and the next one with a turn takes them into the record and removes them. Other
+  changes wait for the next save, login or the end of the game. Each write reaches the disk before it takes the place of the last one. A history that cannot be read is copied to
+  `unx_integrity_history.json.not-readable.aln-kept` before a new one is written; one of a newer version is left alone.
 - The login carries the flags (`clean`, `cheat`, `unknown`); the Worker merges them (see above) and `competitive(flags)` is true only
   for a character with no mark at all. Cheats are still locked off while Online play is on, and nothing here bans or
   blocks offline play.
 - This is bookkeeping for future ranked services, not anti-cheat: a player who edits files outside the game defeats it.
   The server can also not tell a lying client from an honest one; ranked services must keep validating their input
   (ids, ranges, replays and clocks are checked in the Worker, never trusted from the client).
+
+### Recovery of the marks of version 0.3.0
+
+Version 0.3.0, the first with marks, noted a cheat whenever the game passed a cheat hook with Online play off, also with every
+cheat off. The next save marked each character it changed, and the character was out of the rankings for good. With Online play
+on, or without a save, nothing was marked.
+
+Nothing tells such a mark from a deserved one: the record, the save and the login are byte for byte the same
+(`tests/integrity_released_tests.cpp`), and that Worker kept no cause, time or client version. So the marks without a cause are
+recovered **once per character**, whoever deserved one included. A mark with a cause, which every newer version writes, is never
+recovered.
+
+How it goes (`server/lobby/src/recovery.js`):
+
+1. An updated client says so in its login (`integrity_rule` 2) and names the mark: `legacy` (no cause), `cheat` (a cause) or
+   `late` (made by version 0.3.0 after this computer knew of the recovery).
+2. The Worker decides, in the login's own transaction, and keeps the decision in `unx_recoveries`, one row per account and
+   character. The player cannot ask for it, and the client only states what its mark is.
+3. The answer has `recovery: {state, verified}`. Only `recovered` makes the client lift its mark, and only while that is still
+   `legacy`. An answer that is lost is given again at the next login, and every later login of an updated client gets it too, so
+   that each computer writes down that it knows.
+
+| Flags before | After the recovery |
+|---|---|
+| 0 verified | unchanged |
+| 1 cheat | verified when that can be shown (below), else unknown |
+| 2 editor, 6 editor and unknown | unchanged |
+| 3 cheat and editor | editor: still modified |
+| 4 unknown | unchanged |
+| 5 cheat and unknown | unknown |
+| 7 all three | editor and unknown: still modified |
+| any flag this version does not know | that flag stays: still modified |
+
+- **Verified** needs a proof the Worker already has from before the login that asks: the character is stored without a mark and
+  without the unknown flag, or missions or scores of it were counted while it had neither. What a computer says of itself, and
+  the date in the id, prove nothing. Without a proof the character goes back to unknown, which stays: no later report makes a
+  recovered character verified. That is every character from before version 0.3.0, every one the Worker first hears of with its
+  mark, and one that was marked before it had a counted mission.
+- **Which characters.** Those the Worker already knew when this rule first ran on it (`recovery_opened`, written once by the
+  migration), and those whose id is dated up to that day. Later ones are refused, whatever file or version they come with. There
+  is no deadline: a character may come back years later.
+- **Once.** After the decision an old mark of the same character changes nothing. A cheat that took effect marks it again, and
+  that mark stays, in whatever order the computers sign in. If a cheat with a cause is reported first, the character is never
+  recovered.
+- **Several computers.** Each computer with the old mark is told of the one decision at its first login with an updated client,
+  however late, and lifts its own mark. Nothing is granted again: the date, the flags and the hidden missions stay. A new
+  installation, a lost or damaged record, and a copy from before the recovery of `unx_integrity.json` or of the whole profile
+  folder take the same way.
+- **A computer that runs version 0.3.0 again** after it knew of the recovery gets a new mark at the first mission it plays and
+  saves with Online play off. With a cheat and without one that version writes and sends the same bytes
+  (`tests/integrity_released_tests.cpp`), so the mark stays (`late`): the character keeps its place, but missions played from that
+  computer are not counted (`mark_unsettled`), also after it is updated again. The character's other computers are not affected.
+- **A client of version 0.3.0** never says when a mission began, and what it sends for a mission from before the recovery is byte
+  for byte what it sends for one from after it. So missions and scores of a recovered character count only from an updated
+  client; version 0.3.0 is answered `start_unknown`. Offline play, co-op, invasions and every other character are as before.
+- **Nothing comes back.** Missions finished while the character was marked were never stored. What was stored before and hidden
+  by the mark stays hidden (`runs_after`, `scores_from`), in the league, the country totals and the score boards. No XP, league
+  place or promotion is given. A character whose mark never reached the Worker was never hidden, so its missions stay as they are.
+- **A mission that began before the recovery** and arrives after it is answered `before_recovery`; one that began after it counts at
+  once, however long it takes and whatever happens to the connection, the login or the Worker meanwhile. The game's own main
+  script says when a mission begins and ends: it enters `Game_Init` for a mission and again for each of its levels, and leaves a
+  mission only through `Shutdown_Game`, whether it was finished, abandoned, lost or disconnected. Two traps on these states
+  (`kMissionSites`, `src/script_hook.cpp`), the same in the three builds, set the clock of `src/unx/mission_clock.h`. Pauses, the
+  inventory, the map, cutscenes, deaths and an unfocused window change neither state, and no timeout is involved.
+- The answer to a login has the Worker's `time`. The client sends each mission and score with `began` by that clock, a resend
+  with the same one, or with its `age` while no login was answered yet. A slow answer can only make a mission look older, by
+  the time the answer took.
+- **Characters played offline** are recovered at their first login with Online play on. Until then nothing changes.
+- **On the computer** `unx_integrity.json` gets one more entry among its characters, `recovered <id>`, which version 0.3.0 keeps
+  when it writes the record: a mark beside it is newer than the recovery, a record without it is a copy from before.
+  `unx_integrity_history.json` keeps the causes, which that version drops. A cause is written there first and counts whatever becomes
+  of the record: lost, damaged, older or of a later version. An older copy therefore neither lifts a cheat's mark nor makes an
+  old mark new. Saves, levels and equipment are never touched.
+- The log says `was recovered from its mark of version 0.3.0, once, and is verified` (or `unknown`), `keeps a mark of version
+  0.3.0 made after its recovery` or `keeps its mark`. The ranking statistics of the
+  admin API count `character_recovered` and `character_unsettled`; the page has no card for them.
+- **Limits.** The record is a file on the player's computer: someone who edits it, or uses a modified client, defeats this as
+  they defeat the marks themselves. A character that really used a cheat in version 0.3.0 is recovered too. Deleting both files
+  loses a cheat that was never sent to the Worker. A cheat used in version 0.3.0 on a computer that never knew of the recovery,
+  or whose record was deleted since, looks like an old mark there and goes the same way.
 
 ## DLC and trophies (investigation)
 
@@ -543,6 +724,13 @@ tools\test.ps1 -Build -Filter aln-unx-tests            # protocol, router, endpo
 tools\test.ps1 -Build -Filter aln-rankings-tests       # launcher Rankings page model and request cache
 tools\test.ps1 -Build -Filter unx_static               # key, ping frame, hashes against the three prepared builds
 tools\test.ps1 -Build -Filter aln-online-hle-tests     # the game's calls against a real lobby, UNX connection included
+tools\test.ps1 -Filter BugReports04                    # league XP from the game's scripts to the Worker and back, Windows and Linux
+tools\test.ps1 -Filter BugReports07                    # league XP above 2,147,483,647 from the Worker to the League row's text, Windows and Linux
+tools\test.ps1 -Filter LeagueBuildParity               # the leagues of the three builds: screens, one group for all, promotions, Windows and Linux
+tools\test.ps1 -Filter BugReports05                    # missions on LEGEND that end without a result, the ones after them, and the lost device
+tools\test.ps1 -Filter CharacterIntegrityRecovery      # characters version 0.3.0 marked as modified, Windows and Linux
+tools\test.ps1 -Filter CharacterIntegrityAmnesty       # their one recovery, from the record on the PC to the Worker
+tools\test.ps1 -Filter WorkerFinal                     # the whole Worker and what talks to it, before a deploy, Windows and Linux
 ```
 
 ## Rankings page
@@ -581,9 +769,9 @@ a character's integrity; `score.record`, `submitMissionEndStats`, `login` and `j
   `menu__league__tier_title_finished_suffix` are `tier0`, `tier0_title` to `tier8`, `tier8_title`, and the 18 entries between
   "Failed to submit mission results to the game server." and "FINAL RESULTS" alternate name and "NAME LEAGUE":
   1.06 Bronze, Silver, Gold, Platinum, Diamond, Warrior, Expert, Master, Elite; the Asian build Recruit, Trainee, Grunt, Fighter,
-  Soldier, Warrior, Expert, Master, Elite; CUSA00062 1.00 has none (no leagues). "STAYING IN %s" takes the `_title` text
+  Soldier, Warrior, Expert, Master, Elite; CUSA00062 1.00 has only TIER0 to TIER8, in every language, and gets the names of 1.06 from the port (`launcher/league_names.c`). "STAYING IN %s" takes the `_title` text
   ("STAYING IN BRONZE LEAGUE"). The key hash is not recomputed: the mapping rests on the key order of the table, checked by
-  `tests/ranking_resource_tests.py`. Rewards are computed by the game and are not shown. The league emblem
+  `tests/ranking_resource_tests.py`. Rewards are computed by the game; in the two older builds the port adds the XP multiplier. The launcher shows none. The league emblem
   (`LEAGUE_RANK_ICON_%d` is formatted and passed to a generated HUD mesh) was not traced to a texture, so none is shown.
 - **Flags**: the 61 countries of the game's map have a flag from the MIT-licensed flag-icons set (`assets/launcher/flags`, notice in
   `packaging/licenses/THIRD-PARTY-LICENSES.txt`), embedded in the launcher and drawn at the needed size; the game's own flag
@@ -625,11 +813,22 @@ a character's integrity; `score.record`, `submitMissionEndStats`, `login` and `j
 
 ## Deploying
 
-The schema migrations run by themselves on the first request after a deploy (`meta.schema` 6 to 19: new tables, added columns with
+The schema migrations run by themselves on the first request after a deploy (`meta.schema` 6 to 20: new tables, added columns with
 defaults, and the invasion encounter table rebuilt in place by steps 16 and 17; existing rows are kept). `ALN_RANKING_POLICY` (optional) overrides the league and ranking rules. Deploy the Worker before releasing a client that offers the service; an old Worker simply does not offer it.
 
+Deploy this Worker before the client that recovers characters. An updated client on an older Worker keeps its marks and is
+recovered at the first login after the deploy. A client of version 0.3.0 works as before and recovers nobody until it is updated.
+Release that client soon after: characters that version 0.3.0 makes and marks after this first deploy are not recovered.
+
+The Worker of 0.3.0 can be deployed again over this one: it ignores what schema 20 adds (the table `unx_recoveries` and the
+index `unx_league_members_account`) and the two read each other's rows (`test/worker_rollback.test.js` runs them in turns on one database). `unx_characters.integrity` keeps the old
+mark, so the older Worker counts no recovered character meanwhile, and missions it refuses are not counted later. The decisions
+are still there when this Worker comes back, and nobody is recovered twice. Do not empty or remove `unx_recoveries`: without its
+row a character could be recovered again. The older Worker also refuses more than 10,000,000 XP, and a mission a
+client gave up meanwhile is not sent later. That test reads the Worker of 0.3.0 from the git history, so it needs git and a full clone.
+
 ```
-cd server\lobby; node --test "test/*.test.js"
+.\tools\test.ps1 -Filter WorkerFinal
 .\tools\worker.ps1 -DryRun
 .\tools\worker.ps1
 ```

@@ -275,6 +275,11 @@ bool WriteWholeFile(const fs::path& path, const uint8_t* data, size_t size) {
 
 } // namespace
 
+bool IsPackageEntryName(std::string_view name) {
+    return std::any_of(std::begin(kEntryNames), std::end(kEntryNames), [&](const auto& entry) { return name == entry.name; }) ||
+           (!name.empty() && std::all_of(name.begin(), name.end(), [](char c) { return c >= '0' && c <= '9'; }));
+}
+
 struct Package::Impl {
     std::ifstream file;
     uint64_t file_size = 0;

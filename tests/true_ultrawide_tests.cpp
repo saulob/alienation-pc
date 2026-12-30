@@ -21,6 +21,7 @@
 #include "aln_ultrawide.h"
 #include "controller_prompts.h"
 #include "exit_game_script.h"
+#include "game_build_run.h"
 #include "online_status_script.h"
 #include "runtime.h"
 #include "video_side_fill.h"
@@ -546,11 +547,11 @@ void TestOverlay(const char *build, const std::filesystem::path &app0) {
     const auto& user = fixture.path;
     runtime_file_configure(app0.string().c_str(), user.string().c_str());
     char detail[160] = "";
-    CHECK(aln_ultrawide_layout_install(app0.string().c_str(), build, 1920, 1080, 0, detail, sizeof(detail)) == 0);
-    CHECK(aln_ultrawide_layout_install(app0.string().c_str(), build, 2560, 1440, 0, detail, sizeof(detail)) == 0);
+    CHECK(aln_menu_layout_install(app0.string().c_str(), build, 1920, 1080, 0, 0, detail, sizeof(detail)) == 0);
+    CHECK(aln_menu_layout_install(app0.string().c_str(), build, 2560, 1440, 0, 0, detail, sizeof(detail)) == 0);
     CHECK(aln_ultrawide_menu_screen_install(app0.string().c_str(), build, 2560, 1440, detail, sizeof(detail)) == 0);
-    CHECK(aln_ultrawide_layout_install(app0.string().c_str(), "CUSA99999-1.00", 3360, 1440, 0, detail, sizeof(detail)) < 0);
-    CHECK(aln_ultrawide_layout_install(app0.string().c_str(), build, 3360, 1440, 1, detail, sizeof(detail)) == 1);
+    CHECK(aln_menu_layout_install(app0.string().c_str(), "CUSA99999-1.00", 3360, 1440, 0, 0, detail, sizeof(detail)) < 0);
+    CHECK(aln_menu_layout_install(app0.string().c_str(), build, 3360, 1440, 1, 0, detail, sizeof(detail)) == 1);
     std::printf("%s overlay: %s\n", build, detail);
     CHECK(aln_ultrawide_menu_screen_install(app0.string().c_str(), build, 3360, 1440, detail, sizeof(detail)) == 1);
     std::printf("%s overlay: %s\n", build, detail);
@@ -934,7 +935,7 @@ void TestLoadingUntouched() {
 void TestRecoveredBaseline() {
     const std::string loader = ReadText(kRoot / "src/loader.c");
     CHECK(Contains(loader, "install_ultrawide_layout") && Contains(loader, "aln_ultrawide_menu_screen_install") &&
-          Contains(loader, "aln_ultrawide_layout_install"));
+          Contains(loader, "aln_menu_layout_install"));
     CHECK(!Contains(loader, "menu UI remains retail 16:9"));
     for (const char *file : {"launcher/ultrawide_layout.cpp", "launcher/ultrawide_screen.cpp", "launcher/ultrawide_script.c",
                              "src/loader.c", "CMakeLists.txt", "launcher/CMakeLists.txt", "src/aln_ultrawide.h"}) {
@@ -981,6 +982,8 @@ int main() {
         TestRealBytecode(build, file);
         TestRealMenuScreen(build, file);
         TestMenuScriptsRetail(build, file);
+        // The other half is the executable, which TestRealCameraSites read.
+        if (!ReadImage(build).empty()) GameBuildRead(build);
         if (!overlay_build) overlay_build = build;
     }
     if (overlay_build) TestOverlay(overlay_build, kRoot / "game" / "prepared" / overlay_build);

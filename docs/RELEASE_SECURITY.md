@@ -1,20 +1,33 @@
 # Release security checks
 
-Run these on the final artifacts, after the last package run. Repackaging changes the ZIP and AppImage hashes, and a
-rebuild changes `alienation.exe` and `trg-updater.exe`, so a scan only counts for the exact file that gets published.
+Run these on the final artifacts, after the last package run. Repackaging changes the ZIP and AppImage hashes, so a
+result only counts for the exact file that gets published.
 
-A clean ZIP scan does not cover the programs inside it: scan each file below on its own. Uploads stay manual.
+## VirusTotal
+
+Only the two files players download are submitted and listed. Uploads stay manual; no script uploads anything.
 
 | File | Why |
 | --- | --- |
 | `AlienationPC-v<version>-windows-x64.zip` | What Windows players download |
-| `alienation.exe`, from `dist\AlienationPC-v<version>-windows-x64\` | The program Windows players run |
-| `trg-updater.exe`, from the same folder | The helper the launcher starts to update itself |
 | `AlienationPC-v<version>-x86_64.AppImage` | What Linux players download |
 
-`tools\package.ps1` prints the ZIP, `alienation.exe` and `trg-updater.exe` hashes when it finishes; the staged
-programs are the ones inside the ZIP. Check that each file you upload has the hash it printed, and that each
-VirusTotal report shows that same SHA-256.
+Check that each file you upload has the SHA-256 in its `.sha256` file, and that its VirusTotal report shows that same
+SHA-256. The release notes list these two files, their hashes and their reports. A file without a result says "Pending",
+and a detection is written down as it is.
+
+## Local checks
+
+The programs inside the packages are checked here, not on VirusTotal:
+
+| Package | Command | What it refuses |
+| --- | --- | --- |
+| Windows ZIP | `tools\package.ps1 -VerifyOnly dist\<name>.zip` | a file outside the list, `alienation.exe` or `trg-updater.exe` without its protections or with debug data, an unknown DLL, a secret, a local path, a wrong `.sha256` |
+| Linux AppImage | `tools/package-linux.sh --verify-appimage dist/<name>.AppImage` | a file outside the list, a runtime other than the pinned one, a library without a recorded origin or that nothing provides, unsafe permissions or links, a secret, a local path, a wrong `.sha256` |
+
+Each packager applies its rules before it writes a package. The AppImage command only reads the file, with
+`unsquashfs`; neither the runtime nor the program is started. `tools\package.ps1` prints the hashes of the ZIP,
+`alienation.exe` and `trg-updater.exe`, so an installed program can be compared with the package it came from.
 
 ## How the programs are built
 
@@ -51,20 +64,49 @@ VirusTotal report shows that same SHA-256.
 
 ## Release report
 
-Record all eight values before publishing. The release notes' SHA-256 and VirusTotal tables list every file.
+Record these values before publishing, here or in the release notes.
 
 | File | SHA-256 | VirusTotal URL |
 | --- | --- | --- |
 | Windows ZIP | | |
-| `alienation.exe` | | |
-| `trg-updater.exe` | | |
 | Linux AppImage | | |
 
 ## Before publishing
 
-Do not publish while an engine flags any of these files, unless the detection has been investigated to a conclusion
-and that conclusion is written down. A detection of a program that was not changed can be sent to the vendor as a
-false positive (Microsoft: https://www.microsoft.com/wdsi/filesubmission), with the file's SHA-256.
+Do not publish while an engine flags either file, unless the detection has been investigated to a conclusion and that
+conclusion is written down. Compare the package with the last clean release: runtime, file list, libraries and their
+origin, permissions, and what the program imports. A detection is not a false positive because other engines disagree.
 
 Never work around a detection by packing, obfuscating or encrypting the program, by disabling a security product or
 by asking players to add an exclusion.
+
+## v0.4.0 AppImage record
+
+This record is about an AppImage built before publication and replaced afterwards. The published packages are others, both
+passed the VirusTotal verification of the project owner, and the result below does not describe them:
+
+| Published file | SHA-256 |
+| --- | --- |
+| `AlienationPC-v0.4.0-windows-x64.zip` | `fc5412e3e6e5acae2a6617a09bd0ec9ff40f14632e38f2711a15348cbe52bad6` |
+| `AlienationPC-v0.4.0-x86_64.AppImage` | `7e667e0f83fe481892241b37371743470acd050a7d8a8db290eafc2ca54ac5a2` |
+
+VirusTotal of the replaced AppImage, SHA-256 `21bbc78c95e5e7bf96fc99fc971cb80b209b5ee538ec22be88bfcd7c674afc29`: 1 of 64 engines, Microsoft, `Trojan:Script/Wacatac.B!ml`.
+
+What a comparison with the AppImage of v0.3.0 shows, read without starting either file:
+
+- The runtime is the pinned one in both; only the digest `appimagetool` writes into it differs.
+- The AppImage holds exactly the staged files, and only zero padding follows its file system. The only added file is the licence text
+  of zlib.
+- 15 of the 16 bundled libraries are the same bytes. `libcrypto.so.3` is the same OpenSSL 3.5.9 built again: its code is
+  identical, and only the build date and build id differ.
+- zlib is now part of the program (Ubuntu's `libz.a`, 1.2.11.dfsg-2ubuntu1.5) instead of the system's `libz.so.1`.
+- The program is the output of the release build, from sources equal to the repository's. It imports no function to start
+  programs, use the network or delete files that v0.3.0 did not import.
+- No secret, local path, game file or undeclared program was found.
+
+Two parts of the package delete files of their own: the runtime removes the private folder it unpacks into when FUSE is not
+available, and the updater removes its download folder and the backup of the AppImage it replaced. Both are needed, and
+v0.3.0 has them too.
+
+No sign of tampering was found. What the engine reacts to is not known, so this is not recorded as a confirmed false
+positive.

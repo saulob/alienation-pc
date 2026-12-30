@@ -23,6 +23,10 @@ struct StagingBufferRef {
     u8* mapped{};
     VideoCore::MemoryType type{};
 
+    explicit operator bool() const noexcept {
+        return mapped != nullptr;
+    }
+
     void Flush() const noexcept {
         buffer->Flush(offset, size);
     }

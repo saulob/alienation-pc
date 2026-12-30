@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(alienation_pc VERSION 0.3.0 LANGUAGES C CXX)
+project(alienation_pc VERSION 0.4.0 LANGUAGES C CXX)
 set(ALN_PORT_VERSION "${PROJECT_VERSION}")
 
 if (NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
@@ -32,6 +32,13 @@ if (NOT WIN32)
     set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fno-pie>")
     add_link_options(-no-pie)
+    # The patched scripts and texts have to fit the game's own blocks, and another deflate (zlib-ng as the system's libz)
+    # packs them bigger. Hidden, so that the system's drivers keep their own.
+    find_library(ALN_STATIC_ZLIB NAMES libz.a REQUIRED)
+    set(ZLIB_LIBRARY "${ALN_STATIC_ZLIB}")
+    set(ZLIB_LIBRARY_RELEASE "${ALN_STATIC_ZLIB}")
+    set(ZLIB_LIBRARY_DEBUG "${ALN_STATIC_ZLIB}")
+    add_link_options("LINKER:--exclude-libs,libz.a")
 else()
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fstack-protector-strong>")
 endif()
@@ -87,7 +94,7 @@ find_package(ZLIB REQUIRED)
 # The original UNX Global Matrix protocol and the per-character integrity bookkeeping (docs/UNX.md); pure C++, no game
 # or window.
 add_library(aln_unx STATIC src/unx/aes256.cpp src/unx/unx_value.cpp src/unx/unx_session.cpp src/unx/unx_router.cpp
-    src/unx/unx_integrity.cpp src/unx/save_preview.cpp src/score/np_score.cpp)
+    src/unx/league_score.cpp src/unx/unx_integrity.cpp src/unx/save_preview.cpp src/unx/save_heroes.cpp src/score/np_score.cpp)
 target_include_directories(aln_unx PUBLIC src)
 set_target_properties(aln_unx PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln_unx PRIVATE -Wall -Wextra)
@@ -127,6 +134,7 @@ set(ALN_RUNTIME_SOURCES
     src/runtime_rtc.c
     src/runtime_rwlock.c
     src/runtime_savedata.c
+    src/runtime_save_builds.cpp
     src/runtime_session_log.c
     src/runtime_sema.c
     src/runtime_services.c
@@ -137,9 +145,14 @@ set(ALN_RUNTIME_SOURCES
     src/script_hook.cpp
     src/online_status.c
     src/custom_value_guard.c
+    src/departed_player.c
+    src/loot_rarity.c
     src/skip_intro.c
     src/ultrawide_camera.c
+    src/aim_camera.cpp
+    src/effect_counts.cpp
     src/stepper_diag.c
+    src/step_recovery.c
     src/video_side_fill.c)
 # The built-in system fonts are assembled into runtime_font.c (.incbin): rebuild it when a font changes.
 set(ALN_NOTO_SANS ${CMAKE_SOURCE_DIR}/third_party/fonts/NotoSans-Regular.ttf)
@@ -269,14 +282,23 @@ target_compile_options(aln-exit-game-menu-tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aln-exit-game-menu-tests PRIVATE ZLIB::ZLIB)
 
 # The PlayStation Store shortcut removal on each prepared build's real bytecode (tools/test.ps1); not part of the default build.
-add_executable(aln-unx-assignments-tests EXCLUDE_FROM_ALL tests/unx_assignments_script_tests.cpp launcher/unx_assignments_script.c
-    launcher/room_leave_script.c launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c launcher/store_shortcut_script.c
-    src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp)
-set_target_properties(aln-unx-assignments-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_include_directories(aln-unx-assignments-tests PRIVATE src launcher)
-target_compile_definitions(aln-unx-assignments-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-target_compile_options(aln-unx-assignments-tests PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(aln-unx-assignments-tests PRIVATE ZLIB::ZLIB)
+add_executable(aln-unx-assignments-tests EXCLUDE_FROM_ALL tests/unx_assignments_script_tests.cpp)
+# BugReports02 (tools/test.ps1): the Phasing Mutant's own code on each prepared build, as the game has it and with every
+# script patch of a game start.
+add_executable(aln-bugreports02-phasing-tests EXCLUDE_FROM_ALL tests/bugreports02_phasing_tests.cpp)
+target_include_directories(aln-bugreports02-phasing-tests PRIVATE tests gpu/shim)
+add_executable(aln-bugreports06-original-tests EXCLUDE_FROM_ALL tests/bugreports06_original_tests.cpp)
+foreach(target aln-unx-assignments-tests aln-bugreports02-phasing-tests aln-bugreports06-original-tests)
+    target_sources(${target} PRIVATE launcher/unx_assignments_script.c launcher/room_leave_script.c
+        launcher/league_row_script.c launcher/build_parity_script.c launcher/script_copies.c launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c
+        launcher/store_shortcut_script.c src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp
+        src/guest_hook.c src/runtime_cheats.cpp)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(${target} PRIVATE src launcher)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(${target} PRIVATE ZLIB::ZLIB)
+endforeach()
 
 add_executable(aln-store-shortcut-tests EXCLUDE_FROM_ALL tests/store_shortcut_tests.c launcher/store_shortcut_script.c
     launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c)
@@ -313,7 +335,119 @@ target_compile_definitions(aln-script-hook-tests PRIVATE ALN_SOURCE_DIR="${CMAKE
 target_compile_options(aln-script-hook-tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aln-script-hook-tests PRIVATE ZLIB::ZLIB)
 
-add_executable(aln-stepper-diag-tests EXCLUDE_FROM_ALL tests/stepper_diag_tests.c src/stepper_diag.c src/guest_hook.c)
+# Which characters are marked as modified, from the script traps to the UNX login, on synthetic players and saves; the
+# second target has the same sources with switches for the counter-proofs.
+set(CHEAT_INTEGRITY_COPIES ${CMAKE_BINARY_DIR}/generated/cheat_integrity)
+set(CHEAT_INTEGRITY_SOURCES src/script_hook.cpp src/runtime_integrity.cpp src/unx/unx_integrity.cpp)
+add_custom_command(OUTPUT ${CHEAT_INTEGRITY_COPIES}/script_hook.cpp ${CHEAT_INTEGRITY_COPIES}/runtime_integrity.cpp
+        ${CHEAT_INTEGRITY_COPIES}/unx_integrity.cpp
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${CHEAT_INTEGRITY_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/cheat_integrity_mutants.cmake
+    DEPENDS tests/cheat_integrity_mutants.cmake tests/switches.cmake tests/mutants.cmake ${CHEAT_INTEGRITY_SOURCES}
+    COMMENT "Generating the cheat integrity counter-proofs"
+    VERBATIM)
+add_executable(aln-cheat-integrity-tests EXCLUDE_FROM_ALL tests/cheat_integrity_tests.cpp ${CHEAT_INTEGRITY_SOURCES})
+add_executable(aln-cheat-integrity-proof-tests EXCLUDE_FROM_ALL tests/cheat_integrity_tests.cpp
+    ${CHEAT_INTEGRITY_COPIES}/script_hook.cpp ${CHEAT_INTEGRITY_COPIES}/runtime_integrity.cpp
+    ${CHEAT_INTEGRITY_COPIES}/unx_integrity.cpp)
+target_compile_definitions(aln-cheat-integrity-proof-tests PRIVATE ALN_SWITCHED_COPIES)
+foreach(target aln-cheat-integrity-tests aln-cheat-integrity-proof-tests)
+    target_sources(${target} PRIVATE src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c
+        src/runtime_cheats.cpp src/step_recovery.c launcher/exit_game_script.c)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(${target} PRIVATE src launcher tests)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(${target} PRIVATE aln_unx aln_net ZLIB::ZLIB $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+endforeach()
+
+# Characters marked by version 0.3.0 (tools/test.ps1 -Filter CharacterIntegrityRecovery): what that version did, on its own
+# sources from the history of the repository, and what is kept with a mark now (switched copies).
+set(INTEGRITY_RELEASED ${CMAKE_BINARY_DIR}/generated/integrity_released)
+set(INTEGRITY_RELEASED_SOURCES)
+foreach(source src/script_hook.cpp src/runtime_integrity.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp src/runtime_cheats.cpp
+        src/guest_hook.c src/unx/unx_integrity.cpp src/unx/unx_router.cpp src/unx/unx_value.cpp src/unx/save_preview.cpp
+        launcher/exit_game_script.c)
+    list(APPEND INTEGRITY_RELEASED_SOURCES ${INTEGRITY_RELEASED}/${source})
+endforeach()
+add_custom_command(OUTPUT ${INTEGRITY_RELEASED_SOURCES} ${INTEGRITY_RELEASED}/tests/script_hook_tests.cpp
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${INTEGRITY_RELEASED}
+            -P ${CMAKE_SOURCE_DIR}/tests/integrity_released.cmake
+    DEPENDS tests/integrity_released.cmake
+    COMMENT "Reading the sources of version 0.3.0"
+    VERBATIM)
+add_executable(aln-integrity-released-tests EXCLUDE_FROM_ALL tests/integrity_released_tests.cpp ${INTEGRITY_RELEASED_SOURCES}
+    ${INTEGRITY_RELEASED}/tests/script_hook_tests.cpp)
+set_source_files_properties(${INTEGRITY_RELEASED}/tests/script_hook_tests.cpp PROPERTIES HEADER_FILE_ONLY ON)
+target_include_directories(aln-integrity-released-tests PRIVATE ${INTEGRITY_RELEASED}/tests ${INTEGRITY_RELEASED}/src
+    ${INTEGRITY_RELEASED}/launcher tests)
+target_compile_definitions(aln-integrity-released-tests PRIVATE ALN_RELEASED_SOURCES)
+set(INTEGRITY_RECOVERY_COPIES ${CMAKE_BINARY_DIR}/generated/integrity_recovery)
+add_custom_command(OUTPUT ${INTEGRITY_RECOVERY_COPIES}/script_hook.cpp ${INTEGRITY_RECOVERY_COPIES}/unx_integrity.cpp
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${INTEGRITY_RECOVERY_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/integrity_recovery_mutants.cmake
+    DEPENDS tests/integrity_recovery_mutants.cmake tests/switches.cmake tests/mutants.cmake src/script_hook.cpp
+            src/unx/unx_integrity.cpp
+    COMMENT "Generating the integrity recovery counter-proofs"
+    VERBATIM)
+add_executable(aln-integrity-recovery-tests EXCLUDE_FROM_ALL tests/integrity_recovery_tests.cpp
+    ${INTEGRITY_RECOVERY_COPIES}/script_hook.cpp ${INTEGRITY_RECOVERY_COPIES}/unx_integrity.cpp src/runtime_integrity.cpp
+    src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp launcher/exit_game_script.c)
+target_include_directories(aln-integrity-recovery-tests PRIVATE src launcher tests)
+target_link_libraries(aln-integrity-recovery-tests PRIVATE aln_unx)
+# Their one recovery (tools/test.ps1 -Filter CharacterIntegrityAmnesty): the player's computer on switched copies, and the
+# whole way over the UNX connection to a loopback development lobby.
+set(INTEGRITY_AMNESTY_COPIES ${CMAKE_BINARY_DIR}/generated/integrity_amnesty)
+set(INTEGRITY_AMNESTY_SOURCES)
+foreach(source src/script_hook.cpp src/runtime_integrity.cpp src/unx/unx_integrity.cpp src/unx/unx_router.cpp)
+    get_filename_component(name ${source} NAME)
+    list(APPEND INTEGRITY_AMNESTY_SOURCES ${INTEGRITY_AMNESTY_COPIES}/${name})
+endforeach()
+add_custom_command(OUTPUT ${INTEGRITY_AMNESTY_SOURCES}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${INTEGRITY_AMNESTY_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/integrity_amnesty_mutants.cmake
+    DEPENDS tests/integrity_amnesty_mutants.cmake tests/switches.cmake tests/mutants.cmake src/script_hook.cpp
+            src/runtime_integrity.cpp src/unx/unx_integrity.cpp src/unx/unx_router.cpp
+    COMMENT "Generating the integrity amnesty counter-proofs"
+    VERBATIM)
+add_executable(aln-integrity-amnesty-tests EXCLUDE_FROM_ALL tests/integrity_amnesty_tests.cpp ${INTEGRITY_AMNESTY_SOURCES})
+add_executable(aln-integrity-amnesty-worker-tests EXCLUDE_FROM_ALL tests/integrity_amnesty_worker_tests.cpp src/script_hook.cpp
+    src/runtime_integrity.cpp src/runtime_unx.cpp src/runtime_score.cpp)
+target_compile_definitions(aln-integrity-amnesty-worker-tests PRIVATE ALN_UNX_CONNECTION)
+foreach(target aln-integrity-amnesty-tests aln-integrity-amnesty-worker-tests)
+    target_sources(${target} PRIVATE src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp
+        launcher/exit_game_script.c)
+    target_include_directories(${target} PRIVATE src launcher tests)
+    target_link_libraries(${target} PRIVATE aln_unx)
+endforeach()
+foreach(target aln-integrity-released-tests aln-integrity-recovery-tests aln-integrity-amnesty-tests
+        aln-integrity-amnesty-worker-tests)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(${target} PRIVATE aln_net ZLIB::ZLIB $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+endforeach()
+
+# Which character and camera the mouse aims from as sessions, seats and menus change (switched copies on a test clock).
+set(MOUSE_SESSION_COPIES ${CMAKE_BINARY_DIR}/generated/mouse_session)
+add_custom_command(OUTPUT ${MOUSE_SESSION_COPIES}/script_hook.cpp ${MOUSE_SESSION_COPIES}/aim_camera.cpp
+        ${MOUSE_SESSION_COPIES}/aim_player.h
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${MOUSE_SESSION_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/mouse_session_mutants.cmake
+    DEPENDS tests/mouse_session_mutants.cmake tests/switches.cmake tests/mutants.cmake src/script_hook.cpp src/aim_camera.cpp
+            src/aim_player.h
+    COMMENT "Generating the mouse aiming session counter-proofs"
+    VERBATIM)
+add_executable(aln-mouse-session-tests EXCLUDE_FROM_ALL tests/mouse_session_tests.cpp ${MOUSE_SESSION_COPIES}/script_hook.cpp
+    ${MOUSE_SESSION_COPIES}/aim_camera.cpp ${MOUSE_SESSION_COPIES}/aim_player.h src/ultrawide_camera.c src/runtime_hosting.cpp
+    src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp launcher/exit_game_script.c)
+set_target_properties(aln-mouse-session-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-mouse-session-tests PRIVATE ${MOUSE_SESSION_COPIES} src launcher tests)
+target_compile_definitions(aln-mouse-session-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_compile_options(aln-mouse-session-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-mouse-session-tests PRIVATE ZLIB::ZLIB $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+
+add_executable(aln-stepper-diag-tests EXCLUDE_FROM_ALL tests/stepper_diag_tests.c src/stepper_diag.c src/step_recovery.c src/guest_hook.c)
 target_include_directories(aln-stepper-diag-tests PRIVATE src)
 target_compile_options(aln-stepper-diag-tests PRIVATE -Wall -Wextra -Werror)
 
@@ -501,7 +635,7 @@ target_link_libraries(aln-perf-monitor-tests PRIVATE Threads::Threads)
 # warm-up mode, failure policy (tools/test.ps1); not part of the default build.
 add_executable(aln-pipeline-cache-tests EXCLUDE_FROM_ALL tests/pipeline_cache_tests.cpp)
 set_target_properties(aln-pipeline-cache-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_include_directories(aln-pipeline-cache-tests PRIVATE gpu/shadps4)
+target_include_directories(aln-pipeline-cache-tests PRIVATE gpu/shadps4 src)
 target_compile_definitions(aln-pipeline-cache-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(aln-pipeline-cache-tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aln-pipeline-cache-tests PRIVATE Threads::Threads)
@@ -529,6 +663,32 @@ target_include_directories(aln-wave64-lowering-tests PRIVATE gpu/shim gpu/shadps
     gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
 target_link_libraries(aln-wave64-lowering-tests PRIVATE alngpu)
 
+# The 64-lane masks on 32-lane subgroups (tools/test.ps1 -Filter Wave64Ballot): the game's own shaders and small programs
+# against a machine of 64-lane waves, with generated copies with one change that the tests have to notice; not part of the
+# default build.
+set(WAVE64_BALLOT_GENERATED ${CMAKE_BINARY_DIR}/generated/wave64_ballot)
+function(aln_wave64_ballot_mutants kind)
+    list(TRANSFORM ARGN PREPEND ${CMAKE_SOURCE_DIR}/)
+    add_custom_command(OUTPUT ${WAVE64_BALLOT_GENERATED}/${kind}_mutants.cpp
+        COMMAND ${CMAKE_COMMAND} -DKIND=${kind} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+                -DOUTPUT=${WAVE64_BALLOT_GENERATED}/${kind}_mutants.cpp
+                -P ${CMAKE_SOURCE_DIR}/tests/wave64_ballot_mutants.cmake
+        DEPENDS ${CMAKE_SOURCE_DIR}/tests/wave64_ballot_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/mutants.cmake ${ARGN}
+        COMMENT "Generating the 64-lane mask counter-proofs (${kind})"
+        VERBATIM)
+endfunction()
+aln_wave64_ballot_mutants(lowering gpu/shadps4/shader_recompiler/ir/passes/mask_observers.cpp
+    gpu/shadps4/shader_recompiler/ir/passes/lower_wave64_pass.cpp)
+aln_wave64_ballot_mutants(metadata gpu/shadps4/video_core/renderer_vulkan/vk_wave64_meta.h)
+
+add_executable(aln-wave64-ballot-tests EXCLUDE_FROM_ALL tests/wave64_ballot_tests.cpp
+    ${WAVE64_BALLOT_GENERATED}/lowering_mutants.cpp ${WAVE64_BALLOT_GENERATED}/metadata_mutants.cpp)
+set_target_properties(aln-wave64-ballot-tests PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-wave64-ballot-tests PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
+    gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+target_compile_definitions(aln-wave64-ballot-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(aln-wave64-ballot-tests PRIVATE alngpu $<$<BOOL:${WIN32}>:onecore>)
+
 # Focused tests of the geometry shader output bound and the GPU crash trace (tools/test.ps1); not part of the
 # default build.
 add_executable(aln-gpu-crash-trace-tests EXCLUDE_FROM_ALL tests/gpu_crash_trace_tests.cpp)
@@ -537,6 +697,270 @@ target_include_directories(aln-gpu-crash-trace-tests PRIVATE gpu/shim gpu/shadps
     gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
 target_compile_definitions(aln-gpu-crash-trace-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(aln-gpu-crash-trace-tests PRIVATE alngpu)
+
+# Issue #26 (tools/test.ps1 -Issue 26): the spawn loop passes, the order of CP DMA writes and the dispatch history of the GPU
+# crash trace, each against generated copies with one change that the tests have to notice; not part of the default build.
+set(ISSUE26_GENERATED ${CMAKE_BINARY_DIR}/generated/issue26)
+function(aln_issue26_mutants kind)
+    list(TRANSFORM ARGN PREPEND ${CMAKE_SOURCE_DIR}/)
+    add_custom_command(OUTPUT ${ISSUE26_GENERATED}/${kind}_mutants.cpp
+        COMMAND ${CMAKE_COMMAND} -DKIND=${kind} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+                -DOUTPUT=${ISSUE26_GENERATED}/${kind}_mutants.cpp -P ${CMAKE_SOURCE_DIR}/tests/issue26_mutants.cmake
+        DEPENDS ${CMAKE_SOURCE_DIR}/tests/issue26_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/mutants.cmake ${ARGN}
+        COMMENT "Generating the issue #26 counter-proofs (${kind})"
+        VERBATIM)
+endfunction()
+aln_issue26_mutants(spawn gpu/shadps4/shader_recompiler/ir/passes/spawn_loop_bound.cpp)
+aln_issue26_mutants(trace gpu/shim/common/gpu_trace.h gpu/shim/common/gpu_trace.cpp)
+aln_issue26_mutants(dma gpu/shadps4/video_core/buffer_cache/pending_guest_reads.h)
+
+add_executable(aln-issue26-shader-tests EXCLUDE_FROM_ALL tests/issue26_shader_tests.cpp
+    tests/issue26_dma_tests.cpp ${ISSUE26_GENERATED}/spawn_mutants.cpp ${ISSUE26_GENERATED}/dma_mutants.cpp)
+set_target_properties(aln-issue26-shader-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-issue26-shader-tests PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
+    gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+target_compile_definitions(aln-issue26-shader-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(aln-issue26-shader-tests PRIVATE alngpu $<$<BOOL:${WIN32}>:onecore>)
+
+add_executable(aln-issue26-trace-tests EXCLUDE_FROM_ALL tests/issue26_trace_tests.cpp gpu/shim/common/gpu_trace.cpp
+    ${ISSUE26_GENERATED}/trace_mutants.cpp)
+set_target_properties(aln-issue26-trace-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-issue26-trace-tests PRIVATE gpu/shim gpu/shadps4 src tests)
+target_compile_definitions(aln-issue26-trace-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(aln-issue26-trace-tests PRIVATE -Wall -Wextra)
+target_link_libraries(aln-issue26-trace-tests PRIVATE Threads::Threads)
+
+# The lost devices of version 0.3.0 (tools/test.ps1 -Filter BugReports01): the spawn loops those reports have besides issue
+# #26, a record copy that loses a range, what the crash trace says of the reports' submissions and a wait the loss ends;
+# each with generated copies with one change that the tests have to notice; not part of the default build.
+set(BUGREPORTS01_GENERATED ${CMAKE_BINARY_DIR}/generated/bugreports01)
+function(aln_bugreports01_mutants kind)
+    list(TRANSFORM ARGN PREPEND ${CMAKE_SOURCE_DIR}/)
+    add_custom_command(OUTPUT ${BUGREPORTS01_GENERATED}/${kind}_mutants.cpp
+        COMMAND ${CMAKE_COMMAND} -DKIND=${kind} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+                -DOUTPUT=${BUGREPORTS01_GENERATED}/${kind}_mutants.cpp
+                -P ${CMAKE_SOURCE_DIR}/tests/bugreports01_mutants.cmake
+        DEPENDS ${CMAKE_SOURCE_DIR}/tests/bugreports01_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/mutants.cmake ${ARGN}
+        COMMENT "Generating the BugReports01 counter-proofs (${kind})"
+        VERBATIM)
+endfunction()
+aln_bugreports01_mutants(spawn gpu/shadps4/shader_recompiler/ir/passes/spawn_loop_bound.cpp)
+aln_bugreports01_mutants(copy gpu/shadps4/video_core/buffer_cache/range_set.h)
+aln_bugreports01_mutants(trace gpu/shim/common/gpu_trace.h gpu/shim/common/gpu_trace.cpp)
+aln_bugreports01_mutants(wait gpu/shadps4/video_core/renderer_vulkan/vk_semaphore.h)
+
+add_executable(aln-bugreports01-shader-tests EXCLUDE_FROM_ALL tests/bugreports01_shader_tests.cpp
+    ${BUGREPORTS01_GENERATED}/spawn_mutants.cpp ${BUGREPORTS01_GENERATED}/copy_mutants.cpp)
+add_executable(aln-bugreports01-trace-tests EXCLUDE_FROM_ALL tests/bugreports01_trace_tests.cpp
+    ${BUGREPORTS01_GENERATED}/trace_mutants.cpp ${BUGREPORTS01_GENERATED}/wait_mutants.cpp)
+foreach(target aln-bugreports01-shader-tests aln-bugreports01-trace-tests)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(${target} PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
+        gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    target_link_libraries(${target} PRIVATE alngpu $<$<BOOL:${WIN32}>:onecore>)
+endforeach()
+target_compile_options(aln-bugreports01-trace-tests PRIVATE -Wall -Wextra)
+
+# The three spawn loops BugReports05 left without an end on broken records (tools/test.ps1 -Filter ParticleLoopHardening),
+# with generated copies of the pass with one change that the tests have to notice; not part of the default build.
+set(PARTICLE_LOOP_MUTANTS ${CMAKE_BINARY_DIR}/generated/particle_loop_hardening/spawn_mutants.cpp)
+add_custom_command(OUTPUT ${PARTICLE_LOOP_MUTANTS}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT=${PARTICLE_LOOP_MUTANTS}
+            -P ${CMAKE_SOURCE_DIR}/tests/particle_loop_hardening_mutants.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/tests/particle_loop_hardening_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/mutants.cmake
+            ${CMAKE_SOURCE_DIR}/gpu/shadps4/shader_recompiler/ir/passes/spawn_loop_bound.cpp
+    COMMENT "Generating the ParticleLoopHardening counter-proofs"
+    VERBATIM)
+add_executable(aln-particle-loop-hardening-tests EXCLUDE_FROM_ALL tests/particle_loop_hardening_tests.cpp
+    ${PARTICLE_LOOP_MUTANTS})
+set_target_properties(aln-particle-loop-hardening-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-particle-loop-hardening-tests PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
+    gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+target_compile_definitions(aln-particle-loop-hardening-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(aln-particle-loop-hardening-tests PRIVATE alngpu $<$<BOOL:${WIN32}>:onecore>)
+
+# Issues #25, #11 and #23 (tools/test.ps1 -Issue 25,11,23): the game's particle effects over a model of its effect manager
+# and of the renderer's threads, and its own particle shaders; what the three share is a target of its own. Each has
+# generated copies with one change that the tests have to notice; not part of the default build. BugReports02
+# (-Filter BugReports02) puts several of the effects into one fight and adds the marks of alarmed enemies.
+set(PARTICLE_EFFECTS_GENERATED ${CMAKE_BINARY_DIR}/generated/particle_effects)
+foreach(kind issue25 issue11 issue23 common bugreports02 metadata)
+    add_custom_command(OUTPUT ${PARTICLE_EFFECTS_GENERATED}/${kind}_mutants.cpp
+        COMMAND ${CMAKE_COMMAND} -DKIND=${kind} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+                -DOUTPUT=${PARTICLE_EFFECTS_GENERATED}/${kind}_mutants.cpp
+                -P ${CMAKE_SOURCE_DIR}/tests/particle_effects_mutants.cmake
+        DEPENDS ${CMAKE_SOURCE_DIR}/tests/particle_effects_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/mutants.cmake
+                ${CMAKE_SOURCE_DIR}/gpu/shadps4/video_core/buffer_cache/dispatch_args_mirror.h
+                ${CMAKE_SOURCE_DIR}/gpu/shadps4/video_core/renderer_vulkan/pending_gpu_writes.h
+                ${CMAKE_SOURCE_DIR}/gpu/shadps4/video_core/texture_cache/metadata_dispatch.h
+        COMMENT "Generating the particle effect counter-proofs (${kind})"
+        VERBATIM)
+endforeach()
+
+function(aln_effect_test target)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(${target} PRIVATE gpu/shim gpu/shadps4 tests src ${CMAKE_BINARY_DIR}/gpu/include
+        gpu/third_party/gcn/include gpu/third_party/half/include gpu/third_party/xbyak)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    target_link_libraries(${target} PRIVATE ${ARGN})
+endfunction()
+
+add_executable(aln-issue25-particle-lifetime-tests EXCLUDE_FROM_ALL tests/issue25_particle_lifetime_tests.cpp
+    ${PARTICLE_EFFECTS_GENERATED}/issue25_mutants.cpp)
+add_executable(aln-issue11-pickup-residue-tests EXCLUDE_FROM_ALL tests/issue11_pickup_residue_tests.cpp
+    ${PARTICLE_EFFECTS_GENERATED}/issue11_mutants.cpp)
+add_executable(aln-issue23-transient-lighting-tests EXCLUDE_FROM_ALL tests/issue23_transient_lighting_tests.cpp
+    ${PARTICLE_EFFECTS_GENERATED}/issue23_mutants.cpp)
+add_executable(aln-particle-effects-common-tests EXCLUDE_FROM_ALL tests/particle_effects_common_tests.cpp
+    ${PARTICLE_EFFECTS_GENERATED}/common_mutants.cpp)
+add_executable(aln-bugreports02-effects-tests EXCLUDE_FROM_ALL tests/bugreports02_effect_tests.cpp
+    ${PARTICLE_EFFECTS_GENERATED}/bugreports02_mutants.cpp ${PARTICLE_EFFECTS_GENERATED}/metadata_mutants.cpp)
+aln_effect_test(aln-issue25-particle-lifetime-tests alngpu $<$<BOOL:${WIN32}>:onecore>)
+aln_effect_test(aln-issue11-pickup-residue-tests alngpu $<$<BOOL:${WIN32}>:onecore>)
+aln_effect_test(aln-issue23-transient-lighting-tests alngpu $<$<BOOL:${WIN32}>:onecore>)
+aln_effect_test(aln-bugreports02-effects-tests alngpu $<$<BOOL:${WIN32}>:onecore>)
+aln_effect_test(aln-particle-effects-common-tests Threads::Threads)
+target_compile_options(aln-particle-effects-common-tests PRIVATE -Wall -Wextra)
+
+# ALN-M6M8EG: the video player over the videos of each prepared build. Not part of the default build.
+add_executable(aln-bugreports06-video-tests EXCLUDE_FROM_ALL tests/bugreports06_video_tests.cpp)
+aln_effect_test(aln-bugreports06-video-tests alngpu $<$<BOOL:${WIN32}>:onecore>)
+
+# Issue #13 (tools/test.ps1 -Issue 13): the buffer cache functions as they are in the source, over a guest, a driver and a
+# GPU of the tests' own; generated copies with one change each have to be noticed. No engine and no Vulkan; not part of the
+# default build.
+set(ISSUE13_GENERATED ${CMAKE_BINARY_DIR}/generated/issue13)
+set(ISSUE13_SOURCES tests/issue13_mutants.cmake tests/mutants.cmake
+    gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+    gpu/shadps4/video_core/buffer_cache/readback_ahead.h gpu/shadps4/video_core/buffer_cache/deferred_guest_writes.h
+    gpu/shadps4/video_core/buffer_cache/region_manager.h gpu/shadps4/video_core/buffer_cache/memory_tracker.h
+    gpu/shadps4/video_core/buffer_cache/range_set.h)
+list(TRANSFORM ISSUE13_SOURCES PREPEND ${CMAKE_SOURCE_DIR}/)
+foreach(kind coherence readback performance new-buffers)
+    add_custom_command(OUTPUT ${ISSUE13_GENERATED}/${kind}_mutants.cpp
+        COMMAND ${CMAKE_COMMAND} -DKIND=${kind} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+                -DOUTPUT=${ISSUE13_GENERATED}/${kind}_mutants.cpp -P ${CMAKE_SOURCE_DIR}/tests/issue13_mutants.cmake
+        DEPENDS ${ISSUE13_SOURCES}
+        COMMENT "Generating the issue #13 counter-proofs (${kind})"
+        VERBATIM)
+endforeach()
+add_executable(aln-issue13-memory-coherence-tests EXCLUDE_FROM_ALL tests/issue13_memory_coherence_tests.cpp
+    ${ISSUE13_GENERATED}/coherence_mutants.cpp)
+add_executable(aln-issue13-readback-tests EXCLUDE_FROM_ALL tests/issue13_readback_tests.cpp
+    ${ISSUE13_GENERATED}/readback_mutants.cpp)
+add_executable(aln-issue13-performance-tests EXCLUDE_FROM_ALL tests/issue13_performance_tests.cpp
+    ${ISSUE13_GENERATED}/performance_mutants.cpp)
+foreach(target aln-issue13-memory-coherence-tests aln-issue13-readback-tests aln-issue13-performance-tests)
+    target_sources(${target} PRIVATE tests/issue13_machine.cpp gpu/shadps4/common/spin_lock.cpp)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    # The shim's log header stands before the engine's.
+    target_include_directories(${target} PRIVATE tests/issue13_shim gpu/shim gpu/shadps4 tests src)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers
+        -Wno-unused-lambda-capture)
+    target_link_libraries(${target} PRIVATE Threads::Threads)
+endforeach()
+
+# The effects' counters on pages of their own and new buffers filled without a wait (tools/test.ps1 -Filter
+# PR30ParticleMemory): the hooks on the game's own code, and the renderer's side with the measurements. Not part of the
+# default build.
+set(EFFECT_COUNTS_MUTANTS ${CMAKE_BINARY_DIR}/generated/effect_counts/mutants.cpp)
+set(EFFECT_COUNTS_SOURCES tests/effect_counts_mutants.cmake tests/mutants.cmake src/effect_counts.cpp src/effect_counts.h
+    gpu/shim/aln_effect_counts.h)
+list(TRANSFORM EFFECT_COUNTS_SOURCES PREPEND ${CMAKE_SOURCE_DIR}/)
+add_custom_command(OUTPUT ${EFFECT_COUNTS_MUTANTS}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT=${EFFECT_COUNTS_MUTANTS}
+            -P ${CMAKE_SOURCE_DIR}/tests/effect_counts_mutants.cmake
+    DEPENDS ${EFFECT_COUNTS_SOURCES}
+    COMMENT "Generating the counter-proofs of the effects' memory hooks"
+    VERBATIM)
+add_executable(aln-effect-counts-tests EXCLUDE_FROM_ALL tests/effect_counts_tests.cpp ${EFFECT_COUNTS_MUTANTS}
+    src/effect_counts.cpp src/guest_hook.c src/aim_camera.cpp src/ultrawide_camera.c src/custom_value_guard.c src/departed_player.c
+    src/skip_intro.c src/exit_game.c src/online_status.c src/stepper_diag.c src/step_recovery.c src/script_hook.cpp src/runtime_hosting.cpp
+    src/runtime_invasion.cpp src/runtime_cheats.cpp launcher/exit_game_script.c
+    gpu/shim/aln_settings.cpp)
+target_include_directories(aln-effect-counts-tests PRIVATE src launcher gpu/shim tests)
+target_link_libraries(aln-effect-counts-tests PRIVATE aln_keys ZLIB::ZLIB)
+add_executable(aln-pr30-particle-memory-tests EXCLUDE_FROM_ALL tests/pr30_particle_memory_tests.cpp
+    ${ISSUE13_GENERATED}/new-buffers_mutants.cpp tests/issue13_machine.cpp gpu/shadps4/common/spin_lock.cpp
+    src/effect_counts.cpp src/guest_hook.c)
+target_include_directories(aln-pr30-particle-memory-tests PRIVATE tests/issue13_shim gpu/shim gpu/shadps4 tests src)
+foreach(target aln-effect-counts-tests aln-pr30-particle-memory-tests)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers
+        -Wno-unused-lambda-capture)
+    target_link_libraries(${target} PRIVATE Threads::Threads)
+endforeach()
+
+# ALN-M6M8EG (tools/test.ps1 -Filter BugReports06): the game's own stepper, controller update and frame rate calls of each
+# prepared build with the port's step recovery and 30 FPS menus, and the setting that chooses between them. The C sources
+# are copies whose changes for the counter-proofs are off until a test turns one on. Not part of the default build.
+set(BUGREPORTS06_GENERATED ${CMAKE_BINARY_DIR}/generated/bugreports06)
+set(BUGREPORTS06_COPIES step_recovery.c stepper_diag.c frame_rate.c)
+list(TRANSFORM BUGREPORTS06_COPIES PREPEND ${BUGREPORTS06_GENERATED}/)
+add_custom_command(OUTPUT ${BUGREPORTS06_COPIES}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${BUGREPORTS06_GENERATED}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${BUGREPORTS06_GENERATED}
+            -P ${CMAKE_SOURCE_DIR}/tests/bugreports06_mutants.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/tests/bugreports06_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/switches.cmake
+            ${CMAKE_SOURCE_DIR}/tests/mutants.cmake ${CMAKE_SOURCE_DIR}/src/step_recovery.c
+            ${CMAKE_SOURCE_DIR}/src/stepper_diag.c ${CMAKE_SOURCE_DIR}/launcher/frame_rate.c
+    COMMENT "Generating the BugReports06 counter-proofs"
+    VERBATIM)
+add_library(aln-bugreports06-engine STATIC EXCLUDE_FROM_ALL ${BUGREPORTS06_COPIES} src/guest_hook.c src/skip_intro.c)
+target_include_directories(aln-bugreports06-engine PRIVATE src launcher)
+target_compile_options(aln-bugreports06-engine PRIVATE -Wall -Wextra)
+add_executable(aln-bugreports06-stepper-tests EXCLUDE_FROM_ALL tests/bugreports06_stepper_tests.cpp)
+add_executable(aln-bugreports06-menu-tests EXCLUDE_FROM_ALL tests/bugreports06_menu_tests.cpp)
+add_executable(aln-bugreports06-simulation-tests EXCLUDE_FROM_ALL tests/bugreports06_simulation_tests.cpp)
+foreach(area stepper menu simulation original)
+    set_target_properties(aln-bugreports06-${area}-tests PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(aln-bugreports06-${area}-tests PRIVATE tests src launcher gpu/shim)
+    target_compile_definitions(aln-bugreports06-${area}-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(aln-bugreports06-${area}-tests PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    target_link_libraries(aln-bugreports06-${area}-tests PRIVATE aln-bugreports06-engine Threads::Threads)
+endforeach()
+
+# Issue #5 (tools/test.ps1 -Issue 5): a frame's way from the game to the screen in simulated time, through the production
+# pacing classes, and generated copies of them with one change each that have to be noticed. No engine and no Vulkan; not
+# part of the default build.
+set(ISSUE5_MUTANTS ${CMAKE_BINARY_DIR}/generated/issue5/pacing_mutants.cpp)
+set(ISSUE5_SOURCES tests/issue5_mutants.cmake tests/mutants.cmake gpu/shim/aln_flip_slots.h gpu/shim/aln_present.h
+    gpu/shim/aln_frame_pacing.h gpu/shim/aln_pacing_stats.h)
+list(TRANSFORM ISSUE5_SOURCES PREPEND ${CMAKE_SOURCE_DIR}/)
+add_custom_command(OUTPUT ${ISSUE5_MUTANTS}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT=${ISSUE5_MUTANTS}
+            -P ${CMAKE_SOURCE_DIR}/tests/issue5_mutants.cmake
+    DEPENDS ${ISSUE5_SOURCES}
+    COMMENT "Generating the issue #5 counter-proofs"
+    VERBATIM)
+add_executable(aln-issue5-frame-pacing-tests EXCLUDE_FROM_ALL tests/issue5_frame_pacing_tests.cpp ${ISSUE5_MUTANTS})
+set_target_properties(aln-issue5-frame-pacing-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-issue5-frame-pacing-tests PRIVATE gpu/shim gpu/shadps4 tests src)
+target_compile_definitions(aln-issue5-frame-pacing-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(aln-issue5-frame-pacing-tests PRIVATE -Wall -Wextra)
+target_link_libraries(aln-issue5-frame-pacing-tests PRIVATE Threads::Threads)
+
+# Bug report lot 03 (tools/test.ps1 -Filter BugReports03): four slow computers in the pipeline of issue #5 and the part of
+# a bug report that explains such a session, with changed copies that have to be noticed; not part of the default build.
+set(BUGREPORTS03_MUTANTS ${CMAKE_BINARY_DIR}/generated/bugreports03/performance_mutants.cpp)
+set(BUGREPORTS03_SOURCES tests/bugreports03_mutants.cmake tests/mutants.cmake gpu/shim/aln_flip_slots.h
+    gpu/shim/aln_present.h launcher/performance_report.h)
+list(TRANSFORM BUGREPORTS03_SOURCES PREPEND ${CMAKE_SOURCE_DIR}/)
+add_custom_command(OUTPUT ${BUGREPORTS03_MUTANTS}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT=${BUGREPORTS03_MUTANTS}
+            -P ${CMAKE_SOURCE_DIR}/tests/bugreports03_mutants.cmake
+    DEPENDS ${BUGREPORTS03_SOURCES}
+    COMMENT "Generating the BugReports03 counter-proofs"
+    VERBATIM)
+add_executable(aln-bugreports03-performance-tests EXCLUDE_FROM_ALL tests/bugreports03_performance_tests.cpp ${BUGREPORTS03_MUTANTS})
+set_target_properties(aln-bugreports03-performance-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-bugreports03-performance-tests PRIVATE gpu/shim gpu/shadps4 launcher tests src)
+target_compile_definitions(aln-bugreports03-performance-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(aln-bugreports03-performance-tests PRIVATE -Wall -Wextra)
+target_link_libraries(aln-bugreports03-performance-tests PRIVATE Threads::Threads)
 
 # Focused tests of the local VK_EXT_device_fault vendor binary artifact (tools/test.ps1); no Vulkan device.
 add_executable(aln-gpu-fault-artifact-tests EXCLUDE_FROM_ALL tests/gpu_fault_artifact_tests.cpp
@@ -603,6 +1027,14 @@ target_include_directories(aln-cursor-tests PRIVATE gpu/shim src)
 target_compile_definitions(aln-cursor-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_options(aln-cursor-tests PRIVATE -Wall -Wextra -Werror)
 
+# Focused tests of the camera hooks mouse aiming uses (tools/test.ps1); not part of the default build.
+add_executable(aln-aim-camera-tests EXCLUDE_FROM_ALL tests/aim_camera_tests.cpp src/aim_camera.cpp src/ultrawide_camera.c
+    src/guest_hook.c src/effect_counts.cpp)
+set_target_properties(aln-aim-camera-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(aln-aim-camera-tests PRIVATE src)
+target_compile_definitions(aln-aim-camera-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_compile_options(aln-aim-camera-tests PRIVATE -Wall -Wextra -Werror)
+
 # Focused tests of the windowed-mode size and centring arithmetic; not part of the default build.
 add_executable(aln-window-tests EXCLUDE_FROM_ALL tests/window_fit_tests.cpp)
 set_target_properties(aln-window-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
@@ -637,7 +1069,7 @@ target_compile_options(aln-present-tests PRIVATE -Wall -Wextra -Werror)
 
 # Focused tests of the Frame rate setting and the game's flip-paced timing under it (tools/test.ps1); not part of the
 # default build.
-add_executable(aln-frame-pacing-tests EXCLUDE_FROM_ALL tests/frame_pacing_tests.cpp src/stepper_diag.c src/guest_hook.c)
+add_executable(aln-frame-pacing-tests EXCLUDE_FROM_ALL tests/frame_pacing_tests.cpp src/stepper_diag.c src/step_recovery.c src/guest_hook.c)
 set_target_properties(aln-frame-pacing-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(aln-frame-pacing-tests PRIVATE gpu/shim src gpu/shadps4)
 target_compile_definitions(aln-frame-pacing-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -675,6 +1107,7 @@ add_executable(aln-controller-prompts-tests EXCLUDE_FROM_ALL tests/controller_pr
     launcher/controller_prompts_style.c launcher/controller_prompts_data.c)
 target_include_directories(aln-controller-prompts-tests PRIVATE launcher)
 target_compile_options(aln-controller-prompts-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-controller-prompts-tests PRIVATE ZLIB::ZLIB)
 
 # Focused tests of True Ultrawide: aspect math, the video side fill, the menu layout, video placement and pause cover patches
 # on the prepared builds and the overlay the guest reads (tools/test.ps1, tools/build.sh --test); not part of the default build.
@@ -711,6 +1144,72 @@ add_executable(aln-savedata-tests EXCLUDE_FROM_ALL tests/savedata_tests.c src/ru
 target_include_directories(aln-savedata-tests PRIVATE src)
 target_compile_definitions(aln-savedata-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_compile_options(aln-savedata-tests PRIVATE -Wall -Wextra -Werror)
+# Characters of builds that share one save folder (tools/test.ps1 -Filter GameBuildParity), on switched copies.
+set(SAVE_BUILDS_COPIES ${CMAKE_BINARY_DIR}/generated/save_builds)
+add_custom_command(OUTPUT ${SAVE_BUILDS_COPIES}/save_heroes.cpp ${SAVE_BUILDS_COPIES}/runtime_save_builds.cpp
+        ${SAVE_BUILDS_COPIES}/unx/whole_file.h
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${SAVE_BUILDS_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/save_builds_mutants.cmake
+    DEPENDS tests/save_builds_mutants.cmake tests/switches.cmake tests/mutants.cmake src/unx/save_heroes.cpp
+            src/runtime_save_builds.cpp src/unx/whole_file.h
+    COMMENT "Generating the save compatibility counter-proofs"
+    VERBATIM)
+add_executable(aln-save-builds-tests EXCLUDE_FROM_ALL tests/save_builds_tests.cpp ${SAVE_BUILDS_COPIES}/save_heroes.cpp
+    ${SAVE_BUILDS_COPIES}/runtime_save_builds.cpp ${SAVE_BUILDS_COPIES}/unx/whole_file.h src/unx/unx_integrity.cpp
+    src/runtime_savedata.c src/runtime_file.c
+    $<$<BOOL:${WIN32}>:src/compat_win.c>)
+# Several games of one profile, each a process (tools/test.ps1 -Filter Post030Review), on switched copies.
+set(SHARED_PROFILE_COPIES ${CMAKE_BINARY_DIR}/generated/shared_profile)
+add_custom_command(OUTPUT ${SHARED_PROFILE_COPIES}/runtime_savedata.c ${SHARED_PROFILE_COPIES}/unx_integrity.cpp
+        ${SHARED_PROFILE_COPIES}/unx/whole_file.h ${SHARED_PROFILE_COPIES}/runtime_file.c
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${SHARED_PROFILE_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/shared_profile_mutants.cmake
+    DEPENDS tests/shared_profile_mutants.cmake tests/switches.cmake tests/mutants.cmake src/runtime_savedata.c
+            src/runtime_file.c src/unx/unx_integrity.cpp src/unx/whole_file.h src/disk_sync.h src/file_lock.h src/interrupted.h
+    COMMENT "Generating the shared profile counter-proofs"
+    VERBATIM)
+add_executable(aln-shared-profile-tests EXCLUDE_FROM_ALL tests/shared_profile_tests.cpp
+    ${SHARED_PROFILE_COPIES}/runtime_savedata.c ${SHARED_PROFILE_COPIES}/unx_integrity.cpp
+    ${SHARED_PROFILE_COPIES}/unx/whole_file.h src/unx/save_heroes.cpp src/runtime_save_builds.cpp
+    ${SHARED_PROFILE_COPIES}/runtime_file.c
+    $<$<BOOL:${WIN32}>:src/compat_win.c>)
+foreach(target aln-save-builds-tests aln-shared-profile-tests)
+    target_include_directories(${target} PRIVATE src tests)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(${target} PRIVATE aln_net ZLIB::ZLIB
+        $<IF:$<BOOL:${WIN32}>,bcrypt;-pthread,Threads::Threads;${CMAKE_DL_LIBS}>)
+endforeach()
+# A game that ends itself during a save (tools/test.ps1 -Filter Release040Parity), on switched copies.
+set(LOAD_EXEC_COPIES ${CMAKE_BINARY_DIR}/generated/load_exec)
+add_custom_command(OUTPUT ${LOAD_EXEC_COPIES}/runtime_services.c ${LOAD_EXEC_COPIES}/runtime_online.cpp
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${LOAD_EXEC_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/load_exec_mutants.cmake
+    DEPENDS tests/load_exec_mutants.cmake tests/switches.cmake tests/mutants.cmake src/runtime_services.c
+            src/runtime_online.cpp
+    COMMENT "Generating the counter-proofs of a game that ends itself"
+    VERBATIM)
+add_executable(aln-load-exec-tests EXCLUDE_FROM_ALL tests/load_exec_tests.cpp ${LOAD_EXEC_COPIES}/runtime_services.c
+    ${LOAD_EXEC_COPIES}/runtime_online.cpp src/runtime_integrity.cpp src/runtime_savedata.c src/runtime_save_builds.cpp
+    src/runtime_file.c $<$<BOOL:${WIN32}>:src/compat_win.c>)
+target_include_directories(aln-load-exec-tests PRIVATE src launcher tests)
+set_target_properties(aln-load-exec-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-load-exec-tests PRIVATE -Wall -Wextra)
+target_link_libraries(aln-load-exec-tests PRIVATE aln_unx aln_net aln_startup_phase ZLIB::ZLIB
+    $<IF:$<BOOL:${WIN32}>,ws2_32;bcrypt;-pthread,Threads::Threads;${CMAKE_DL_LIBS}>)
+# The installer of the game's texts on made-up games of 18 languages (tools/test.ps1 -Filter Post030Review).
+set(TEXT_LANGUAGES_COPY ${CMAKE_BINARY_DIR}/generated/text_languages/text_fix_stream.cpp)
+add_custom_command(OUTPUT ${TEXT_LANGUAGES_COPY}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/generated/text_languages
+            -P ${CMAKE_SOURCE_DIR}/tests/text_languages_mutants.cmake
+    DEPENDS tests/text_languages_mutants.cmake tests/switches.cmake tests/mutants.cmake launcher/text_fix_stream.cpp
+    COMMENT "Generating the text languages counter-proofs"
+    VERBATIM)
+add_executable(aln-text-languages-tests EXCLUDE_FROM_ALL tests/text_languages_tests.cpp ${TEXT_LANGUAGES_COPY})
+target_include_directories(aln-text-languages-tests PRIVATE tests src launcher)
+set_target_properties(aln-text-languages-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-text-languages-tests PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(aln-text-languages-tests PRIVATE ZLIB::ZLIB)
 # ALN-VECBNJ: the stall watchdog over the real save data layer on a controlled clock (tools/test.ps1).
 add_executable(aln-stall-diag-tests EXCLUDE_FROM_ALL tests/stall_diag_tests.c src/boot_diagnostic.c
     src/runtime_savedata.c src/runtime_file.c $<$<BOOL:${WIN32}>:src/compat_win.c>)
@@ -741,7 +1240,7 @@ endif()
 # The classic Matching2, NpWebApi sessions, the Invitation dialog, DGRAM_P2P entry points and the launcher's online client
 # against a loopback development lobby (tools/test.ps1 starts one).
 add_executable(aln-online-hle-tests EXCLUDE_FROM_ALL tests/online_hle_tests.cpp src/runtime_matching2.cpp src/runtime_p2p.cpp
-    src/runtime_unx.cpp    src/runtime_webapi.cpp src/runtime_invasion.cpp src/online_status.c src/guest_hook.c launcher/online_client.cpp launcher/online_view.cpp)
+    src/runtime_unx.cpp    src/runtime_webapi.cpp src/runtime_invasion.cpp src/online_status.c src/guest_hook.c src/step_recovery.c launcher/online_client.cpp launcher/online_view.cpp)
 target_include_directories(aln-online-hle-tests PRIVATE src launcher)
 set_target_properties(aln-online-hle-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-online-hle-tests PRIVATE -Wall -Wextra)
@@ -765,6 +1264,108 @@ set_target_properties(aln-unx-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQU
 target_compile_options(aln-unx-tests PRIVATE -Wall -Wextra)
 target_compile_definitions(aln-unx-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(aln-unx-tests PRIVATE aln_unx aln_net $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+# Bug report lot 04 (tools/test.ps1 -Filter BugReports04): the XP of a mission from each prepared build's own scripts over
+# the UNX connection and a loopback development lobby into the league, with changed copies that have to be noticed.
+set(BUGREPORTS04_MUTANTS ${CMAKE_BINARY_DIR}/generated/bugreports04/runs_mutants.cpp)
+add_custom_command(OUTPUT ${BUGREPORTS04_MUTANTS}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT=${BUGREPORTS04_MUTANTS}
+            -P ${CMAKE_SOURCE_DIR}/tests/bugreports04_mutants.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/tests/bugreports04_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/mutants.cmake
+            ${CMAKE_SOURCE_DIR}/src/unx/mission_runs.h ${CMAKE_SOURCE_DIR}/src/unx/unx_router.h
+            ${CMAKE_SOURCE_DIR}/src/unx/unx_router.cpp
+    COMMENT "Generating the BugReports04 counter-proofs"
+    VERBATIM)
+add_executable(aln-bugreports04-xp-tests EXCLUDE_FROM_ALL tests/bugreports04_xp_tests.cpp ${BUGREPORTS04_MUTANTS}
+    launcher/unx_assignments_script.c launcher/room_leave_script.c launcher/league_row_script.c launcher/build_parity_script.c launcher/script_copies.c
+    launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c
+    launcher/store_shortcut_script.c src/script_hook.cpp src/runtime_hosting.cpp src/runtime_invasion.cpp
+    src/guest_hook.c src/runtime_cheats.cpp src/runtime_unx.cpp)
+target_include_directories(aln-bugreports04-xp-tests PRIVATE tests gpu/shim src launcher)
+set_target_properties(aln-bugreports04-xp-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_definitions(aln-bugreports04-xp-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_options(aln-bugreports04-xp-tests PRIVATE -Wall -Wextra)
+target_link_libraries(aln-bugreports04-xp-tests PRIVATE aln_unx aln_net ZLIB::ZLIB $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+# ALN-B2J5JN (tools/test.ps1 -Filter BugReports07): the league XP from the Worker of a loopback development lobby through the
+# Router into the League row and the number formatting of each prepared build.
+set(BUGREPORTS07_GENERATED ${CMAKE_BINARY_DIR}/generated/bugreports07)
+set(BUGREPORTS07_COPIES ${BUGREPORTS07_GENERATED}/league_score.cpp ${BUGREPORTS07_GENERATED}/unx_router.cpp
+    ${BUGREPORTS07_GENERATED}/league_row_script.cpp)
+add_custom_command(OUTPUT ${BUGREPORTS07_COPIES}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${BUGREPORTS07_GENERATED}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${BUGREPORTS07_GENERATED}
+            -P ${CMAKE_SOURCE_DIR}/tests/bugreports07_mutants.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/tests/bugreports07_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/switches.cmake
+            ${CMAKE_SOURCE_DIR}/tests/mutants.cmake ${CMAKE_SOURCE_DIR}/src/unx/league_score.cpp
+            ${CMAKE_SOURCE_DIR}/src/unx/unx_router.cpp ${CMAKE_SOURCE_DIR}/launcher/league_row_script.c
+    COMMENT "Generating the BugReports07 counter-proofs"
+    VERBATIM)
+add_executable(aln-bugreports07-league-xp-tests EXCLUDE_FROM_ALL tests/bugreports07_league_xp_tests.cpp ${BUGREPORTS07_COPIES}
+    launcher/unx_assignments_script.c launcher/room_leave_script.c launcher/build_parity_script.c launcher/script_copies.c launcher/rankings_model.cpp
+    launcher/exit_game_script.c launcher/online_status_script.c launcher/ultrawide_script.c
+    launcher/store_shortcut_script.c src/script_hook.cpp src/runtime_hosting.cpp
+    src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp src/runtime_unx.cpp)
+target_include_directories(aln-bugreports07-league-xp-tests PRIVATE tests gpu/shim src launcher)
+set_target_properties(aln-bugreports07-league-xp-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_definitions(aln-bugreports07-league-xp-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(aln-bugreports07-league-xp-tests PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+target_link_libraries(aln-bugreports07-league-xp-tests PRIVATE aln_unx aln_net ZLIB::ZLIB $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+# What the older builds lack of 1.06 (tools/test.ps1 -Filter GameBuildParity, and LeagueBuildParity for the leagues alone):
+# their own scripts before and after launcher/build_parity_script.c, and one league of the three builds on a loopback lobby.
+set(BUILD_PARITY_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/build_parity_script.cpp)
+set(GAME_START_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/exit_game_stream.cpp)
+set(LEAGUE_NAMES_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/league_names.cpp)
+set(SCRIPT_COPIES_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/script_copies.cpp)
+set(MENU_LAYOUT_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/ultrawide_layout.cpp)
+set(ONLINE_VERSION_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/online_version.cpp)
+set(UNX_VALUE_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/unx_value.cpp)
+set(DEPARTED_PLAYER_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/departed_player.cpp)
+set(BALANCE_TABLES_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/balance_tables.cpp)
+set(LOOT_RARITY_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/loot_rarity.cpp)
+add_custom_command(OUTPUT ${BUILD_PARITY_COPY} ${GAME_START_COPY} ${LEAGUE_NAMES_COPY} ${SCRIPT_COPIES_COPY} ${MENU_LAYOUT_COPY} ${ONLINE_VERSION_COPY} ${UNX_VALUE_COPY} ${DEPARTED_PLAYER_COPY} ${BALANCE_TABLES_COPY} ${LOOT_RARITY_COPY}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/generated/build_parity
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/generated/build_parity
+            -P ${CMAKE_SOURCE_DIR}/tests/build_parity_mutants.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/tests/build_parity_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/switches.cmake
+            ${CMAKE_SOURCE_DIR}/tests/mutants.cmake ${CMAKE_SOURCE_DIR}/launcher/build_parity_script.c
+            ${CMAKE_SOURCE_DIR}/launcher/exit_game_stream.cpp ${CMAKE_SOURCE_DIR}/launcher/league_names.c
+            ${CMAKE_SOURCE_DIR}/launcher/script_copies.c ${CMAKE_SOURCE_DIR}/launcher/script_copies.inc
+            ${CMAKE_SOURCE_DIR}/launcher/ultrawide_layout.cpp ${CMAKE_SOURCE_DIR}/src/net/online_version.cpp
+            ${CMAKE_SOURCE_DIR}/src/unx/unx_value.cpp ${CMAKE_SOURCE_DIR}/src/departed_player.c
+            ${CMAKE_SOURCE_DIR}/launcher/balance_tables.cpp ${CMAKE_SOURCE_DIR}/src/loot_rarity.c
+    COMMENT "Generating the build parity counter-proofs"
+    VERBATIM)
+add_custom_target(aln-build-parity-copy DEPENDS ${BUILD_PARITY_COPY} ${GAME_START_COPY} ${LEAGUE_NAMES_COPY} ${SCRIPT_COPIES_COPY} ${MENU_LAYOUT_COPY} ${ONLINE_VERSION_COPY} ${UNX_VALUE_COPY} ${DEPARTED_PLAYER_COPY} ${BALANCE_TABLES_COPY} ${LOOT_RARITY_COPY})
+add_executable(aln-level-cap-tests EXCLUDE_FROM_ALL tests/level_cap_tests.cpp ${UNX_VALUE_COPY})
+target_link_libraries(aln-level-cap-tests PRIVATE aln_net)
+add_executable(aln-build-parity-tests EXCLUDE_FROM_ALL tests/build_parity_tests.cpp ${GAME_START_COPY} ${SCRIPT_COPIES_COPY} ${ONLINE_VERSION_COPY})
+target_compile_definitions(aln-build-parity-tests PRIVATE ALN_PORT_VERSION="${ALN_PORT_VERSION}")
+add_executable(aln-league-parity-tests EXCLUDE_FROM_ALL tests/league_parity_tests.cpp src/runtime_unx.cpp)
+add_executable(aln-build-parity-behaviour-tests EXCLUDE_FROM_ALL tests/build_parity_behaviour_tests.cpp ${LEAGUE_NAMES_COPY} launcher/text_fix.c launcher/text_fix_stream.cpp
+    src/step_recovery.c)
+add_executable(aln-six-difficulties-tests EXCLUDE_FROM_ALL tests/six_difficulties_tests.cpp ${MENU_LAYOUT_COPY}
+    launcher/controller_prompts_data.c launcher/resolution.c)
+add_executable(aln-balance-parity-tests EXCLUDE_FROM_ALL tests/balance_parity_tests.cpp ${BALANCE_TABLES_COPY} ${LOOT_RARITY_COPY})
+foreach(target aln-build-parity-tests aln-build-parity-behaviour-tests aln-league-parity-tests aln-six-difficulties-tests aln-level-cap-tests aln-balance-parity-tests)
+    target_sources(${target} PRIVATE ${BUILD_PARITY_COPY}
+        launcher/unx_assignments_script.c launcher/room_leave_script.c launcher/league_row_script.c launcher/exit_game_script.c
+        launcher/online_status_script.c launcher/ultrawide_script.c launcher/store_shortcut_script.c src/script_hook.cpp
+        src/runtime_hosting.cpp src/runtime_invasion.cpp src/guest_hook.c src/runtime_cheats.cpp)
+    add_dependencies(${target} aln-build-parity-copy)
+    target_include_directories(${target} PRIVATE tests gpu/shim src launcher)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_definitions(${target} PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(${target} PRIVATE -Wall -Wextra)
+    target_link_libraries(${target} PRIVATE ZLIB::ZLIB)
+endforeach()
+set_target_properties(aln-balance-parity-tests PROPERTIES CXX_STANDARD 23)
+target_compile_options(aln-balance-parity-tests PRIVATE -Wno-missing-field-initializers)
+target_link_libraries(aln-league-parity-tests PRIVATE aln_unx aln_net $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
+add_executable(aln-departed-player-tests EXCLUDE_FROM_ALL tests/departed_player_tests.cpp ${DEPARTED_PLAYER_COPY} src/guest_hook.c)
+add_dependencies(aln-departed-player-tests aln-build-parity-copy)
+target_include_directories(aln-departed-player-tests PRIVATE tests gpu/shim src)
+set_target_properties(aln-departed-player-tests PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_definitions(aln-departed-player-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(aln-departed-player-tests PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 # Local co-op input: SDL3 virtual gamepads through libScePad and libSceUserService; no window, no physical controller.
 add_executable(aln-local-pad-tests EXCLUDE_FROM_ALL tests/local_pad_tests.c src/runtime_pad.c src/runtime_users.c)
 target_include_directories(aln-local-pad-tests PRIVATE src)
@@ -783,7 +1384,7 @@ add_executable(aln-rankings-tests EXCLUDE_FROM_ALL tests/rankings_tests.cpp laun
 target_include_directories(aln-rankings-tests PRIVATE launcher src)
 set_target_properties(aln-rankings-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-rankings-tests PRIVATE -Wall -Wextra)
-target_link_libraries(aln-rankings-tests PRIVATE aln_net)
+target_link_libraries(aln-rankings-tests PRIVATE aln_unx aln_net)
 
 foreach(target IN ITEMS aln-paths-tests aln-online-hle-tests aln-trophy-tests
                         aln-update-network-tests aln-incident-upload-tests aln-opengl-backend-tests
@@ -820,3 +1421,21 @@ if (NOT WIN32)
     target_compile_options(aln-fault-signal-tests PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(aln-fault-signal-tests PRIVATE aln_startup_phase Threads::Threads)
 endif()
+
+if(TARGET aln-mouse-aim-units AND TARGET aln-mouse-aim-tests)
+    add_dependencies(aln-mouse-aim-tests aln-mouse-aim-units)
+endif()
+
+# src/loader.c wires mouse aiming; compiled with the game's own flags beside the test, without linking the game.
+add_library(aln-mouse-aim-loader-unit OBJECT EXCLUDE_FROM_ALL src/loader.c)
+foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES)
+    get_target_property(value alienation ${property})
+    if(NOT value STREQUAL "value-NOTFOUND")
+        set_property(TARGET aln-mouse-aim-loader-unit PROPERTY ${property} "${value}")
+    endif()
+endforeach()
+if(TARGET aln-mouse-aim-tests)
+    add_dependencies(aln-mouse-aim-tests aln-mouse-aim-loader-unit)
+endif()
+# It turns the step recovery on, too.
+add_dependencies(aln-bugreports06-menu-tests aln-mouse-aim-loader-unit)

@@ -32,14 +32,25 @@ struct Paths {
 // lexically normalized; an explicit relative path is resolved against the current working directory.
 Paths ResolvePaths(const PathRequest& request, const std::filesystem::path& exe_dir);
 
+// Why `folder` cannot hold the game's files, for the player; empty when it can. `long_paths`: long_paths_enable (long_path.h).
+std::string FolderPathProblem(const std::filesystem::path& folder, const char* what, bool long_paths);
+
 // The game\prepared and game\image folders ResolvePaths uses for this folder.
 GameRoots DefaultGameRoots(const std::filesystem::path& exe_dir);
 
 bool ExecutableDirectory(std::filesystem::path& dir);
 
 // The folder ResolvePaths lays game, user and logs out in: RecompLauncher's data folder when it started the program
-// (launcher/recomplauncher.h); on Linux ALN_PORTABLE_DIR or the AppImage's folder; else the executable's folder. Empty,
-// with the reason in `error`, when RecompLauncher named a folder that cannot be used.
+// (launcher/recomplauncher.h); on Linux ALN_PORTABLE_DIR or the AppImage's folder; else the executable's folder.
+struct DataFolder {
+    std::filesystem::path root; // physical (PinnedRoot); empty when RecompLauncher named a folder that cannot be used
+    std::string error;          // the reason `root` is empty
+    const char* kind = "";      // which of them it is, for the log
+};
+DataFolder FindDataFolder(const std::filesystem::path& exe_dir);
 std::filesystem::path DataRoot(const std::filesystem::path& exe_dir, std::string& error);
+
+// This process's data folder for the log, without its path: its kind, AppImage or plain executable, links in it.
+std::string DataFolderSummary();
 
 } // namespace aln

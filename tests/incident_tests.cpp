@@ -16,6 +16,7 @@
 #include "game_profile.h"
 #include "aln_visual_timeline.h"
 #include "incident_report.h"
+#include "long_folder.h"
 #include "legacy_report_history/legacy_report_history.h"
 #include "net/crypto.h"
 #include "localization/ui_text.h"
@@ -347,7 +348,12 @@ void TestLocalPaths() {
           "Launcher: game files in <install>\\game\\prepared\\v1.03: valid");
     CHECK(Scrub("package E:\\torrent_complete\\Zefas Stuff\\game.pkg") == "package <folder>\\game.pkg");
     CHECK(Scrub("Linux /home/ana/.local/share/aln/x.log") == "Linux <home>/.local/share/aln/x.log");
-    CHECK(Scrub("Linux /run/media/ana/Games/aln") == "Linux <home>/Games/aln");
+    CHECK(Scrub("Linux /run/media/ana/Games/aln") == "Linux <home>/aln");
+    CHECK(Scrub("Linux /media/ana/Games/aln") == "Linux <home>/aln");
+    CHECK(Scrub("Linux /run/media/ana") == "Linux <home>");
+    CHECK(Scrub("Linux /var/home/ana/Downloads/a.pkg") == "Linux <home>/Downloads/a.pkg");
+    CHECK(Scrub("package /var/mnt/Jane Roe/x.pkg") == "package <folder>/x.pkg");
+    CHECK(Scrub("package \"/var/srv/Jane Roe/x.pkg\"") == "package \"<folder>/x.pkg\"");
     CHECK(Scrub("share \\\\FILESERVER\\ana\\logs\\a.log") == "share <network-path>\\a.log");
     CHECK(Scrub("share \\\\NAS\\Games\\Jane Roe\\x.pkg: refused") == "share <network-path>\\x.pkg: refused");
 
@@ -648,7 +654,7 @@ void TestTimelineInReport() {
     CHECK(Has(text, "kind=stale-texture key=0x110a5e1400/41 conf=confirmed n=1") && Has(text, "S1 t=3600.0"));
     CHECK(Has(text, "timeline: session 1 completed (turned off)") && Has(text, "timeline: session 2 interrupted") &&
           Has(text, "the last record was cut off"));
-    // The early severe incident survives whole; later ones whole or as their first line; the run's totals stay.
+    // The early severe incident survives whole; later ones whole or as one line; the run's totals stay.
     CHECK(Has(text, "PERFORMANCE INCIDENT BEGIN P1\n") && Has(text, "P1: severe FPS drop at 60.0 s") &&
           Has(text, "Performance incidents this run: 30") && Has(text, "PERFORMANCE STUTTERS last 60 s"));
     CHECK(Has(text, "P30: FPS drop") && Has(text, "performance: 30 incident blocks in the log"));
@@ -671,6 +677,34 @@ void TestTimelineInReport() {
     CHECK(!package->legacy_log_text.empty() && package->legacy_log_text.size() <= kLegacyLogBytes);
     // Nothing is looked for beside the log.
     CHECK(!fs::exists(temp.path / "alienation_001_visual.txt"));
+}
+
+// ALN-5SDHA5: 48 incidents, and the frame of five seconds in one that is short, not severe and in the middle.
+void TestWorstFrameInReport() {
+    TempFolder temp;
+    std::string log = "[run] 2026-11-29T10:00:00\n" + kGameplaySession;
+    for (int i = 1; i <= 48; ++i) {
+        std::string block = IncidentBlock(i, i % 5 == 0, i == 23 ? 0.2 : 2.0 + i % 4, 18);
+        const std::string min_fps = "; min 31.0 FPS (1 s)";
+        const size_t at = block.find(min_fps);
+        CHECK(at != std::string::npos);
+        if (at == std::string::npos) return;
+        block.insert(at + min_fps.size(), ", worst frame " + std::string(i == 23 ? "5045.1" : "88.0") + " ms at guest frame 9");
+        log += block + Filler(4 * 1024);
+    }
+    log += "Performance incidents this run: 48 (9 severe, 39 warnings, 0 stalls)\n" + Filler(150 * 1024);
+    WriteLog(temp.path, LogName(6), log, 5);
+    const auto package = BuildIncidentPackage("Stutter", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
+    CHECK(package.has_value());
+    if (!package) return;
+    const std::string& text = package->Value("log_text");
+    CHECK(text.size() <= kMostLogBytes);
+    CHECK(Has(text, "PERFORMANCE INCIDENT BEGIN P23\n") && Has(text, "P23 during +17.0 s"));
+    CHECK(Has(text, "performance: 48 incident blocks in the log, 2 shown whole, 46 as one line, 0 not listed; "));
+    CHECK(Has(text, "P7: FPS drop at 420.0 s of play, guest frames 1-2; 5.0 s degraded, worst frame 88.0 ms; "
+                    "likely cause: GPU buffer readback waits\n"));
+    const size_t begin = text.find(kPerformanceReportBegin), end = text.find(kPerformanceReportEnd);
+    CHECK(begin < end && end != std::string::npos && end - begin <= kPerformanceReportBytes);
 }
 
 void TestTimelineMissingAndAbsent() {
@@ -721,6 +755,30 @@ void TestTimelineMissingAndAbsent() {
         const std::string text = ComposeReportLog(tail, "", "", crash.performance, no_blocks, kMostLogBytes);
         CHECK(text.ends_with("Error: crash\n"));
     }
+}
+
+// ALN-Q9NHM3: what became of the session's finished missions reaches the report when its lines are long out of the log's end.
+void TestMissionTotalsInReport() {
+    const std::string old_totals = "UNX missions so far: finished 1 (counted 1, accepted without counting 0, lost 0, open 0)\n";
+    const std::string totals = "UNX missions so far: finished 5 (counted 1, accepted without counting 0, lost 4, open 0); submissions 17 "
+                               "(accepted 1, refused 16, unanswered 0); XP counted 210000, not counted 293951216; reasons: counted 1, "
+                               "invalid_xp 16\n";
+    const auto report = [](const std::string& log) {
+        TempFolder temp;
+        WriteLog(temp.path, LogName(6), log, 5);
+        const auto package = BuildIncidentPackage("League", FindGameLogs(temp.path, {})[0], SampleFacts(), {});
+        return package ? package->Value("log_text") : std::string();
+    };
+    const std::string filler = Filler(200 * 1024);
+    const std::string whole = report(kGameplaySession + filler + old_totals + filler + totals + IncidentBlock(1, true, 2.5) + filler + "Error: z\n");
+    CHECK(whole.size() <= kMostLogBytes && whole.ends_with("Error: z\n") && CountOf(whole, totals) == 1);
+    CHECK(whole.find(totals) < whole.find(kPerformanceReportBegin) && !Has(whole, old_totals));
+    const std::string near_end = report(kGameplaySession + filler + old_totals + filler + totals + "Error: z\n");
+    CHECK(CountOf(near_end, totals) == 1 && near_end.ends_with(totals + "Error: z\n") && !Has(near_end, old_totals));
+    CHECK(!Has(report(kGameplaySession + filler + "Error: z\n"), "UNX missions"));
+    const std::string endless = "UNX missions so far: " + std::string(5000, 'x') + "\n";
+    const std::string bounded = report(kGameplaySession + filler + endless + filler + "Error: z\n");
+    CHECK(Has(bounded, "UNX missions so far: xxx") && !Has(bounded, std::string(1100, 'x')) && bounded.size() <= kMostLogBytes);
 }
 
 void TestComposeOrderAndBudget() {
@@ -1193,6 +1251,29 @@ void TestSentReportIsRemembered() {
     const std::string saved = ReadAll(file);
     CHECK(Has(saved, kReceipt) && !Has(saved, "Launcher: shown") && !Has(saved, "account") && !Has(saved, "secret"));
     CHECK(!fs::exists(fs::path(file).concat(".new")));
+}
+
+void TestReportsWithLongPaths() {
+    TempFolder temp;
+    CHECK(long_paths_enable());
+    for (const size_t length : LongPathLengths()) {
+        const LongFolder folder(temp.path, length, std::string("/alienation_001.log").size(), fs::path(u8"com espa\u00e7os"));
+        const fs::path log = WriteLog(folder.path, LogName(1), kGameSession, 1);
+        CHECK(log.native().size() == length);
+        const std::vector<GameLog> logs = FindGameLogs(folder.path, {});
+        CHECK(Names(logs) == std::vector<std::string>{LogName(1)});
+        const auto package = logs.empty() ? std::nullopt : BuildIncidentPackage("Long path", logs[0], SampleFacts(), {});
+        CHECK(package && package->Value("log_text") == kGameSession);
+        const fs::path file = folder.path / kReportHistoryFile;
+        {
+            ReportHistory history(file);
+            history.Load();
+            CHECK(history.Add(Tracked("ALN-AAAAAA", 1000)));
+        }
+        ReportHistory restarted(file);
+        restarted.Load();
+        CHECK(restarted.reports().size() == 1 && !fs::exists(fs::path(file).concat(".new")));
+    }
 }
 
 void TestHistoryIsBounded() {
@@ -2638,12 +2719,34 @@ void TestDamagedHistoryIsKeptByBothLaunchers() {
     CHECK(current.reports().empty() && ReadAll(aside) == damaged);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool performance_report = argc == 2 && std::string_view(argv[1]) == "--performance-report";
+    const bool mission_totals = argc == 2 && std::string_view(argv[1]) == "--mission-totals";
+    const bool long_folders = argc == 2 && std::string_view(argv[1]) == "--long-paths";
+    if (argc > 1 && !performance_report && !mission_totals && !long_folders) {
+        std::printf("usage: %s [--performance-report|--mission-totals|--long-paths]\n", argv[0]);
+        return 2;
+    }
+    if (long_folders) {
+        TestReportsWithLongPaths();
+        std::printf("%d checks, %d failures\n", g_checks, g_failures);
+        return g_failures ? 1 : 0;
+    }
+    TestMissionTotalsInReport();
+    if (mission_totals) {
+        std::printf("%d checks, %d failures\n", g_checks, g_failures);
+        return g_failures ? 1 : 0;
+    }
+    TestTimelineInReport();
+    TestWorstFrameInReport();
+    if (performance_report) {
+        std::printf("%d checks, %d failures\n", g_checks, g_failures);
+        return g_failures ? 1 : 0;
+    }
     TestVisualDiagnosticsKeptInClippedReport();
     TestVisualDiagnosticsAcrossChunksAndScrubbed();
     TestVisualDiagnosticsLimits();
     TestVisualCaptureAndSummaryKept();
-    TestTimelineInReport();
     TestTimelineMissingAndAbsent();
     TestComposeOrderAndBudget();
     TestPadTraceBoundedInReport();
@@ -2680,6 +2783,7 @@ int main() {
     TestResultComesIntoView();
     TestNoQuotaOnThePage();
     TestSentReportIsRemembered();
+    TestReportsWithLongPaths();
     TestHistoryIsBounded();
     TestHistorySaveFailureKeepsThePrevious();
     TestDamagedHistoryIsSetAside();

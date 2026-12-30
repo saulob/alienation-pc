@@ -6,7 +6,8 @@
 #include <string.h>
 
 static int failures;
-#define CHECK(condition) do { if (!(condition)) { printf("FAIL line %d: %s\n", __LINE__, #condition); ++failures; } } while (0)
+static int checks;
+#define CHECK(condition) do { ++checks; if (!(condition)) { printf("FAIL line %d: %s\n", __LINE__, #condition); ++failures; } } while (0)
 
 static ModuleHistory history;
 
@@ -148,6 +149,6 @@ int main(void) {
         printf("%d failure(s)\n", failures);
         return 1;
     }
-    puts("module history tests passed");
+    printf("module history tests: %d checks, 0 failures\n", checks);
     return 0;
 }

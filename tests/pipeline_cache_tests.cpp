@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "common/serdes.h"
+#include "long_folder.h"
 #include "video_core/cache_files.h"
 #include "video_core/cache_request_queue.h"
 #include "video_core/pipeline_cache_policy.h"
@@ -373,6 +374,22 @@ void TestReplacingAFileThatIsOpenForReading() {
     const auto content = ReadAll(file);
     CHECK(written ? content == next : content == Pattern(100, 1));
     CHECK(CountTemps(dir.path) == 0);
+}
+
+void TestFilesWithLongPaths() {
+    TempDir dir{"aln-pipeline-cache-long"};
+    CHECK(long_paths_enable());
+    for (const std::size_t length : LongPathLengths()) {
+        const LongFolder folder(dir.path, length, std::string("/g_0x1.key").size(), fs::path(u8"com espa\u00e7os"));
+        const auto file = folder.path / "g_0x1.key";
+        CHECK(file.native().size() == length);
+        const auto first = Sealed(Pattern(500, 1)), next = Sealed(Pattern(900, 2));
+        CHECK(PipelineCacheFiles::WriteFileAtomically(file, first) && ReadAll(file) == first);
+        CHECK(!PipelineCacheFiles::WriteFileAtomically(file, next, {.write = &WriteHalfThenFail}) && ReadAll(file) == first);
+        CHECK(PipelineCacheFiles::WriteFileAtomically(file, next) && LoadBlob(file) == Pattern(900, 2));
+        std::ofstream(folder.path / "g_0x1.key.4242.7.tmp", std::ios::binary) << "partial";
+        CHECK(PipelineCacheFiles::RemoveLeftoverTemps(folder.path, 0s) == 1 && CountFiles(folder.path) == 1);
+    }
 }
 
 void TestTemporaryFilesAreCleanedAtOpen() {
@@ -1049,8 +1066,13 @@ void TestBinaryCacheFallbacksAreUntouched() {
 
     // A changed Wave64 lowering changes the SPIR-V name before binary lookup, so the old blob
     // (and the pipeline binary keyed from it) is not eligible.
-    CHECK(Count(serialization, "Wave64BinaryRevision(info)") == 2);
-    CHECK(Pos(serialization, "Wave64BinaryRevision(info)") < Pos(serialization, "ShaderBinaryName"));
+    const auto revision = ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_spirv_revision.h");
+    CHECK(Count(revision, "Wave64BinaryRevision(info)") == 1);
+    CHECK(Count(serialization, "WriteWave64Meta(") == 1);
+    CHECK(Count(serialization, "ReadWave64Meta(") == 1);
+    CHECK(Count(ReadSource("gpu/shadps4/video_core/renderer_vulkan/vk_wave64_meta.h"), "Wave64BinaryRevision(info)") == 1);
+    CHECK(Count(serialization, "ShaderBinaryName(") == 1);
+    CHECK(Count(serialization, "ShaderBinaryName(info.pgm_hash, perm_idx, SpirvRevision(info))") == 1);
     CHECK(Count(serialization, "LoadShaderSpirv(") == 5);
     const auto wave64 =
         ReadSource("gpu/shadps4/shader_recompiler/ir/passes/lower_wave64_pass.cpp");
@@ -1648,6 +1670,7 @@ int main() {
     TestFailedWritesKeepThePreviousFile();
     TestSuccessfulWritesReplaceExactly();
     TestReplacingAFileThatIsOpenForReading();
+    TestFilesWithLongPaths();
     TestTemporaryFilesAreCleanedAtOpen();
     TestConcurrentWritersDoNotShareTemporaryFiles();
     TestStoreFilesAreSelectedAndFoldersStay();

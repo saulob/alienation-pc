@@ -13,6 +13,7 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_spirv_revision.h"
 
 namespace Vulkan {
 
@@ -42,8 +43,10 @@ void Pipeline::TraceUse(u64 groups) const {
             AlnVisualDiag::SetCurrentComputeShader(cs);
         }
         if (note) {
-            NoteShaders(PipelineKind::Compute, cs);
-            if (const auto* info = stages[u32(Shader::SwStage::Compute)]; info && info->uses_dma) {
+            const auto* info = stages[u32(Shader::SwStage::Compute)];
+            NoteShaders(PipelineKind::Compute, cs, info ? SpirvRevision(*info) : 0,
+                        info ? u64(info->lane_masks) : 0);
+            if (info && info->uses_dma) {
                 NoteDmaShader(cs);
             }
         }

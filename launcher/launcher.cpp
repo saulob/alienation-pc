@@ -1,3 +1,4 @@
+#include "aln_mouse_binds.h"
 #include "aln_launcher.h"
 #include "startup_phase.h"
 
@@ -50,6 +51,7 @@
 #include "log_scrubber.h"
 #include "options.h"
 #include "package_browser.h"
+#include "paths.h"
 #include "country_flags.h"
 #include "page_icons.h"
 #include "placement.h"
@@ -79,6 +81,8 @@ ImGuiKey ImGui_ImplSDL3_KeyEventToImGuiKey(SDL_Keycode keycode, SDL_Scancode sca
 
 namespace aln {
 namespace {
+
+bool install_failed_in_session = false;
 
 const char* TranslateLauncherText(const char* english) { return Tr(english); }
 
@@ -296,7 +300,8 @@ bool SeparateGameProcess(const AlnLauncherConfig& config, const LauncherSettings
 bool StartGameProcess(const AlnLauncherConfig& config, const LauncherSettings& settings, std::string& error) {
     Log("starting overlay-compatible game process");
     std::vector<std::string> arguments =
-        GameProcessArguments(trg::update::CurrentProcessArguments(), config.log_file ? config.log_file : "");
+        GameProcessArguments(trg::update::CurrentProcessArguments(), config.log_file ? config.log_file : "",
+                             install_failed_in_session);
     const std::vector<std::string> session = SessionCheatArguments(settings);
     arguments.insert(arguments.end(), session.begin(), session.end());
     if (!CreateGameProcess(trg::update::CurrentExecutablePath(), arguments, error)) {
@@ -331,12 +336,14 @@ public:
         aln::launcher::StartupSteps steps(SDL_GetTicks());
         displays_ = ListDisplays();
         steps.Done("displays", SDL_GetTicks());
-        if (!FinishInterruptedRemovals(RootsOf(paths_))) {
+        std::vector<std::filesystem::path> kept;
+        if (!FinishInterruptedRemovals(RootsOf(paths_), SupportedBuilds(), &kept)) {
             Log("an interrupted update removal could not be finished yet");
         }
-        if (!FinishInterruptedInstalls(RootsOf(paths_))) {
+        if (!FinishInterruptedInstalls(RootsOf(paths_), SupportedBuilds(), &kept)) {
             Log("an interrupted game installation could not be put back yet");
         }
+        LogKept(kept);
         steps.Done("removals", SDL_GetTicks());
         placement_ = PlacementTracker(host_.Restored());
         fonts_ = trg::LoadSystemFonts(trg::layout::kTextBody);
@@ -972,6 +979,12 @@ private:
         }
     }
 
+    void LogKept(const std::vector<std::filesystem::path>& kept) {
+        for (const std::filesystem::path& folder : kept) {
+            Log("files that are not the installer's kept in %s", Utf8(folder).c_str());
+        }
+    }
+
     void RemoveUpdates() {
         if (install_.running() || !build_) {
             return;
@@ -984,6 +997,7 @@ private:
         const RemoveAllResult removed = RemoveInstalledUpdatesOf(RootsOf(paths_), title_id);
         Log("remove updates of %s: %zu removed, %zu failed%s%s", title_id.c_str(), removed.removed, removed.failed,
             removed.detail.empty() ? "" : ": ", removed.detail.c_str());
+        LogKept(removed.kept);
         paths_ = ActiveBuildPaths(RootsOf(paths_));
         Recheck();
         if (trophy_page_) {
@@ -992,16 +1006,7 @@ private:
         if (build_) {
             Log("active game build: %s (%s)", build_->label, BuildMetadataText(*build_, alias_).c_str());
         }
-        if (removed.base_missing) {
-            launcher_->SetStatus(Tr("The base game is not ready, so the update was kept. Install the base game with "
-                                    "Reinstall game first."),
-                                 8.0);
-            return;
-        }
-        launcher_->SetStatus(removed.ok() ? Tr("Installed updates removed")
-                                          : Tr("Some installed updates could not be removed. Close anything using the "
-                                               "game files and try again."),
-                             removed.ok() ? 6.0 : 8.0);
+        launcher_->SetStatus(DescribeRemoval(removed), removed.ok() ? 6.0 : 8.0);
     }
 
     static const char* ProvenanceText(InstallProvenance provenance) {
@@ -1093,6 +1098,9 @@ private:
         const std::string name = removed.display_name.empty() ? label : removed.display_name;
         if (removed.ok()) {
             Log("DLC: removed %s", name.c_str());
+            if (!removed.kept.empty()) {
+                Log("DLC: files that were not the package's kept in %s", Utf8(removed.kept.filename()).c_str());
+            }
         } else {
             Log("DLC: could not remove %s: %s", name.c_str(), removed.detail.c_str());
         }
@@ -1156,7 +1164,8 @@ private:
             browser_.Open(paths_.app0.parent_path().parent_path().parent_path());
             return;
         }
-        StartDlcInstall(trg::BrowseForFile(Tr(kInstallDlcTitle), {{Tr("PS4 packages (*.pkg)"), "*.pkg;*.PKG"}}));
+        StartDlcInstall(AcceptAnswer(
+            trg::BrowseForFile(Tr(kInstallDlcTitle), {{Tr("PS4 packages (*.pkg)"), "*.pkg;*.PKG"}}), [this] { RefuseDlcName(); }));
     }
 
     void BrowseAndInstallDlcFolder() {
@@ -1170,7 +1179,22 @@ private:
                           kInstallDlcFolderTitle, "Open the folder with your DLC .pkg files, then select it.");
             return;
         }
-        StartDlcFolderInstall(trg::BrowseForFolder(Tr(kInstallDlcFolderTitle)));
+        StartDlcFolderInstall(AcceptAnswer(trg::BrowseForFolder(Tr(kInstallDlcFolderTitle)), [this] { RefuseDlcName(); }));
+    }
+
+    void RefuseDlcName() {
+        const InstallMessage message = DescribeInstall(InstallStatus::kSourceNameCut);
+        Log("DLC: %s", message.title.c_str());
+        if (dlc_page_) {
+            dlc_page_->SetFeedback({message.title + ". " + message.text, true});
+        }
+    }
+
+    void RefuseName() {
+        const InstallMessage message = DescribeInstall(InstallStatus::kSourceNameCut);
+        Log("game install failed: %s", message.title.c_str());
+        install_failure_ = message.title;
+        install_failure_text_ = message.text;
     }
 
     void StartDlcInstall(const std::string& picked) {
@@ -1257,7 +1281,9 @@ private:
             return;
         }
         if (kind == PackageKind::kUpdate) {
-            StartInstall(trg::BrowseForFile(Tr(kInstallUpdateTitle), {{Tr("PS4 packages (*.pkg)"), "*.pkg;*.PKG"}}), kind);
+            StartInstall(AcceptAnswer(trg::BrowseForFile(Tr(kInstallUpdateTitle), {{Tr("PS4 packages (*.pkg)"), "*.pkg;*.PKG"}}),
+                                      [this] { RefuseName(); }),
+                         kind);
             return;
         }
         SourceChoosers choosers;
@@ -1265,6 +1291,7 @@ private:
             return trg::BrowseForFile(title, filters);
         };
         choosers.folder = [](const std::string& title) { return trg::BrowseForFolder(title); };
+        choosers.name_cut = [this] { RefuseName(); };
         StartInstall(ChooseInstallSource(source, choosers), kind);
     }
 
@@ -1409,6 +1436,7 @@ private:
         if (!outcome->recognition.empty()) {
             Log("%s", outcome->recognition.c_str());
         }
+        LogKept(outcome->kept);
         const bool complete_package_in_the_way = outcome->status == InstallStatus::kActivated ||
                                                  outcome->status == InstallStatus::kAlreadyContainsUpdate ||
                                                  outcome->status == InstallStatus::kCompletePackageNeedsReplace;
@@ -1448,7 +1476,12 @@ private:
         for (const std::string& line : outcome->diagnostics) {
             std::printf("%s\n", line.c_str());
         }
+        for (const std::string& line : outcome->trace) {
+            Log("%s", line.c_str());
+        }
+        Log("install check: data folder %s", DataFolderSummary().c_str());
         Log("game install failed: %s (%s)", message.title.c_str(), outcome->detail.c_str());
+        install_failed_in_session = true;
         // Bug Report reads this session's log from disk: the block must be there, whole, before the page opens.
         std::fflush(stdout);
         install_failure_ = message.title;
@@ -1667,6 +1700,29 @@ private:
         }
     }
 
+    void MouseRows(trg::Ui& ui) {
+        ui.Toggle("Mouse Aiming", "Aim with the mouse cursor while playing with keyboard and mouse.", kMouseEnabledKey,
+                  false, "Off", "On");
+        if (settings_.Get(kMouseEnabledKey, "0") != "1") {
+            return;
+        }
+        std::vector<trg::Option> actions;
+        for (int action = 0; action < ALN_MOUSE_ACTIONS; ++action) {
+            actions.push_back({aln_mouse_action_names[action], aln_mouse_action_labels[action]});
+        }
+        for (int input = 0; input < ALN_MOUSE_INPUTS; ++input) {
+            ui.Combo(aln_mouse_input_labels[input], "The controller button this mouse input presses.",
+                     aln_mouse_input_keys[input], aln_mouse_action_names[aln_mouse_input_defaults[input]], actions);
+        }
+        if (ui.ConfirmRow("Mouse defaults", "Left button shoots (R2), right button is melee (R1), the rest do nothing.",
+                          "Reset to defaults", "Put every mouse button back to its default?", "Reset")) {
+            for (int input = 0; input < ALN_MOUSE_INPUTS; ++input) {
+                settings_.Set(aln_mouse_input_keys[input], aln_mouse_action_names[aln_mouse_input_defaults[input]]);
+            }
+            ui.SetStatus("Mouse buttons reset to defaults.");
+        }
+    }
+
     void PageControls(trg::Ui& ui) {
         ui.Combo("Controller prompts", kControllerPromptsHelp, kControllerPromptsKey, kDefaultControllerPrompts,
                  {{kPromptsPlayStation, "PlayStation (Original)"}, {kPromptsXbox, "Xbox"}});
@@ -1682,6 +1738,9 @@ private:
                           "Reset to defaults", "Put every key back to its default?", "Reset")) {
             ResetKeys(settings_);
             ui.SetStatus("Keys reset to defaults.");
+        }
+        if (ui.Section("Mouse", true)) {
+            MouseRows(ui);
         }
         if (ui.Section("Keyboard controls", true)) {
             ui.Help("Click a key, then press the new one. Esc cancels. A key can be used for more than one control.");
@@ -1964,6 +2023,8 @@ AlnLauncherResult PlayOrExplain(const AlnLauncherConfig& config, const LauncherS
 
 } // namespace
 } // namespace aln
+
+extern "C" int aln_launcher_install_failed(void) { return aln::install_failed_in_session; }
 
 extern "C" AlnLauncherResult aln_launcher_run(const AlnLauncherConfig* config) {
     using namespace aln;

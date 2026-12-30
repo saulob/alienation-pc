@@ -11,6 +11,7 @@
 #include "net/identity.h"
 #include "net/json.h"
 #include "net/online_config.h"
+#include "net/online_version.h"
 #include "net/peer_socket.h"
 
 namespace aln::online {
@@ -22,6 +23,7 @@ struct Settings {
     std::string online_id; // the SceNpId online id the game and other players see
     std::string game;
     std::string build; // "CUSA00062-1.00": only rooms of the same build ever meet
+    net::Simulation simulation;
 };
 
 const Settings& settings();

@@ -122,6 +122,7 @@ static ABI __attribute__((noreturn)) void load_exec(const char *path, char *cons
     if (path) runtime_file_translate(path,host,sizeof(host));
     aln_startup_phase("guest exit requested");
     printf("LoadExec: %s -> %s\n",path ? path : "(null)",host[0] ? host : "(no host file)");
+    runtime_online_leave();
     fflush(NULL);
     runtime_log_mark_clean_exit();
     runtime_log_finalize();
@@ -275,8 +276,7 @@ static Dialog dialogs[]={{"CommonDialog",0,0,0},{"MsgDialog",0,0,0},{"SaveDataDi
 #define DIALOG_NOT_RUNNING ((int32_t)0x80B8000B)
 #define DIALOG_ARG_NULL ((int32_t)0x80B8000D)
 #define DIALOG_NOT_SUPPORTED ((int32_t)0x80B8000F)
-static int common_initialized;
-static ABI int32_t common_init(void) { common_initialized=1; return 0; }
+static ABI int32_t common_init(void) { return 0; }
 static ABI int32_t common_is_used(void) {
     for (size_t i=0;i<sizeof(dialogs)/sizeof(*dialogs);++i) if (dialogs[i].status==DIALOG_RUNNING) return 1;
     return 0;

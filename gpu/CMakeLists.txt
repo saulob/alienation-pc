@@ -160,3 +160,44 @@ else()
     find_package(Threads REQUIRED)
     target_link_libraries(alngpu PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 endif()
+
+# Compiles the window-side files of mouse aiming with the video core's own flags, without linking the video core
+# (tools/test.ps1, aln-mouse-aim-tests).
+add_library(aln-mouse-aim-units OBJECT EXCLUDE_FROM_ALL shim/window.cpp shim/alngpu.cpp shim/aln_options_menu.cpp)
+foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES CXX_STANDARD
+        CXX_STANDARD_REQUIRED CXX_EXTENSIONS)
+    get_target_property(value alngpu ${property})
+    if(NOT value STREQUAL "value-NOTFOUND")
+        set_property(TARGET aln-mouse-aim-units PROPERTY ${property} "${value}")
+    endif()
+endforeach()
+add_dependencies(aln-mouse-aim-units host_shaders)
+
+# The mouse, the keyboard and virtual controllers through the real window, F1 menu and pad code (switched copies), on SDL's
+# dummy video driver and Dear ImGui without a renderer: no window on screen, no device, no game (tools/test.ps1).
+set(MOUSE_INPUT_COPIES ${CMAKE_BINARY_DIR}/generated/mouse_input)
+set(MOUSE_INPUT_SOURCES gpu/shim/sdl_window.h gpu/shim/aln_mouse_input.h gpu/shim/window.cpp gpu/shim/aln_overlay.cpp
+    gpu/shim/aln_options_menu.cpp src/runtime_pad.c)
+list(TRANSFORM MOUSE_INPUT_SOURCES REPLACE "^.*/" "${MOUSE_INPUT_COPIES}/" OUTPUT_VARIABLE MOUSE_INPUT_GENERATED)
+list(TRANSFORM MOUSE_INPUT_SOURCES PREPEND ${CMAKE_SOURCE_DIR}/)
+add_custom_command(OUTPUT ${MOUSE_INPUT_GENERATED}
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${MOUSE_INPUT_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/mouse_input_mutants.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/tests/mouse_input_mutants.cmake ${CMAKE_SOURCE_DIR}/tests/switches.cmake
+            ${CMAKE_SOURCE_DIR}/tests/mutants.cmake ${MOUSE_INPUT_SOURCES}
+    COMMENT "Generating the mouse input counter-proofs"
+    VERBATIM)
+add_executable(aln-mouse-input-tests EXCLUDE_FROM_ALL ../tests/mouse_input_tests.cpp ${MOUSE_INPUT_GENERATED}
+    shim/aln_settings.cpp shim/aln_png.cpp ../src/runtime_users.c ../src/runtime_cheats.cpp ../launcher/exit_game_script.c
+    third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
+    third_party/imgui/imgui_widgets.cpp)
+target_include_directories(aln-mouse-input-tests PRIVATE ${MOUSE_INPUT_COPIES} ../tests ../launcher
+    $<TARGET_PROPERTY:alngpu,INCLUDE_DIRECTORIES>)
+target_compile_definitions(aln-mouse-input-tests PRIVATE $<TARGET_PROPERTY:alngpu,COMPILE_DEFINITIONS>
+    IMGUI_ENABLE_TEST_ENGINE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+get_target_property(MOUSE_INPUT_OPTIONS alngpu COMPILE_OPTIONS)
+target_compile_options(aln-mouse-input-tests PRIVATE ${MOUSE_INPUT_OPTIONS})
+target_link_libraries(aln-mouse-input-tests PRIVATE aln_ui_text aln_keys SDL3::SDL3 PNG::PNG ZLIB::ZLIB fmt::fmt Boost::headers magic_enum
+    tsl::robin_map Vulkan::Headers VulkanMemoryAllocator PkgConfig::XXHASH $<IF:$<BOOL:${WIN32}>,-pthread,Threads::Threads>)
+set_target_properties(aln-mouse-input-tests PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+add_dependencies(aln-mouse-input-tests host_shaders)

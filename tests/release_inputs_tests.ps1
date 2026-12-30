@@ -69,11 +69,42 @@ try {
     Check ($build -match 'not the reviewed \$RUNTIME_SHA256') 'a runtime built or given with another hash is refused'
     Check ($build -match 'ALN_APPIMAGE_RUNTIME' -and $build -notmatch 'TSR_|DCP_|OSL_') 'the build script takes the reviewed runtime through ALN_APPIMAGE_RUNTIME only'
     $package = Read-Source 'tools\package-linux.sh'
-    Check ($package -match '(?s)--runtime-file "\$runtime".*--check "\$dist/\$name\.AppImage\.new"\s+verify_embedded_runtime "\$dist/\$name\.AppImage\.new" "\$runtime"') 'the written AppImage is checked against the pinned runtime file'
+    Check ($package -match '(?s)--runtime-file "\$runtime".*--check "\$dist/\$name\.AppImage\.new"\s+verify_embedded_runtime "\$dist/\$name\.AppImage\.new"' -and $package -match 's/\^RUNTIME_SHA256=//p') 'the written AppImage is checked against the pinned runtime'
     Check ($package -match '\.digest_md5' -and $package -match '\.upd_info' -and $package -match '\.sha256_sig' -and $package -match '\.sig_key') 'only the sections appimagetool fills may differ'
     foreach ($file in 'tools\package-linux.sh', 'tools\package-release-linux.sh') {
         Check ((Read-Source $file) -match "--exclude '/cache'|\|cache\|") "$file keeps cache\ out of the mirror and the package"
     }
+
+    # The scripts and texts of the game only fit their blocks packed by zlib itself, not by the system's replacement of it.
+    $parts = @(
+        @{ File = 'CMakeLists.txt'; Text = 'find_library(ALN_STATIC_ZLIB NAMES libz.a REQUIRED)' }
+        @{ File = 'CMakeLists.txt'; Text = 'set(ZLIB_LIBRARY "${ALN_STATIC_ZLIB}")' }
+        @{ File = 'CMakeLists.txt'; Text = 'set(ZLIB_LIBRARY_RELEASE "${ALN_STATIC_ZLIB}")' }
+        @{ File = 'CMakeLists.txt'; Text = 'add_link_options("LINKER:--exclude-libs,libz.a")' }
+        @{ File = 'tools\package-linux.sh'; Text = "grep -q '(NEEDED).*\[libz\.so' <<<`"`$dynamic`" && problem" }
+        @{ File = 'tools\package-linux.sh'; Text = '$8 == "deflate"' }
+        @{ File = 'tools\package-linux.sh'; Text = '/usr/share/doc/zlib1g-dev/copyright' }
+    )
+    function Get-ZlibProblem([hashtable]$Sources) {
+        $before = $Sources['CMakeLists.txt'].IndexOf('add_subdirectory(gpu)')
+        foreach ($part in $parts) {
+            $at = $Sources[$part.File].IndexOf($part.Text)
+            if ($at -lt 0) { return "missing: $($part.Text)" }
+            if ($part.File -eq 'CMakeLists.txt' -and $at -gt $before) { return "too late: $($part.Text)" }
+        }
+        return ''
+    }
+    $sources = @{ 'CMakeLists.txt' = Read-Source 'CMakeLists.txt'; 'tools\package-linux.sh' = $package }
+    $problem = Get-ZlibProblem $sources
+    Check ($problem -eq '') "the Linux program brings its own zlib: $problem"
+    foreach ($part in $parts) {
+        $changed = $sources.Clone()
+        $changed[$part.File] = $changed[$part.File].Replace($part.Text, '')
+        Check ((Get-ZlibProblem $changed) -eq "missing: $($part.Text)") "a build without it is noticed: $($part.Text)"
+    }
+    $changed = $sources.Clone()
+    $changed['CMakeLists.txt'] = "add_subdirectory(gpu)`n" + $changed['CMakeLists.txt']
+    Check ((Get-ZlibProblem $changed) -like 'too late: *') 'a library chosen after the parts that link it is noticed'
 } finally {
     Remove-TestTempDirectory $fixture
 }

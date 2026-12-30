@@ -15,10 +15,12 @@ using namespace aln::rankings;
 
 namespace {
 
+int g_checks = 0;
 int g_failures = 0;
 
 #define CHECK(cond)                                             \
     do {                                                        \
+        ++g_checks;                                             \
         if (!(cond)) {                                          \
             std::printf("FAIL line %d: %s\n", __LINE__, #cond); \
             ++g_failures;                                       \
@@ -179,12 +181,23 @@ void Leagues() {
     CHECK(std::string(ZoneLabel(Zone::kPromote)) == "Promotion" && std::string(ZoneLabel(Zone::kRemain)) == "Staying" &&
           std::string(ZoneLabel(Zone::kDemote)) == "Relegation");
 
+    // ALN-B2J5JN: whole sums above 31 bits, a sum an older lobby cut, and words that belong to no such score.
+    const std::optional<LeagueState> large = ParseLeague(J(R"({"current":{"id":7,"tier_index":1,"starts_at":"2026-11-30T00:00:00Z",
+        "end_time":"2026-12-07T00:00:00Z","members_promote":[{"id":1,"user_id":"A","country":0,"score":2147483647,"score_high_bits":1,"score_low_bits":678625395}],
+        "members_remain":[{"id":2,"user_id":"B","country":0,"score":2147483647},{"id":3,"user_id":"C","country":0,"score":900,"score_high_bits":9,"score_low_bits":9}],
+        "members_demote":[{"id":4,"user_id":"D","country":0,"score":2147483647,"score_high_bits":2097151,"score_low_bits":4294967295}]},"concluded":[]})"));
+    CHECK(large && large->current && large->current->members.size() == 4);
+    if (large && large->current && large->current->members.size() == 4) {
+        const auto& rows = large->current->members;
+        CHECK(rows[0].score == 4973592691 && rows[1].score == 2147483647 && rows[2].score == 900 && rows[3].score == 9007199254740991);
+        CHECK(FormatNumber(rows[0].score) == "4,973,592,691" && FormatNumber(rows[3].score) == "9,007,199,254,740,991");
+    }
+
     const std::optional<LeagueState> none = ParseLeague(J(R"({"concluded":[]})"));
     CHECK(none && !none->current && none->concluded == 0);
     CHECK(!ParseLeague(J("{}")) && !ParseLeague(J(R"({"concluded":[],"current":{"tier_index":1}})")));
     CHECK(!ParseLeague(J(R"({"concluded":[],"current":{"tier_index":1,"end_time":"2026-12-07T00:00:00Z","members_promote":[]}})")));
 
-    // The game names nine tiers TIER0..TIER8 and no division names.
     CHECK(TierLabel(0) == "Tier 0" && TierLabel(8) == "Tier 8" && TierLabel(-2) == "Tier 0");
     const char* const bronze[] = {"Bronze", "Silver", "Gold", "Platinum", "Diamond", "Warrior", "Expert", "Master", "Elite"};
     const char* const recruit[] = {"Recruit", "Trainee", "Grunt", "Fighter", "Soldier", "Warrior", "Expert", "Master", "Elite"};
@@ -192,7 +205,7 @@ void Leagues() {
         CHECK(LeagueTierName("CUSA00062-1.06", tier) == bronze[tier]);
         CHECK(LeagueTierName("CUSA04430-1.00", tier) == recruit[tier]);
         CHECK(TierTitle(tier, "CUSA00062-1.06") == std::string(bronze[tier]) + " League");
-        CHECK(LeagueTierName("CUSA00062-1.00", tier).empty() && TierLabel(tier, "CUSA00062-1.00") == "Tier " + std::to_string(tier));
+        CHECK(LeagueTierName("CUSA00062-1.00", tier) == bronze[tier] && TierLabel(tier, "CUSA00062-1.00") == bronze[tier]);
     }
     CHECK(LeagueTierName("CUSA00062-1.06", 9).empty() && LeagueTierName("CUSA00062-1.06", -1).empty() && LeagueTierName("", 0).empty());
     CHECK(TierTitle(0, "CUSA00062-1.06") == "Bronze League" && TierTitle(0) == "Tier 0");
@@ -396,6 +409,6 @@ int main() {
     Cache();
     RefreshStatus();
     Presentation();
-    std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "rankings tests OK", g_failures);
+    std::printf("%s (%d checks, %d failures)\n", g_failures ? "FAILED" : "rankings tests OK", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

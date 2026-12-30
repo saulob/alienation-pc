@@ -15,9 +15,11 @@
 namespace {
 
 int g_failures = 0;
+int g_checks = 0;
 
 #define CHECK(cond)                                                      \
     do {                                                                 \
+        ++g_checks;                                                      \
         if (!(cond)) {                                                   \
             std::printf("FAIL line %d: %s\n", __LINE__, #cond);          \
             ++g_failures;                                                \
@@ -324,6 +326,6 @@ int main() {
         std::printf("%d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("sdl compat tests passed\n");
+    std::printf("sdl compat tests: %d checks, 0 failures\n", g_checks);
     return 0;
 }

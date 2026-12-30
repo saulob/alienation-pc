@@ -10,6 +10,7 @@
 #include "runtime_online.h"
 #include "runtime_unx.h"
 #include "score/np_score.h"
+#include "unx/mission_clock.h"
 
 namespace aln::online {
 namespace {
@@ -23,6 +24,10 @@ score::NpScore& Engine() {
             net::Json reply;
             std::string code;
             const std::string req = request["req"].as_string();
+            if (req == "score.record") {
+                if (const std::string character = unx_character(); !character.empty()) body.set("character", character);
+                unx::GameMission().Tell(body, unx::GameMission().began());
+            }
             if (!lobby_call("unx.request", std::move(body), &reply, &code, kScoreTimeoutMs)) {
                 std::printf("NpScore: %s failed (%s)\n", req.c_str(), code.empty() ? "no answer" : code.c_str());
                 return false;

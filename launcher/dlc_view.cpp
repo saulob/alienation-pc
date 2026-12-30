@@ -6,6 +6,7 @@
 #include <unordered_set>
 
 #include "addon_install.h"
+#include "utf8.h"
 
 namespace aln {
 namespace {
@@ -275,7 +276,7 @@ DlcFeedback FormatDlcBatchFeedback(const DlcBatchResult& batch) {
 DlcFeedback FormatDlcRemoveFeedback(const AddonRemoveResult& result) {
     const std::string name = result.display_name.empty() ? result.label : result.display_name;
     if (result.ok()) {
-        return {"Removed " + name, false};
+        return {"Removed " + name + (result.kept.empty() ? "" : ", other files kept in " + Utf8(result.kept.filename())), false};
     }
     if (result.status == AddonRemoveStatus::kGameRunning) {
         return {"Close the game before removing DLC.", true};
@@ -291,7 +292,7 @@ DlcFeedback FormatDlcRemoveAllFeedback(const AddonRemoveAllResult& result) {
         if (result.removed == 0) {
             return {};
         }
-        return {"Removed " + PluralPackages(result.removed), false};
+        return {"Removed " + PluralPackages(result.removed) + (result.kept ? ", other files kept, see log" : ""), false};
     }
     if (result.removed == 0) {
         return {"Could not remove " + std::to_string(result.failed) + " DLC, see log", true};

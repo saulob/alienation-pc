@@ -10,10 +10,13 @@
 
 #include <zlib.h>
 
+#include "build_parity_script.h"
 #include "exit_game_script.h"
+#include "league_row_script.h"
 #include "online_status_script.h"
 #include "room_leave_script.h"
 #include "runtime.h"
+#include "script_copies.h"
 #include "script_hook.h"
 #include "store_shortcut_script.h"
 #include "ultrawide_script.h"
@@ -74,6 +77,12 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         if (wanted & ALN_SCRIPT_UNX_EVENT) SetDetail(out->unx_event, sizeof(out->unx_event), why);
         if (wanted & ALN_SCRIPT_ROOM_LEAVE) SetDetail(out->room_leave, sizeof(out->room_leave), why);
         if (wanted & ALN_SCRIPT_STALE_MISSIONS) SetDetail(out->stale_missions, sizeof(out->stale_missions), why);
+        if (wanted & ALN_SCRIPT_LEAGUE_ROW) SetDetail(out->league_row, sizeof(out->league_row), why);
+        if (wanted & ALN_SCRIPT_LEAGUES) SetDetail(out->leagues, sizeof(out->leagues), why);
+        if (wanted & ALN_SCRIPT_OFFICIAL_FIXES) SetDetail(out->official_fixes, sizeof(out->official_fixes), why);
+        if (wanted & ALN_SCRIPT_DIFFICULTIES) SetDetail(out->difficulties, sizeof(out->difficulties), why);
+        if (wanted & ALN_SCRIPT_STATUS) SetDetail(out->status, sizeof(out->status), why);
+        if (wanted & ALN_SCRIPT_SQUADS) SetDetail(out->squads, sizeof(out->squads), why);
         if (wanted & ALN_SCRIPT_INVASION) SetDetail(out->invasion, sizeof(out->invasion), why);
         if (wanted & ALN_SCRIPT_HOSTING) SetDetail(out->hosting, sizeof(out->hosting), why);
         script_traps_reset();
@@ -104,7 +113,8 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         return fail("bytecode identity mismatch");
 
     std::vector<unsigned char> bytecode(site->dsize + exit_game_script_extra(site) + online_status_script_extra() +
-                                        room_leave_script_extra() + stale_missions_script_extra());
+                                        room_leave_script_extra() + stale_missions_script_extra() +
+                                        league_row_script_extra() + PARITY_GROUPS * build_parity_script_extra());
     uLongf inflated = site->dsize;
     if (uncompress(bytecode.data(), &inflated, compressed.data(), static_cast<uLong>(compressed.size())) != Z_OK ||
         inflated != site->dsize)
@@ -135,6 +145,12 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         if (verified) cheat_sites |= verified;
         else SetDetail(out->hosting, sizeof(out->hosting), hosting ? why : "no hosting site in this build");
     }
+    if (wanted & ALN_SCRIPT_AIM) {
+        const unsigned aim = script_build_aim(script_build);
+        if (aim) cheat_sites |= script_sites_verify(bytecode.data(), site->dsize, script_build, aim, &why);
+    }
+    if (wanted & ALN_SCRIPT_MISSION)
+        cheat_sites |= script_sites_verify(bytecode.data(), site->dsize, script_build, script_build_mission(script_build), &why);
     if (wanted & ALN_SCRIPT_ULTRAWIDE) {
         if (ultrawide_script_patch(bytecode.data(), site->dsize, build_key, &why)) applied |= ALN_SCRIPT_ULTRAWIDE;
         else SetDetail(out->ultrawide, sizeof(out->ultrawide), why);
@@ -169,13 +185,34 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         if (patched) size = patched, applied |= ALN_SCRIPT_STALE_MISSIONS;
         else SetDetail(out->stale_missions, sizeof(out->stale_missions), why);
     }
+    if (wanted & ALN_SCRIPT_LEAGUE_ROW) {
+        const size_t patched = league_row_script_patch(bytecode.data(), size, bytecode.size(), build_key, &why);
+        if (patched) size = patched, applied |= ALN_SCRIPT_LEAGUE_ROW;
+        else SetDetail(out->league_row, sizeof(out->league_row), why);
+    }
+    const auto complete = [&](int flag, ParityGroup group, char (&detail)[160], const char *done) {
+        if (!(wanted & flag)) return;
+        size_t edits = 0;
+        build_parity_script_edits(build_key, group, &edits);
+        const size_t patched = build_parity_script_patch(bytecode.data(), size, bytecode.size(), build_key, group, &why);
+        if (patched) size = patched, applied |= flag;
+        SetDetail(detail, sizeof(detail), !patched ? why : edits ? done : "this build has them itself");
+    };
+    complete(ALN_SCRIPT_LEAGUES, PARITY_LEAGUES, out->leagues, "switched on in this build");
+    complete(ALN_SCRIPT_OFFICIAL_FIXES, PARITY_OFFICIAL_FIXES, out->official_fixes, build_parity_wants(build_key, PARITY_DIFFICULTIES) ? "values and checks of the later updates" : "XP of heroes from the older builds");
+    complete(ALN_SCRIPT_DIFFICULTIES, PARITY_DIFFICULTIES, out->difficulties, "six, unlocked as in 1.06");
+    complete(ALN_SCRIPT_STATUS, PARITY_STATUS, out->status, "kills, shots and accuracy, as in the later updates");
+    const size_t before_squads = size;
+    complete(ALN_SCRIPT_SQUADS, PARITY_SQUADS, out->squads, "made on the BATTLES screen without a mission");
     if (wanted & ALN_SCRIPT_UNX_EVENT) {
         if (unx_assignments_event_patch(bytecode.data(), site->dsize, build_key, &why)) applied |= ALN_SCRIPT_UNX_EVENT;
         else SetDetail(out->unx_event, sizeof(out->unx_event), why);
     }
     if (cheat_sites) {
         const unsigned trapped = script_sites_apply(bytecode.data(), size, script_build, cheat_sites);
-        out->cheat_mask = trapped & ~(SCRIPT_INVASION_BIT | SCRIPT_HOSTING_BIT | SCRIPT_UNX_DIAG_BIT);
+        out->cheat_mask = trapped & ~(SCRIPT_INVASION_BIT | SCRIPT_HOSTING_BIT | SCRIPT_UNX_DIAG_BIT | SCRIPT_AIM_BIT | SCRIPT_MISSION_BIT);
+        if (trapped & SCRIPT_AIM_BIT) applied |= ALN_SCRIPT_AIM;
+        if (trapped & SCRIPT_MISSION_BIT) applied |= ALN_SCRIPT_MISSION;
         if (out->cheat_mask) applied |= ALN_SCRIPT_CHEATS;
         else if (wanted & ALN_SCRIPT_CHEATS) SetDetail(out->cheats, sizeof(out->cheats), "a site changed after the other script patches");
         if (trapped & SCRIPT_INVASION_BIT) {
@@ -192,7 +229,9 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         }
         if (trapped & SCRIPT_HOSTING_BIT) {
             applied |= ALN_SCRIPT_HOSTING;
-            SetDetail(out->hosting, sizeof(out->hosting), "the mission screen's saved options are trapped");
+            const bool own_squads = size == before_squads || script_squad_sites_add(bytecode.data(), size, script_build, before_squads);
+            SetDetail(out->hosting, sizeof(out->hosting), std::string("the mission screen's saved options are trapped") +
+                                                              (own_squads ? "" : "; squads made on the BATTLES screen follow the game's own"));
         } else if (cheat_sites & SCRIPT_HOSTING_BIT) {
             SetDetail(out->hosting, sizeof(out->hosting), "the site changed after the other script patches");
         }
@@ -203,6 +242,10 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
     Storage storage;
     const uint64_t capacity = static_cast<uint64_t>(site->units) * kUnit - EXIT_GAME_BLOCK_HEADER;
     if (!Deflate(bytecode, storage.payload)) return fail("the patched bytecode does not deflate");
+    if (storage.payload.size() > capacity) {
+        if (!script_copies_share(bytecode.data(), size, build_key, &why)) return fail(why);
+        if (!Deflate(bytecode, storage.payload)) return fail("the patched bytecode does not deflate");
+    }
     if (storage.payload.size() > capacity) return fail("the patched bytecode does not fit its block");
     storage.zsize = static_cast<uint32_t>(storage.payload.size());
     storage.dsize = static_cast<uint32_t>(size);
@@ -236,5 +279,7 @@ extern "C" void aln_script_stream_install(const char *app0, const char *build_ke
         SetDetail(out->room_leave, sizeof(out->room_leave), "a squad host republishes its squad's description when a member leaves");
     if (applied & ALN_SCRIPT_STALE_MISSIONS)
         SetDetail(out->stale_missions, sizeof(out->stale_missions), "a lost server connection takes its listed missions with it");
+    if (applied & ALN_SCRIPT_LEAGUE_ROW)
+        SetDetail(out->league_row, sizeof(out->league_row), "the XP of a row keeps to its place, also while it counts up");
     if (applied & ALN_SCRIPT_ULTRAWIDE) SetDetail(out->ultrawide, sizeof(out->ultrawide), "videos and world maps keep the retail Background box; pause covers span the frame");
 }

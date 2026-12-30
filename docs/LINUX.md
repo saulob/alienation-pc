@@ -25,6 +25,9 @@ under SteamOS; it has not been tested on Steam Deck hardware.
 | No Clip | SUPPORTED | SUPPORTED | SUPPORTED | all | the same script traps and pad layer; manual ground reset (LB + RB or Home) headless-verified on every platform; crossing confirmed in game on Windows CUSA00062 1.06 only |
 | Stealth Mode | SUPPORTED | SUPPORTED | SUPPORTED | all | the same script traps; CUSA00062 1.06 confirmed in game on Windows, 1.00 and ASIA/KR headless only |
 | Unlock UNX Assignments Early | SUPPORTED | SUPPORTED | SUPPORTED | all | the same script patch |
+| Leagues | SUPPORTED | SUPPORTED | SUPPORTED | all | the same script patch and the same leagues |
+| Official fixes | SUPPORTED | SUPPORTED | SUPPORTED | all | the same script patch |
+| Difficulty levels | SUPPORTED | SUPPORTED | SUPPORTED | all | the same script and menu layout patches |
 | Options menu controller shortcut | SUPPORTED | SUPPORTED | SUPPORTED | all | the same SDL controller layer |
 | Complete package form | SUPPORTED | SUPPORTED | SUPPORTED | all | runs as CUSA00062 1.06; an update over it is refused |
 | Online Play | SUPPORTED | SUPPORTED | SUPPORTED | all | one lobby protocol and online version on every platform |
@@ -84,6 +87,8 @@ and Linux players of the same build play together.
 | Videos | FFmpeg built by `tools/build-ffmpeg.sh` from `gpu/ffmpeg.txt`, the same LGPL configuration as on Windows. |
 | Logs | `src/runtime_log_posix.c`: `logs/alienation_NNN.log`, echoed to the console. |
 | Data folder | Beside the AppImage file (`$APPIMAGE`); `ALN_PORTABLE_DIR` overrides; when that folder is read-only, `$XDG_DATA_HOME/AlienationPC` (`~/.local/share/AlienationPC`). Never inside the AppImage, whose mount is read-only. Game, saves, settings, logs and shader cache all live there, so they survive updates. |
+| Linked folders | On Bazzite and other Fedora Atomic systems `/home` is a link to `/var/home`. The port finds its data folder and the package or folder you select behind such links and works with the real location, so both names are the same place; this includes the data folder RecompLauncher gives the port, under which the PKG or extracted game it hands over is installed. The selected package or folder must not be a link itself, and neither may the port's `game` folder or anything in it. To keep the game on another drive, keep the AppImage there, or start it with `ALN_PORTABLE_DIR` set to a folder on that drive (it then holds saves and settings too); a drive mounted at `game` itself also works. |
+| Mounted folders | A package or folder behind a bind mount installs like any other, unless it really lies in the port's own game folders. Nothing is replaced or removed while something is mounted inside an installed version's or add-on's folder. |
 | File chooser | `zenity` or `kdialog` when installed, otherwise the launcher's own chooser (mouse, keyboard and controller). `ALN_FILE_CHOOSER=builtin` or `native` forces one. |
 | Open folder | `xdg-open`. |
 | Show the launcher | `--launcher` (or the desktop entry's **Show launcher** action). Holding Shift at start works only on an X11 desktop: Wayland and Gamescope do not report keys to a program without focus. |
@@ -93,14 +98,21 @@ and Linux players of the same build play together.
 ## Frame rate, Gamescope and the Steam Deck
 
 The Frame rate setting works the same on both platforms. 30 FPS (Original, the default) keeps the
-original timing: 30 FPS in gameplay and 60 in menus. 60 FPS runs gameplay at 60. 90 to 240 and Unlimited
-also run gameplay at 60 and show the latest game frame again between new ones (repeated frames, no interpolation). A
-host that cannot keep the gameplay rate plays in slow motion, as the game never catches up; on a Steam Deck keep
-30 FPS (Original). The Vulkan presenter repeats frames, on Linux as on Windows.
+original 30 FPS in gameplay and runs menus and loading screens at 30 too. 60 FPS runs both at 60. 90 to 240 and
+Unlimited also run the game at 60 and show the latest game frame again between new ones (repeated frames, no
+interpolation). The game keeps its normal speed down to about 15 FPS (about 10 with 30 FPS, Original) by running up to
+three more of its own steps in a late frame, as long as the processor has time for them. The Vulkan presenter repeats frames, on Linux as on Windows.
+
+On a Steam Deck keep 30 FPS (Original): it asks the least of the processor and graphics chip. Frame generation such as
+lsfg-vk counts its generated frames against the limit it runs under, so a limit of 60 with 2x generation shows 30 new
+frames a second: all that 30 FPS (Original) makes, menus included. With 60 FPS, or with 3x, the frames beyond the limit
+are made and not shown. Generated frames never change the game's speed by themselves. When the game makes fewer frames
+than its setting, the log names the likely reason once a minute (`Frame limit: ... likely ...`).
 
 Under Gamescope (Steam Deck Gaming Mode, detected by `GAMESCOPE_WAYLAND_DISPLAY`) the swapchain asks for the surface's
-minimum image count and a guest flip waits until the presenter has taken the previous frame, which keeps a Steam frame
-limit from queueing frames (`tests/present_tests.cpp`). Gamescope paces presentation itself, so VSync Off and Frame rate
+minimum image count. On every system a new frame takes the place of one the presenter has not taken yet, so a Steam frame
+limit, a frame generation layer or a display slower than the game shows fewer frames, without a queue and without slowing
+the game down (`tests/issue5_pipeline.h`). Gamescope paces presentation itself, so VSync Off and Frame rate
 settings above the display's refresh may not show there. Gamescope shows the game full screen; display mode and
 monitor selection have no effect in Gaming Mode.
 
@@ -129,10 +141,17 @@ programs the launcher starts (`zenity`, `xdg-open`, `curl`) are not affected. gl
 libraries come from the system; the Vulkan loader must support Vulkan 1.3. `libstdc++` and `libgcc_s` are carried in
 `usr/lib/compat` and used by `AppRun` only when the system's are older than the build needs.
 
+zlib is linked into the program (`libz.a` of `zlib1g-dev`), not taken from the system. The changed scripts and texts are packed
+again at each start and must fit the game's own blocks, and a system whose `libz.so.1` is another implementation, such as
+zlib-ng, packs them to another size. `tools/package-linux.sh` refuses a program that needs the system's libz or gives its own
+to other libraries.
+
 The AppImage needs glibc 2.31 (Ubuntu 20.04) or newer. `tools/package-linux.sh` refuses to package on a system with a
 newer glibc, reads the version needs of every ELF file in the AppDir (found by content) and stops if any needs more
 than 2.31 or if the package carries a part of glibc. It also stops on game data, user data, logs, debug files, local
-paths, `DEBUG_SAULO`, a GPL FFmpeg, an invalid desktop entry or AppStream file, or an unresolved library.
+paths, `DEBUG_SAULO`, a GPL FFmpeg, an invalid desktop entry or AppStream file, or an unresolved library. Only the files of
+its own list may be in the AppDir: any other file, a link, a program among the texts, unsafe permissions, a secret, or a
+library that `SYSTEM-PACKAGES.txt` does not name also stops it.
 
 ### FUSE and the AppImage runtime
 
@@ -151,17 +170,27 @@ The released upstream runtime stops when FUSE fails, so the project builds its o
 - `patches/appimage-runtime/0001-extract-and-run-when-fuse-fails.patch` adds the fallback, gives each run its own
   extraction folder and fixes the cleanup.
 - `tools/build-appimage-runtime.sh` fetches the pinned commit, applies the patch, builds it in the pinned Alpine chroot
-  and refuses a result that does not match the pinned SHA-256; it rebuilds only when the pins, the patches or the script
-  change (a fingerprint stamp). `--check FILE` verifies a runtime or a finished AppImage, and `tools/package-linux.sh`
-  checks the written AppImage with it.
+  and refuses a result that does not match the pinned SHA-256. It takes an existing copy of the reviewed file first and
+  does nothing while the installed runtime matches the pins and the patches. `--check FILE` verifies a runtime or a
+  finished AppImage, and `tools/package-linux.sh` checks the written AppImage with it.
 - The reviewed runtime has SHA-256 `9e458da0…4ab8`, the same file Dragon's Crown Pro, Odin Sphere and 13 Sentinels pin.
   The chroot build resolves Alpine packages when it runs, so it stops reproducing that file once they move on (a newer
   `zlib` alone gives another binary of the same size); a rebuilt result is therefore never a reason to change the pin.
-  `ALN_APPIMAGE_RUNTIME=FILE` makes the build script use an existing copy, and only if its SHA-256 is the pinned one.
-  `tools/package-release.ps1` keeps that copy in the ignored `cache/appimage-runtime/runtime-x86_64`, copies it from a
-  WSL packaging cache (`tools/import-appimage-runtime.sh`) when missing and deletes any file with another hash.
-  `tools/package-linux.sh` then checks that the bytes in front of the written AppImage's file system equal the pinned
-  runtime, apart from the sections `appimagetool` fills (`.digest_md5`, `.upd_info`, `.sha256_sig`, `.sig_key`).
+- Where a runtime may come from, in order: `ALN_APPIMAGE_RUNTIME=FILE`, the UbuntuBuild runtime store
+  (`$UB_RUNTIME_STORE`), a new build. `tools/package-release.ps1` keeps a copy in the ignored
+  `cache/appimage-runtime/runtime-x86_64` and hands it over; when it is missing or damaged it asks
+  `tools/import-appimage-runtime.sh` for one from that store or a WSL packaging cache of this project or a sibling port.
+- `tools/package-linux.sh` then checks that the bytes in front of the written AppImage's file system have the pinned
+  SHA-256 once the sections `appimagetool` fills (`.digest_md5`, `.upd_info`, `.sha256_sig`, `.sig_key`) are zero again.
+
+What makes a runtime acceptable is the same for every source, in the Linux scripts and on Windows:
+
+| | Rule |
+| --- | --- |
+| SHA-256 | Mandatory. It must be `RUNTIME_SHA256` of `patches/appimage-runtime/baseline.env`, the only authority: a hash given by a cache, a manifest or an argument is never trusted instead. |
+| Manifest (`runtime.manifest` in the store, `<file>.manifest` elsewhere) | Records the origin: upstream, tag, commit, patches, Alpine root and the packages of the build. It may be missing, because the reviewed SHA-256 already identifies the file; the scripts then say so. One that names other pins is an inconsistency, and that copy is not used. |
+
+A refused, damaged or interrupted copy never replaces a valid runtime.
 
 ### Updates
 
@@ -190,27 +219,90 @@ adding `data/Alienation_PC` with that URL as its only line, made by hand after t
 
 ## Building
 
-Releases are built on Ubuntu 20.04. `packaging/linux/ci-deps.sh` prepares a clean 20.04 system as root: Clang 20,
-the GCC 14 C++ library, CMake, nasm and the distribution's development packages, plus what 20.04 lacks or ships too old,
-built into `/usr/local` from pinned, checked sources (Vulkan headers, VMA, glslang, Boost headers, fmt, Zydis, xxHash,
-robin-map, OpenSSL 3.5, SDL3 and FFmpeg).
+Releases are built on Ubuntu 20.04, whose glibc 2.31 is the oldest the AppImage runs on: in the shared WSL2 distribution
+[UbuntuBuild](#ubuntubuild), or on [another Ubuntu 20.04](#another-ubuntu-2004). The scripts can be started from any folder;
+in a checkout on a Windows drive start them with `bash` (`bash tools/build.sh`), as Git does not keep their executable bit.
 
 | Command | Result |
 | --- | --- |
 | `tools/build.sh` | fetches `gpu/deps.txt`, builds `build/cmake/linux/bin/alienation` (RelWithDebInfo, like Windows); `--config Release` builds `build/cmake/linux-release/bin/alienation` |
-| `tools/build.sh --test` | the Linux test gate: every portable suite, a check that every test target is run, the Python suites (`.venv` with Python 3.10+), the lobby tests and the online HLE test on a loopback lobby (Node.js 22.13+), `git diff --check` in a checkout, and the platform parity summary; non-zero on any failure or missing dependency |
-| `tools/package-linux.sh` | builds Release in `build/cmake/linux-release`, refuses a RelWithDebInfo or stale build, then writes `dist/AlienationPC-v<version>-x86_64.AppImage` and `.sha256`; debug symbols in `dist/<name>-symbols/`, not packaged |
+| `tools/build.sh --test` | the Linux test gate: every portable suite, a check that every test target is run, the Python suites (Python 3.9+), the lobby tests and the online HLE test on a loopback lobby (Node.js 22.13+), `git diff --check` in a checkout, and the platform parity summary; non-zero on any failure or missing dependency |
+| `tools/build.sh --target <name>` | builds only that target (repeat it for more) without the loader; `--jobs N` limits the workers and `--no-fetch` stops instead of fetching a missing dependency |
+| `tools/test-linux-targets.sh build\|check\|run` | builds, checks or runs single test programs of `build/cmake/linux`; the Linux half of `tools\test.ps1 -Issue <numbers>` and of `-Filter` with a registered bug report on Windows |
+| `packaging/linux/test-deps.sh CHECKOUT` | prepares the Python environment and the Node.js that `--test` needs; run once, needs network access; `--test` stops before building when one is missing; `--wrangler` (UbuntuBuild) adds the Wrangler of the Worker-on-workerd suite; `--node-only` prepares only Node.js, with `--offline` from the shared download cache alone |
+| `tools/test-linux-targets.sh nodejs [--fetch]` | the same for the Node.js of the lobby suites of `tools\test.ps1`, which asks for it before it builds anything and uses the network only with `-Build` |
+| `tests/ubuntubuild_tests.sh` | checks these scripts themselves with synthetic files and fake commands: no build, network or shared environment; part of `--test` and, on Windows, of `tools\test.ps1 -Filter UbuntuBuild` |
+| `tools/package-linux.sh` | builds Release in `build/cmake/linux-release`, refuses a RelWithDebInfo or stale build, then writes `dist/AlienationPC-v<version>-x86_64.AppImage` and `.sha256`; debug symbols in `dist/<name>-symbols/`, not packaged; `--verify-appimage FILE` checks a finished AppImage with `unsquashfs`, without starting it |
 | `packaging/linux/smoke-test.sh FILE` | starts the AppImage's launcher on a virtual display three ways (extracted, `--appimage-extract-and-run`, the file itself) and checks it stays open and keeps its data beside the file |
-| `tools\package-release.ps1` (Windows) | the Windows ZIP and the AppImage in one run; the AppImage is built in the WSL2 distribution `AlnFocalBuild` (`-WslDistro` picks another Ubuntu 20.04 one) |
+| `tools\package-release.ps1` (Windows) | the Windows ZIP and the AppImage in one run; the AppImage is built in the WSL2 distribution `UbuntuBuild` (`-WslDistro` picks another Ubuntu 20.04 one) |
 
-To make the release environment in WSL2, import the Ubuntu 20.04.5 base image
+### UbuntuBuild
+
+`UbuntuBuild` is an Ubuntu 20.04 distribution provisioned once for several projects (`ubuntu-build/docs/MIGRATION.md`;
+`ub-doctor` checks it). Inside it the scripts above enter `ub-run --project aln --config <config>` themselves, with their
+arguments and exit code unchanged: `release` for the packagers and the AppImage runtime, `test` for `tools/build.sh`,
+`tools/test-linux-targets.sh`, `tools/test-linux-launcher.sh` and `packaging/linux/test-deps.sh`. `ub-run` gives a
+build:
+
+- one work folder per project and configuration (`$UB_WORK`), where `tools/package-release-linux.sh` mirrors the sources,
+  with one build at a time in it, at most 4 workers and a private `TMPDIR` removed at the end;
+- the shared caches of the next section and a cache of this project (`$UB_PROJECT_CACHE`), which holds the Node.js and
+  Python environment of the tests.
+
+The environment belongs to all projects, so no script installs, updates or removes anything in it:
+`packaging/linux/ci-deps.sh` stops there, and a missing tool is reported by name for `ub-doctor` and the maintainer of
+the distribution. If `ub-run` itself is missing the scripts stop instead of building without its limits.
+
+The release, from Windows or from a shell in the distribution:
+
+```powershell
+.\tools\package-release.ps1
+```
+
+```bash
+bash tools/package-release-linux.sh
+```
+
+The tests:
+
+```bash
+bash packaging/linux/test-deps.sh .     # once
+bash tools/build.sh --test
+```
+
+### Shared caches
+
+Downloads with a pinned SHA-256 (`appimagetool`, the Alpine root file system, Node.js) are taken from `$UB_DL_CACHE/<sha256>`
+and the runtime from `$UB_RUNTIME_STORE/<sha256>/`. The hash comes from this repository and is checked on every use:
+
+- a valid file is copied and never written again, so no network is needed while the caches hold the files;
+- a missing file is downloaded, checked and then added; a damaged, empty or cut one is replaced the same way;
+- files are written under a temporary name and renamed when complete, so an interrupted or simultaneous run never leaves
+  a partial file under the final name, and entries of other projects (other hashes) are not touched;
+- a cache that cannot be written gives a note, and the build goes on.
+
+### Another Ubuntu 20.04
+
+`packaging/linux/ci-deps.sh` prepares a clean 20.04 machine, container or WSL2 distribution as root: Clang 20, the GCC 14
+C++ library, CMake, nasm and the distribution's development packages, plus what 20.04 lacks or ships too old, built into
+`/usr/local` from pinned, checked sources (Vulkan headers, VMA, glslang, Boost headers, fmt, Zydis, xxHash, robin-map,
+OpenSSL 3.5, SDL3 and FFmpeg). For WSL2, import the Ubuntu 20.04.5 base image
 (`ubuntu-base-20.04.5-base-amd64.tar.gz` from https://cdimage.ubuntu.com/ubuntu-base/releases/20.04/release/, SHA-256
 `60e216b60947653dc8989be3821380268315b99b2959c29882781541bfe5a426`, listed in that folder's signed `SHA256SUMS`) and
 prepare it once from the repository folder:
 
 ```powershell
-wsl --import AlnFocalBuild <folder> ubuntu-base-20.04.5-base-amd64.tar.gz --version 2
-wsl -d AlnFocalBuild -u root -- bash packaging/linux/ci-deps.sh
+wsl --import <name> <folder> ubuntu-base-20.04.5-base-amd64.tar.gz --version 2
+wsl -d <name> -u root -- bash packaging/linux/ci-deps.sh
+.\tools\package-release.ps1 -WslDistro <name>
 ```
 
-The build never reads another project's sources or build outputs.
+Without `ub-run` the mirror is `~/.cache/alienation-pc-build` and there is no shared cache; a distribution prepared this
+way before UbuntuBuild existed keeps working with `-WslDistro`. `ALN_WSL_BUILD_DIR` names another mirror folder in either
+environment: a new or empty one, or an earlier mirror, because files the checkout does not have are deleted from it.
+
+`-WslDistro` is the only way to choose another distribution. If the chosen one is missing, does not start or has a glibc
+newer than 2.31, the release stops with the reason; no other distribution is tried.
+
+The build uses no sources or build outputs of another project; only the reviewed AppImage runtime, identified by its
+SHA-256, may be copied from a sibling port's packaging cache.

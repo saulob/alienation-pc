@@ -67,7 +67,7 @@ public:
         return is_compute;
     }
 
-    // `groups`: Common::GpuTrace::PackGroups of a dispatch, or IndirectGroups.
+    // `groups`: Common::GpuTrace::PackGroups of a dispatch, or PackIndirect.
     void TraceUse(u64 groups = 0) const;
 
     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;

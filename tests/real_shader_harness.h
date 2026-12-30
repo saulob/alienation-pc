@@ -3,6 +3,7 @@
 // per-lane atomics the pipeline emits), and interprets the structured IR lane by lane. Reads the game file only.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -24,6 +25,7 @@
 #include <miniz.h>
 
 #include "common/object_pool.h"
+#include "game_build_run.h"
 #include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/structured_control_flow.h"
@@ -36,6 +38,7 @@
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
+#include "spawn_passes.h"
 
 namespace Shader {
 IR::BlockList GenerateBlocks(const IR::AbstractSyntaxList& syntax_list);
@@ -116,6 +119,7 @@ inline void ForEachBlock(const std::filesystem::path& stream, const std::functio
     if (!file) {
         return;
     }
+    GameBuildFileRead(stream);
     file.seekg(0, std::ios::end);
     const u64 size = file.tellg();
     constexpr size_t Chunk = 16u << 20;
@@ -157,17 +161,56 @@ inline void ForEachBlock(const std::filesystem::path& stream, const std::functio
     }
 }
 
+// The fourth word of a shader goes with its hash. CUSA00062 1.00 holds the shaders of 1.06 with other words there, so
+// none of them under the hash 1.06 has.
+inline std::vector<u32> WithoutOwnWord(std::vector<u32> code) {
+    if (code.size() > 3) {
+        code[3] = 0;
+    }
+    return code;
+}
+
+// The shaders of `stream` whose code is that of one in `reference`, under the hashes `reference` has.
+inline std::map<u64, std::vector<u32>> CollectSameShaders(const std::filesystem::path& stream,
+                                                          const std::map<u64, std::vector<u32>>& reference) {
+    std::map<std::vector<u32>, u64> wanted;
+    for (const auto& [hash, code] : reference) {
+        wanted.try_emplace(WithoutOwnWord(code), hash);
+    }
+    std::map<u64, std::vector<u32>> found;
+    ForEachBlock(stream, [&](const std::vector<u8>& block) {
+        CodesInBlock(block, [&](u64, std::vector<u32> code) {
+            if (const auto it = wanted.find(WithoutOwnWord(code)); it != wanted.end()) {
+                found.try_emplace(it->second, std::move(code));
+            }
+        });
+        return found.size() < wanted.size();
+    });
+    return found;
+}
+
+// What the recompiler runs behind the wave64 lowering, in its order (recompiler.cpp).
+inline constexpr const char* AfterWave64[] = {"LowerHardwareIntrinsics", "ConstantPropagationPass",
+                                              "DeadCodeEliminationPass"};
+inline void RunAfterWave64(IR::Program& program) {
+    Optimization::LowerHardwareIntrinsics(program);
+    Optimization::ConstantPropagationPass(program.post_order_blocks);
+    Optimization::DeadCodeEliminationPass(program);
+}
+
 struct Translated {
     Pools pools;
     Info info{};
     std::unique_ptr<IR::Program> program;
     u32 loops_bounded{};
+    u32 barriers_placed{};
 };
 
 // TranslateProgram without resource discovery and patching: those read the live guest's user data. The GDS
 // appends take the form ResourcePatchingPass gives them.
 inline std::unique_ptr<Translated> Translate(const std::vector<u32>& code, u64 hash, bool bound, bool flatten = true,
-                                               u32 subgroup_size = 64, u32 workgroup_size = 1024) {
+                                               u32 subgroup_size = 64, u32 workgroup_size = 1024,
+                                               const SpawnPasses& passes = SpawnPasses{}) {
     auto out = std::make_unique<Translated>();
     Info& info = out->info;
     info.pgm_hash = hash;
@@ -229,12 +272,13 @@ inline std::unique_ptr<Translated> Translate(const std::vector<u32>& code, u64 h
     Optimization::SsaRepairPass(program);
     Optimization::SsaRewritePass(program);
     Optimization::DeadCodeEliminationPass(program);
-    Optimization::LowerWave64BallotPass(program, runtime_info, profile);
-    Optimization::LowerHardwareIntrinsics(program);
-    Optimization::ConstantPropagationPass(program.post_order_blocks);
-    Optimization::DeadCodeEliminationPass(program);
+    if (passes.wave64) {
+        passes.wave64(program, runtime_info, profile);
+    }
+    RunAfterWave64(program);
     if (bound) {
-        out->loops_bounded = Optimization::BoundSpawnAppendLoops(program);
+        out->loops_bounded = passes.bound(program);
+        out->barriers_placed = passes.order(program, runtime_info, profile);
     }
     return out;
 }
@@ -253,7 +297,10 @@ struct StoreEvent {
     u32 ordinal; // how many times this lane ran this store before
 };
 
-enum class Order { Serial, RoundRobin, Random };
+// RoundRobin runs one atomic per lane in turn, as a 64-lane wave does; Subgroups does so inside one subgroup and only
+// then lets the next one run, which a group of narrower subgroups may. Keyed is random too, but the lanes keep their
+// relative order when one of them does fewer atomics; the draws of Random then go to other lanes.
+enum class Order { Serial, RoundRobin, Random, Subgroups, Keyed };
 
 struct LaneSummary {
     bool ran{};
@@ -271,24 +318,31 @@ struct RunConfig {
     u32 counter_start{};
     u64 lane_mask{~0ull};
     u32 lanes{64};
+    u32 first_lane{}; ///< of the workgroup, for the waves after its first one
     Order order{Order::Serial};
     u64 seed{1};
     bool atomics_return_zero{};
     bool undefined_from_emitter{};
+    std::function<u32(const IR::Inst&)> undefined; ///< the value of an UndefU32, such as user data nobody bound
     // Lanes per subgroup the ballots see: 64 is native wave64, 32 a subgroup-local ballot (what the lowering leaves
     // where it cannot rendezvous). `ballot_predicates` holds, per ballot, the predicate of every lane from a first run.
     u32 subgroup_size{64};
     const std::map<const IR::Inst*, std::vector<u8>>* ballot_predicates{};
     std::array<u32, 4> image_sample{};
     u64 iteration_cap{1u << 20};
+    // One counter per GDS address instead of a single one; `counter_starts` overrides `counter_start` by address.
+    bool separate_counters{};
+    std::map<u32, u32> counter_starts;
 };
 
 struct RunResult {
     u32 counter{};
+    std::map<u32, u32> counters;
     u64 atomics{};
     std::vector<StoreEvent> stores;
     std::vector<LaneSummary> lanes;
     std::map<const IR::Inst*, std::vector<u8>> ballots; ///< predicate of each lane at each ballot of this run
+    u64 unset_reads{}; ///< operands no instruction the lane ran had written
     std::string error;
 };
 
@@ -316,6 +370,8 @@ public:
             }
         }
         alive_.assign(config_.lanes, 0);
+        waiting_.assign(config_.lanes, 0);
+        counters_ = config_.counter_starts;
         cvs_.clear();
         for (u32 lane = 0; lane < config_.lanes; ++lane) {
             cvs_.push_back(std::make_unique<std::condition_variable>());
@@ -341,13 +397,16 @@ public:
             }
         }
         result.counter = counter_;
+        result.counters = std::move(counters_);
+        result.error = std::move(error_);
         result.ballots = std::move(ballots_);
         result.atomics = atomics_;
+        result.unset_reads = unset_reads_;
         result.stores = std::move(stores_);
         return result;
     }
 
-private:
+protected:
     struct LaneState {
         std::unordered_map<const IR::Inst*, Vec> values;
         std::unordered_map<const IR::Inst*, u32> store_counts;
@@ -424,6 +483,15 @@ private:
         return it == s.values.end() ? out : it->second;
     }
 
+    Vec Read(const LaneState& s, const IR::Value& v) {
+        if (v.IsImmediate()) {
+            return Get(s, v);
+        }
+        const auto it = s.values.find(v.Inst());
+        unset_reads_ += it == s.values.end();
+        return it == s.values.end() ? Vec{} : it->second;
+    }
+
     bool Fail(LaneState& s, const std::string& what) {
         if (s.summary->error.empty()) {
             s.summary->error = what;
@@ -431,19 +499,35 @@ private:
         return false;
     }
 
+    u64 KeyOf(u32 lane) const {
+        u64 x = config_.seed * 0x9E3779B97F4A7C15ull + (u64(lane) << 32 | results_->lanes[lane].atomics);
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    }
+
     // The next lane to run once `me` has done an atomic (or finished).
     void Pass(u32 me) {
         std::vector<u32> alive;
         for (u32 lane = 0; lane < config_.lanes; ++lane) {
-            if (alive_[lane]) {
+            if (alive_[lane] && !waiting_[lane]) {
                 alive.push_back(lane);
+            }
+        }
+        if (config_.order == Order::Subgroups) {
+            const u32 first = me / config_.subgroup_size * config_.subgroup_size;
+            const auto outside = [&](u32 lane) { return lane < first || lane - first >= config_.subgroup_size; };
+            if (!std::ranges::all_of(alive, outside)) {
+                std::erase_if(alive, outside);
             }
         }
         if (alive.empty()) {
             turn_ = ~0u;
         } else if (config_.order == Order::Random) {
             turn_ = alive[rng_() % alive.size()];
-        } else if (config_.order == Order::RoundRobin) {
+        } else if (config_.order == Order::Keyed) {
+            turn_ = *std::ranges::min_element(alive, {}, [&](u32 lane) { return KeyOf(lane); });
+        } else if (config_.order == Order::RoundRobin || config_.order == Order::Subgroups) {
             turn_ = alive.front();
             for (const u32 lane : alive) {
                 if (lane > me) {
@@ -484,7 +568,38 @@ private:
         }
         std::scoped_lock lock{mutex_};
         alive_[me] = 0;
+        finished_ = true;
+        ReleaseBarrier();
         Pass(me);
+    }
+
+    // The barrier opens once every lane of the group waits at it; one that ended without reaching it hangs the group.
+    void ReleaseBarrier() {
+        bool any = false;
+        for (u32 lane = 0; lane < config_.lanes; ++lane) {
+            if (alive_[lane] && !waiting_[lane]) {
+                return;
+            }
+            any |= waiting_[lane] != 0;
+        }
+        if (any && finished_) {
+            error_ = "a lane ended without reaching the barrier";
+        }
+        std::ranges::fill(waiting_, char{0});
+    }
+
+    bool MeetAtBarrier(LaneState& s) {
+        if (serial_) {
+            return Fail(s, "a barrier needs interleaved lanes");
+        }
+        {
+            std::scoped_lock lock{mutex_};
+            waiting_[s.lane] = 1;
+            ReleaseBarrier();
+            Pass(s.lane);
+        }
+        WaitTurn(s.lane);
+        return true;
     }
 
     bool Exec(LaneState& s, const IR::Block* block) {
@@ -496,7 +611,7 @@ private:
             bool found = false;
             for (size_t k = 0; k < inst.NumArgs(); ++k) {
                 if (inst.PhiBlock(k) == s.pred) {
-                    phis.emplace_back(&inst, Get(s, inst.Arg(k)));
+                    phis.emplace_back(&inst, Read(s, inst.Arg(k)));
                     found = true;
                 }
             }
@@ -521,7 +636,7 @@ private:
     }
 
     bool Step(LaneState& s, const IR::Inst& inst) {
-        const auto a = [&](size_t i) { return Get(s, inst.Arg(i)); };
+        const auto a = [&](size_t i) { return Read(s, inst.Arg(i)); };
         const auto x = [&](size_t i) { return a(i).a[0]; };
         const auto f = [&](size_t i) { return F(x(i)); };
         Vec out;
@@ -532,7 +647,9 @@ private:
         case IR::Opcode::Epilogue:
             return true;
         case IR::Opcode::UndefU32:
-            if (config_.undefined_from_emitter) {
+            if (config_.undefined) {
+                r = config_.undefined(inst);
+            } else if (config_.undefined_from_emitter) {
                 r = config_.emitter(0xFFFFFFFFu, undefined_.at(&inst));
             }
             break;
@@ -543,7 +660,7 @@ private:
                 const u64 below = local == 0 ? 0 : (~0ull >> (64 - local));
                 r = inst.Arg(1).U32() == 0 ? u32(below) : u32(below >> 32);
             } else {
-                r = s.lane;
+                r = config_.first_lane + s.lane;
             }
             break;
         case IR::Opcode::Ballot: {
@@ -566,6 +683,7 @@ private:
             out.a[1] = u32(mask >> 32);
             break;
         }
+        case IR::Opcode::PackUint2x32:
         case IR::Opcode::UnpackUint2x32:
             out = a(0);
             break;
@@ -665,6 +783,13 @@ private:
         case IR::Opcode::FPMin32:
             r = U(std::isnan(f(0)) ? f(1) : std::isnan(f(1)) ? f(0) : std::min(f(0), f(1)));
             break;
+        case IR::Opcode::FPMedTri32: {
+            const float low = std::fmin(f(0), f(1));
+            r = U(std::isnan(f(0)) || std::isnan(f(1)) || std::isnan(f(2))
+                      ? std::fmin(low, f(2))
+                      : std::max(low, std::min(std::max(f(0), f(1)), f(2))));
+            break;
+        }
         case IR::Opcode::FPSaturate32:
             r = U(std::isnan(f(0)) ? 0.0f : std::min(std::max(f(0), 0.0f), 1.0f));
             break;
@@ -828,8 +953,17 @@ private:
             r = count >= 32 ? x(0) >> offset : (x(0) >> offset) & ((1u << count) - 1);
             break;
         }
+        case IR::Opcode::BitFieldSExtract: {
+            const u32 count = std::min(x(2), 32 - (x(1) & 31));
+            r = count == 0 ? 0 : u32(s32(x(0) << (32 - (x(1) & 31) - count)) >> (32 - count));
+            break;
+        }
         case IR::Opcode::SMin32:
             r = u32(std::min(s32(x(0)), s32(x(1))));
+            break;
+        case IR::Opcode::SMedTri32:
+            r = u32(std::max(std::min(s32(x(0)), s32(x(1))),
+                             std::min(std::max(s32(x(0)), s32(x(1))), s32(x(2)))));
             break;
         case IR::Opcode::SLessThan32:
             r = s32(x(0)) < s32(x(1));
@@ -894,7 +1028,8 @@ private:
         case IR::Opcode::StoreBufferU32:
         case IR::Opcode::StoreBufferU32x2:
         case IR::Opcode::StoreBufferU32x3:
-        case IR::Opcode::StoreBufferU32x4: {
+        case IR::Opcode::StoreBufferU32x4:
+        case IR::Opcode::StoreBufferFormatF32: {
             const Vec address = a(1);
             const Vec data = a(2);
             StoreEvent event{};
@@ -917,11 +1052,18 @@ private:
             if (config_.atomics_return_zero) {
                 r = 0;
             } else {
-                r = counter_;
-                counter_ += x(2);
+                u32& counter = config_.separate_counters
+                                   ? counters_.try_emplace(x(1), config_.counter_start).first->second
+                                   : counter_;
+                r = counter;
+                counter += x(2);
                 YieldAfterAtomic(s.lane);
             }
             break;
+        case IR::Opcode::WorkgroupMemoryBarrier:
+            return true;
+        case IR::Opcode::Barrier:
+            return MeetAtBarrier(s);
         default:
             return Fail(s, std::string{"unsupported opcode "} + std::string{IR::NameOf(inst.GetOpcode())});
         }
@@ -965,20 +1107,20 @@ private:
                 ++pc;
                 break;
             case T::If:
-                pc = Get(s, node.data.if_node.cond).a[0] ? pc + 1 : Find(T::EndIf, node.data.if_node.merge, pc) + 1;
+                pc = Read(s, node.data.if_node.cond).a[0] ? pc + 1 : Find(T::EndIf, node.data.if_node.merge, pc) + 1;
                 break;
             case T::Break:
                 if (range_ && !summary.bound) {
                     summary.bound = s32(Get(s, range_->Arg(1)).a[0]);
                 }
-                pc = Get(s, node.data.break_node.cond).a[0] ? Find(T::Block, node.data.break_node.merge) : pc + 1;
+                pc = Read(s, node.data.break_node.cond).a[0] ? Find(T::Block, node.data.break_node.merge) : pc + 1;
                 break;
             case T::Repeat:
                 if (++summary.iterations > config_.iteration_cap) {
                     summary.capped = true;
                     goto done;
                 }
-                pc = Get(s, node.data.repeat.cond).a[0] ? Find(T::Block, node.data.repeat.loop_header) : pc + 1;
+                pc = Read(s, node.data.repeat.cond).a[0] ? Find(T::Block, node.data.repeat.loop_header) : pc + 1;
                 break;
             default:
                 ++pc;
@@ -997,11 +1139,16 @@ private:
     std::mutex mutex_;
     std::vector<std::unique_ptr<std::condition_variable>> cvs_;
     std::vector<char> alive_;
+    std::vector<char> waiting_;
+    bool finished_{};
+    std::string error_;
+    std::map<u32, u32> counters_;
     u32 turn_{};
     bool serial_{};
     std::mt19937_64 rng_;
     u32 counter_{};
     u64 atomics_{};
+    u64 unset_reads_{};
     std::vector<StoreEvent> stores_;
     std::map<const IR::Inst*, std::vector<u8>> ballots_;
     RunResult* results_{};

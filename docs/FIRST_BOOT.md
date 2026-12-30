@@ -101,10 +101,11 @@ and on the loading screen. Every call but the invitation one is followed by `eng
 original game plays at 30 FPS and shows its menus at 60, and never catches up a slow frame (below).
 
 The Frame rate setting stores the choice in `gameplay_frame_rate` (read at game start). Its 30 FPS choice (Original,
-the default) leaves the binding alone. 60 and every faster choice make the binding return at once (EUR `0x2507b0`, EUR 1.06 `0x253f10`, Asia
+the default) runs the engine at 29.97 everywhere: the startup call and the binding set 29.97 whatever the script asks, so
+menus and loading keep their speed when the game gets to make only 30 frames a second (ALN-M6M8EG: under a 60 FPS limit
+with 2x frame generation, versions up to 0.3.0 played the menus at half speed). 60 and every faster choice make the binding return at once (EUR `0x2507b0`, EUR 1.06 `0x253f10`, Asia
 `0x2513c0`: `mov rax,[rdi+0x28]` becomes `xor eax,eax; ret`; `launcher/frame_rate.c`), so the startup 59.94 stays in
-gameplay with a delta of `1 / 59.94`; max frame skip 0 still applies, so a host that cannot keep 60 in gameplay plays
-in slow motion (ALN-AWMHBY: a Steam Deck at 20 to 31 game FPS ran at 35 to 52%).
+gameplay with a delta of `1 / 59.94`; the step recovery below keeps its speed when the host cannot draw 60.
 
 The community shadPS4 patch (halves the delta at EUR `0x14035FC` / `0x1403632` and needs a 120 Hz vblank) is not used.
 
@@ -122,14 +123,32 @@ sessions) and the local players' pads are all driven by the game's own frames an
 
 So the game makes one frame per flip and runs exactly one step per frame once the scripts set max frame skip 0: frames
 flipped faster than its step would make the whole game faster, and a frame slower than its step loses that time, on
-the console too. The same code is in every build (`tests/patch_site_tests.py` checks it on each executable; `docs/GAME_BUILDS.md` has the offsets).
+the console too. The port changes that (below). The same code is in every build (`tests/patch_site_tests.py` checks it on each executable; `docs/GAME_BUILDS.md` has the offsets).
+
+### Step recovery
+
+At both rates `src/step_recovery.c` answers the frame update's own stepper call (`+0x9b`) with the number of
+extra steps this frame may run, in place of the scripts' 0. The engine's stepper does the rest: each extra step is one
+more whole fixed step, with its own controller read, network receive and send, scripts and world, so nothing sees another
+delta. What runs once a frame (the variable update, the render update, the effects) still does.
+
+- At most 3 extra steps, enough for 15 FPS at 59.94 steps a second and for 10 at 29.97 (30 FPS, Original), which stays at
+  29.97 steps a second.
+- The steps of a frame may take 58 ms by their measured cost. Beyond that there are fewer extra steps, and none when one
+  step takes longer than the time it stands for: such a computer plays slower, as before, and does not fall further behind.
+- A frame of more than 6 steps (100 ms at 59.94, 200 ms at 29.97) is a stall (loading, a suspended computer), not a slow
+  frame: nothing is made up.
+- Every now and then a recovering game tries one step fewer, as the extra steps can be what keeps its frames long. That
+  step is put off and run later, not lost, unless the trial shows that the frames are shorter without it.
+
+The log says `Step recovery: on, ...` at start and once a minute how many steps were recovered and dropped, and why.
 
 ### Frame rate setting
 
 Each Frame rate choice writes both keys at once (`src/aln_frame_rate_choice.h`): 30 is `gameplay_frame_rate = 30` with
 `frame_rate = 60`, 60 is 60 with 60, and 90, 120, 144, 165, 240 and Unlimited are 60 with that `frame_rate`. At
 `frame_rate = 60` no flip is dropped or repeated, so the game's own flip rate decides what is shown: 30 a second in
-original gameplay (29.97, a flip every second vblank) and 60 in menus (59.94), as on the console. A missing key uses its
+Original (29.97, a flip every second vblank) and 60 with the others (59.94). A missing key uses its
 own default (gameplay 30, `frame_rate` 60), the same in the launcher, the game and `recomplauncher.json`. A pair no
 choice writes, from an older version (30 gameplay at 30, 90 to 240 or Unlimited; 60 gameplay at 30), is kept and shown
 as Custom until the player picks a choice.
@@ -152,13 +171,13 @@ presents (MangoHud, the Steam overlay) count repeats too. Once a minute while th
 waiting for the GPU ..%, ...` (`ALN_FRAME_STATS=1` replaces it with its 5 second detail). The next line reads the
 stepper itself (`src/stepper_diag.c`): `Issue5Diag: game steps 34.0/s, target 59.94/s, game speed 56.7%, dropped 1560
 steps in 1560 of 2040 frames, ...`. Game speed is the steps run of all the steps the engine's clock advanced by; a
-dropped step is lag the stepper discarded: with the scripts' max frame skip 0, every frame longer than one step.
+dropped step is lag the stepper discarded: without the step recovery, every frame longer than one step.
 Closing the window writes the same lines for the minute in progress (`Frame rate: window closed, the last 37.0 s:`
 first) when it is 10 s or longer, so a short run still has them.
 
-Known, not caused by the setting: the guest vblank is 60.000 Hz and the step `1 / 59.94`, so the stepper's clock runs
-0.1% ahead of the wall clock (about 3.6 s an hour). While that lead lasts, a stretch the host renders below 60 is not
-caught up and plays slower, until the lead is used up.
+The guest vblank is 60.000 Hz and the step `1 / 59.94`, so the stepper's clock runs 0.1% ahead of the wall clock (about
+3.6 s an hour), and a slow stretch would not count as slow until that lead is used up. The step recovery pays the lead
+back as it builds up.
 
 ## Render resolution and aspect ratio
 

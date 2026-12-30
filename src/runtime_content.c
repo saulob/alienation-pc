@@ -6,6 +6,7 @@
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
+#include "long_path.h"
 #else
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -22,7 +23,7 @@ static unsigned queries, lists;
 #define MAX_ADDONS 256
 typedef struct { char label[17], padding[3]; uint32_t status; } AddonInfo;
 _Static_assert(sizeof(AddonInfo)==24,"PS4 AppContent add-on info ABI");
-typedef struct { AddonInfo info; char host[512]; } Addon;
+typedef struct { AddonInfo info; char host[720]; } Addon;
 static Addon addons[MAX_ADDONS];
 static unsigned addon_count;
 static int entitlement_notified;
@@ -134,7 +135,9 @@ static ABI int32_t download_space_kb(const char *mount_point,uint64_t *kb) {
     if (!mount_point || !kb) return PARAMETER;
 #ifdef _WIN32
     ULARGE_INTEGER free_bytes;
-    if (!GetDiskFreeSpaceExA(runtime_file_user_dir(),&free_bytes,NULL,NULL)) free_bytes.QuadPart=0;
+    wchar_t *folder=long_path_wide(runtime_file_user_dir());
+    if (!folder || !GetDiskFreeSpaceExW(folder,&free_bytes,NULL,NULL)) free_bytes.QuadPart=0;
+    free(folder);
     *kb=free_bytes.QuadPart/1024;
 #else
     struct statvfs space;

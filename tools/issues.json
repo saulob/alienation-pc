@@ -1,0 +1,335 @@
+{
+  "issues": [
+    {
+      "number": 5,
+      "title": "Slow motion and lost frames, mainly on Linux with Intel graphics",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue5-frame-pacing-tests",
+          "description": "frames, presents and game speed before and after for 8 to 40 ms of work in every mode, the reported rates, late frames, stalls, an outside limit and two simulated hours; submissions and flips on real threads",
+          "mutations": 17,
+          "minChecks": 1600
+        },
+        {
+          "target": "aln-frame-pacing-tests",
+          "arguments": ["--issue5"],
+          "description": "the earlier fixes: 30 never halves a slow game, repeats follow the display, game frames and presents counted apart, the pacing calls in the video-out driver",
+          "minChecks": 160
+        },
+        {
+          "target": "aln-present-tests",
+          "arguments": ["--issue5"],
+          "description": "present mode, no flip held back by the presenter, a newer frame in the place of one still waiting",
+          "minChecks": 28
+        },
+        {
+          "target": "aln-stepper-diag-tests",
+          "description": "game steps, skipped steps and game speed as the log reports them, at the stepper of each build",
+          "minChecks": 30
+        }
+      ]
+    },
+    {
+      "number": 8,
+      "title": "Crashes on the first mission (no log: nothing here confirms its cause)",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-bugreports01-shader-tests",
+          "arguments": ["--first-mission"],
+          "description": "the spawn loops of the later device lost reports as a first mission meets them: on memory nothing wrote and on memory of an earlier attempt every lane ends; the loop shapes themselves",
+          "mutations": 28
+        },
+        {
+          "target": "aln-bugreports01-trace-tests",
+          "description": "what the log of such a crash holds now: every unfinished submission with its shaders and the last completed one",
+          "mutations": 3
+        }
+      ]
+    },
+    {
+      "number": 11,
+      "title": "Remnant artifacting upon picking up items",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue11-pickup-residue-tests",
+          "description": "glows, lights and trails end with the pickup, also when its slot is taken again, and give their buffers back over two hours; the pickup shaders of each prepared build draw nothing for a pickup that is gone",
+          "mutations": 4
+        },
+        {
+          "target": "aln-particle-effects-common-tests",
+          "description": "the guest keeps the newest dispatch arguments and reads guest memory only when no queued packet still writes it, in every order of the events",
+          "mutations": 8
+        },
+        {
+          "target": "aln-issue26-shader-tests",
+          "arguments": ["--list-ends"],
+          "description": "the end of every particle list: 64-thread groups on 32-lane subgroups count and end the list as on the console, and uploads precede later CP DMA writes",
+          "mutations": 10
+        }
+      ]
+    },
+    {
+      "number": 13,
+      "title": "Slowdown from write faults on pages with GPU data",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue13-memory-coherence-tests",
+          "description": "whatever CPU and GPU write to the same pages, both see every byte in the order the game wrote it, on sparse and fully resident arenas; particle arguments, counters and CP DMA stay right",
+          "mutations": 20,
+          "minChecks": 670
+        },
+        {
+          "target": "aln-issue13-readback-tests",
+          "description": "copies made ahead of guest writes land in order and never over newer bytes; limits, replaced arenas, unmapped memory, a lost device and guest threads against the renderer's",
+          "mutations": 11,
+          "minChecks": 210
+        },
+        {
+          "target": "aln-issue13-performance-tests",
+          "description": "downloads, GPU waits, submissions and bytes before and after for 4000 and 5000 guest writes in ten simulated seconds, and over two simulated hours",
+          "mutations": 10,
+          "minChecks": 830
+        }
+      ]
+    },
+    {
+      "number": 23,
+      "title": "Graphical glitches: muzzle flashes and shot effects stay",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue23-transient-lighting-tests",
+          "description": "flashes, shells and sparks of single shots, bursts and automatic fire end as on the console and never come back with a later shot; the flash, flare, shell and trail shaders of each prepared build",
+          "mutations": 2
+        },
+        {
+          "target": "aln-particle-effects-common-tests",
+          "description": "the guest keeps the newest dispatch arguments and reads guest memory only when no queued packet still writes it, in every order of the events",
+          "mutations": 8
+        },
+        {
+          "target": "aln-issue26-shader-tests",
+          "arguments": ["--list-ends"],
+          "description": "the end of every particle list: 64-thread groups on 32-lane subgroups count and end the list as on the console, and uploads precede later CP DMA writes",
+          "mutations": 10
+        }
+      ]
+    },
+    {
+      "number": 24,
+      "title": "Mouse aiming (issue #24, PR #29 by pekostu78): native mouse and keyboard aim, offline and online",
+      "gameBuilds": [
+        "CUSA00062-1.06",
+        "CUSA00062-1.00",
+        "CUSA04430-1.00"
+      ],
+      "suites": [
+        {
+          "target": "aln-mouse-aim-tests",
+          "description": "the aim against an independent camera over window shapes, render resolutions and 100, 150 and 225 percent display scales, which device aims, clicks and wheel, whose position counts, the F1 rows, the saved settings in the launcher and the game, the camera hooks beside the particle memory hooks, the cost per sample; the window, menu, launcher and loader files are compiled with it; changed copies have to be noticed",
+          "mutations": 21,
+          "minChecks": 200
+        },
+        {
+          "target": "aln-mouse-input-tests",
+          "description": "the mouse, the keyboard and up to four virtual controllers through the real window, F1 menu and pad code: every input bound to every action, devices taking turns and all at once, focus, minimise, resize, display and scale changes, touch and trackpad, clicks kept by F1 and the text dialog, the F1 page drawn at ten sizes and three scales, two threads, and the game's own controls tables of each build naming what every button does (R2 shoots, R1 is melee); the cost of a frame with the mouse off and on",
+          "mutations": 31,
+          "minChecks": 52
+        },
+        {
+          "target": "aln-mouse-session-tests",
+          "description": "whose place the mouse aims from in each build's own player handler: host, clients in every seat, two to four local players, late join, lost host, reconnection, another room or seat, death, revival, respawn, another character, invasions, late data, and the game's menus, which end the aim; the game's thread beside the pad's; the cost of the traps and hooks",
+          "mutations": 35,
+          "minChecks": 85
+        },
+        {
+          "target": "aln-mouse-launcher-tests",
+          "description": "the launcher's own Controls page with the Mouse section, drawn without a window: off by default, every button bound, the reset, older and damaged settings, what the game and F1 read back, by mouse, Tab, arrow keys and controller, locked while the game starts, and its layout at every window size of six displays at 100, 150 and 225 percent",
+          "mutations": 9,
+          "minChecks": 18
+        },
+        {
+          "target": "aln-cheat-integrity-tests",
+          "description": "a character is marked as modified only by a cheat that changed the game: mouse aiming, installed traps and cheats switched on without an effect mark nothing, real cheats still do, per character, over restarts, imports, damaged and unreadable saves, in each build",
+          "minChecks": 1000
+        },
+        {
+          "target": "aln-cheat-integrity-proof-tests",
+          "description": "the same on changed copies of the trap handler and the integrity record; each change has to be noticed",
+          "mutations": 9,
+          "minChecks": 1000
+        },
+        {
+          "target": "server/lobby/test/integrity.test.js",
+          "description": "the Worker keeps each character's integrity: a mark stays, a clean character is taken as clean, characters and accounts stay apart",
+          "minChecks": 0,
+          "minTests": 5
+        },
+        {
+          "target": "aln-aim-camera-tests",
+          "description": "only the mission camera's matrix is taken, the player's place counts for a moment, Player 1 offline and the local player online, the camera hooks on each prepared build alone and beside True Ultrawide and the particle memory hooks",
+          "minChecks": 100
+        },
+        {
+          "target": "aln-cursor-tests",
+          "description": "cursor rules by last device, where the cursor is on the image, the fixed origin and the camera aim, the mouse events read before any overlay",
+          "minChecks": 100
+        },
+        {
+          "target": "aln-local-pad-tests",
+          "description": "the mouse's bound actions reach player 1 beside the controller, the right stick and its keys go to the video core, nothing while a menu is open or the window is away, nothing asked while the mouse is off",
+          "minChecks": 100
+        },
+        {
+          "target": "aln-script-hook-tests",
+          "description": "the player's position is read at one verified trap of each build, offline and online, with every cheat off, never for a remote player; the cheat and No Clip traps as before, noted as a cheat only when they changed the game",
+          "minChecks": 1000
+        },
+        {
+          "target": "aln-options-shortcut-tests",
+          "description": "the F1 menu with its new Controls rows still opens, closes and moves as before",
+          "minChecks": 1
+        },
+        {
+          "target": "aln-cheats-tests",
+          "description": "the menu's pages and the settings the launcher manages, with the mouse settings among them",
+          "minChecks": 1
+        },
+        {
+          "target": "aln-gameplay-frame-rate-tests",
+          "description": "the other rows of the F1 menu and the settings readers are unchanged",
+          "minChecks": 1
+        },
+        {
+          "target": "aln-launcher-ui-tests",
+          "description": "the launcher's other pages, sidebar and first interaction with the narrow window fix",
+          "minChecks": 2000
+        }
+      ]
+    },
+    {
+      "number": 25,
+      "title": "Particle effects are severely bugged",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue25-particle-lifetime-tests",
+          "description": "blood, gore and smoke are drawn for their whole lifetime at 30 and 60 Hz, at every fill level of their pools and over two hours; the particle shaders of each prepared build age, move and fade them as the original code does",
+          "mutations": 4
+        },
+        {
+          "target": "aln-particle-effects-common-tests",
+          "description": "the guest keeps the newest dispatch arguments and reads guest memory only when no queued packet still writes it, in every order of the events",
+          "mutations": 8
+        },
+        {
+          "target": "aln-issue26-shader-tests",
+          "arguments": ["--list-ends"],
+          "description": "the end of every particle list: 64-thread groups on 32-lane subgroups count and end the list as on the console, and uploads precede later CP DMA writes",
+          "mutations": 10
+        }
+      ]
+    },
+    {
+      "number": 26,
+      "title": "GPU device lost in heavy combat",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue26-shader-tests",
+          "description": "particle spawn loops end with the pool or without progress, wave64 appends stay in order in the SPIR-V and give the console's group counts, uploads precede later CP DMA writes, the report's 40 compute shaders in each prepared build",
+          "mutations": 30
+        },
+        {
+          "target": "aln-issue26-trace-tests",
+          "description": "device lost report: all 40 dispatches of the unfinished submission in order, indirect ones, barriers and revisions",
+          "mutations": 8
+        },
+        {
+          "target": "aln-spawn-loop-bound-tests",
+          "arguments": ["--issue26"],
+          "description": "issue #10: the spawn loops bounded before stay bounded with the same particles, slots and counters, and old cached SPIR-V is refused"
+        },
+        {
+          "target": "aln-gpu-crash-trace-tests",
+          "arguments": ["--issue26"],
+          "description": "device lost report: separate timelines, whole lines, the earliest unfinished submission, bounded size"
+        }
+      ]
+    },
+    {
+      "number": 27,
+      "title": "Linux: the game cannot be installed from a package or an extracted folder",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue27-game-install-tests",
+          "description": "the production installer behind linked home and data folders, hidden overlaps, unsafe and foreign folders, permissions, interruptions, data folder choice, file dialogs, the player's files in the port's folders, installations and add-ons of earlier versions, the lists of installed files, mount lists, messages and log lines, on synthetic games of the three builds; RecompLauncher's setup step behind linked folders and its data folder kept apart from the program's; also junctions and simulated network shares",
+          "platforms": ["Windows"],
+          "minChecks": 6300,
+          "mutations": 54
+        },
+        {
+          "target": "aln-issue27-game-install-tests",
+          "description": "the production installer behind linked home and data folders, hidden overlaps, unsafe and foreign folders, permissions, interruptions, data folder choice, file dialogs, the player's files in the port's folders, installations and add-ons of earlier versions, the lists of installed files, mount lists, messages and log lines, on synthetic games of the three builds; RecompLauncher's setup step behind linked folders and its data folder kept apart from the program's; also AppImage folders, real and simulated bind mounts, names the dialog programs cut, other, full and read-only disks",
+          "platforms": ["Linux"],
+          "minChecks": 6400,
+          "mutations": 66
+        },
+        {
+          "target": "aln-game-install-tests",
+          "arguments": ["--issue27"],
+          "description": "sources, destinations, staging, recovery and the source menu as before: the port's own, temporary and linked folders stay refused"
+        },
+        {
+          "target": "aln-paths-tests",
+          "description": "the data folder beside the program or the AppImage, in XDG_DATA_HOME or ALN_PORTABLE_DIR, also behind a link"
+        },
+        {
+          "target": "aln-recomplauncher-tests",
+          "arguments": ["--issue27"],
+          "description": "RecompLauncher's data folder, also behind a link, and its setup step through the same installer"
+        }
+      ]
+    },
+    {
+      "number": 31,
+      "title": "Bazzite: RecompLauncher cannot install the game and says the port's game folder holds other files",
+      "gameBuilds": ["CUSA00062-1.06", "CUSA00062-1.00", "CUSA04430-1.00"],
+      "suites": [
+        {
+          "target": "aln-issue27-game-install-tests",
+          "description": "the production installer behind linked home and data folders, hidden overlaps, unsafe and foreign folders, permissions, interruptions, data folder choice, file dialogs, the player's files in the port's folders, installations and add-ons of earlier versions, the lists of installed files, mount lists, messages and log lines, on synthetic games of the three builds; RecompLauncher's setup step behind linked folders and its data folder kept apart from the program's; also junctions and simulated network shares",
+          "platforms": ["Windows"],
+          "minChecks": 6300,
+          "mutations": 54
+        },
+        {
+          "target": "aln-issue27-game-install-tests",
+          "description": "the production installer behind linked home and data folders, hidden overlaps, unsafe and foreign folders, permissions, interruptions, data folder choice, file dialogs, the player's files in the port's folders, installations and add-ons of earlier versions, the lists of installed files, mount lists, messages and log lines, on synthetic games of the three builds; RecompLauncher's setup step behind linked folders and its data folder kept apart from the program's; also AppImage folders, real and simulated bind mounts, names the dialog programs cut, other, full and read-only disks",
+          "platforms": ["Linux"],
+          "minChecks": 6400,
+          "mutations": 66
+        },
+        {
+          "target": "aln-game-install-tests",
+          "arguments": ["--issue27"],
+          "description": "sources, destinations, staging, recovery and the source menu as before: the port's own, temporary and linked folders stay refused"
+        },
+        {
+          "target": "aln-paths-tests",
+          "description": "the data folder beside the program or the AppImage, in XDG_DATA_HOME or ALN_PORTABLE_DIR, also behind a link"
+        },
+        {
+          "target": "aln-recomplauncher-tests",
+          "arguments": ["--issue27"],
+          "description": "RecompLauncher's data folder, also behind a link, and its setup step through the same installer"
+        }
+      ]
+    }
+  ]
+}

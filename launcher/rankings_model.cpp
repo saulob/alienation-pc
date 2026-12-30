@@ -7,6 +7,7 @@
 #include <ctime>
 
 #include "net/countries.h"
+#include "unx/league_score.h"
 
 namespace aln::rankings {
 namespace {
@@ -250,7 +251,7 @@ std::string LeagueTierName(const std::string& build, int tier) {
     static constexpr const char* kRecruitToElite[kLeagueTiers] = {"Recruit", "Trainee", "Grunt", "Fighter", "Soldier",
                                                                   "Warrior", "Expert", "Master", "Elite"};
     if (tier < 0 || tier >= kLeagueTiers) return {};
-    if (build == "CUSA00062-1.06") return kBronzeToElite[tier];
+    if (build == "CUSA00062-1.06" || build == "CUSA00062-1.00") return kBronzeToElite[tier];
     if (build == "CUSA04430-1.00") return kRecruitToElite[tier];
     return {};
 }
@@ -294,7 +295,7 @@ std::optional<LeagueState> ParseLeague(const net::Json& result) {
             row.id = member["id"].as_int();
             row.name = member["user_id"].as_string();
             row.country = CountryFromRegion(member["country"].as_int());
-            row.score = member["score"].as_int();
+            row.score = unx::read_league_score(member).xp;
             row.zone = zone.zone;
             league.members.push_back(std::move(row));
         }

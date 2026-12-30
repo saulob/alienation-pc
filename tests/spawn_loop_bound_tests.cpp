@@ -16,6 +16,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -593,7 +594,7 @@ Info ComputeInfo(bool gds) {
 
 // Any compute shader using GDS may be rewritten, whatever its hash; nothing else changes.
 void TestRevision() {
-    CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(true)) == 3);
+    CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(true)) == 7);
     CHECK(Optimization::SpawnLoopBoundRevision(ComputeInfo(false)) == 0);
     Info vertex = ComputeInfo(true);
     vertex.hw_stage = HwStage::Vertex;
@@ -829,9 +830,8 @@ void TestTwoAppendsToOneCounter() {
         CHECK(spent && spent->GetOpcode() == IR::Opcode::UGreaterThanEqual32);
         CHECK(spent && spent->Arg(0) == IR::Value{s.second_append});
     }
-    for (const Variant v : {Variant::SecondAppendOtherCounter, Variant::SecondAppendOtherBudget,
-                            Variant::TwoAppendsConstantCap}) {
-        Spawner s{v};
+    {
+        Spawner s{Variant::TwoAppendsConstantCap};
         const size_t before = s.InstCount();
         CHECK(Optimization::BoundSpawnAppendLoops(s.program) == 0);
         CHECK(s.InstCount() == before);
@@ -870,6 +870,35 @@ void TestTwoAppendsToOneCounter() {
     const Outcome original =
         RunOne(false, 1.0e6f, 1000, 0, 16 * MaxAtomicsPerEmitter, Variant::TwoAppends);
     CHECK(!original.finished);
+}
+
+// Two appends that do not share both counter and budget: the lane ends once both pools are spent, and each append
+// still adds one particle at a time.
+void TestSecondAppendWithItsOwnPool() {
+    for (const Variant v : {Variant::SecondAppendOtherCounter, Variant::SecondAppendOtherBudget}) {
+        Spawner s{v};
+        CHECK(Optimization::BoundSpawnAppendLoops(s.program) == 1);
+        CHECK(s.append->Arg(2).IsImmediate() && s.second_append->Arg(2).IsImmediate());
+        for (const u32 target : {1u, 64u, 2049u, 8192u}) {
+            const auto inputs = InputsFor(target);
+            CHECK(inputs.has_value());
+            if (!inputs) {
+                continue;
+            }
+            for (const u32 start : {0u, Budget / 2 - 1, Budget, Budget + 7}) {
+                const Outcome original = RunOne(false, inputs->first, inputs->second, start, 1u << 16, v);
+                const Outcome bounded = RunOne(true, inputs->first, inputs->second, start, 1u << 16, v);
+                CHECK(original.finished && bounded.finished);
+                CHECK(bounded.writes == original.writes && bounded.counter == original.counter);
+            }
+        }
+        for (const u32 start : {0u, 1000000u}) {
+            const Outcome original = RunOne(false, 1.0e6f, 1000, start, MaxAtomicsPerEmitter, v);
+            const Outcome bounded = RunOne(true, 1.0e6f, 1000, start, MaxAtomicsPerEmitter, v);
+            CHECK(!original.finished && bounded.finished);
+            CHECK(bounded.writes == original.writes);
+        }
+    }
 }
 
 // The real cs 0x8cdf3073 (two appends per particle to one GDS counter, 10624 particles), decoded from each prepared
@@ -932,12 +961,16 @@ u64 TotalIterations(const RunResult& result) {
 }
 
 void CheckBuild(const std::string& build, const std::filesystem::path& stream) {
-    constexpr u64 Hash = 0x8cdf3073;
+    // CUSA00062 1.00 has the same code under a hash of its own, and none under the other.
+    const bool first_release = build == "CUSA00062-1.00";
+    const u64 Hash = first_release ? 0x542f648d : 0x8cdf3073;
     const auto code = FindComputeShader(stream, Hash);
+    CHECK(code.has_value());
     if (!code) {
-        std::printf("  %s: cs 0x8cdf3073 is not in this build\n", build.c_str());
+        std::printf("  %s: cs %#llx is not in this build\n", build.c_str(), static_cast<unsigned long long>(Hash));
         return;
     }
+    CHECK(!first_release || !FindComputeShader(stream, 0x8cdf3073));
     const auto original = Translate(*code, Hash, false);
     const auto bounded = Translate(*code, Hash, true);
     CHECK(original->loops_bounded == 0);
@@ -1080,7 +1113,8 @@ void CheckBuild(const std::string& build, const std::filesystem::path& stream) {
         const RunResult after = Interpreter{*bounded->program, config}.Run();
         CHECK(before.counter == after.counter);
     }
-    std::printf("  %s: cs 0x8cdf3073 checked against its decoded instructions\n", build.c_str());
+    std::printf("  %s: cs %#llx checked against its decoded instructions\n", build.c_str(),
+                static_cast<unsigned long long>(Hash));
 }
 
 } // namespace RealSpawner
@@ -1132,6 +1166,7 @@ u32 FieldValue(u64 seed, u32 index, u32 offset) {
 
 void CheckShader(const std::string& build, const std::filesystem::path& stream, u64 hash, u32 lanes) {
     const auto code = FindComputeShader(stream, hash);
+    CHECK(code.has_value());
     if (!code) {
         std::printf("  %s: cs %#llx is not in this build\n", build.c_str(), static_cast<unsigned long long>(hash));
         return;
@@ -1211,14 +1246,15 @@ void CheckShader(const std::string& build, const std::filesystem::path& stream, 
 
 void TestRealWave64Ballots() {
     const std::filesystem::path prepared = std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared";
-    for (const char* build : {"CUSA00062-1.06", "CUSA04430-1.00"}) {
+    for (const char* build : {"CUSA00062-1.06", "CUSA04430-1.00", "CUSA00062-1.00"}) {
         const auto stream = prepared / build / "stream.dat";
         if (!std::filesystem::exists(stream)) {
             std::printf("  SKIPPED %s: no prepared stream.dat\n", build);
             continue;
         }
-        RealWave64::CheckShader(build, stream, 0x7e147ee8, 64);
-        RealWave64::CheckShader(build, stream, 0x1016fb25, 1024);
+        const bool first_release = std::string_view{build} == "CUSA00062-1.00";
+        RealWave64::CheckShader(build, stream, first_release ? 0x6179c6fe : 0x7e147ee8, 64);
+        RealWave64::CheckShader(build, stream, first_release ? 0x5764af3e : 0x1016fb25, 1024);
     }
 }
 
@@ -1227,8 +1263,16 @@ void TestRealWave64Ballots() {
 void TestReportedShaders() {
     using namespace RealShader;
     const std::filesystem::path prepared = std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared";
-    constexpr u64 Spawners[] = {0xb662691bULL, 0x31f41dfeULL, 0xcb3a572eULL, 0x1016fb25ULL, 0x7bdef89eULL};
-    constexpr u64 Wave64[] = {0xb662691bULL, 0x1016fb25ULL, 0x7d39f28aULL, 0x8c0c9537ULL};
+    struct Named {
+        u64 hash;
+        u64 first_release; // the same code in CUSA00062 1.00
+        u64 In(std::string_view build) const { return build == "CUSA00062-1.00" ? first_release : hash; }
+    };
+    constexpr Named Spawners[] = {{0xb662691bULL, 0x11322aacULL}, {0x31f41dfeULL, 0x90d6a192ULL},
+                                  {0xcb3a572eULL, 0x16a9114fULL}, {0x1016fb25ULL, 0x5764af3eULL},
+                                  {0x7bdef89eULL, 0x4b3b34aeULL}};
+    constexpr Named Wave64[] = {{0xb662691bULL, 0x11322aacULL}, {0x1016fb25ULL, 0x5764af3eULL},
+                                {0x7d39f28aULL, 0xd01a721eULL}, {0x8c0c9537ULL, 0x6b17daf4ULL}};
     const auto count = [](const IR::Program& program, IR::Opcode opcode) {
         size_t n = 0;
         for (const IR::Block* block : program.blocks) {
@@ -1282,8 +1326,10 @@ void TestReportedShaders() {
             std::printf("  SKIPPED %s: no prepared stream.dat\n", build);
             continue;
         }
-        for (const u64 hash : Spawners) {
+        for (const Named& named : Spawners) {
+            const u64 hash = named.In(build);
             const auto code = FindComputeShader(stream, hash);
+            CHECK(code.has_value());
             if (!code) {
                 continue;
             }
@@ -1295,8 +1341,10 @@ void TestReportedShaders() {
             std::printf("  %s: cs %#llx spawn loop bounded (%u loop(s))\n", build,
                         static_cast<unsigned long long>(hash), bounded->loops_bounded);
         }
-        for (const u64 hash : Wave64) {
+        for (const Named& named : Wave64) {
+            const u64 hash = named.In(build);
             const auto code = FindComputeShader(stream, hash);
+            CHECK(code.has_value());
             if (!code) {
                 continue;
             }
@@ -1304,10 +1352,9 @@ void TestReportedShaders() {
             const auto native = Translate(*code, hash, false, false, 64, 1024);
             const auto lowered = Translate(*code, hash, false, false, 32, 1024);
             CHECK(subgroup_masks(*lowered->program) == 0);
-            CHECK(lowered->info.wave64_masked_bit_count || lowered->info.wave64_subgroup_lt_mask);
-            CHECK(lowered->info.wave64_fallback_ballot);
+            CHECK(lowered->info.wave64_unread_mask && !lowered->info.wave64_fallback_ballot);
             CHECK(Optimization::Wave64BinaryRevision(lowered->info) != 0);
-            CHECK(count(*lowered->program, IR::Opcode::Ballot) == 1); // still a subgroup-local fallback
+            CHECK(count(*lowered->program, IR::Opcode::Ballot) == 0);
             bool match = true;
             for (const u64 seed : {1ULL, 7ULL, 17ULL, 23ULL, 31ULL}) {
                 for (const u32 image : {0u, 0x3f000000u, 0x3f800000u}) {
@@ -1377,10 +1424,10 @@ void TestStaleCacheBypassed() {
         }
     }
     CHECK(ShaderBinaryName(Spawner106, 0, 0) == "0x00000000e114750a_0");
-    CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r3");
+    CHECK(ShaderBinaryName(Spawner106, 0, gds) == "0x00000000e114750a_0_r7");
     CHECK(ShaderBinaryName(Spawner106, 0, gds + 100) ==
-          "0x00000000e114750a_0_r103");
-    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r109");
+          "0x00000000e114750a_0_r107");
+    CHECK(ShaderBinaryName(Spawner106, 0, combined) == "0x00000000e114750a_0_r114");
     CHECK(ShaderBinaryName(0x03813bb4ULL, 2, Optimization::SpawnLoopBoundRevision(ComputeInfo(false))) ==
           "0x0000000003813bb4_2");
 
@@ -1399,11 +1446,8 @@ void TestStaleCacheBypassed() {
             CHECK(call.find("SpirvBlobName(") != std::string::npos);
         }
     }
-    CHECK(serialization.find("const u32 spawn = Shader::Optimization::SpawnLoopBoundRevision(info);") !=
-          std::string::npos);
-    CHECK(serialization.find("Shader::Optimization::Wave64BinaryRevision(info)") !=
-          std::string::npos);
-    CHECK(serialization.find("const u32 revision = wave64 ? spawn + wave64 : spawn;") != std::string::npos);
+    // What SpirvRevision answers is checked in aln-gpu-crash-trace-tests, which links it.
+    CHECK(serialization.find("ShaderBinaryName(info.pgm_hash, perm_idx, SpirvRevision(info))") != std::string::npos);
     CHECK(serialization.find("SpirvBlobName(info, perm_idx)") != std::string::npos);
     CHECK(serialization.find("LoadShaderSpirv(program->info, spec.runtime_info, perm_idx") != std::string::npos);
     CHECK(serialization.find("LoadShaderSpirv(candidate->info, spec.runtime_info, loaded_idx") != std::string::npos);
@@ -1421,93 +1465,111 @@ void TestStaleCacheBypassed() {
 // passes, not GDS spawners: their guest binaries carry storage-image writes, read-only buffers and no
 // GDS append, subgroup ballot or loop the spawn bound may rewrite. The reported dispatch sizes are
 // therefore not evidence that the r3 cache invalidation missed them; their cache names stay unversioned.
-void TestReportedArkShipShaders() {
+void CheckArkShipShader(const char* build, const std::filesystem::path& stream, u64 hash, u32 expected_stores) {
     using namespace RealShader;
-    const std::filesystem::path stream =
-        std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared" / "CUSA00062-1.06" / "stream.dat";
-    if (!std::filesystem::exists(stream)) {
-        std::printf("  SKIPPED ALN-P4LV6G: no prepared CUSA00062-1.06 stream.dat\n");
+    const auto code = FindComputeShader(stream, hash);
+    CHECK(code.has_value());
+    if (!code) {
+        std::printf("  ALN-P4LV6G: cs %#llx is not in %s\n", static_cast<unsigned long long>(hash), build);
         return;
     }
-    constexpr u64 Shaders[] = {0xe89ed7bbULL, 0x1f90b7c4ULL, 0x7900c557ULL, 0x3f995ebbULL, 0x8b26ff05ULL};
-    for (const u64 hash : Shaders) {
-        const auto code = FindComputeShader(stream, hash);
-        if (!code) {
-            std::printf("  ALN-P4LV6G: cs %#llx is not in this build\n", static_cast<unsigned long long>(hash));
+    const auto translated = Translate(*code, hash, false, false);
+    u32 image_stores = 0, image_loads = 0, buffer_stores = 0, buffer_loads = 0, barriers = 0, shared = 0;
+    u32 gds_appends = 0, gds_shared = 0;
+    for (const Gcn::GcnInst& inst : translated->program->ins_list) {
+        switch (inst.opcode) {
+        case Gcn::Opcode::DS_APPEND:
+        case Gcn::Opcode::DS_CONSUME:
+            ++gds_appends;
+            break;
+        case Gcn::Opcode::IMAGE_STORE:
+        case Gcn::Opcode::IMAGE_STORE_MIP:
+        case Gcn::Opcode::IMAGE_STORE_PCK:
+        case Gcn::Opcode::IMAGE_STORE_MIP_PCK:
+            ++image_stores;
+            break;
+        case Gcn::Opcode::IMAGE_LOAD:
+        case Gcn::Opcode::IMAGE_LOAD_MIP:
+        case Gcn::Opcode::IMAGE_LOAD_PCK:
+        case Gcn::Opcode::IMAGE_LOAD_MIP_PCK:
+        case Gcn::Opcode::IMAGE_LOAD_PCK_SGN:
+        case Gcn::Opcode::IMAGE_LOAD_MIP_PCK_SGN:
+            ++image_loads;
+            break;
+        case Gcn::Opcode::BUFFER_STORE_BYTE:
+        case Gcn::Opcode::BUFFER_STORE_SHORT:
+        case Gcn::Opcode::BUFFER_STORE_DWORD:
+        case Gcn::Opcode::BUFFER_STORE_DWORDX2:
+        case Gcn::Opcode::BUFFER_STORE_DWORDX3:
+        case Gcn::Opcode::BUFFER_STORE_DWORDX4:
+        case Gcn::Opcode::BUFFER_STORE_FORMAT_X:
+        case Gcn::Opcode::BUFFER_STORE_FORMAT_XY:
+        case Gcn::Opcode::BUFFER_STORE_FORMAT_XYZ:
+        case Gcn::Opcode::BUFFER_STORE_FORMAT_XYZW:
+            ++buffer_stores;
+            break;
+        case Gcn::Opcode::BUFFER_LOAD_UBYTE:
+        case Gcn::Opcode::BUFFER_LOAD_SBYTE:
+        case Gcn::Opcode::BUFFER_LOAD_USHORT:
+        case Gcn::Opcode::BUFFER_LOAD_SSHORT:
+        case Gcn::Opcode::BUFFER_LOAD_DWORD:
+        case Gcn::Opcode::BUFFER_LOAD_DWORDX2:
+        case Gcn::Opcode::BUFFER_LOAD_DWORDX3:
+        case Gcn::Opcode::BUFFER_LOAD_DWORDX4:
+        case Gcn::Opcode::BUFFER_LOAD_FORMAT_X:
+        case Gcn::Opcode::BUFFER_LOAD_FORMAT_XY:
+        case Gcn::Opcode::BUFFER_LOAD_FORMAT_XYZ:
+        case Gcn::Opcode::BUFFER_LOAD_FORMAT_XYZW:
+            ++buffer_loads;
+            break;
+        case Gcn::Opcode::S_BARRIER:
+            ++barriers;
+            break;
+        default:
+            if (inst.category == Gcn::InstCategory::DataShare) {
+                if (inst.control.ds.gds) {
+                    ++gds_shared;
+                } else {
+                    ++shared;
+                }
+            }
+            break;
+        }
+    }
+    CHECK(gds_appends == 0);
+    CHECK(gds_shared == 0);
+    CHECK(buffer_stores == 0);
+    CHECK(image_loads != 0);
+    CHECK(image_stores == expected_stores);
+    std::printf("  ALN-P4LV6G %s: cs %#llx %zu instructions, %u image loads, %u image stores, "
+                "%u buffer loads, %u buffer stores, %u barriers\n",
+                build, static_cast<unsigned long long>(hash), translated->program->ins_list.size(), image_loads,
+                image_stores, buffer_loads, buffer_stores, barriers);
+}
+
+void TestReportedArkShipShaders() {
+    struct Pass {
+        u64 hash;
+        u64 first_release; // the same code in CUSA00062 1.00, 0 when it has none
+        u32 image_stores;
+    };
+    constexpr Pass Passes[] = {{0xe89ed7bbULL, 0, 2},
+                               {0x1f90b7c4ULL, 0xe2d4e9d3ULL, 1},
+                               {0x7900c557ULL, 0x57cb0aecULL, 2},
+                               {0x3f995ebbULL, 0x0698946bULL, 1},
+                               {0x8b26ff05ULL, 0xd6587702ULL, 1}};
+    for (const char* build : {"CUSA00062-1.06", "CUSA04430-1.00", "CUSA00062-1.00"}) {
+        const auto stream = std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared" / build / "stream.dat";
+        if (!std::filesystem::exists(stream)) {
+            std::printf("  SKIPPED ALN-P4LV6G in %s: no prepared stream.dat\n", build);
             continue;
         }
-        const auto translated = Translate(*code, hash, false, false);
-        u32 image_stores = 0, image_loads = 0, buffer_stores = 0, buffer_loads = 0, barriers = 0, shared = 0;
-        u32 gds_appends = 0, gds_shared = 0;
-        for (const Gcn::GcnInst& inst : translated->program->ins_list) {
-            switch (inst.opcode) {
-            case Gcn::Opcode::DS_APPEND:
-            case Gcn::Opcode::DS_CONSUME:
-                ++gds_appends;
-                break;
-            case Gcn::Opcode::IMAGE_STORE:
-            case Gcn::Opcode::IMAGE_STORE_MIP:
-            case Gcn::Opcode::IMAGE_STORE_PCK:
-            case Gcn::Opcode::IMAGE_STORE_MIP_PCK:
-                ++image_stores;
-                break;
-            case Gcn::Opcode::IMAGE_LOAD:
-            case Gcn::Opcode::IMAGE_LOAD_MIP:
-            case Gcn::Opcode::IMAGE_LOAD_PCK:
-            case Gcn::Opcode::IMAGE_LOAD_MIP_PCK:
-            case Gcn::Opcode::IMAGE_LOAD_PCK_SGN:
-            case Gcn::Opcode::IMAGE_LOAD_MIP_PCK_SGN:
-                ++image_loads;
-                break;
-            case Gcn::Opcode::BUFFER_STORE_BYTE:
-            case Gcn::Opcode::BUFFER_STORE_SHORT:
-            case Gcn::Opcode::BUFFER_STORE_DWORD:
-            case Gcn::Opcode::BUFFER_STORE_DWORDX2:
-            case Gcn::Opcode::BUFFER_STORE_DWORDX3:
-            case Gcn::Opcode::BUFFER_STORE_DWORDX4:
-            case Gcn::Opcode::BUFFER_STORE_FORMAT_X:
-            case Gcn::Opcode::BUFFER_STORE_FORMAT_XY:
-            case Gcn::Opcode::BUFFER_STORE_FORMAT_XYZ:
-            case Gcn::Opcode::BUFFER_STORE_FORMAT_XYZW:
-                ++buffer_stores;
-                break;
-            case Gcn::Opcode::BUFFER_LOAD_UBYTE:
-            case Gcn::Opcode::BUFFER_LOAD_SBYTE:
-            case Gcn::Opcode::BUFFER_LOAD_USHORT:
-            case Gcn::Opcode::BUFFER_LOAD_SSHORT:
-            case Gcn::Opcode::BUFFER_LOAD_DWORD:
-            case Gcn::Opcode::BUFFER_LOAD_DWORDX2:
-            case Gcn::Opcode::BUFFER_LOAD_DWORDX3:
-            case Gcn::Opcode::BUFFER_LOAD_DWORDX4:
-            case Gcn::Opcode::BUFFER_LOAD_FORMAT_X:
-            case Gcn::Opcode::BUFFER_LOAD_FORMAT_XY:
-            case Gcn::Opcode::BUFFER_LOAD_FORMAT_XYZ:
-            case Gcn::Opcode::BUFFER_LOAD_FORMAT_XYZW:
-                ++buffer_loads;
-                break;
-            case Gcn::Opcode::S_BARRIER:
-                ++barriers;
-                break;
-            default:
-                if (inst.category == Gcn::InstCategory::DataShare) {
-                    if (inst.control.ds.gds) {
-                        ++gds_shared;
-                    } else {
-                        ++shared;
-                    }
-                }
-                break;
+        for (const Pass& pass : Passes) {
+            const u64 hash = std::string_view{build} == "CUSA00062-1.00" ? pass.first_release : pass.hash;
+            if (hash != 0) {
+                CheckArkShipShader(build, stream, hash, pass.image_stores);
             }
         }
-        CHECK(gds_appends == 0);
-        CHECK(gds_shared == 0);
-        CHECK(buffer_stores == 0);
-        CHECK(image_loads != 0);
-        CHECK(image_stores == ((hash == 0xe89ed7bbULL || hash == 0x7900c557ULL) ? 2u : 1u));
-        std::printf("  ALN-P4LV6G: cs %#llx %zu instructions, %u image loads, %u image stores, "
-                    "%u buffer loads, %u buffer stores, %u barriers\n",
-                    static_cast<unsigned long long>(hash), translated->program->ins_list.size(), image_loads,
-                    image_stores, buffer_loads, buffer_stores, barriers);
     }
 }
 
@@ -1524,9 +1586,55 @@ void TestRecompilerContract() {
     CHECK(pass != std::string::npos && dce != std::string::npos && dce < pass);
 }
 
+// Issue #26, through the whole translation: a group appends, then its first lane appends again to read the count. Only
+// where subgroups are narrower than the group does one barrier, with GDS memory released and acquired, go in between.
+void TestTranslationOrdersAppends() {
+    constexpr u32 Code[] = {
+        0xBEEB03FF, 0x00000000, // s_mov_b32 vcc_hi, 0
+        0xBEFC0380,             // s_mov_b32 m0, 0
+        0xD8FA0004, 0x01000000, // ds_append v1, offset 4, gds
+        0x7DA40080,             // v_cmpx_eq_u32 vcc, 0, v0
+        0xBF880002,             // s_cbranch_execz to the end
+        0xD8FA0004, 0x02000000, // ds_append v2, offset 4, gds
+        0xBF810000,             // s_endpgm
+    };
+    using Ops = std::vector<IR::Opcode>;
+    const auto ordered_ops = [&](u32 subgroup_size) {
+        Pools pools;
+        Info info{};
+        info.hw_stage = HwStage::Compute;
+        info.sw_stage = SwStage::Compute;
+        RuntimeInfo runtime_info{};
+        runtime_info.Initialize(HwStage::Compute, SwStage::Compute);
+        runtime_info.hw.cs.workgroup_size = {64, 1, 1};
+        Profile profile{};
+        profile.subgroup_size = subgroup_size;
+        profile.max_shared_memory_size = 64u * 1024u;
+        const IR::Program program = TranslateProgram(Code, pools, info, runtime_info, profile);
+        Ops ops;
+        for (const IR::Block* block : program.blocks) {
+            for (const IR::Inst& inst : *block) {
+                const IR::Opcode op = inst.GetOpcode();
+                if (op == IR::Opcode::BufferAtomicIAdd32 || op == IR::Opcode::Barrier ||
+                    op == IR::Opcode::WorkgroupMemoryBarrier || op == IR::Opcode::DeviceMemoryBarrier ||
+                    op == IR::Opcode::SubgroupBarrier) {
+                    ops.push_back(op);
+                }
+            }
+        }
+        return ops;
+    };
+    using enum IR::Opcode;
+    CHECK(ordered_ops(32) ==
+          (Ops{BufferAtomicIAdd32, WorkgroupMemoryBarrier, Barrier, WorkgroupMemoryBarrier, BufferAtomicIAdd32}));
+    CHECK(ordered_ops(64) == (Ops{BufferAtomicIAdd32, BufferAtomicIAdd32}));
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool loops_only =
+        argc == 2 && (std::string_view{argv[1]} == "--issue26" || std::string_view{argv[1]} == "--bugreports01");
     TestRevision();
     TestNotice();
     TestPatternIsExact();
@@ -1536,14 +1644,18 @@ int main() {
     TestIncrementPlacement(Variant::IncrementBesideAppend);
     TestIncrementPlacement(Variant::IncrementFirst);
     TestTwoAppendsToOneCounter();
+    TestSecondAppendWithItsOwnPool();
     TestRealSpawner();
-    TestRealWave64Ballots();
-    TestReportedShaders();
-    TestReportedArkShipShaders();
+    if (!loops_only) { // other reports: ballots and shaders the bound leaves alone
+        TestRealWave64Ballots();
+        TestReportedShaders();
+        TestReportedArkShipShaders();
+    }
     TestPathologicalBounded();
     TestWorkgroupBounded();
     TestStaleCacheBypassed();
     TestRecompilerContract();
+    TestTranslationOrdersAppends();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

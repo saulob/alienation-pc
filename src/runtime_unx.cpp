@@ -19,7 +19,9 @@
 #include "runtime_invasion.h"
 #include "runtime_online.h"
 #include "runtime_unx.h"
+#include "unx/league_score.h"
 #include "unx/log_budget.h"
+#include "unx/mission_runs.h"
 #include "unx/unx_router.h"
 #include "unx/unx_session.h"
 
@@ -79,6 +81,8 @@ std::map<int32_t, std::shared_ptr<Conn>> g_conns;
 int32_t g_next = kFirstFd;
 std::atomic<uint64_t> g_connections{0}, g_requests{0}, g_refused{0};
 std::atomic<int (*)(const std::string&)> g_integrity{nullptr};
+std::atomic<std::string (*)(const std::string&)> g_mark{nullptr};
+std::atomic<void (*)(const std::string&, const net::Json&)> g_recovery{nullptr};
 
 std::shared_ptr<Conn> Find(int32_t fd) {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -90,6 +94,9 @@ void DescribeShape(const net::Json& json, std::string& out, int depth);
 
 std::mutex g_mission_mutex;
 std::string g_mission;
+
+std::mutex g_character_mutex;
+std::string g_character;
 
 // The level and mission id the game announced last: the performance diagnostics name the mission with it.
 void NoteMission(const std::string& level, const std::string& base_id) {
@@ -106,6 +113,17 @@ bool LineAllowed(unx::LineBudget& budget) {
     return true;
 }
 unx::LineBudget g_request_lines(60, 60000), g_event_lines(60, 60000), g_connection_lines(30, 60000);
+
+// The figures of a mission's end and which attempt this is, after the outcome in the log; nothing for other requests.
+std::string DescribeMissionEnd(const net::Json& request, const std::string& reason) {
+    if (request["req"].as_string() != "submitMissionEndStats") return {};
+    const net::Json& data = request["data"];
+    char text[160];
+    std::snprintf(text, sizeof(text), " [XP %lld, %lld aliens killed, attempt %lld of %lld, %s]", (long long)data["score"].as_int(-1),
+                  (long long)data["aliens_killed"].as_int(-1), (long long)data["retry_count"].as_int() + 1,
+                  (long long)unx::kMissionAttempts, reason.c_str());
+    return text;
+}
 
 // One Worker call for the router. A transport failure (no answer, the link lost) makes the connection end, so the game's
 // own login retry starts over; an answer from the Worker, even a refusal, is the Worker's.
@@ -132,20 +150,25 @@ unx::BackendReply AskWorker(const net::Json& request) {
         reply.reachable = true;
         reply.body = std::move(answer);
         const std::string& note = reply.body["note"].as_string();
+        const std::string league = unx::answers_with_league(req) ? unx::describe_league_scores(reply.body["result"]) : "";
         if (LineAllowed(g_request_lines))
-            std::printf("UNX: %s -> %s (%ld ms)%s%.200s\n", req.c_str(), reply.body["status"].as_string().c_str(), ms,
-                        note.empty() ? "" : "; ", note.c_str());
+            std::printf("UNX: %s -> %s (%ld ms)%s%.200s%s%s%s\n", req.c_str(), reply.body["status"].as_string().c_str(), ms,
+                        note.empty() ? "" : "; ", note.c_str(), league.empty() ? "" : "; ", league.c_str(),
+                        DescribeMissionEnd(request, unx::MissionReason(reply.body)).c_str());
         return reply;
     }
     if (code == "timeout" || code == net::kUnreachable || code == net::kLinkLost || code.empty()) {
         if (LineAllowed(g_request_lines))
-            std::printf("UNX: %s failed, the lobby did not answer (%s, %ld ms)\n", req.c_str(), code.empty() ? "no code" : code.c_str(), ms);
+            std::printf("UNX: %s failed, the lobby did not answer (%s, %ld ms)%s\n", req.c_str(), code.empty() ? "no code" : code.c_str(), ms,
+                        DescribeMissionEnd(request, "no_answer").c_str());
         return reply;
     }
-    if (LineAllowed(g_request_lines)) std::printf("UNX: %s refused by the lobby (%s, %ld ms)\n", req.c_str(), code.c_str(), ms);
+    if (LineAllowed(g_request_lines))
+        std::printf("UNX: %s refused by the lobby (%s, %ld ms)%s\n", req.c_str(), code.c_str(), ms, DescribeMissionEnd(request, "lobby_refused").c_str());
     reply.reachable = true;
     reply.body = net::Json::Object();
     reply.body.set("status", "bad_req");
+    reply.body.set("reason", "lobby_refused");
     return reply;
 }
 
@@ -396,6 +419,12 @@ void Shutdown(const std::shared_ptr<Conn>& c) {
 
 void unx_set_integrity_source(int (*flags)(const std::string& character)) { g_integrity.store(flags); }
 
+void unx_set_integrity_recovery(std::string (*mark)(const std::string& character),
+                                void (*decided)(const std::string& character, const net::Json& recovery)) {
+    g_mark.store(mark);
+    g_recovery.store(decided);
+}
+
 void unx_mission_event(const std::string& event, const net::Json& data) {
     std::vector<std::shared_ptr<Conn>> conns;
     {
@@ -412,6 +441,11 @@ void unx_mission_event(const std::string& event, const net::Json& data) {
     }
     if (!queued && LineAllowed(g_event_lines))
         std::printf("UNX: %s %s not delivered, no connection is viewing online missions\n", event.c_str(), DescribeMission(data).c_str());
+}
+
+std::string unx_character() {
+    std::lock_guard<std::mutex> lock(g_character_mutex);
+    return g_character;
 }
 
 bool unx_owns(int32_t fd) { return fd >= kFirstFd && Find(fd) != nullptr; }
@@ -448,7 +482,14 @@ int32_t unx_connect(int32_t fd, const uint8_t* address, uint32_t size) {
     }
     facts.statistics = settings().config.unx_statistics;
     if (const auto source = g_integrity.load()) facts.integrity = source;
+    if (const auto source = g_mark.load()) facts.mark = source;
+    if (const auto decided = g_recovery.load()) facts.recovery = decided;
     facts.viewing = [](bool viewing, int64_t world_level) { runtime_invasion_map_viewing(viewing ? 1 : 0, world_level); };
+    facts.missions = [](const std::string& totals) { std::printf("%s\n", totals.c_str()); };
+    facts.signed_in = [](const std::string& character) {
+        std::lock_guard<std::mutex> own(g_character_mutex);
+        g_character = character;
+    };
     c->router = std::make_unique<unx::Router>(AskWorker, std::move(facts));
     c->session = std::make_unique<unx::Session>([r = c->router.get()](const unx::Value& v) { return r->handle(v); });
     c->connected = true;

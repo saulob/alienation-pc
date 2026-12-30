@@ -17,6 +17,7 @@
 #include "aln_diag_copy.h"
 #include "aln_log_repeat.h"
 #include "aln_toggles.h"
+#include "aln_visual_diag.h"
 #include "aln_write_through_stats.h"
 #include "common/alignment.h"
 #include "common/device_lost.h"
@@ -147,9 +148,14 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
 BufferCache::~BufferCache() = default;
 
 void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks, BufferReadback cause) {
-    memory_tracker->InvalidateRegion(device_addr, size, [this, device_addr, size, assume_locks, cause] {
-        ReadMemory(device_addr, size, cause, assume_locks);
-    });
+    const bool landed =
+        memory_tracker->InvalidateRegion(device_addr, size, [this, device_addr, size, assume_locks, cause] {
+            ReadMemory(device_addr, size, cause, assume_locks);
+        });
+    if (landed && cause == BufferReadback::WriteFault) {
+        AlnWriteThroughStats::counters.avoided_waits.fetch_add(1, std::memory_order_relaxed);
+        readback_ahead.NoteUse(device_addr);
+    }
 }
 
 // aln: games fill their per-frame buffers (constants, skinning output) sequentially, and a
@@ -176,11 +182,22 @@ void BufferCache::SmallGuestCopy(const AlnCopyPool::Item& item) {
         item.run(item);
         return;
     }
+    NotePendingRead(item.source, item.size);
     if (scheduler.IsRecordingDeferred() && !AlnToggle::Disabled(AlnToggle::PoolSmallCopies)) {
         scheduler.RecordHostCopy([item] { item.run(item); });
         return;
     }
     AlnCopyPool::QueueCopy(item);
+}
+
+void BufferCache::NotePendingRead(VAddr device_addr, u64 size) {
+    pending_guest_reads.Add(scheduler.HostCopyEpoch(), device_addr, size);
+}
+
+void BufferCache::WaitPendingReads(VAddr device_addr, u64 size) {
+    if (pending_guest_reads.Overlap(scheduler.HostCopyEpoch(), device_addr, size)) {
+        scheduler.WaitHostCopies();
+    }
 }
 
 void BufferCache::ExtendWriteFault(VAddr device_addr) {
@@ -204,6 +221,16 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, BufferReadback cause, 
             stats.invalidate_downloads.fetch_add(1, std::memory_order_relaxed);
         }
         const AlnWriteThroughStats::ScopedNs timer{stats.download_ns};
+        stats.window_bytes.fetch_add(GuestWriteThrough::FaultRefreshWindow(device_addr, size).size,
+                                     std::memory_order_relaxed);
+        const auto held = guest_writes.Hold();
+        ApplyGuestWrites();
+        if (DownloadAhead(device_addr, size)) {
+            if (is_write) {
+                memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+            }
+            return;
+        }
         // GPU-modified ranges come as many small scattered islands,
         // so the download is widened to a window around the request
         constexpr u64 WindowSize = 512_KB;
@@ -304,9 +331,57 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForDiagnostics(VAddr devi
     return {arena, offset};
 }
 
+void BufferCache::MirrorDispatchArgs() {
+    const auto held = guest_writes.Hold();
+    ApplyGuestWrites();
+    constexpr u32 ArgsBytes = DispatchArgsMirror::ArgsBytes;
+    boost::container::small_vector<std::pair<const Buffer*, vk::BufferCopy>, 64> sources;
+    const auto batch = dispatch_args.EndSubmission([&](VAddr args) {
+        if (!IsRegionGpuModified(args, 1) || !IsRegionGpuModified(args + ArgsBytes - 1, 1)) {
+            return false;
+        }
+        const auto [arena, offset] = ObtainBufferForDiagnostics(args, ArgsBytes);
+        if (!arena) {
+            return false;
+        }
+        sources.push_back({arena, {offset, sources.size() * DispatchArgsMirror::Stride, ArgsBytes}});
+        return true;
+    });
+    if (!batch) {
+        return;
+    }
+    const auto staging =
+        staging_pool.Request(batch->size() * DispatchArgsMirror::Stride, MemoryType::HostCached, 16, true);
+    boost::container::small_vector<vk::BufferCopy, 64> copies;
+    for (size_t i = 0; i < sources.size(); ++i) {
+        copies.push_back(sources[i].second);
+        copies.back().dstOffset += staging.offset;
+        if (i + 1 == sources.size() || sources[i + 1].first != sources[i].first) {
+            runtime.CopyBuffer(sources[i].first, staging.buffer, copies);
+            copies.clear();
+        }
+    }
+    AlnVisualDiag::Add(AlnVisualDiag::Count::DispatchArgsCopies, batch->size());
+    AlnVisualDiag::Raise(AlnVisualDiag::peaks.args_known, dispatch_args.Known());
+    scheduler.DeferPriorityOperation([this, batch, staging, frame = AlnVisualDiag::GuestFrame()] {
+        staging.Invalidate();
+        AlnVisualDiag::ArgsReturn returned;
+        dispatch_args.Complete(batch, [&](size_t index, VAddr args) {
+            const u8* copy = staging.mapped + index * DispatchArgsMirror::Stride;
+            memory->TryWriteBacking(reinterpret_cast<void*>(args), copy, ArgsBytes);
+            returned.Note(copy);
+        });
+        returned.Report(batch->size(), AlnVisualDiag::GuestFrame() - frame);
+        staging_pool.FreeDeferred(staging);
+    });
+}
+
 bool BufferCache::WriteGuestThrough(VAddr device_addr, std::span<const u8> bytes) {
     bool written = false;
     liverpool->SendCommand<true>([&] {
+        const auto held = guest_writes.Hold();
+        ApplyGuestWrites();
+        dispatch_args.Cancel(device_addr, bytes.size());
         written = GuestWriteThrough::Apply(
             device_addr, bytes,
             [this](VAddr addr, u64 size) { return memory_tracker->MarkGuestWrite(addr, size); },
@@ -314,7 +389,10 @@ bool BufferCache::WriteGuestThrough(VAddr device_addr, std::span<const u8> bytes
                 return memory->TryWriteBacking(reinterpret_cast<void*>(addr), data.data(),
                                                data.size());
             },
-            [this](VAddr addr, u64 size) { UploadGuestRange(addr, static_cast<u32>(size)); });
+            [this](VAddr addr, u64 size) {
+                UploadGuestRange(addr, static_cast<u32>(size));
+                readback_ahead.NoteGpuWrite(addr, size);
+            });
     });
     return written;
 }
@@ -339,18 +417,24 @@ void BufferCache::UploadGuestRange(VAddr device_addr, u32 size) {
 bool BufferCache::OverwriteGpuPages(VAddr device_addr, std::span<const u8> bytes) {
     bool written = false;
     liverpool->SendCommand<true>([&] {
+        const auto held = guest_writes.Hold();
+        ApplyGuestWrites();
         const auto is_gpu_modified = [this](VAddr addr, u64 size) {
             return memory_tracker->IsRegionGpuModified(addr, size);
         };
         // The source was captured on the guest thread; only the destination is checked again.
         if (!GuestWriteThrough::IsFullOverwrite(device_addr, nullptr, bytes.size(), TRACKER_BYTES_PER_PAGE,
-                                                is_gpu_modified) ||
-            !memory->TryWriteBacking(reinterpret_cast<void*>(device_addr), bytes.data(), bytes.size())) {
+                                                is_gpu_modified)) {
+            return;
+        }
+        dispatch_args.Cancel(device_addr, bytes.size());
+        if (!memory->TryWriteBacking(reinterpret_cast<void*>(device_addr), bytes.data(), bytes.size())) {
             return;
         }
         const auto covered =
             GuestWriteThrough::CoveredPages(device_addr, bytes.size(), TRACKER_BYTES_PER_PAGE);
         gpu_modified_ranges.Subtract(covered.addr, covered.size);
+        readback_ahead.Drop(covered.addr, covered.size);
         memory_tracker->UnmarkRegionAsGpuModified(covered.addr, covered.size);
         memory_tracker->MarkRegionAsCpuModified(device_addr, bytes.size());
         written = true;
@@ -364,8 +448,10 @@ struct BufferCache::DownloadOps {
 
     void ForEachGpuRange(VAddr addr, u64 size, auto&& add) {
         cache.memory_tracker->ForEachDownloadRange<false>(addr, size, [&](u64 page, u64 page_bytes) {
+            cache.dispatch_args.Cancel(page, page_bytes);
             cache.gpu_modified_ranges.ForEachInRange(page, page_bytes, add);
             cache.gpu_modified_ranges.Subtract(page, page_bytes);
+            cache.readback_ahead.Drop(page, page_bytes);
         });
     }
     Vulkan::StagingBufferRef Request(u64 size) {
@@ -426,6 +512,205 @@ void BufferCache::DownloadOwnedRange(VAddr start, VAddr end) {
     DownloadRuns(runs);
 }
 
+struct BufferCache::ReadbackOps {
+    BufferCache& cache;
+
+    void ForEachGpuRange(VAddr start, VAddr end, auto&& f) const {
+        cache.gpu_modified_ranges.ForEachInRange(start, end - start, f);
+    }
+    bool HasGpuRange(VAddr addr, u64 size) const {
+        return cache.gpu_modified_ranges.Intersects(addr, size);
+    }
+    Vulkan::StagingBufferRef Request(u64 size) {
+        return cache.staging_pool.Request(size, MemoryType::HostCached, 16, true);
+    }
+    bool Record(VAddr window, const Vulkan::StagingBufferRef& staging, auto copies) {
+        const Buffer* arena = cache.WindowArena(window);
+        if (!arena) {
+            return false;
+        }
+        boost::container::small_vector<vk::BufferCopy, 16> vk_copies;
+        for (const auto& copy : copies) {
+            vk_copies.push_back({arena->Offset(copy.start), staging.offset + copy.staging_offset, copy.size});
+        }
+        cache.runtime.CopyBuffer(arena, staging.buffer, vk_copies);
+        return true;
+    }
+    u64 Tick() const {
+        return cache.scheduler.CurrentTick();
+    }
+    void Invalidate(const Vulkan::StagingBufferRef& staging) {
+        staging.Invalidate();
+    }
+    // No queued upload still reads these bytes: a page is not uploaded while it holds GPU data, and the submission
+    // that made this copy waited for the uploads before it.
+    void WriteBack(VAddr addr, const Vulkan::StagingBufferRef& staging, u64 offset, u64 size) {
+        cache.dispatch_args.Cancel(addr, size);
+        cache.memory->TryWriteBacking(std::bit_cast<u8*>(addr), staging.mapped + offset, size);
+        cache.gpu_modified_ranges.Subtract(addr, size);
+    }
+    void Clean(VAddr addr, u64 size) {
+        cache.dispatch_args.Cancel(addr, size);
+        cache.memory_tracker->MarkRegionAsLanded(addr, size);
+    }
+    void Release(const Vulkan::StagingBufferRef& staging) {
+        cache.staging_pool.FreeDeferred(staging);
+    }
+};
+
+const Buffer* BufferCache::WindowArena(VAddr window) {
+    constexpr u64 WindowBytes = decltype(readback_ahead)::WindowBytes;
+    if (sparse_arenas) {
+        return GetArena(window >> block_shift, (window + WindowBytes - 1) >> block_shift);
+    }
+    const auto run = ArenaLayout::NextOwnedRun<Buffer>(resident_owners, arena_page_bits, window, window + WindowBytes);
+    return run.arena && run.start == window && run.end == window + WindowBytes ? run.arena : nullptr;
+}
+
+/// Brings guest memory the GPU data of the request's pages, waiting only for the submissions that wrote it. What has no
+/// copy yet gets one together with every window that guest writes keep hitting. False: the caller downloads by itself.
+bool BufferCache::DownloadAhead(VAddr device_addr, u64 size) {
+    constexpr u64 WindowBytes = decltype(readback_ahead)::WindowBytes;
+    const auto window = GuestWriteThrough::FaultRefreshWindow(device_addr, size);
+    if (AlnToggle::Disabled(AlnToggle::ReadbackAhead) || window.size > 2 * WindowBytes) {
+        return false;
+    }
+    for (VAddr at = window.addr; at < window.addr + window.size; at += WindowBytes) {
+        if (!readback_ahead.MakeHot(at)) {
+            return false;
+        }
+    }
+    auto& stats = AlnWriteThroughStats::counters;
+    ReadbackOps ops{*this};
+    const VAddr start = Common::AlignDown(device_addr, TRACKER_BYTES_PER_PAGE);
+    const VAddr end = Common::AlignUp(device_addr + size, TRACKER_BYTES_PER_PAGE);
+    auto tick = readback_ahead.RequiredTick(start, end, ops);
+    const bool shared = tick && *tick != 0;
+    if (!tick) {
+        readback_ahead.Capture(ops, window.addr);
+        tick = readback_ahead.RequiredTick(start, end, ops);
+        if (!tick) {
+            stats.ahead_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    if (!scheduler.IsFree(*tick)) {
+        stats.shared_waits.fetch_add(shared, std::memory_order_relaxed);
+        WaitForReadback(*tick);
+    }
+    LandReadbacks();
+    memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
+    return true;
+}
+
+void BufferCache::WaitForReadback(u64 tick) {
+    auto& stats = AlnWriteThroughStats::counters;
+    stats.download_waits.fetch_add(1, std::memory_order_relaxed);
+    const auto start = std::chrono::steady_clock::now();
+    scheduler.Wait(tick);
+    const u64 waited = u64(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+    if (waited >= 50'000) {
+        stats.blocked_waits.fetch_add(1, std::memory_order_relaxed);
+    }
+    AlnWriteThroughStats::AddWait(stats, waited);
+}
+
+void BufferCache::CaptureReadbacks() {
+    if (!readback_ahead.HasDirty() || AlnToggle::Disabled(AlnToggle::ReadbackAhead)) {
+        return;
+    }
+    const auto held = guest_writes.Hold();
+    ApplyGuestWrites();
+    readback_ahead.Capture(ReadbackOps{*this});
+    PublishReadbackStats();
+}
+
+void BufferCache::PollReadbacks() {
+    // Refreshing the GPU's tick is a driver call.
+    if (!readback_ahead.InFlight() ||
+        (!scheduler.GetWorkSemaphore()->IsFree(readback_ahead.OldestTick()) &&
+         ((++readback_polls & 31) != 0 || !scheduler.IsFree(readback_ahead.OldestTick())))) {
+        return;
+    }
+    LandReadbacks();
+}
+
+void BufferCache::LandReadbacks() {
+    const auto held = guest_writes.Hold();
+    ApplyGuestWrites();
+    readback_ahead.Land(scheduler.GetWorkSemaphore()->KnownGpuTick(), ReadbackOps{*this});
+    PublishReadbackStats();
+}
+
+void BufferCache::EndReadbackSubmission() {
+    PollReadbacks();
+    CaptureReadbacks();
+    readback_ahead.EndSubmission();
+}
+
+void BufferCache::PublishReadbackStats() const {
+    const auto& now = readback_ahead.GetStats();
+    auto& stats = AlnWriteThroughStats::counters;
+    stats.captures.store(now.captures, std::memory_order_relaxed);
+    stats.captured_bytes.store(now.captured_bytes, std::memory_order_relaxed);
+    stats.landed_bytes.store(now.landed_bytes, std::memory_order_relaxed);
+    stats.superseded_bytes.store(now.superseded_bytes, std::memory_order_relaxed);
+    stats.captures_refused.store(now.refused, std::memory_order_relaxed);
+    stats.live_ranges.store(readback_ahead.LivePieces(), std::memory_order_relaxed);
+}
+
+bool BufferCache::CanDeferGuestWrite(VAddr device_addr, u64 size) const {
+    return size != 0 && size <= DeferredGuestWrites::MaxBytes &&
+           !AlnToggle::Disabled(AlnToggle::ReadbackAhead | AlnToggle::DeferredGuestWrites) &&
+           readback_ahead.IsHot(device_addr) && readback_ahead.IsHot(device_addr + size - 1);
+}
+
+bool BufferCache::DeferGuestWrite(VAddr device_addr, std::span<const u8> bytes) {
+    const bool kept = guest_writes.Write(
+        device_addr, bytes,
+        [this](VAddr addr, std::span<const u8> data) {
+            dispatch_args.Cancel(addr, data.size());
+            return memory->TryWriteBacking(reinterpret_cast<void*>(addr), data.data(), data.size());
+        },
+        [this](VAddr addr, u64 size) { return memory_tracker->MarkGuestWrite(addr, size); });
+    if (kept) {
+        readback_ahead.NoteUse(device_addr);
+    }
+    return kept;
+}
+
+// With the lock of guest_writes. Guest and GPU agree on the bytes afterwards, so they are no longer the GPU's.
+void BufferCache::ApplyGuestWrites() {
+    if (!guest_writes.Pending()) {
+        return;
+    }
+    guest_writes.Apply([this](VAddr addr, std::span<const u8> bytes) {
+        UploadBytes(addr, bytes);
+        gpu_modified_ranges.Subtract(addr, bytes.size());
+        readback_ahead.Drop(addr, bytes.size());
+        readback_ahead.ForEachPageWithoutGpuData(addr, addr + bytes.size(), ReadbackOps{*this});
+    });
+}
+
+void BufferCache::UploadBytes(VAddr device_addr, std::span<const u8> bytes) {
+    const u32 size = static_cast<u32>(bytes.size());
+    const u64 first_block = device_addr >> block_shift;
+    const u64 last_block = (device_addr + size - 1) >> block_shift;
+    const auto* arena = GetArena(first_block, last_block);
+    u64 generation = arena_generation;
+    EnsureResident(arena, first_block, last_block);
+    const auto staging = staging_pool.Request(size, MemoryType::HostUncached);
+    std::memcpy(staging.mapped, bytes.data(), size);
+    staging.Flush();
+    const vk::BufferCopy copy{staging.offset, arena->Offset(device_addr), size};
+    runtime.CopyBuffer(staging.buffer, arena, {&copy, 1});
+    while (generation != arena_generation) {
+        generation = arena_generation;
+        arena = FollowMigration(arena, device_addr, size, first_block, last_block);
+    }
+}
+
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer) {
     texture_cache.ResolveReadbacks(device_addr, size, true, ReadbackSource::BufferObtain);
@@ -452,6 +737,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         stream_buffer.Commit();
         return {&stream_buffer, offset};
     }
+    if (guest_writes.Pending()) {
+        const auto held = guest_writes.Hold();
+        ApplyGuestWrites();
+    }
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     const auto* arena = GetArena(first_block, last_block);
@@ -470,6 +759,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
+        dispatch_args.NoteWrite(device_addr, size);
+        readback_ahead.NoteGpuWrite(device_addr, size);
     }
     return {arena, arena->Offset(device_addr)};
 }
@@ -504,6 +795,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
             if (staging.size < Chunk) {
                 SmallGuestCopy(item);
             } else {
+                NotePendingRead(item.source, item.size);
                 AlnCopyPool::Async([item] { item.run(item); });
             }
         }
@@ -527,6 +819,10 @@ void BufferCache::ProcessFaultBuffer() {
 }
 
 void BufferCache::SynchronizeDmaBuffers() {
+    if (guest_writes.Pending()) {
+        const auto held = guest_writes.Hold();
+        ApplyGuestWrites();
+    }
     for (const auto& range : resident_ranges) {
         const VAddr device_addr = range.start << block_shift;
         const u64 size = (range.end - range.start) << block_shift;
@@ -890,6 +1186,7 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
             });
         };
         for (auto& copy : copies) {
+            NotePendingRead(copy.dstOffset, copy.size);
             group->push_back({copy.dstOffset, staging.mapped + copy.srcOffset, copy.size});
             group_bytes += copy.size;
             copy.srcOffset += staging.offset;
@@ -926,6 +1223,7 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
 
 bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size) {
     if (auto type = texture_cache.IsMeta(device_addr)) {
+        readback_ahead.NoteGpuWrite(device_addr, size);
         if (*type == TextureCache::MetaType::HTile) {
             static constexpr u32 ZmaskUncompressed = 0xf;
             runtime.FillBuffer(arena, arena->Offset(device_addr), size, ZmaskUncompressed);
@@ -974,6 +1272,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     }
     auto& tile_manager = texture_cache.GetTileManager();
     tile_manager.TileImage(image, buffer_copies, arena, arena_offset);
+    readback_ahead.NoteGpuWrite(device_addr, std::max<u64>(size, image.info.guest_size));
     return true;
 }
 

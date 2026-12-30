@@ -9,6 +9,7 @@
 #include <time.h>
 #include "aln_copy_pool.h"
 #include "aln_flip_stall.h"
+#include "aln_pacing_stats.h"
 #include "aln_toggles.h"
 #include "startup_phase.h"
 #include <cstdio>
@@ -1300,6 +1301,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                     }
                     const AlnFlipStall::Waiting label_wait{AlnFlipStall::label_wait_since_ns};
+                    const AlnPacingStats::Scoped timing{AlnPacingStats::LabelWait};
                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
                     break;
                 }

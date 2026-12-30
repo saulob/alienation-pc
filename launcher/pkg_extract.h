@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace aln {
@@ -25,6 +26,9 @@ struct PackageFile {
     std::string path;
     uint64_t size = 0;
 };
+
+// `name` is what the metadata entry of some package is written as in sce_sys.
+bool IsPackageEntryName(std::string_view name);
 
 class Package {
 public:

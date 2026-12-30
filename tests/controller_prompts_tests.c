@@ -1,12 +1,17 @@
 #include "controller_prompts.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include <zlib.h>
+
 static int failures;
+static int checks;
 
 #define CHECK(condition)                                                                                              \
     do {                                                                                                              \
+        ++checks;                                                                                                     \
         if (!(condition)) {                                                                                           \
             fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition);                                     \
             ++failures;                                                                                               \
@@ -59,6 +64,10 @@ int main(void) {
             CHECK(patch->data != NULL);
             CHECK(patch->data[0] == 0x78);
             CHECK(patch->data[1] == 0xda);
+            uLongf size = patch->dsize;
+            unsigned char *text = malloc(size ? size : 1);
+            CHECK(text && uncompress(text, &size, patch->data, patch->zsize) == Z_OK && size == patch->dsize);
+            free(text);
             CHECK(AlnPromptPatchFits(patch, (uint64_t)1 << 40));
             CHECK(!AlnPromptPatchFits(patch, 0));
             CHECK((uint64_t)40 + patch->zsize <= (uint64_t)patch->block_units * 64);
@@ -145,6 +154,6 @@ int main(void) {
         fprintf(stderr, "%d controller prompt check(s) failed\n", failures);
         return 1;
     }
-    puts("controller prompt checks passed");
+    printf("controller prompts: %d checks, 0 failures\n", checks);
     return 0;
 }

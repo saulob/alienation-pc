@@ -752,7 +752,8 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 void Presenter::RetireFrame(Frame* frame) {
     std::scoped_lock fl{free_mutex};
     last_submit_frame = frame;
-    free_queue.push_back(frame);
+    // First in line: it was not presented, so its fence is signaled, unlike that of a frame just presented.
+    free_queue.push_front(frame);
     free_cv.notify_one();
 }
 

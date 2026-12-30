@@ -1,5 +1,8 @@
 #include "gpu_fault_artifact.h"
 
+#include "disk_sync.h"
+#include "interrupted.h"
+
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,15 +24,20 @@ static int OpenExclusive(const char *path) {
 }
 
 static int WriteAll(int fd, const unsigned char *data, size_t size) {
+    int interruptions = 0;
     while (size != 0) {
 #ifdef _WIN32
         const int written = _write(fd, data, (unsigned)size);
 #else
         const ssize_t written = write(fd, data, size);
 #endif
+        if (written < 0 && interrupted_again(&interruptions)) {
+            continue;
+        }
         if (written <= 0) {
             return 0;
         }
+        interruptions = 0;
         data += written;
         size -= (size_t)written;
     }
@@ -37,11 +45,7 @@ static int WriteAll(int fd, const unsigned char *data, size_t size) {
 }
 
 static int Sync(int fd) {
-#ifdef _WIN32
-    return _commit(fd) == 0;
-#else
-    return fsync(fd) == 0;
-#endif
+    return disk_sync(fd) == 0;
 }
 
 static void Close(int fd) {

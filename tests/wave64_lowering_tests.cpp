@@ -58,6 +58,7 @@ struct ComputeShader {
     IR::Program program{info};
 
     ComputeShader() {
+        info.pgm_hash = 0xFFFF1000; // no shader of the game has it
         info.hw_stage = HwStage::Compute;
         info.sw_stage = SwStage::Compute;
         info.buffers.push_back(BufferResource{.is_written = false});
@@ -1084,7 +1085,103 @@ static void PhiSelectingConstantsKeepsReadLaneSubgroupLocal() {
     CHECK(std::ranges::any_of(*body, [](const auto& inst) { return inst.GetOpcode() == IR::Opcode::ReadLane; }));
 }
 
+// The rank of an append under a loaded condition reaches the merge; what is read there is the branch that has one, or
+// the one that has none.
+void RankAfterTheBranch(ComputeShader& shader, u32 subgroup, bool read) {
+    shader.profile.subgroup_size = subgroup;
+    IR::Block* entry = shader.Block();
+    IR::IREmitter pre{*entry};
+    const IR::U32 lane = pre.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
+    const IR::U1 taken =
+        pre.INotEqual(IR::U32{pre.LoadBufferU32(1, pre.Imm32(ReadOnlyBuffer), lane, {})}, pre.Imm32(0u));
+    IR::U32 rank;
+    IR::Block* body = shader.If(entry, [&](IR::IREmitter&) { return taken; }, [&](IR::Block* inner) {
+        IR::IREmitter ir{*inner};
+        const IR::U32 loaded{ir.LoadBufferU32(1, ir.Imm32(ReadOnlyBuffer), lane, {})};
+        const IR::Value parts = ir.UnpackUint2x32(ir.Ballot(ir.INotEqual(loaded, ir.Imm32(1u))));
+        const IR::U32 high = ir.MaskedBitCount(IR::U32{ir.CompositeExtract(parts, 1)}, ir.Imm32(0u), true);
+        rank = ir.MaskedBitCount(IR::U32{ir.CompositeExtract(parts, 0)}, high, false);
+    });
+    IR::Block* merge = shader.program.blocks.back();
+    auto& kept = *merge->PrependNewInst(merge->begin(), IR::Opcode::Phi);
+    kept.SetFlags(IR::Type::U32);
+    kept.AddPhiOperand(entry, IR::Value{7u});
+    kept.AddPhiOperand(body, rank);
+    shader.If(merge, [&](IR::IREmitter& ir) { return read ? taken : ir.LogicalNot(taken); }, [&](IR::Block* reader) {
+        IR::IREmitter{*reader}.WriteShared(32, IR::U32{IR::Value{&kept}}, lane);
+    });
+}
+
+size_t AllBallots(const ComputeShader& shader) {
+    size_t count = 0;
+    for (const IR::Block* block : shader.program.blocks) {
+        count += Ballots(block);
+    }
+    return count;
+}
+
+// tools/test.ps1 -Filter Wave64Ballot: which translation each subgroup width gets, the same on every platform.
+void StrategyOfEachSubgroupWidth() {
+    using Common::LaneMasks;
+    for (const u32 subgroup : {8u, 16u, 32u, 64u, 128u}) {
+        const bool native = subgroup >= 64;
+        ComputeShader unread;
+        RankAfterTheBranch(unread, subgroup, false);
+        unread.Lower();
+        CHECK(unread.info.lane_masks == (native ? LaneMasks::None : LaneMasks::Unread));
+        CHECK(AllBallots(unread) == (native ? 1 : 0));
+        CHECK(Barriers(unread) == 0 && unread.info.shared_memory_scratch_size == 0);
+        CHECK(!unread.info.wave64_fallback_ballot);
+        CHECK(Optimization::Wave64BinaryRevision(unread.info) == (native ? 0 : Optimization::Wave64LoweringRevision));
+
+        ComputeShader read;
+        RankAfterTheBranch(read, subgroup, true);
+        read.Lower();
+        CHECK(read.info.lane_masks == (native           ? LaneMasks::None
+                                       : subgroup == 32 ? LaneMasks::Divergent
+                                                        : LaneMasks::SubgroupWidth));
+        CHECK(AllBallots(read) == 1);
+        CHECK(Barriers(read) == 0 && read.info.shared_memory_scratch_size == 0);
+        CHECK(!read.info.wave64_unread_mask);
+    }
+}
+
+// The report names the worst strategy of a shader, whichever mask comes first.
+void WorstStrategyIsKept() {
+    ComputeShader shader;
+    RankAfterTheBranch(shader, 32, true);
+    ComputeShader::Ballot(shader.program.blocks.front());
+    shader.Lower();
+    CHECK(shader.info.lane_masks == Common::LaneMasks::Divergent);
+    CHECK(Barriers(shader.program.blocks.front()) == 3 && Barriers(shader) == 3);
+}
+
+void ReadLaneOfAnUnreadValueIsDropped() {
+    for (const bool stored : {false, true}) {
+        ComputeShader shader;
+        IR::Block* entry = shader.Block();
+        IR::IREmitter ir{*entry};
+        const IR::U32 value = ir.ReadLane(ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex), ir.Imm32(47u));
+        ir.WriteShared(32, stored ? value : ir.Imm32(0u), ir.Imm32(0u));
+        shader.Lower();
+        CHECK(shader.info.lane_masks == (stored ? Common::LaneMasks::Completed : Common::LaneMasks::Unread));
+        CHECK(Barriers(entry) == (stored ? 2 : 0));
+        CHECK(std::ranges::none_of(*entry, [](const IR::Inst& inst) { return inst.GetOpcode() == IR::Opcode::ReadLane; }));
+    }
+}
+
+void LaneMaskStrategies() {
+    StrategyOfEachSubgroupWidth();
+    WorstStrategyIsKept();
+    ReadLaneOfAnUnreadValueIsDropped();
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view{argv[1]} == "--wave64-ballot") {
+        LaneMaskStrategies();
+        std::printf("%d checks, %d failures\n", g_checks, g_failures);
+        return g_failures == 0 ? 0 : 1;
+    }
     if (argc == 3 && std::string_view{argv[1]} == "--dump-spirv") {
         DumpProbeShaders(argv[2]);
         std::printf("dumped probe shaders\n");
@@ -1115,6 +1212,7 @@ int main(int argc, char** argv) {
     BallotAndReadLaneAfterReconvergence();
     PhiSelectingConstantsKeepsReadLaneSubgroupLocal();
     ReportAppendIdiomStaysSafe();
+    LaneMaskStrategies();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

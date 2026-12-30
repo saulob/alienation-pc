@@ -1,5 +1,6 @@
 #include "script_hook.h"
 #include "unx/cheat_listener.h"
+#include "unx/mission_clock.h"
 
 #include <algorithm>
 #include <array>
@@ -11,8 +12,10 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "aim_player.h"
 #include "aln_cheats.h"
 #include "aln_move_speed.h"
 #include "aln_noclip.h"
@@ -45,6 +48,7 @@ constexpr uint32_t kReloadPhaseHash = 0xc5ed1f72u;
 constexpr char kAbilityCharging[] = "charging";
 constexpr uint32_t kLocalPlayerHash = 0x66a45c0fu;
 constexpr uint32_t kPlayerIdxHash = 0x3e8d78ddu;
+constexpr uint32_t kControllerIdxHash = 0x0bc797e8u;
 constexpr uint32_t kInvisibleHash = 0x5651b35fu;
 constexpr uint32_t kArmorHash = 0xbe6dbdf4u;
 constexpr uint32_t kUpgradeLevelHash = 0xe0b744b0u;
@@ -189,6 +193,7 @@ constexpr ScriptSite kEu100Sites[] = {
     {SCRIPT_ACTION_NOCLIP_GROUND, 0x19c753u, 0x1c, 7, "0b00114e5e35421c59c71900"},
     {SCRIPT_ACTION_NOCLIP_ENTRY, 0x19c6d5u, 0x1c, 9, "0002171f66beeb042c1cdbc61900"},
     {SCRIPT_ACTION_NOCLIP_RESUME, 0x19c6ccu, 0x00, 0, "0002171f66beeb042c1cdbc61900"},
+    {SCRIPT_ACTION_AIM_PLAYER, 0x187b5du, 0x00, 0, "00020b00117bb2edc71fc1001932f7eee217dd788d3e"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x19c6ceu, 0x17, 2, "0002171f66beeb042c1cdbc61900"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x19c6d3u, 0x04, 7, "0002171f66beeb042c1cdbc61900"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x19c6d4u, 0x2c, 8, "0002171f66beeb042c1cdbc61900"},
@@ -247,6 +252,7 @@ constexpr ScriptSite kEu106Sites[] = {
     {SCRIPT_ACTION_NOCLIP_GROUND, 0x1dad2du, 0x1c, 7, "0b00114e5e35421c41ad1d00"},
     {SCRIPT_ACTION_NOCLIP_ENTRY, 0x1dac87u, 0x1c, 9, "0002171f66beeb042c1cb5ac1d00"},
     {SCRIPT_ACTION_NOCLIP_RESUME, 0x1dac7eu, 0x00, 0, "0002171f66beeb042c1cb5ac1d00"},
+    {SCRIPT_ACTION_AIM_PLAYER, 0x1c4ff7u, 0x00, 0, "00020b00117bb2edc71fc2001932f7eee217dd788d3e"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1dac80u, 0x17, 2, "0002171f66beeb042c1cb5ac1d00"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1dac85u, 0x04, 7, "0002171f66beeb042c1cb5ac1d00"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1dac86u, 0x2c, 8, "0002171f66beeb042c1cb5ac1d00"},
@@ -306,6 +312,7 @@ constexpr ScriptSite kKr100Sites[] = {
     {SCRIPT_ACTION_NOCLIP_GROUND, 0x1a74f7u, 0x1c, 7, "0b00114e5e35421c0b751a00"},
     {SCRIPT_ACTION_NOCLIP_ENTRY, 0x1a7451u, 0x1c, 9, "0002171f66beeb042c1c7f741a00"},
     {SCRIPT_ACTION_NOCLIP_RESUME, 0x1a7448u, 0x00, 0, "0002171f66beeb042c1c7f741a00"},
+    {SCRIPT_ACTION_AIM_PLAYER, 0x1924cbu, 0x00, 0, "00020b00117bb2edc71fc2001932f7eee217dd788d3e"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1a744au, 0x17, 2, "0002171f66beeb042c1c7f741a00"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1a744fu, 0x04, 7, "0002171f66beeb042c1c7f741a00"},
     {SCRIPT_ACTION_NOCLIP_STEP, 0x1a7450u, 0x2c, 8, "0002171f66beeb042c1c7f741a00"},
@@ -488,6 +495,16 @@ constexpr GroupSite kInvasionSites[] = {
     {"CUSA04430-1.00", {SCRIPT_ACTION_UNX_DATA_NO_BASE, 0x12c7d4u, 0x08, 7, "1bc6c9120000030812110b01"}},
 };
 
+// The first instruction of the enter handlers of Game_Init (`game_hud`) and Shutdown_Game (`briefing_screen`).
+constexpr GroupSite kMissionSites[] = {
+    {"CUSA00062-1.00", {SCRIPT_ACTION_MISSION_BEGAN, 0x2537c1u, 0x00, 0, "00011670a3bce81cfc372500"}},
+    {"CUSA00062-1.00", {SCRIPT_ACTION_MISSION_ENDED, 0x258c00u, 0x00, 0, "0001169a92f1001c868c2500"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_MISSION_BEGAN, 0x253e8au, 0x00, 0, "00011670a3bce81cc53e2500"}},
+    {"CUSA00062-1.06", {SCRIPT_ACTION_MISSION_ENDED, 0x25ab53u, 0x00, 0, "0001169a92f1001c1bac2500"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_MISSION_BEGAN, 0x25aba9u, 0x00, 0, "00011670a3bce81ce4ab2500"}},
+    {"CUSA04430-1.00", {SCRIPT_ACTION_MISSION_ENDED, 0x260184u, 0x00, 0, "0001169a92f1001c0a022600"}},
+};
+
 // The mission screen's saved options (is_private, friends_only, invasion_allowed) at the restore that fills the
 // selected mission and, from 1.06 on, at the squad message built from them, plus the stores of the player's own changes.
 constexpr GroupSite kHostingSites[] = {
@@ -552,13 +569,19 @@ bool HasHostingSites(const ScriptBuild *build) {
     return HasSites(kHostingSites, build);
 }
 
-// The cheat sites of the build, then its invasion and hosting sites.
+bool HasMissionSites(const ScriptBuild *build) {
+    return HasSites(kMissionSites, build);
+}
+
+// The cheat sites of the build, then its invasion, hosting and mission sites.
 std::vector<const ScriptSite *> SitesOf(const ScriptBuild *build) {
     std::vector<const ScriptSite *> sites;
     for (size_t i = 0; build && i < build->site_count; ++i) sites.push_back(&build->sites[i]);
     for (const GroupSite &row : kInvasionSites)
         if (build && build->build && std::string_view(build->build) == row.build) sites.push_back(&row.site);
     for (const GroupSite &row : kHostingSites)
+        if (build && build->build && std::string_view(build->build) == row.build) sites.push_back(&row.site);
+    for (const GroupSite &row : kMissionSites)
         if (build && build->build && std::string_view(build->build) == row.build) sites.push_back(&row.site);
     return sites;
 }
@@ -1196,8 +1219,8 @@ Outcome XpTick(const VmContext &vm) {
         outcome = Outcome::Applied;
     }
     const int xp = int(aln::cheats::Action::AddXpMultiplier);
-    if (runtime_cheat_action_pending_slot(xp, slot) && RaiseXpMultiplier(vm) ==Outcome::Applied &&
-        runtime_cheat_take_action_slot(xp, slot)) {
+    if (runtime_cheat_action_pending_slot(xp, slot) && RaiseXpMultiplier(vm) == Outcome::Applied) {
+        runtime_cheat_take_action_slot(xp, slot);
         outcome = Outcome::Applied;
     }
     const uint64_t credit = Load<uint64_t>(vm.top - 8);
@@ -1488,6 +1511,15 @@ float WalkRateNow() {
     return g_noclip.walk.rate() * GameSpeedFactor(aln::noclip::kSlot);
 }
 
+// Where a player this computer controls stands, online and with every cheat off. Nothing is changed. A build without
+// controller numbers has one such player.
+void ObserveAim(const VmContext &vm) {
+    const Seat seat = SelfSeat(vm);
+    aln::noclip::Vec3 pos;
+    if (seat.kind == aln::cheats::UnitKind::LocalHuman && VecField(vm.self, kPosHash, &pos) && aln::noclip::Usable(pos))
+        aln::aim::NotePlayer(true, int(IntField(vm.self, kControllerIdxHash, 0)), seat.slot, pos.x, pos.y, pos.z);
+}
+
 bool PlayerOne(const VmContext &vm) {
     const Seat seat = SelfSeat(vm);
     return seat.kind != aln::cheats::UnitKind::Other && runtime_cheat_unit_applies(int(seat.kind)) &&
@@ -1761,6 +1793,9 @@ extern "C" unsigned script_site_cheat_bit(ScriptAction action) {
     case SCRIPT_ACTION_NOCLIP_STEP:
     case SCRIPT_ACTION_NOCLIP_FALL: return aln::cheats::Bit(Cheat::NoClip);
     case SCRIPT_ACTION_STEALTH: return aln::cheats::Bit(Cheat::Stealth);
+    case SCRIPT_ACTION_AIM_PLAYER: return 0;
+    case SCRIPT_ACTION_MISSION_BEGAN:
+    case SCRIPT_ACTION_MISSION_ENDED: return SCRIPT_MISSION_BIT;
     case SCRIPT_ACTION_INVADER_REQUEST:
     case SCRIPT_ACTION_INVADER_CHOICE:
     case SCRIPT_ACTION_INVADER_MISSION:
@@ -1812,6 +1847,17 @@ extern "C" unsigned script_site_cheat_bit(ScriptAction action) {
     return 0;
 }
 
+// The mask bit that asks for a site.
+static unsigned SiteBits(const ScriptSite &site) {
+    return site.action == SCRIPT_ACTION_AIM_PLAYER ? SCRIPT_AIM_BIT : script_site_cheat_bit(site.action);
+}
+
+extern "C" unsigned script_build_aim(const ScriptBuild *build) {
+    for (size_t i = 0; build && i < build->site_count; ++i)
+        if (build->sites[i].action == SCRIPT_ACTION_AIM_PLAYER) return SCRIPT_AIM_BIT;
+    return 0;
+}
+
 extern "C" unsigned script_build_cheats(const ScriptBuild *build) {
     unsigned cheats = 0;
     for (size_t i = 0; build && i < build->site_count; ++i) cheats |= script_site_cheat_bit(build->sites[i].action);
@@ -1824,6 +1870,10 @@ extern "C" unsigned script_build_invasion(const ScriptBuild *build) {
 
 extern "C" unsigned script_build_hosting(const ScriptBuild *build) {
     return HasHostingSites(build) ? SCRIPT_HOSTING_BIT : 0u;
+}
+
+extern "C" unsigned script_build_mission(const ScriptBuild *build) {
+    return HasMissionSites(build) ? SCRIPT_MISSION_BIT : 0u;
 }
 
 extern "C" unsigned script_build_unx_diag(const ScriptBuild *build) {
@@ -1849,7 +1899,7 @@ extern "C" unsigned script_sites_verify(const uint8_t *bytecode, size_t size, co
     std::vector<uint32_t> offsets;
     for (const ScriptSite *each : SitesOf(build)) {
         const ScriptSite &site = *each;
-        const unsigned bit = script_site_cheat_bit(site.action);
+        const unsigned bit = SiteBits(site);
         if (!(wanted & bit)) continue;
         std::vector<uint8_t> window;
         const bool exact = site.offset < build->code_size && starts[site.offset] && SiteWindow(code, build->code_size, site, window);
@@ -1862,7 +1912,8 @@ extern "C" unsigned script_sites_verify(const uint8_t *bytecode, size_t size, co
         offsets.push_back(site.offset);
     }
     return wanted &
-           (script_build_cheats(build) | script_build_invasion(build) | script_build_hosting(build) | script_build_unx_diag(build)) &
+           (script_build_cheats(build) | script_build_invasion(build) | script_build_hosting(build) | script_build_unx_diag(build) |
+            script_build_aim(build) | script_build_mission(build)) &
            ~failed;
 }
 
@@ -1873,11 +1924,11 @@ extern "C" unsigned script_sites_apply(uint8_t *bytecode, size_t size, const Scr
     const std::vector<const ScriptSite *> sites = SitesOf(build);
     for (const ScriptSite *site : sites) {
         std::vector<uint8_t> window;
-        if ((cheats & script_site_cheat_bit(site->action)) && !SiteWindow(code, build->code_size, *site, window))
-            cheats &= ~script_site_cheat_bit(site->action);
+        if ((cheats & SiteBits(*site)) && !SiteWindow(code, build->code_size, *site, window))
+            cheats &= ~SiteBits(*site);
     }
     for (const ScriptSite *site : sites)
-        if (cheats & script_site_cheat_bit(site->action)) g_traps.push_back({site->offset, site->opcode, site->action, false});
+        if (cheats & SiteBits(*site)) g_traps.push_back({site->offset, site->opcode, site->action, false});
     std::sort(g_traps.begin(), g_traps.end(), [](const Trap &a, const Trap &b) { return a.offset < b.offset; });
     // A trap the loader's walk would read differently waits for the live code; the others go into the stream.
     const std::vector<uint8_t> original(code, code + build->code_size);
@@ -1910,6 +1961,27 @@ extern "C" unsigned script_sites_apply(uint8_t *bytecode, size_t size, const Scr
     g_enemy_tag_const = build->enemy_tag_const;
     g_active = cheats;
     return cheats;
+}
+
+extern "C" int script_squad_sites_add(uint8_t *bytecode, size_t size, const ScriptBuild *build, size_t from) {
+    if (!bytecode || !build || !(g_active & SCRIPT_HOSTING_BIT) || from > size ||
+        from < size_t(build->code_base) + build->code_size)
+        return 0;
+    constexpr uint32_t kStore = 9;
+    const uint8_t *begin = bytecode + from, *end = bytecode + size;
+    std::vector<Trap> found;
+    for (const auto &[action, window] : {std::pair{SCRIPT_ACTION_HOSTING_SQUAD_PRIVATE, "0b001262ac392e0b021462ac392e"},
+                                         std::pair{SCRIPT_ACTION_HOSTING_SQUAD_FRIENDS, "0b0012a33c7ec90b0214a33c7ec9"},
+                                         std::pair{SCRIPT_ACTION_HOSTING_SQUAD_INVASION, "0b0012f98e98320b0214f98e9832"}}) {
+        const std::vector<uint8_t> bytes = Unhex(window);
+        const uint8_t *at = std::search(begin, end, bytes.begin(), bytes.end());
+        if (at == end || std::search(at + 1, end, bytes.begin(), bytes.end()) != end) return 0;
+        found.push_back({uint32_t(at - bytecode) - build->code_base + kStore, at[kStore], action, false});
+    }
+    for (const Trap &t : found) bytecode[build->code_base + t.offset] = SCRIPT_TRAP_OPCODE;
+    g_traps.insert(g_traps.end(), found.begin(), found.end());
+    std::sort(g_traps.begin(), g_traps.end(), [](const Trap &a, const Trap &b) { return a.offset < b.offset; });
+    return 1;
 }
 
 extern "C" unsigned script_owner_cheats(void) {
@@ -2566,6 +2638,9 @@ Outcome Apply(ScriptAction action, const VmContext &vm) {
     case SCRIPT_ACTION_INVADER_CHOICE: return InvaderChoice(vm);
     case SCRIPT_ACTION_INVADER_REQUEST: return InvaderRequest(vm);
     case SCRIPT_ACTION_INVITE_TIMEOUT: return InviteTimeout(vm);
+    case SCRIPT_ACTION_AIM_PLAYER:
+    case SCRIPT_ACTION_MISSION_BEGAN:
+    case SCRIPT_ACTION_MISSION_ENDED:
     case SCRIPT_ACTION_INVADER_MISSION:
     case SCRIPT_ACTION_INVADER_REQUEST_MENU:
     case SCRIPT_ACTION_INVADER_GAME_INIT:
@@ -2652,6 +2727,8 @@ extern "C" void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs) {
                                        [](const Trap &t, uint64_t value) { return t.offset < value; });
     if (!code || regs->r11 < code || trap == g_traps.end() || trap->offset != offset) return;
     regs->rbx = trap->opcode;
+    if (trap->action == SCRIPT_ACTION_MISSION_BEGAN) aln::unx::GameMission().Began();
+    if (trap->action == SCRIPT_ACTION_MISSION_ENDED) aln::unx::GameMission().Ended();
     if (g_deferred_count && g_deferred_code.load(std::memory_order_relaxed) != code) InstallDeferred(code);
     VmContext vm{};
     vm.machine = regs->r10;
@@ -2666,6 +2743,11 @@ extern "C" void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs) {
         if (vm.top >= vm.base + 16) Apply(trap->action, vm);
         return;
     }
+    if (trap->action == SCRIPT_ACTION_AIM_PLAYER) {
+        if (vm.self) ObserveAim(vm);
+        return;
+    }
+    if (script_site_cheat_bit(trap->action) == SCRIPT_MISSION_BIT) return;
     if (trap->action == SCRIPT_ACTION_INVITE_TIMEOUT) {
         if (vm.self && vm.top >= vm.base + 8) Apply(trap->action, vm);
         return;
@@ -2691,8 +2773,7 @@ extern "C" void GUEST_HOOK_ABI script_trap_handler(GuestRegs *regs) {
         if (vm.top >= vm.base + 16) Apply(trap->action, vm);
         return;
     }
-    if (!runtime_cheats_online_locked() && vm.self && vm.top >= vm.base) {
-        Apply(trap->action, vm);
-        aln::unx::note_cheat_applied();
-    }
+    // The traps are in place with every cheat off; only one that changed the game counts as a cheat used.
+    if (!runtime_cheats_online_locked() && vm.self && vm.top >= vm.base && Apply(trap->action, vm) == Outcome::Applied)
+        aln::unx::note_cheat_applied(script_site_cheat_bit(trap->action));
 }

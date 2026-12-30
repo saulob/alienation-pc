@@ -11,6 +11,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_backend.h"
+#include "video_core/renderer_vulkan/pending_gpu_writes.h"
 #include "video_core/renderer_vulkan/vk_bind_helper.h"
 #include "video_core/renderer_vulkan/vk_constant_ring.h"
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
@@ -142,11 +143,8 @@ public:
 
     template <typename Func>
     void ForEachMappedRangeInRange(VAddr addr, u64 size, Func&& func) {
-        const auto range = decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
         Common::RecursiveSharedLock lock{mapped_ranges_mutex};
-        for (const auto& mapped_range : (mapped_ranges & range)) {
-            func(mapped_range);
-        }
+        mapped_ranges.ForEachInRange(addr, size, func);
     }
 
     std::thread::id GetGpuCommandProcessorThread();
@@ -157,6 +155,7 @@ public:
 private:
     bool InvalidateGuestRange(VAddr addr, u64 size, bool assume_locks, VideoCore::BufferReadback cause);
     bool OverwriteGpuPages(VAddr dst, const void* src, int value, u64 size);
+    bool DeferGuestWrite(VAddr dst, const void* src, int value, u64 size);
     /// End of a recorded draw or dispatch: hands it to the recording thread, submits early while readbacks wait.
     void EndRecordedCommand();
     void SampleGds(AlnVisualDiag::GdsSample& sample, bool final, bool detailed,
@@ -241,7 +240,9 @@ private:
     const AmdGpu::ComputeProgram& CsRegs() const;
     static void RunDrawPacket(void* rasterizer, const u8* packet, u32 size);
     struct RingBinding;
-    void CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
+    const PreparedStage* FindPreparedStage(const Shader::Info& stage, const PreparedDraw* prepared) const;
+    void NoteStageWrites(const Shader::Info& stage, const PreparedStage* prepared_stage);
+    void CollectRingBindings(const Shader::Info& stage, const PreparedStage* prepared_stage,
                              boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out);
     void PrintPipeStats();
     /// The registers of the draw being recorded: stage B's copy there, else Liverpool's.
@@ -332,7 +333,7 @@ private:
     VideoCore::TextureCache texture_cache;
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
-    boost::icl::interval_set<VAddr> mapped_ranges;
+    VideoCore::RangeSet mapped_ranges;
     Common::SharedFirstMutex mapped_ranges_mutex;
     PipelineCache pipeline_cache;
     std::unique_ptr<DrawPreparation> draw_prep;
@@ -486,16 +487,8 @@ private:
         u64 offset; ///< in the ring
         VAddr address;
     };
-    struct PendingWrite {
-        VAddr begin;
-        VAddr end;
-        u64 position;
-    };
-    std::vector<PendingWrite> pending_writes;
-    VAddr pending_min = ~VAddr{0}, pending_max = 0; ///< bounds of pending_writes
-    u32 pending_checks = 0;
+    PendingGpuWrites pending_writes; ///< stage A
     u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
-    bool PendingWriteOverlaps(VAddr address, u64 size);
     /// Stage B: the ring bindings of the stages of the packet being recorded.
     struct RingStage {
         const Shader::Info* info;

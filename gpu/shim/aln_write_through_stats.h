@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Issue #13, Issue #5 and ALN-SRRNAQ indicators in every log, whatever the diagnostics: counted only on paths that are
-// already slow (a write fault, a GPU data download, a write-through, a submission) and summarized in at most two lines a
+// already slow (a write fault, a GPU data download, a write-through, a submission) and summarized in at most three lines a
 // minute, plus the part of a minute still unreported when the window closes.
 #pragma once
 
@@ -24,7 +24,25 @@ struct Counters {
     std::atomic<std::uint64_t> write_fault_downloads{0}, invalidate_downloads{0}, wait_ns{0}, wait_max_ns{0},
         batched_waits{0}, full_overwrites{0}, full_overwrite_bytes{0}, early_submits{0}, early_submit_ns{0},
         early_submit_limited{0};
+    // Issue #13. avoided_waits: write faults on pages whose GPU data was already back. shared_waits: waits for a copy under
+    // way instead of a submission of their own. window_bytes: guest memory the readback requests looked at.
+    // ahead_fallbacks: requests the readback-ahead copies could not serve. live_ranges is a level, the rest are totals.
+    std::atomic<std::uint64_t> avoided_waits{0}, shared_waits{0}, window_bytes{0}, ahead_fallbacks{0}, deferred_writes{0},
+        deferred_write_bytes{0}, captures{0}, captured_bytes{0}, landed_bytes{0}, superseded_bytes{0},
+        captures_refused{0}, live_ranges{0};
+    // src/effect_counts.h: own_pages_refused counts the requests the game's heap had no whole pages for.
+    std::atomic<std::uint64_t> new_buffers{0}, new_buffer_bytes{0}, own_pages{0}, own_pages_extra{0}, own_pages_refused{0};
 };
+
+inline void NoteNewBuffer(Counters& c, std::uint64_t bytes) {
+    c.new_buffers.fetch_add(1, std::memory_order_relaxed);
+    c.new_buffer_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+inline void NoteOwnPages(Counters& c, std::uint64_t extra, bool placed) {
+    (placed ? c.own_pages : c.own_pages_refused).fetch_add(1, std::memory_order_relaxed);
+    c.own_pages_extra.fetch_add(extra, std::memory_order_relaxed);
+}
 
 inline void AddWait(Counters& c, std::uint64_t ns) {
     c.wait_ns.fetch_add(ns, std::memory_order_relaxed);
@@ -42,6 +60,10 @@ struct Snapshot {
     std::uint64_t write_fault_downloads = 0, invalidate_downloads = 0, wait_ns = 0, batched_waits = 0,
                   full_overwrites = 0, full_overwrite_bytes = 0, early_submits = 0, early_submit_ns = 0,
                   early_submit_limited = 0;
+    std::uint64_t avoided_waits = 0, shared_waits = 0, window_bytes = 0, ahead_fallbacks = 0, deferred_writes = 0,
+                  deferred_write_bytes = 0, captures = 0, captured_bytes = 0, landed_bytes = 0, superseded_bytes = 0,
+                  captures_refused = 0;
+    std::uint64_t new_buffers = 0, new_buffer_bytes = 0, own_pages = 0, own_pages_extra = 0, own_pages_refused = 0;
 
     bool Empty() const {
         return write_faults == 0 && downloads == 0 && write_throughs == 0 && source_fallbacks == 0 &&
@@ -50,6 +72,11 @@ struct Snapshot {
 
     bool ReadbacksEmpty() const {
         return downloads == 0 && download_waits == 0 && full_overwrites == 0 && early_submits == 0;
+    }
+
+    bool AheadEmpty() const {
+        return avoided_waits == 0 && shared_waits == 0 && ahead_fallbacks == 0 && deferred_writes == 0 && captures == 0 &&
+               new_buffers == 0 && own_pages == 0 && own_pages_refused == 0;
     }
 };
 
@@ -61,7 +88,13 @@ inline Snapshot Take(const Counters& c) {
             load(c.write_through_ns),     load(c.source_fallbacks),      load(c.other_fallbacks),
             load(c.write_fault_downloads), load(c.invalidate_downloads), load(c.wait_ns),
             load(c.batched_waits),        load(c.full_overwrites),       load(c.full_overwrite_bytes),
-            load(c.early_submits),        load(c.early_submit_ns),       load(c.early_submit_limited)};
+            load(c.early_submits),        load(c.early_submit_ns),       load(c.early_submit_limited),
+            load(c.avoided_waits),        load(c.shared_waits),          load(c.window_bytes),
+            load(c.ahead_fallbacks),      load(c.deferred_writes),       load(c.deferred_write_bytes),
+            load(c.captures),             load(c.captured_bytes),        load(c.landed_bytes),
+            load(c.superseded_bytes),     load(c.captures_refused),      load(c.new_buffers),
+            load(c.new_buffer_bytes),     load(c.own_pages),             load(c.own_pages_extra),
+            load(c.own_pages_refused)};
 }
 
 inline Snapshot Since(const Snapshot& now, const Snapshot& before) {
@@ -85,7 +118,23 @@ inline Snapshot Since(const Snapshot& now, const Snapshot& before) {
             now.full_overwrite_bytes - before.full_overwrite_bytes,
             now.early_submits - before.early_submits,
             now.early_submit_ns - before.early_submit_ns,
-            now.early_submit_limited - before.early_submit_limited};
+            now.early_submit_limited - before.early_submit_limited,
+            now.avoided_waits - before.avoided_waits,
+            now.shared_waits - before.shared_waits,
+            now.window_bytes - before.window_bytes,
+            now.ahead_fallbacks - before.ahead_fallbacks,
+            now.deferred_writes - before.deferred_writes,
+            now.deferred_write_bytes - before.deferred_write_bytes,
+            now.captures - before.captures,
+            now.captured_bytes - before.captured_bytes,
+            now.landed_bytes - before.landed_bytes,
+            now.superseded_bytes - before.superseded_bytes,
+            now.captures_refused - before.captures_refused,
+            now.new_buffers - before.new_buffers,
+            now.new_buffer_bytes - before.new_buffer_bytes,
+            now.own_pages - before.own_pages,
+            now.own_pages_extra - before.own_pages_extra,
+            now.own_pages_refused - before.own_pages_refused};
 }
 
 /// Adds the time from construction to destruction to `total`.
@@ -151,7 +200,43 @@ inline std::string ReadbackLine(bool window_closed, int seconds, const Snapshot&
     return text;
 }
 
+/// The ten seconds of a window that waited longest for the GPU.
+struct WorstPeriod {
+    std::uint64_t waits = 0, wait_ns = 0, faults = 0;
+};
+
+// What spared guest writes a wait for the GPU. The readback time per write fault beside the first minute's shows a cost
+// that grows with the session.
+inline std::string AheadLine(bool window_closed, int seconds, const Snapshot& window, const WorstPeriod& worst,
+                             std::uint64_t live_ranges, double first_us_per_fault, const Snapshot& session) {
+    const auto u = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
+    const double us_per_fault = window.write_faults ? window.download_ns / 1e3 / double(window.write_faults) : 0.0;
+    char text[1024];
+    std::snprintf(text, sizeof(text),
+                  "GPU readback-ahead, %slast %d s: %llu write faults without a wait, %llu waits for a copy under way, %llu "
+                  "guest writes not waiting (%.1f KiB), %llu copies (%.1f KiB, %.1f KiB written back, %.1f KiB replaced by "
+                  "the GPU, %llu refused), %llu fallbacks, %.1f KiB looked at, %llu ranges held; worst 10 s: %llu waits, %.1f "
+                  "ms, %llu write faults; %.1f us per write fault (first minute %.1f us); session: %llu write faults "
+                  "without a wait, %llu guest writes not waiting, %llu fallbacks",
+                  window_closed ? "window closed, " : "", seconds, u(window.avoided_waits), u(window.shared_waits),
+                  u(window.deferred_writes), window.deferred_write_bytes / 1024.0, u(window.captures),
+                  window.captured_bytes / 1024.0, window.landed_bytes / 1024.0, window.superseded_bytes / 1024.0,
+                  u(window.captures_refused), u(window.ahead_fallbacks), window.window_bytes / 1024.0, u(live_ranges),
+                  u(worst.waits), worst.wait_ns / 1e6, u(worst.faults), us_per_fault, first_us_per_fault,
+                  u(session.avoided_waits), u(session.deferred_writes), u(session.ahead_fallbacks));
+    if (!window.new_buffers && !window.own_pages && !window.own_pages_refused) {
+        return text;
+    }
+    char buffers[192];
+    std::snprintf(buffers, sizeof(buffers),
+                  "; new buffers: %llu filled without a wait (%.1f KiB), %llu counters on own pages (+%.1f KiB), %llu refused",
+                  u(window.new_buffers), window.new_buffer_bytes / 1024.0, u(window.own_pages),
+                  window.own_pages_extra / 1024.0, u(window.own_pages_refused));
+    return std::string{text} + buffers;
+}
+
 inline constexpr int ReportSeconds = 60;
+inline constexpr int PeriodSeconds = 10;
 
 /// One report per ReportSeconds while something was counted; quiet windows print nothing. Final reports what is left
 /// when the window closes, so a session shorter than a minute still has its lines.
@@ -162,10 +247,14 @@ public:
     std::vector<std::string> Poll(Clock::time_point now, bool enabled, Counters& source = counters) {
         if (!started_) {
             started_ = true;
-            window_start_ = now;
+            window_start_ = period_start_ = now;
             last_ = Take(source);
+            period_ = {last_.download_waits, last_.wait_ns, last_.write_faults};
             source.wait_max_ns.store(0, std::memory_order_relaxed);
             return {};
+        }
+        if (now - period_start_ >= std::chrono::seconds(PeriodSeconds)) {
+            EndPeriod(now, source);
         }
         if (now - window_start_ < std::chrono::seconds(ReportSeconds)) {
             return {};
@@ -181,7 +270,20 @@ public:
     }
 
 private:
+    void EndPeriod(Clock::time_point now, const Counters& source) {
+        const WorstPeriod at{source.download_waits.load(std::memory_order_relaxed),
+                             source.wait_ns.load(std::memory_order_relaxed),
+                             source.write_faults.load(std::memory_order_relaxed)};
+        const WorstPeriod period{at.waits - period_.waits, at.wait_ns - period_.wait_ns, at.faults - period_.faults};
+        if (period.wait_ns >= worst_.wait_ns) {
+            worst_ = period;
+        }
+        period_ = at;
+        period_start_ = now;
+    }
+
     std::vector<std::string> Report(Clock::time_point now, bool enabled, bool window_closed, Counters& source) {
+        EndPeriod(now, source);
         const int seconds = int(std::chrono::duration_cast<std::chrono::seconds>(now - window_start_).count());
         const Snapshot session = Take(source);
         const Snapshot window = Since(session, last_);
@@ -196,6 +298,14 @@ private:
         if (!window.ReadbacksEmpty()) {
             lines.push_back(ReadbackLine(window_closed, seconds, window, window_max, session, session_max_ns_));
         }
+        if (first_us_per_fault_ == 0.0 && window.write_faults) {
+            first_us_per_fault_ = window.download_ns / 1e3 / double(window.write_faults);
+        }
+        if (!window.AheadEmpty()) {
+            lines.push_back(AheadLine(window_closed, seconds, window, worst_,
+                                      source.live_ranges.load(std::memory_order_relaxed), first_us_per_fault_, session));
+        }
+        worst_ = {};
         return lines;
     }
 
@@ -203,6 +313,10 @@ private:
     Clock::time_point window_start_{};
     Snapshot last_{};
     std::uint64_t session_max_ns_ = 0;
+    Clock::time_point period_start_{};
+    WorstPeriod period_{}; ///< totals when the period began
+    WorstPeriod worst_{};
+    double first_us_per_fault_ = 0.0;
 };
 
 } // namespace AlnWriteThroughStats

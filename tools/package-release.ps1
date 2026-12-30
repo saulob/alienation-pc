@@ -9,18 +9,21 @@
   release counts as prepared only when both artifacts exist and their .sha256 files match. The version is
   the project VERSION in CMakeLists.txt, the only place it is written.
 
-  The Linux side needs the WSL2 distribution AlnFocalBuild: Ubuntu 20.04, the AppImage's glibc baseline, prepared once
-  by packaging/linux/ci-deps.sh (docs/LINUX.md). Nothing is installed or changed in WSL.
+  The Linux side needs the WSL2 distribution UbuntuBuild: Ubuntu 20.04, the AppImage's glibc baseline, provisioned once
+  for all projects (ubuntu-build/docs/MIGRATION.md; ub-doctor checks it). -WslDistro names another Ubuntu 20.04
+  distribution prepared by packaging/linux/ci-deps.sh. No other distribution is tried when that one is missing, and
+  nothing is installed in it.
 
   The reviewed AppImage runtime is kept in the ignored cache\appimage-runtime\runtime-x86_64 (tools\release-inputs.ps1):
-  used only with the SHA-256 pinned in patches\appimage-runtime\baseline.env and, when missing, copied from a WSL
-  packaging cache that holds the same file. Any other file is deleted, so nothing unreviewed is packaged.
+  used only with the SHA-256 pinned in patches\appimage-runtime\baseline.env and, when missing, copied from the
+  UbuntuBuild runtime store or a WSL packaging cache that holds the same file. Any other file is deleted, so nothing
+  unreviewed is packaged.
 .PARAMETER Clean
   Clean build for both platforms.
 .PARAMETER SkipBuild
   Package the existing builds of both platforms.
 .PARAMETER WslDistro
-  The WSL distribution to build in.
+  The WSL distribution to build in (default UbuntuBuild).
 .EXAMPLE
   .\tools\package-release.ps1
 #>
@@ -28,7 +31,7 @@
 param(
     [switch]$Clean,
     [switch]$SkipBuild,
-    [string]$WslDistro = 'AlnFocalBuild'
+    [string]$WslDistro = 'UbuntuBuild'
 )
 
 . (Join-Path $PSScriptRoot '_common.ps1')
@@ -96,40 +99,38 @@ Remove-Artifacts $linuxFiles
 $wslArgs = @('-d', $WslDistro)
 $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
 $linuxProblems = @()
+$repoWsl = ''
 if (-not $wsl) {
-    $linuxProblems += 'wsl.exe was not found. The AppImage is built in WSL2, in an Ubuntu 20.04 distribution prepared as docs/LINUX.md describes.'
+    $linuxProblems += "wsl.exe was not found. The AppImage is built in the WSL2 distribution $WslDistro. $(Get-WslSetupHint $WslDistro)"
 } else {
-    $probe = & wsl.exe @wslArgs --exec /bin/uname -sm 2>&1
-    if ($LASTEXITCODE -ne 0 -or "$probe" -notmatch 'Linux x86_64') {
-        $linuxProblems += "WSL distribution $WslDistro is not usable ($(("$probe" -replace '\0', '').Trim())). Create it as docs/LINUX.md describes, or name another Ubuntu 20.04 one with -WslDistro."
+    $linuxProblems += @(Get-WslDistroProblem $WslDistro | Where-Object { $_ })
+    if (-not $linuxProblems.Count) {
+        $repoWsl = ConvertTo-WslPath $WslDistro $root
+        if (-not $repoWsl) { $linuxProblems += "wslpath could not convert the repository path $root." }
+    }
+}
+if ($repoWsl) {
+    $importRuntime = {
+        param($File, $Sha256)
+        $target = ConvertTo-WslPath $WslDistro $File
+        & wsl.exe @wslArgs --exec /bin/bash "$repoWsl/tools/import-appimage-runtime.sh" $Sha256 $target | Out-Host
+    }
+    $runtime = Resolve-ReviewedRuntime $root $importRuntime
+    $runtimeWsl = ''
+    if ($runtime) {
+        $runtimeWsl = ConvertTo-WslPath $WslDistro $runtime
+        Write-Host "AppImage runtime: $runtime (the pinned SHA-256 $(Get-PinnedRuntimeSha256 $root))"
     } else {
-        $repoWsl = (& wsl.exe @wslArgs --exec /usr/bin/wslpath -a -u $root | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or -not $repoWsl) {
-            $linuxProblems += 'wslpath could not convert the repository path.'
-        } else {
-            $importRuntime = {
-                param($File, $Sha256)
-                $target = (& wsl.exe @wslArgs --exec /usr/bin/wslpath -a -u $File | Out-String).Trim()
-                & wsl.exe @wslArgs --exec /bin/bash "$repoWsl/tools/import-appimage-runtime.sh" $Sha256 $target | Out-Host
-            }
-            $runtime = Resolve-ReviewedRuntime $root $importRuntime
-            $runtimeWsl = ''
-            if ($runtime) {
-                $runtimeWsl = (& wsl.exe @wslArgs --exec /usr/bin/wslpath -a -u $runtime | Out-String).Trim()
-                Write-Host "AppImage runtime: $runtime (the pinned SHA-256 $(Get-PinnedRuntimeSha256 $root))"
-            } else {
-                Write-Warn 'AppImage runtime: no reviewed copy found; tools/build-appimage-runtime.sh builds one and refuses it unless it has the pinned SHA-256.'
-            }
-            $linuxArgs = @()
-            if ($Clean) { $linuxArgs += '--clean' }
-            if ($SkipBuild) { $linuxArgs += '--skip-build' }
-            & wsl.exe @wslArgs --exec /usr/bin/env "ALN_APPIMAGE_RUNTIME=$runtimeWsl" /bin/bash "$repoWsl/tools/package-release-linux.sh" @linuxArgs
-            if ($LASTEXITCODE -ne 0) {
-                $linuxProblems += "tools/package-release-linux.sh failed (exit $LASTEXITCODE). If it listed missing tools, prepare WSL once with: wsl -d $WslDistro -u root --exec /bin/bash $repoWsl/packaging/linux/ci-deps.sh"
-            } else {
-                $linuxProblems = @(Test-Artifacts $linuxFiles)
-            }
-        }
+        Write-Warn 'AppImage runtime: no reviewed copy found; tools/build-appimage-runtime.sh builds one and refuses it unless it has the pinned SHA-256.'
+    }
+    $linuxArgs = @()
+    if ($Clean) { $linuxArgs += '--clean' }
+    if ($SkipBuild) { $linuxArgs += '--skip-build' }
+    & wsl.exe @wslArgs --exec /usr/bin/env "ALN_APPIMAGE_RUNTIME=$runtimeWsl" /bin/bash "$repoWsl/tools/package-release-linux.sh" @linuxArgs
+    if ($LASTEXITCODE -ne 0) {
+        $linuxProblems += "tools/package-release-linux.sh failed (exit $LASTEXITCODE). If it listed missing tools: $(Get-WslSetupHint $WslDistro)"
+    } else {
+        $linuxProblems = @(Test-Artifacts $linuxFiles)
     }
 }
 $results['Linux AppImage'] = ($linuxProblems.Count -eq 0)

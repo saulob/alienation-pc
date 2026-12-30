@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "gpu_fault_artifact.h"
+#include "long_folder.h"
 #include "test_temp_dir.h"
 
 namespace {
@@ -120,9 +121,36 @@ void AttemptsAreBounded() {
     CHECK(saved == 0);
 }
 
+void ArtifactsHaveLongPaths() {
+    const TestTempDir fixture("aln-gpu-fault-long");
+    CHECK(long_paths_enable());
+    const std::vector<unsigned char> data(4096, 0x5a);
+    for (const size_t length : LongPathLengths()) {
+        const LongFolder folder(fixture.path, length, std::strlen("/alienation_051.gpufault.bin"));
+        const auto log = folder.path / "alienation_051.log";
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            char path[4300]{};
+            size_t saved = 0;
+            CHECK(aln_gpu_fault_artifact_write(log.string().c_str(), data.data(), data.size(), path, sizeof(path), &saved) == 1);
+            CHECK(saved == data.size() && std::filesystem::file_size(path) == saved);
+            CHECK(std::strlen(path) == length + (attempt - 1) * 2);
+        }
+    }
+    // A name has at most 255 characters on both systems.
+    for (const size_t name : {255, 256}) {
+        const auto log = fixture.path / (std::string(name - std::strlen(".gpufault.bin"), 'n') + ".log");
+        char path[4300]{};
+        size_t saved = 0;
+        const bool written = aln_gpu_fault_artifact_write(log.string().c_str(), data.data(), data.size(), path, sizeof(path), &saved) == 1;
+        CHECK(written == (name == 255) && (path[0] != 0) == written && (saved == data.size()) == written);
+        if (written) CHECK(std::filesystem::remove(path)); // too long for the fixture's cleanup
+    }
+}
+
 } // namespace
 
 int main() {
+    ArtifactsHaveLongPaths();
     ArtifactNameFollowsTheSession();
     WriteIsBoundedAndNumbered();
     WriteFailureLeavesNoArtifact();

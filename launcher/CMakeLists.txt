@@ -38,27 +38,27 @@ find_package(PNG REQUIRED)
 add_library(aln_site_checks STATIC ${PROJECT_SOURCE_DIR}/src/exit_game.c ${PROJECT_SOURCE_DIR}/src/guest_hook.c
     ${PROJECT_SOURCE_DIR}/src/online_status.c ${PROJECT_SOURCE_DIR}/src/runtime_cheats.cpp ${PROJECT_SOURCE_DIR}/src/script_hook.cpp
     ${PROJECT_SOURCE_DIR}/src/runtime_hosting.cpp ${PROJECT_SOURCE_DIR}/src/runtime_invasion.cpp
-    ${PROJECT_SOURCE_DIR}/src/skip_intro.c ${PROJECT_SOURCE_DIR}/src/stepper_diag.c ${PROJECT_SOURCE_DIR}/src/ultrawide_camera.c)
+    ${PROJECT_SOURCE_DIR}/src/skip_intro.c ${PROJECT_SOURCE_DIR}/src/stepper_diag.c ${PROJECT_SOURCE_DIR}/src/step_recovery.c ${PROJECT_SOURCE_DIR}/src/ultrawide_camera.c)
 target_include_directories(aln_site_checks PUBLIC ${PROJECT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 set_target_properties(aln_site_checks PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln_site_checks PRIVATE -Wall -Wextra)
 
-add_library(aln_launcher_core STATIC addon_install.cpp boot_image.cpp build_diagnostics.cpp build_features.cpp build_scan.cpp
+add_library(aln_launcher_core STATIC addon_install.cpp balance_tables.cpp boot_image.cpp build_diagnostics.cpp build_features.cpp build_scan.cpp
     dlc_catalog.cpp dlc_diagnostics.cpp dlc_view.cpp
     file_browser.cpp game_files.cpp game_install.cpp game_process.cpp
-    game_profile.cpp header_art.cpp incident_report.cpp install_source.cpp log_scrubber.cpp report_history.cpp online_client.cpp online_settings.cpp
-    online_view.cpp options.cpp page_icons.cpp paths.cpp rankings_model.cpp recomplauncher.cpp frame_rate.c menu_buttons.c pkg_extract.cpp resolution.c settings.cpp
+    game_profile.cpp header_art.cpp incident_report.cpp install_source.cpp installed_files.cpp log_scrubber.cpp report_history.cpp online_client.cpp online_settings.cpp
+    online_view.cpp options.cpp page_icons.cpp paths.cpp rankings_model.cpp recomplauncher.cpp frame_rate.c menu_buttons.c path_links.cpp pkg_extract.cpp resolution.c settings.cpp
     controller_prompts.cpp controller_prompts_style.c controller_prompts_data.c
-    controller_prompts_glyphs_data.c exit_game_script.c exit_game_stream.cpp online_status_script.c text_fix.c text_fix_stream.cpp
+    controller_prompts_glyphs_data.c exit_game_script.c exit_game_stream.cpp online_status_script.c text_fix.c league_names.c text_fix_stream.cpp
     ultrawide_layout.cpp ultrawide_screen.cpp ultrawide_screen_pieces.c ultrawide_script.c store_shortcut_script.c unx_assignments_script.c
-    room_leave_script.c
+    room_leave_script.c league_row_script.c build_parity_script.c script_copies.c
     trophy_content.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trophy_data.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_key.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_pack.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trophy_runtime.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_service.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trophy_store.cpp ${PROJECT_SOURCE_DIR}/src/trophies/trophy_view.cpp
     ${PROJECT_SOURCE_DIR}/src/trophies/trp_archive.cpp)
 target_include_directories(aln_launcher_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(aln_launcher_core PUBLIC trg_core SDL3::SDL3 aln_ui_text aln_keys aln_net aln_startup_phase aln_site_checks
+target_link_libraries(aln_launcher_core PUBLIC trg_core SDL3::SDL3 aln_ui_text aln_keys aln_unx aln_net aln_startup_phase aln_site_checks
     PRIVATE ZLIB::ZLIB)
 # Hashes and ciphers: CNG on Windows, OpenSSL's libcrypto elsewhere.
 if (WIN32)
@@ -144,7 +144,7 @@ add_executable(aln-update-tests EXCLUDE_FROM_ALL ../tests/update_tests.cpp
     updater/github_release.cpp updater/install_transaction.cpp updater/json.cpp updater/sha256.cpp
     updater/update_job.cpp updater/update_paths.cpp updater/update_platform.cpp updater/update_zip.cpp
     updater/version.cpp updater/third_party/miniz/miniz.c)
-target_include_directories(aln-update-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(aln-update-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src)
 target_compile_definitions(aln-update-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
     ALN_UPDATER_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 if (WIN32)
@@ -159,9 +159,10 @@ add_executable(aln-update-network-tests EXCLUDE_FROM_ALL ../tests/update_network
     updater/github_release.cpp updater/install_transaction.cpp updater/json.cpp updater/sha256.cpp
     updater/update_controller.cpp updater/update_job.cpp updater/update_paths.cpp updater/update_platform.cpp
     updater/update_zip.cpp updater/version.cpp updater/third_party/miniz/miniz.c)
-target_include_directories(aln-update-network-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(aln-update-network-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_BINARY_DIR}/generated)
 target_compile_definitions(aln-update-network-tests PRIVATE ALN_PORT_VERSION="${ALN_PORT_VERSION}")
-target_link_libraries(aln-update-network-tests PRIVATE trg_core)
+target_link_libraries(aln-update-network-tests PRIVATE trg_core aln_net)
 if (WIN32)
     target_link_libraries(aln-update-network-tests PRIVATE shell32 ws2_32)
 else()
@@ -245,6 +246,22 @@ target_include_directories(aln-launcher-ui-tests PRIVATE ${PROJECT_SOURCE_DIR}/g
 set_target_properties(aln-launcher-ui-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-launcher-ui-tests PRIVATE -Wall -Wextra)
 
+# ALN-B2J5JN: every length of XP on the Rankings page, with changed copies of it that have to be noticed: no window.
+set(BUGREPORTS07_PAGE ${CMAKE_BINARY_DIR}/generated/bugreports07-launcher)
+add_custom_command(OUTPUT ${BUGREPORTS07_PAGE}/rankings_page.cpp
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${BUGREPORTS07_PAGE}
+    COMMAND ${CMAKE_COMMAND} -DKIND=launcher -DSOURCE_DIR=${PROJECT_SOURCE_DIR} -DOUTPUT_DIR=${BUGREPORTS07_PAGE}
+            -P ${PROJECT_SOURCE_DIR}/tests/bugreports07_mutants.cmake
+    DEPENDS ${PROJECT_SOURCE_DIR}/tests/bugreports07_mutants.cmake ${PROJECT_SOURCE_DIR}/tests/switches.cmake
+            ${PROJECT_SOURCE_DIR}/tests/mutants.cmake rankings_page.cpp
+    COMMENT "Generating the counter-proofs of the Rankings page"
+    VERBATIM)
+add_executable(aln-bugreports07-launcher-tests EXCLUDE_FROM_ALL ../tests/bugreports07_launcher_tests.cpp ${BUGREPORTS07_PAGE}/rankings_page.cpp)
+target_link_libraries(aln-bugreports07-launcher-tests PRIVATE aln_launcher_core trg_launcher_headless)
+target_include_directories(aln-bugreports07-launcher-tests PRIVATE . ../tests ${PROJECT_SOURCE_DIR}/gpu/shim)
+set_target_properties(aln-bugreports07-launcher-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-bugreports07-launcher-tests PRIVATE -Wall -Wextra)
+
 # The launcher's crash dump upload against a loopback development lobby (tools/test.ps1 starts one): no window.
 add_executable(aln-incident-upload-tests EXCLUDE_FROM_ALL ../tests/incident_upload_tests.cpp ../tests/legacy_report_history/legacy_report_history.cpp)
 target_link_libraries(aln-incident-upload-tests PRIVATE aln_launcher_core)
@@ -257,6 +274,34 @@ target_compile_definitions(aln-game-install-tests PRIVATE ALN_SOURCE_DIR="${PROJ
 target_link_libraries(aln-game-install-tests PRIVATE aln_launcher_core)
 set_target_properties(aln-game-install-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-game-install-tests PRIVATE -Wall -Wextra)
+
+# Issue #27 (tools/test.ps1 -Issue 27): the production installer and the code that finds its folders behind linked home
+# folders, on synthetic games, packages, links, permissions and disks, and generated copies of it with one change each that
+# have to be noticed. No window, no game files; not part of the default build.
+set(ISSUE27_GENERATED ${CMAKE_BINARY_DIR}/generated/issue27)
+set(ISSUE27_SOURCES tests/issue27_mutants.cmake tests/mutants.cmake launcher/path_links.h launcher/path_links.cpp
+    launcher/paths.h launcher/paths.cpp launcher/install_source.h launcher/install_source.cpp launcher/installed_files.h
+    launcher/installed_files.cpp launcher/game_install.h launcher/game_install.cpp launcher/addon_install.h
+    launcher/addon_install.cpp launcher/recomplauncher.cpp)
+list(TRANSFORM ISSUE27_SOURCES PREPEND ${PROJECT_SOURCE_DIR}/)
+set(ISSUE27_MUTANTS)
+foreach(part RANGE 5)
+    set(copies ${ISSUE27_GENERATED}/installer_mutants_${part}.cpp)
+    add_custom_command(OUTPUT ${copies}
+        COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${PROJECT_SOURCE_DIR} -DOUTPUT=${copies} -DPART=${part} -DPARTS=6
+                -DLINUX=$<NOT:$<BOOL:${WIN32}>> -P ${PROJECT_SOURCE_DIR}/tests/issue27_mutants.cmake
+        DEPENDS ${ISSUE27_SOURCES}
+        COMMENT "Generating the issue #27 counter-proofs (${part})"
+        VERBATIM)
+    list(APPEND ISSUE27_MUTANTS ${copies})
+endforeach()
+add_executable(aln-issue27-game-install-tests EXCLUDE_FROM_ALL ../tests/issue27_game_install_tests.cpp ${ISSUE27_MUTANTS})
+target_include_directories(aln-issue27-game-install-tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+target_compile_definitions(aln-issue27-game-install-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+    $<$<BOOL:${WIN32}>:NOMINMAX> $<$<BOOL:${WIN32}>:WIN32_LEAN_AND_MEAN>)
+target_link_libraries(aln-issue27-game-install-tests PRIVATE aln_launcher_core $<$<BOOL:${WIN32}>:advapi32>)
+set_target_properties(aln-issue27-game-install-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-issue27-game-install-tests PRIVATE -Wall -Wextra)
 
 # ALN-ISSUE15: RecompLauncher's data folder, its setup step through the production installer, settings and updater
 # ownership, on synthetic folders in a temporary folder: no window, no game files.
@@ -287,3 +332,58 @@ target_include_directories(aln-trophy-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/sh
 target_compile_definitions(aln-trophy-tests PRIVATE ALN_TROPHY_SOURCE_DIR="${PROJECT_SOURCE_DIR}/src/trophies")
 set_target_properties(aln-trophy-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln-trophy-tests PRIVATE -Wall -Wextra)
+
+# Mouse aiming (PR #29, issue #24): aim accuracy, input, F1 rows, saved settings and counter-proofs; no window, no game.
+# The window-side files and the launcher page are compiled with it (tools/test.ps1).
+set(MOUSE_AIM_GENERATED ${CMAKE_BINARY_DIR}/generated/mouse_aim)
+set(MOUSE_AIM_SOURCES tests/mouse_aim_mutants.cmake tests/mutants.cmake gpu/shim/aln_mouse_aim.h
+    gpu/shim/aln_mouse_input.h gpu/shim/aln_options_menu.h src/aim_player.h src/aim_camera_sites.h)
+list(TRANSFORM MOUSE_AIM_SOURCES PREPEND ${PROJECT_SOURCE_DIR}/)
+add_custom_command(OUTPUT ${MOUSE_AIM_GENERATED}/mouse_aim_mutants.inc
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${PROJECT_SOURCE_DIR} -DOUTPUT=${MOUSE_AIM_GENERATED}/mouse_aim_mutants.inc
+            -P ${PROJECT_SOURCE_DIR}/tests/mouse_aim_mutants.cmake
+    DEPENDS ${MOUSE_AIM_SOURCES}
+    COMMENT "Generating the mouse aiming counter-proofs"
+    VERBATIM)
+add_executable(aln-mouse-aim-tests EXCLUDE_FROM_ALL ../tests/mouse_aim_tests.cpp ${PROJECT_SOURCE_DIR}/gpu/shim/aln_settings.cpp
+    ${PROJECT_SOURCE_DIR}/src/effect_counts.cpp ${PROJECT_SOURCE_DIR}/src/guest_hook.c
+    ${PROJECT_SOURCE_DIR}/src/ultrawide_camera.c ${MOUSE_AIM_GENERATED}/mouse_aim_mutants.inc)
+target_include_directories(aln-mouse-aim-tests PRIVATE ${PROJECT_SOURCE_DIR}/gpu/shim ${PROJECT_SOURCE_DIR}/tests
+    ${MOUSE_AIM_GENERATED})
+target_compile_definitions(aln-mouse-aim-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(aln-mouse-aim-tests PRIVATE aln_launcher_core)
+set_target_properties(aln-mouse-aim-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-mouse-aim-tests PRIVATE -Wall -Wextra -Werror)
+add_library(aln-mouse-aim-launcher-unit OBJECT EXCLUDE_FROM_ALL launcher.cpp)
+foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES CXX_STANDARD
+        CXX_STANDARD_REQUIRED CXX_EXTENSIONS)
+    get_target_property(value aln_launcher ${property})
+    if(NOT value STREQUAL "value-NOTFOUND")
+        set_property(TARGET aln-mouse-aim-launcher-unit PROPERTY ${property} "${value}")
+    endif()
+endforeach()
+add_dependencies(aln-mouse-aim-tests aln-mouse-aim-launcher-unit)
+
+# The launcher's own Controls page with the Mouse section, drawn without a window: a switched copy of launcher.cpp with the
+# pages and the updater it links, and a window and a lobby link that do nothing (tools/test.ps1).
+set(MOUSE_LAUNCHER_COPIES ${CMAKE_BINARY_DIR}/generated/mouse_launcher)
+add_custom_command(OUTPUT ${MOUSE_LAUNCHER_COPIES}/launcher.cpp
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${PROJECT_SOURCE_DIR} -DOUTPUT_DIR=${MOUSE_LAUNCHER_COPIES}
+            -P ${PROJECT_SOURCE_DIR}/tests/mouse_launcher_mutants.cmake
+    DEPENDS ${PROJECT_SOURCE_DIR}/tests/mouse_launcher_mutants.cmake ${PROJECT_SOURCE_DIR}/tests/switches.cmake
+            ${PROJECT_SOURCE_DIR}/tests/mutants.cmake launcher.cpp
+    COMMENT "Generating the mouse launcher counter-proofs"
+    VERBATIM)
+set_source_files_properties(${MOUSE_LAUNCHER_COPIES}/launcher.cpp PROPERTIES HEADER_FILE_ONLY ON)
+get_target_property(MOUSE_LAUNCHER_SOURCES aln_launcher SOURCES)
+list(REMOVE_ITEM MOUSE_LAUNCHER_SOURCES host.cpp launcher.cpp online_page.cpp)
+add_executable(aln-mouse-launcher-tests EXCLUDE_FROM_ALL ../tests/mouse_launcher_tests.cpp ${MOUSE_LAUNCHER_COPIES}/launcher.cpp
+    ${MOUSE_LAUNCHER_SOURCES} ${TRG_DIR}/src/headers.cpp ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp
+    ${PROJECT_SOURCE_DIR}/gpu/shim/aln_settings.cpp ${PROJECT_SOURCE_DIR}/gpu/shim/aln_png.cpp)
+target_include_directories(aln-mouse-launcher-tests PRIVATE ${MOUSE_LAUNCHER_COPIES} ${PROJECT_SOURCE_DIR}/gpu/shim
+    ${PROJECT_SOURCE_DIR}/tests)
+target_compile_definitions(aln-mouse-launcher-tests PRIVATE ALN_PORT_VERSION="${PROJECT_VERSION}"
+    ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(aln-mouse-launcher-tests PRIVATE aln_launcher_core trg_launcher_headless PNG::PNG ${CMAKE_DL_LIBS})
+set_target_properties(aln-mouse-launcher-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-mouse-launcher-tests PRIVATE -Wall -Wextra)

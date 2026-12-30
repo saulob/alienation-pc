@@ -54,8 +54,6 @@ ssize_t compat_pread(int fd, void *buffer, size_t size, int64_t offset);
 ssize_t compat_pwrite(int fd, const void *buffer, size_t size, int64_t offset);
 #define pread compat_pread
 #define pwrite compat_pwrite
-static inline int compat_fsync(int fd) { return _commit(fd); }
-#define fsync compat_fsync
 static inline char *compat_realpath(const char *path, char *out) { return _fullpath(out, path, PATH_MAX); }
 #define realpath compat_realpath
 
@@ -68,6 +66,8 @@ int compat_random(void *buffer, size_t size);
 void compat_sleep_ns(uint64_t ns);
 /* rm -rf: 0 when the tree is gone (or never existed). */
 int compat_remove_tree(const char *path);
+/* POSIX rename, which replaces a file in its way; `durable` waits until the disk has the new name. 0, or -1 with errno. */
+int compat_replace_file(const char *from, const char *to, int durable);
 /* errno for a Win32 error code. */
 int compat_errno_from_win32(unsigned long error);
 /* User and kernel CPU time of the process (who=0) or calling thread (who=1), microseconds. */

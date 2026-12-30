@@ -36,6 +36,10 @@ typedef enum {
     SCRIPT_ACTION_NOCLIP_STEP,      /* the instructions between it and the block's test: counted, never changed */
     SCRIPT_ACTION_NOCLIP_FALL,      /* free movement's fall_through branch (1.06, KR): its drop skipped while No Clip moves */
     SCRIPT_ACTION_STEALTH,          /* the player's stealth `invisible` store: enemies skip local humans */
+    SCRIPT_ACTION_AIM_PLAYER,       /* the player's script takes this frame's controls, which it does not while a menu of the
+                                       game is open: observed for mouse aiming; not a cheat */
+    SCRIPT_ACTION_MISSION_BEGAN,    /* the main machine enters Game_Init: a mission or its next level begins: observed */
+    SCRIPT_ACTION_MISSION_ENDED,    /* ... and Shutdown_Game, which every mission ends with: observed */
     SCRIPT_ACTION_INVADER_REQUEST,  /* setf is_invader of the Join_Invite client_join_game_request: Invasion, online only */
     SCRIPT_ACTION_INVADER_CHOICE,   /* setf join_invader of the stop_scan a mission screen sends: the player's role
                                        (runtime_invasion.h); not a cheat */
@@ -61,7 +65,7 @@ typedef enum {
     SCRIPT_ACTION_HOSTING_RESTORE_INVASION, /* the mission screen's restore of its saved options: invasion_allowed */
     SCRIPT_ACTION_HOSTING_RESTORE_PRIVATE,  /* ... is_private */
     SCRIPT_ACTION_HOSTING_RESTORE_FRIENDS,  /* ... friends_only */
-    SCRIPT_ACTION_HOSTING_SQUAD_PRIVATE,    /* the squad message built from the saved options: is_private (1.06, KR) */
+    SCRIPT_ACTION_HOSTING_SQUAD_PRIVATE,    /* the squad message built from the saved options: is_private */
     SCRIPT_ACTION_HOSTING_SQUAD_FRIENDS,    /* ... friends_only */
     SCRIPT_ACTION_HOSTING_SQUAD_INVASION,   /* ... invasion_allowed */
     SCRIPT_ACTION_HOSTING_TOUCH_VISIBILITY, /* the player picks a visibility in the mission screen */
@@ -97,6 +101,10 @@ typedef enum {
 /* The bit of the observe-only UNX online-mission sites: verified and trapped on their own, so a failed one never
  * withholds the invasion sites. */
 #define SCRIPT_UNX_DIAG_BIT (1u << 28)
+/* The player's position for mouse aiming; no aln_cheats.h bit, and read online too. */
+#define SCRIPT_AIM_BIT (1u << 27)
+/* When a mission begins and ends (unx/mission_clock.h); no aln_cheats.h bit. */
+#define SCRIPT_MISSION_BIT (1u << 26)
 
 typedef struct {
     ScriptAction action;
@@ -145,6 +153,10 @@ unsigned script_build_invasion(const ScriptBuild *build);
 unsigned script_build_hosting(const ScriptBuild *build);
 /* SCRIPT_UNX_DIAG_BIT when the build has UNX online-mission observer sites, else 0. */
 unsigned script_build_unx_diag(const ScriptBuild *build);
+/* SCRIPT_AIM_BIT when the build has the site mouse aiming reads the player's position at. */
+unsigned script_build_aim(const ScriptBuild *build);
+/* SCRIPT_MISSION_BIT when the build has the sites a mission begins and ends at, else 0. */
+unsigned script_build_mission(const ScriptBuild *build);
 
 /* Checks the inflated bytecode: header, names, an instruction sweep (every site on an instruction boundary, the trap
  * opcode never emitted), each window exact and unique, sites distinct. Returns the cheats of `wanted` whose every site
@@ -155,6 +167,10 @@ unsigned script_sites_verify(const uint8_t *bytecode, size_t size, const ScriptB
 /* Writes the trap opcode at the sites of `cheats` (their windows are checked again first) and makes them the active
  * traps of the handler. Returns the cheats trapped. */
 unsigned script_sites_apply(uint8_t *bytecode, size_t size, const ScriptBuild *build, unsigned cheats);
+
+/* 1.00 builds no squad message of its own: the port's code at bytecode + from does (PARITY_SQUADS). Traps its three stores
+ * like those of the later builds, all or none, once the Hosting sites are active. Returns whether they are trapped. */
+int script_squad_sites_add(uint8_t *bytecode, size_t size, const ScriptBuild *build, size_t from);
 unsigned script_traps_active(void);
 /* No Clip's phase for Player 1 (an aln::noclip::Phase); 0 is Off. */
 int script_noclip_phase(void);

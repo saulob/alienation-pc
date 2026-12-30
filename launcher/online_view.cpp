@@ -186,7 +186,7 @@ FriendStatus FriendStatusOf(const OnlinePlayer& player, const std::string& local
         status.text += " \xC2\xB7 v" + player.version;
     }
     const bool other_build = !player.build.empty() && !local_build.empty() && player.build != local_build;
-    status.incompatible = other_build || (player.in_room && !net::online_compatible(player.online_protocol));
+    status.incompatible = other_build || (player.in_room && !net::online_compatible(player.online_protocol, player.build));
     return status;
 }
 
@@ -196,7 +196,7 @@ std::string FriendSectionTitle(const char* section, size_t count) {
 
 bool CanJoinFriend(const OnlinePlayer& player, const std::string& local_build) {
     return player.online && player.joinable && !player.session.empty() && !local_build.empty() && player.build == local_build &&
-           net::online_compatible(player.online_protocol);
+           net::online_compatible(player.online_protocol, player.build);
 }
 
 std::vector<PublicRoom> ReadPublicRooms(const net::Json& rows) {

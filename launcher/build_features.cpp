@@ -104,7 +104,7 @@ public:
         LocalCoop();
         DataBlocks("True Ultrawide: menu screen", "aln_ultrawide_menu_screen_install (launcher/ultrawide_screen.cpp)",
                    "aln_menu_screen_pieces (launcher/ultrawide_screen_pieces.c)", MenuScreenRefs());
-        DataBlocks("True Ultrawide: menu layout", "aln_ultrawide_layout_install (launcher/ultrawide_layout.cpp)",
+        DataBlocks("True Ultrawide: menu layout", "aln_menu_layout_install (launcher/ultrawide_layout.cpp)",
                    "AlnControllerScenePatches \"menu_layout\" (launcher/controller_prompts_data.c)", SceneRefs(true));
         PromptBlocks();
         TextFix();
@@ -379,7 +379,7 @@ private:
         Feature& f = Add("Frame rate (engine_set_fps)", Truth::kExecutableSite);
         f.supported = SupportedBy(in_.builds, [](const GameBuild& b) { return b.frame_rate != nullptr; });
         f.source = "GameBuild::frame_rate (launcher/game_profile.cpp)";
-        f.production = "aln_apply_frame_rate (launcher/frame_rate.c), on a scratch copy";
+        f.production = "aln_apply_frame_rate and aln_apply_gameplay_frame_rate (launcher/frame_rate.c), on a scratch copy";
         const scan::Registration r = scan::FindRegisteredNative({image.image, image.size}, image.code, "engine_set_fps");
         Registration(f, "engine_set_fps", r);
         f.discovery = FromRegistration(r);
@@ -404,8 +404,11 @@ private:
                 continue;
             }
             error[0] = 0;
-            const bool ok = aln_apply_frame_rate(Scratch(), image.size, build.frame_rate, error, sizeof(error)) != 0;
-            Profile(f, build, ok ? Verdict::kAccepted : Verdict::kRejected, ok ? "binding at " + Hex(build.frame_rate->offset) : error);
+            const bool ok = aln_apply_frame_rate(Scratch(), image.size, build.frame_rate, error, sizeof(error)) != 0 &&
+                            aln_apply_gameplay_frame_rate(Scratch(), image.size, build.frame_rate, ALN_GAMEPLAY_FPS_ORIGINAL,
+                                                          error, sizeof(error)) != 0;
+            Profile(f, build, ok ? Verdict::kAccepted : Verdict::kRejected,
+                    ok ? "binding at " + Hex(build.frame_rate->offset) + ", startup at " + Hex(build.frame_rate->startup) : error);
         }
     }
 

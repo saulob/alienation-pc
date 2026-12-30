@@ -42,6 +42,8 @@
 
 #include <trg/download.h>
 
+#include "net/online_version.h"
+#include "run_header.h"
 #include "test_temp_dir.h"
 #include "updater/sha256.h"
 #include "updater/third_party/miniz/miniz.h"
@@ -701,6 +703,101 @@ void TestProductionConfig() {
   CHECK(!UrlHostAllowed("https://user@github.com/saulob/alienation-pc", config.allowed_hosts));
 }
 
+void TestDerivedVersion() {
+  std::printf("values derived from the project version\n");
+  const std::optional<SemanticVersion> port = ParseVersion(ALN_PORT_VERSION);
+  CHECK(port && port->stable() && port->CoreString() == ALN_PORT_VERSION);
+  if (!port) return;
+  const std::uint64_t resource[] = {ALN_VERSION_NUMBERS};
+  CHECK(std::size(resource) == 4 && resource[0] == port->major && resource[1] == port->minor && resource[2] == port->patch &&
+        resource[3] == 0);
+  CHECK(std::string(ALN_VERSION_STRING) == ALN_PORT_VERSION);
+  CHECK(std::string(ALN_FILE_VERSION_STRING) == port->CoreString() + ".0");
+  CHECK(aln::net::port_version() == ALN_PORT_VERSION);
+
+  TempDir temp;
+  const std::string path = (temp.path / "header.log").string();
+  std::FILE* log = std::fopen(path.c_str(), "wb");
+  CHECK(log != nullptr);
+  if (!log) return;
+  aln_write_run_header(log, "STAMP", "COMMAND", "LOG", "ROOT");
+  std::fclose(log);
+  std::ifstream in(path, std::ios::binary);
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  CHECK(text == std::string("[run] STAMP\n[run] Alienation PC v") + ALN_PORT_VERSION +
+                    "\n[run] COMMAND\n[run] log LOG\n[run] prepared root ROOT\n");
+
+  // The online protocol, not the port version, decides who plays together; version 0.3.0 sends protocol 1 everywhere.
+  CHECK(aln::net::online_compatible(1, "CUSA00062-1.06"));
+  CHECK(!aln::net::online_compatible(1, "CUSA00062-1.00"));
+  CHECK(!aln::net::online_compatible(1, "CUSA04430-1.00"));
+}
+
+void TestVersionTransitions() {
+  std::printf("version transitions with the production asset names\n");
+  TempDir temp;
+  const UpdateConfig production = aln::MakeUpdateConfig(temp.path);
+  const std::optional<SemanticVersion> port = ParseVersion(ALN_PORT_VERSION);
+  CHECK(port.has_value());
+  if (!port) return;
+  const auto text = [](std::uint64_t major, std::uint64_t minor, std::uint64_t patch) {
+    return std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
+  };
+  const std::string current = port->CoreString();
+  const std::string next_minor = "v" + text(port->major, port->minor + 1, 0);
+  struct Transition {
+    std::string installed, tag;
+    UpdateState expected;
+  };
+  const Transition transitions[] = {
+      {"0.2.2", "v" + current, UpdateState::kAvailable},
+      {"0.3.0", "v" + current, UpdateState::kAvailable},
+      {"0.3.0", current, UpdateState::kAvailable},
+      {current, "v" + current, UpdateState::kNoUpdate},
+      {current, current, UpdateState::kNoUpdate},
+      {current, "v0.3.0", UpdateState::kNoUpdate},
+      {current, "v" + text(port->major, port->minor, port->patch + 1), UpdateState::kAvailable},
+      {current, next_minor, UpdateState::kAvailable},
+      {current, "v" + text(port->major + 1, 0, 0), UpdateState::kAvailable},
+      {current, next_minor + "-rc.1", UpdateState::kNoUpdate},
+      {current, "latest", UpdateState::kFailed},
+      {current, "v9.9", UpdateState::kFailed},
+      {current, "v9.09.0", UpdateState::kFailed},
+  };
+  for (const Transition& transition : transitions) {
+    Fixture fixture;
+    const std::optional<SemanticVersion> offered = ParseVersion(transition.tag);
+    const std::string package = offered ? production.asset_name(*offered) : std::string("package");
+    const std::string checksum = offered ? production.checksum_asset_name(*offered) : std::string("checksum");
+    fixture.server.Script("/release",
+                          {Body("{\"tag_name\":\"" + transition.tag + "\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"" +
+                                package + "\",\"browser_download_url\":\"" + fixture.server.Url("/package") +
+                                "\",\"size\":10},{\"name\":\"" + checksum + "\",\"browser_download_url\":\"" +
+                                fixture.server.Url("/checksum") + "\",\"size\":100}]}")});
+    UpdateConfig config = fixture.Config();
+    config.current_version = transition.installed;
+    config.asset_name = production.asset_name;
+    config.checksum_asset_name = production.checksum_asset_name;
+    UpdateController controller(config);
+    const UpdateSnapshot found = CheckAndSettle(controller);
+    if (found.state != transition.expected) {
+      std::printf("  transition %s -> %s\n", transition.installed.c_str(), transition.tag.c_str());
+    }
+    CHECK(found.state == transition.expected);
+    CHECK(transition.expected != UpdateState::kAvailable || (offered && found.latest_version == offered->CoreString()));
+  }
+
+  Fixture unknown;
+  unknown.ServeRelease(true);
+  UpdateConfig config = unknown.Config();
+  config.current_version = "unknown";
+  UpdateController controller(config);
+  const UpdateSnapshot refused = CheckAndSettle(controller);
+  CHECK(refused.state == UpdateState::kFailed);
+  CHECK(!refused.error.empty());
+  CHECK(unknown.server.Requests("/release") == 0);
+}
+
 #ifndef _WIN32
 std::string ReadAll(const std::filesystem::path& path) {
   std::FILE* file = std::fopen(path.c_str(), "rb");
@@ -795,6 +892,43 @@ void TestAppImageReplacementAndRelaunch() {
   CHECK(!error.empty());
   CHECK(ReadAll(installed) == before);
   CHECK(!ApplyAppImageUpdate(found, found, {}, error));
+
+  // What the disk answers to the flush of the new AppImage, and of the folder once it is in place.
+  static int sync_error = 0;
+  static bool sync_folder = false;
+  SetUpdateSyncForTests([](int descriptor) {
+    struct stat status {};
+    const bool folder = fstat(descriptor, &status) == 0 && S_ISDIR(status.st_mode);
+    if (sync_error == 0 || folder != sync_folder) {
+      return 0;
+    }
+    errno = sync_error;
+    return -1;
+  });
+  const auto beside = [&games] {
+    int count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(games)) {
+      count += Utf8Path(entry.path().filename()).find(".trg-update-") != std::string::npos;
+    }
+    return count;
+  };
+  WriteExecutable(installed, "#!/bin/sh\necho older\n");
+  const std::string older = ReadAll(installed);
+  for (const int failure : {EIO, ENOSPC, EROFS, EDQUOT, EACCES, EPERM, EBADF, EINTR}) {
+    sync_error = failure;
+    CHECK(!ApplyAppImageUpdate(update, found, {"--launcher"}, error));
+    CHECK(!error.empty() && ReadAll(installed) == older && beside() == 0);
+  }
+  for (const int unsupported : {EINVAL, ENOSYS, ENOTSUP, EOPNOTSUPP}) {
+    sync_error = unsupported;
+    CHECK(ApplyAppImageUpdate(update, found, {"--launcher"}, error));
+    CHECK(ReadAll(installed) == ReadAll(update) && beside() == 0);
+  }
+  sync_error = EIO;
+  sync_folder = true;
+  CHECK(ApplyAppImageUpdate(update, found, {"--launcher"}, error));
+  CHECK(ReadAll(installed) == ReadAll(update) && beside() == 1);
+  SetUpdateSyncForTests(nullptr);
 
   if (previous) {
     setenv("APPIMAGE", saved.c_str(), 1);
@@ -1429,6 +1563,8 @@ int main() {
   TestAddressPolicyInController();
   TestNoReleasePublished();
   TestProductionConfig();
+  TestDerivedVersion();
+  TestVersionTransitions();
 #ifndef _WIN32
   TestAppImageReplacementAndRelaunch();
 #endif

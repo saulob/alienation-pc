@@ -24,7 +24,7 @@ Installed add-ons are stored separately from the base game, updates, settings an
 game/addcont/<TITLE_ID>/<ENTITLEMENT_LABEL>
 ```
 
-For European Alienation, this is `game/addcont/CUSA00062/<ENTITLEMENT_LABEL>`. Each installation extracts into a temporary staging folder first and activates atomically once verified. Reinstalling an already valid DLC is a no-op, and existing incomplete or conflicting folders are preserved without being overwritten. The game is given no write access to these folders, and saves and user data are never touched.
+For European Alienation, this is `game/addcont/CUSA00062/<ENTITLEMENT_LABEL>`. Each installation extracts into a temporary staging folder first and activates atomically once verified. Reinstalling an already valid DLC is a no-op, and existing incomplete or conflicting folders are preserved without being overwritten. Removing an add-on deletes only the files its installation wrote: anything else in its folder, and files you changed, move to `game/addcont/<TITLE_ID>-<ENTITLEMENT_LABEL>.kept-files`. In add-ons installed by v0.3.0 or earlier only the package's `sce_sys` files are recognized, so other files are kept too. The game is given no write access to these folders, and saves and user data are never touched.
 
 The game is told about exactly the add-ons the launcher lists as **Installed**. A folder of a label that is not in the
 catalog, for example one left by an earlier test build, is kept on disk but never reported to the game; the session

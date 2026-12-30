@@ -1,0 +1,796 @@
+#include "build_parity_script.h"
+
+#include <string.h>
+
+#include "script_hook.h"
+
+#define BYTECODE_MAGIC 0x214e0403u
+#define CODE_WORD 0x14u
+#define CODE_SIZE_WORD 0x18u
+#define EXTRA 5120u
+#define OP_JUMP 0x1b
+#define JUMP_LENGTH 5u
+#define OP_NOTHING 0x47
+#define FIRST_NUMBERED 0x48u
+#define CALL_LENGTH 3u
+#define NATIVES_WORD 0x0cu
+#define NATIVE_COUNT_WORD 0x10u
+#define NAMES_WORD 0x20u
+#define NAME_COUNT_WORD 0x24u
+#define COUNT(list) (sizeof(list) / sizeof(*(list)))
+
+static const ParityEdit kLeagues100[] = {
+    {"enable_league", 0x58893au, "030b0114dd5b8959", "040b0114dd5b8959", NULL},
+    /* The scripts ask again when the screen's time passes this second of each minute. */
+    {"league refresh, now", 0x5e9a5bu, "17a35e18000b0126050000f0412e", "17a35e18000b0126050000803f2e", NULL},
+    {"league refresh, before", 0x5e9ad8u, "11a35e18000b0126050000f04131", "11a35e18000b0126050000803f31", NULL},
+    {"League exit keeps Summary", 0x5e99dbu, "000417de06d2000845071309b9995e001b18825e00", NULL,
+     "000617de06d200084507131318ea493bed1236cbecb80b011436cbecb80b0114ea493bed09b9995e001b18825e00"},
+    {"map focus after League", 0x25fcf4u, "000218a0d9913708d82f2c1d4c0926001b67fc2500", NULL,
+     "000218a0d9913708d82f2c1c67fc2500" "000218a0d99137082f0e2c1d4c092600" "00010b0610c390e9ea1c4c092600"
+     "00020b0612ea493bed021c4c092600" "00010b0612ea493bed1036cbecb81d4c092600" "1b67fc2500"},
+    {"league XP multiplier", 0x190d62u, "00021f14000b0128", NULL,
+     "00031f1400421f53001c670d19000002087e101f270010c328386f1d670d19000003087e101f270011c328386f06041f3900221b670d1900"},
+    {"league XP multiplier on the HUD", 0x280593u, "00011f14000b0128", NULL,
+     "00021f1400087e101f270010c328386f1d980528000003087e101f270011c328386f06041f3900221b98052800"},
+    {"new league right after the round", 0x5e8566u, "09f6855e001b18825e00", NULL,
+     "09@000000a1b18825e0000050f011692170dab1c@0000039041992170dab08e6000837011308ad000b0114ce4e1a7209f6855e001b47825e000001011bf6855e00"},
+    {"new league replaces the ended one", 0x5e9aa1u, "000116096ae7061d969a5e001b8d9a5e00", NULL, "000116096ae7061d969a5e0000011692170dab1d8d9a5e001b969a5e00"},
+};
+static const ParityEdit kLeaguesKr[] = {
+    {"enable_league", 0x5967b8u, "030b0114dd5b8959", "040b0114dd5b8959", NULL},
+    {"league XP multiplier", 0x19b91au, "00021f14000b0128", NULL,
+     "00031f1400421f53001c1fb919000002089e101f270010c328386f1d1fb919000003089e101f270011c328386f06041f3900221b1fb91900"},
+    {"league XP multiplier on the HUD", 0x2887e4u, "00011f14000b0128", NULL,
+     "00021f1400089e101f270010c328386f1de98728000003089e101f270011c328386f06041f3900221be9872800"},
+};
+static const ParityEdit kFixes100[] = {
+    {"damage of an explosion above level 35 1", 0x2835c4u, "050000a03f", NULL,
+     "00080d01050000a03f0b0106231f39001ff50005cdcc8c3f0b0206232a06001f19001ff500280e011bd0352800"},
+    {"damage of an explosion above level 35 2", 0x285f4cu, "050000a03f", NULL,
+     "00080d01050000a03f0b0106231f39001ff50005cdcc8c3f0b0206232a06001f19001ff500280e011b585f2800"},
+    {"alien_core_props.collect_distance", 0x6f2937u, "050000c03f0b0114a42c19f3", "05000020400b0114a42c19f3", NULL},
+    {"key_props.collect_distance", 0x6f294au, "050000c03f0b0114a42c19f3", "05000020400b0114a42c19f3", NULL},
+    {"weapon_collectible_props.suck_distance", 0x6f2d2bu, "050000c03f0b0114e9e7d156", "05000020400b0114e9e7d156", NULL},
+    {"hazard_mortar_flower_props.mortar_predict_mult_max", 0x6f8229u, "059a99993e0b011406092ecc", "053333b33e0b011406092ecc", NULL},
+    {"leaper_phasing_props.jump_attack_speed", 0x5ae97eu, "059a99593f0b01149f2ed390", "05cdcc4c3f0b01149f2ed390", NULL},
+    {"health_regen_props.poison_cone_slowdown_multiplier", 0x6f8d73u, "053333333f0b0114693c67b2", "059a99193f0b0114693c67b2", NULL},
+    {"Sniper Shooter ranged_attack_interval_min", 0x5a147du, "05000000400b0114db07449e", "05666626400b0114db07449e", NULL},
+    {"flamethrower_spawn_args.proximity_detection_radius_2d", 0x6f71c6u, "050000803f0b0114843be803", "050000003f0b0114843be803", NULL},
+    {"Blob aim_assist_radius", 0x59ce52u, "05cdcccc3d0b011455fe2ed6", "050000003f0b011455fe2ed6", NULL},
+    {"teleport wait", 0x70d977u, "05cdcc4c3e2f1c83d9700038", "050000003f2f1c83d9700038", NULL},
+    {"no-shots trophy needs a played mission", 0x128300u, "00020b151101fe146806012c1d838212001bea821200", NULL,
+     "00020b151101fe146806012c1d83821200" "00020b15116cc076a806052f1d83821200" "1bea821200"},
+    {"hit perks are for enemies", 0x1654a0u, "000116030b9b9f1df35316001beb531600", NULL,
+     "000116030b9b9f1ceb531600" "000218de06d200124d1ba48f18726caf8b12304917b9124d1ba48f2c1df3531600" "1beb531600"},
+    {"down is free once the stick is let go", 0x69935au, "1ce4976900", NULL, "1ce49769000600197f0e10931b5f936900"},
+    {"up is free once the stick is let go", 0x69937eu, "1c90976900", NULL, "1c909769000600190ae14b1b1b83936900"},
+    {"left is free once the stick is let go", 0x6993a2u, "1c3c976900", NULL, "1c3c9769000600199144a33c1ba7936900"},
+    {"right is free once the stick is let go", 0x6993c6u, "1ce8966900", NULL, "1ce89669000600190d4001181bcb936900"},
+    {"a slowed Brute rushes slower", 0x52ed78u, "00031751451d34", NULL, "00031751451d34186d74352c12becbdf7a042c1d7fed520000030d01176d74352c11572ffc37280d011b7fed5200"},
+    {"a Wraith target needs a place", 0x5637f3u, "000217730950ad123bfa0eed042c1da23756001bc5375600", NULL,
+     "000118730950ad10dceae9401da2375600000217730950ad123bfa0eed042c1da23756001bc5375600"},
+    {"effects of no player use the first camera", 0x5f3478u, "00030b0011c244a7b00b021f4900", NULL, "00040b0011c244a7b006000b030d011f19001b83345f00"},
+    {"text box background", 0x489d2bu, "1783ab0698", "17eb34e5e5", NULL},
+    {"shield size", 0xfc6cau, "1751451d341155fe2ed6", "171ebe69e91f38010001", NULL},
+    {"way out of an empty hive", 0xb8a83u, "1cc28a0b0038", NULL, "1cc28a0b00176a14684206002c1d888a0b0000021f5a0005000020412f1d888a0b001bc28a0b00"},
+    {"Arch Vile min_pursuit_time", 0x598c97u, "05000000400b0114cc95447f", "05000040400b0114cc95447f", NULL},
+    {"Arch Vile attack_time", 0x598cafu, "059a9959400b0114539171b8", "05cdccac400b0114539171b8", NULL},
+    {"Arch Vile max_attack_range", 0x598d30u, "05000088410b011405216cb4", "050000a0410b011405216cb4", NULL},
+    {"unlocked place on the map has no wait", 0x6dfae6u, "06022f1d73", "06002f1d73", NULL},
+    {"menu focus lies before its row", 0x534e7bu, "050ad7233c22", "050ad7a33c22", NULL},
+    {"scenery layer 1", 0xc31f6u, "06051f2c00", "06021f2c00", NULL},
+    {"scenery layer 2", 0xc3547u, "06051f2c00", "06021f2c00", NULL},
+    {"scenery layer 3", 0xc3698u, "06051f2c00", "06021f2c00", NULL},
+    {"scenery layer 4", 0x488ea6u, "06051f2c00", "06021f2c00", NULL},
+    {"scenery layer 5", 0x4d571eu, "06051f2c00", "06021f2c00", NULL},
+    {"hive boss comes first", 0x530e13u, "00010319ea99dfe438", "00010419ea99dfe438", NULL},
+    {"second weapon upgrade 1", 0x118d89u, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 2", 0x11adfdu, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 3", 0x11bc34u, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 4", 0x11c986u, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 5", 0x11e1a1u, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 6", 0x11f270u, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 7", 0x11f721u, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 8", 0x11fbd2u, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 9", 0x1220b7u, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"default_armor_props.paragon_level_cap", 0x6f9566u, "07f90000000b0114466412a9", "072b0100000b0114466412a9", NULL},
+    {"every reward room gives its reward", 0x62af19u, "1c4baf6200", "1c24af6200", NULL},
+    {"combat music follows aliens only", 0x49c35du, "1251451d3410df74b3c7", NULL,
+     "000312e444f7390813002c1d@000001c0b001251451d341b62c349000001031b67c34900"},
+    {"empty weapon clicks at most every 0.2 s", 0x98ed3u, "18ad32e604084a052c1c", NULL,
+     "000216b8d2c84d1d@0000025000217a35e180017b8d2c84d2a05cdcc4c3e2f1c@000002538000217a35e180019b8d2c84d18ad32e6041bd88e0900"},
+    {"dead players get no prompt", 0xaf924u, "124d1ba48f1d41f90a00", NULL,
+     "0003123bfa0eed042c1d2ef90a000b00124d1ba48f1b29f90a00"},
+    {"dead players get no prompt of an activator", 0x48ae91u, "1839ffd84e042c1cb9ae", NULL,
+     "00030b00123bfa0eed042c1d@000001a1839ffd84e1b96ae480000010f011b7fae4800"},
+    {"meta_Havre_ambush leaves on a restart", 0x59a3b5u, "030b0114d5d510e409c7a35900", NULL,
+     "0003030b0114c48896d6030b0114d5d510e41bbda35900"},
+    {"meta_Havre_ambush_02 leaves on a restart", 0x59a42cu, "030b0114d5d510e4093ea45900", NULL,
+     "0003030b0114c48896d6030b0114d5d510e41b34a45900"},
+    {"havre_growth leaves on a restart", 0x5a3ae8u, "08c43a0b0114a1b026d7", NULL,
+     "0003030b0114c48896d608c43a0b011bed3a5a00"},
+    {"explosive trophy counts kills 1", 0xa8eb8u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011bb69a0c0000030b07301dbf8e0a000b0e0601221bbd8e0a00"},
+    {"explosive trophy counts kills 2", 0x13973au, "0b090601220e0a0f061b", NULL,
+     "000409@00000100b060d011bfb71130000030b02301d419713000b090601221b3f971300"},
+    {"explosive trophy counts kills 3", 0x1625a0u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011bfb71130000030b07301da72516000b0e0601221ba5251600"},
+    {"explosive trophy counts kills 4", 0x176177u, "0b090601220e0a0f061b", NULL,
+     "000409@00000100b060d011bfb71130000030b02301d7e6117000b090601221b7c611700"},
+    {"explosive trophy counts kills 5", 0x1f0708u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b924f1f0000030b07301d0f071f000b0e0601221b0d071f00"},
+    {"explosive trophy counts kills 6", 0x222ef7u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011ba206210000030b07301dfe2e22000b0e0601221bfc2e2200"},
+    {"explosive trophy counts kills 7", 0x263b2fu, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011bd223260000030b07301d363b26000b0e0601221b343b2600"},
+    {"explosive trophy counts kills 8", 0x283a51u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011bd223260000030b07301d583a28000b0e0601221b563a2800"},
+    {"explosive trophy counts kills 9", 0x492dfau, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b8fea4b0000030b07301d012e49000b0e0601221bff2d4900"},
+    {"explosive trophy counts kills 10", 0x4ad500u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b8fea4b0000030b07301d07d54a000b0e0601221b05d54a00"},
+    {"explosive trophy counts kills 11", 0x4e6608u, "0b090601220e0a0f061b", NULL,
+     "000409@00000100b060d011b4b814e0000030b02301d0f664e000b090601221b0d664e00"},
+    {"explosive trophy counts kills 12", 0x51e1a4u, "0b090601220e0a0f061b", NULL,
+     "000409@00000100b060d011b03be510000030b02301dabe151000b090601221ba9e15100"},
+    {"explosive trophy counts kills 13", 0x581e1fu, "0b090601220e0a0f061b", NULL,
+     "000409@00000100b060d011bcff1560000030b02301d261e58000b090601221b241e5800"},
+    {"explosive trophy counts kills 14", 0x5d3787u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b08915c0000030b07301d8e375d000b0e0601221b8c375d00"},
+    {"explosive trophy counts kills 15", 0x6201a8u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011bf3ea620000030b07301daf0162000b0e0601221bad016200"},
+    {"explosive trophy counts kills 16", 0x652df0u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b32e1640000030b07301df72d65000b0e0601221bf52d6500"},
+    {"explosive trophy counts kills 17", 0x66a81au, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011bf713660000030b07301d21a866000b0e0601221b1fa86600"},
+    {"explosive trophy counts kills 18", 0x680725u, "0b090601220e0a0f061b", NULL,
+     "000409@00000100b060d011bc2ef670000030b02301d2c0768000b090601221b2a076800"},
+    {"explosive trophy counts kills 19", 0x6ff532u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b33d96f0000030b07301d39f56f000b0e0601221b37f56f00"},
+    {"negative bonus stays within its value 1", 0x21c01u, "0b061228e7a0b11f79001c17", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31faf000b0114a789408e00020b061228e7a0b11b081c0200"},
+    {"negative bonus stays within its value 2", 0x34b64u, "0b061228e7a0b11f79001c7a", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31faf000b0114a789408e00020b061228e7a0b11b6b4b0300"},
+    {"negative bonus stays within its value 3", 0x86bd4u, "0b061228e7a0b11f79001cea", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31faf000b0114a789408e00020b061228e7a0b11bdb6b0800"},
+    {"negative bonus stays within its value 4", 0x93628u, "0b061228e7a0b11f79001c3e", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31faf000b0114a789408e00020b061228e7a0b11b2f360900"},
+    {"negative bonus stays within its value 5", 0x111dceu, "0b061228e7a0b11f79001ce4", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31faf000b0114a789408e00020b061228e7a0b11bd51d1100"},
+    {"negative bonus stays within its value 6", 0x172f60u, "0b061228e7a0b11f79001c76", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31faf000b0114a789408e00020b061228e7a0b11b672f1700"},
+    {"negative bonus stays within its value 7", 0x19ec86u, "0b061228e7a0b11f79001c9c", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31faf000b0114a789408e00020b061228e7a0b11b8dec1900"},
+    {"negative bonus stays within its value 8", 0x24d72cu, "0b061228e7a0b11f79001c42", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31faf000b0114a789408e00020b061228e7a0b11b33d72400"},
+    {"negative bonus stays within its value 9", 0x2a08beu, "0b061228e7a0b11f79001cd4", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31faf000b0114a789408e00020b061228e7a0b11bc5082a00"},
+    {"negative bonus stays within its value 10", 0x6d6b8cu, "0b061228e7a0b11f79001ca2", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31faf000b0114a789408e00020b061228e7a0b11b936b6d00"},
+    {"Arch Vile spreads its damage over attack_time", 0x222aeeu, "280b04280b000d0122", NULL,
+     "1751451d3411539171b824281bf72a2200"},
+    {"Arch Vile starts without an old range time", 0x224fafu, "1969e9bc06380002183b", NULL,
+     "1969e9bc061ac2d89c481bb44f2200"},
+    {"Arch Vile remembers when its target was out of range", 0x2259b9u, "1f5a001751451d3411539171b8", NULL,
+     "000417dceae9401f13001782396afb11aa9db8b51f2d001751451d341105216cb42f1d@0000033000117a35e180019c2d89c4800031f5a001751451d341bc1592200"},
+    {"Arch Vile waits a quarter of attack_time", 0x2259dbu, "050000003f282e", "050000803e282e", NULL},
+    {"Arch Vile goes on 0.2 s after the target is back in range", 0x225a01u, "1de75922001be8592200", NULL,
+     "1ce8592200000316c2d89c481d@0000029000305cdcc4c3e17a35e180017c2d89c482a311ce8592200000038"},
+    {"Arch Vile goes on 0.2 s after the target is back in range, none seen", 0x225a18u, "1de75922001be8592200", NULL,
+     "1ce8592200000316c2d89c481d@0000029000305cdcc4c3e17a35e180017c2d89c482a311ce8592200000038"},
+    /* The first number is the least a circle keeps: 1.06 says 300. */
+    {"area circle 1 keeps 300 vertices", 0x963u, "0606060606050b", NULL, "072c010000060606051b69090000"},
+    {"area circle 2 keeps 300 vertices", 0x13ec2u, "0606060606050b", NULL, "072c010000060606051bc83e0100"},
+    {"area circle 3 keeps 300 vertices", 0x293afu, "0606060606050b", NULL, "072c010000060606051bb5930200"},
+    {"area circle 4 keeps 300 vertices", 0x2c7fau, "0606060606050b", NULL, "072c010000060606051b00c80200"},
+    {"area circle 5 keeps 300 vertices", 0x2e80cu, "0606060606050b", NULL, "072c010000060606051b12e80200"},
+    {"area circle 6 keeps 300 vertices", 0xa79dau, "0606060606050b", NULL, "072c010000060606051be0790a00"},
+    {"area circle 7 keeps 300 vertices", 0xb7d84u, "0606060606050b", NULL, "072c010000060606051b8a7d0b00"},
+    {"area circle 8 keeps 300 vertices", 0xba2e7u, "0606060606050b", NULL, "072c010000060606051beda20b00"},
+    {"area circle 9 keeps 300 vertices", 0xbb16du, "0606060606050b", NULL, "072c010000060606051b73b10b00"},
+    {"area circle 10 keeps 300 vertices", 0xc2b8eu, "0606060606050b", NULL, "072c010000060606051b942b0c00"},
+    {"area circle 11 keeps 300 vertices", 0xd70d3u, "0606060606050b", NULL, "072c010000060606051bd9700d00"},
+    {"area circle 12 keeps 300 vertices", 0x13d7fbu, "0606060606050b", NULL, "072c010000060606051b01d81300"},
+    {"area circle 13 keeps 300 vertices", 0x177f9bu, "0606060606050b", NULL, "072c010000060606051ba17f1700"},
+    {"area circle 14 keeps 300 vertices", 0x178504u, "0606060606050b", NULL, "072c010000060606051b0a851700"},
+    {"area circle 15 keeps 300 vertices", 0x1ed2e9u, "0606060606050b", NULL, "072c010000060606051befd21e00"},
+    {"area circle 16 keeps 300 vertices", 0x1ede3fu, "0606060606050b", NULL, "072c010000060606051b45de1e00"},
+    {"area circle 17 keeps 300 vertices", 0x208715u, "0606060606050b", NULL, "072c010000060606051b1b872000"},
+    {"area circle 18 keeps 300 vertices", 0x27f9d6u, "0606060606050b", NULL, "072c010000060606051bdcf92700"},
+    {"area circle 19 keeps 300 vertices", 0x2abbf0u, "0606060606050b", NULL, "072c010000060606051bf6bb2a00"},
+    {"area circle 20 keeps 300 vertices", 0x2abdbfu, "0606060606050b", NULL, "072c010000060606051bc5bd2a00"},
+    {"area circle 21 keeps 300 vertices", 0x4a0f8au, "0606060606050b", NULL, "072c010000060606051b900f4a00"},
+    {"area circle 22 keeps 300 vertices", 0x4d5534u, "0606060606050b", NULL, "072c010000060606051b3a554d00"},
+    {"area circle 23 keeps 300 vertices", 0x4f5719u, "0606060606050b", NULL, "072c010000060606051b1f574f00"},
+    {"area circle 24 keeps 300 vertices", 0x514349u, "0606060606050b", NULL, "072c010000060606051b4f435100"},
+    {"area circle 25 keeps 300 vertices", 0x5145eau, "0606060606050b", NULL, "072c010000060606051bf0455100"},
+    {"area circle 26 keeps 300 vertices", 0x53d72eu, "0606060606050b", NULL, "072c010000060606051b34d75300"},
+    {"area circle 27 keeps 300 vertices", 0x53de05u, "0606060606050b", NULL, "072c010000060606051b0bde5300"},
+    {"area circle 28 keeps 300 vertices", 0x55cc6fu, "0606060606050b", NULL, "072c010000060606051b75cc5500"},
+    {"area circle 29 keeps 300 vertices", 0x56eb7cu, "0606060606050b", NULL, "072c010000060606051b82eb5600"},
+    {"area circle 30 keeps 300 vertices", 0x58a3d5u, "0606060606050b", NULL, "072c010000060606051bdba35800"},
+    {"area circle 31 keeps 300 vertices", 0x5b726eu, "0606060606050b", NULL, "072c010000060606051b74725b00"},
+    {"area circle 32 keeps 300 vertices", 0x5c6485u, "0606060606050b", NULL, "072c010000060606051b8b645c00"},
+    {"area circle 33 keeps 300 vertices", 0x61fadbu, "0606060606050b", NULL, "072c010000060606051be1fa6100"},
+    {"area circle 34 keeps 300 vertices", 0x64168au, "0606060606050b", NULL, "072c010000060606051b90166400"},
+    {"area circle 35 keeps 300 vertices", 0x67ab82u, "0606060606050b", NULL, "072c010000060606051b88ab6700"},
+    {"area circle 36 keeps 300 vertices", 0x67abc5u, "0606060606050b", NULL, "072c010000060606051bcbab6700"},
+    {"area circle 37 keeps 300 vertices", 0x67ac51u, "0606060606050b", NULL, "072c010000060606051b57ac6700"},
+    {"area circle 38 keeps 300 vertices", 0x695f03u, "0606060606050b", NULL, "072c010000060606051b095f6900"},
+    {"area circle 39 keeps 300 vertices", 0x6b6d1fu, "0606060606050b", NULL, "072c010000060606051b256d6b00"},
+    {"area circle 40 keeps 300 vertices", 0x6ccec2u, "0606060606050b", NULL, "072c010000060606051bc8ce6c00"},
+    {"area circle 41 keeps 300 vertices", 0x72890fu, "0606060606050b", NULL, "072c010000060606051b15897200"},
+    {"poison cloud hurts every 0.25 s", 0x4b61c3u, "17809402c71f3800", NULL,
+     "00020b0011a35e1800050000803e261f3800311c@000002100000f011b27644b00000217809402c7050000803e1bcb614b00"},
+    {"toxic pool hurts below it as in 1.06", 0x4bbbdeu, "201751451d341105afff13060224311c97b94b00", NULL,
+     "0003211751451d341105afff130602240b012f1c@000001f0f011bf2bb4b0000021751451d341105afff13210b01310e011c97b94b001bf2"
+     "bb4b00"},
+    {"a toxic pool far from the players sleeps", 0x4bb670u, "1c77b64b0038", NULL, "1c77b64b00000217dceae94005000020421f000138"},
+    {"a toxic pool shows its effect within 30", 0x4bbdbcu, "06281f3a01", "061e1f3a01", NULL},
+    {"mortar shell flame colour 1", 0xba7a5u, "194a5ea7ab", NULL,
+     "194a5ea7ab0007174a5ea7ab13050000803f05cdcc4c3e05cdcc4c3d050000803f1f28000b011404bd83401f16001baaa70b00"},
+    {"mortar shell smoke colour 1", 0xba7c5u, "19d865b437", NULL,
+     "19d865b437000717d865b4371305cdcccc3d05cdcccc3d05cdcccc3d050000803f1f28000b011404bd83401f16001bcaa70b00"},
+    {"mortar shell flame colour 2", 0xbdefcu, "194a5ea7ab", NULL,
+     "194a5ea7ab0007174a5ea7ab13050000803f05cdcc4c3e05cdcc4c3d050000803f1f28000b011404bd83401f16001b01df0b00"},
+    {"mortar shell smoke colour 2", 0xbdf0cu, "19d865b437", NULL,
+     "19d865b4370007174a5ea7ab1305cdcccc3d05cdcccc3d05cdcccc3d050000803f1f28000b011404bd83401f16001b11df0b00"},
+    {"mortar shell flame colour 3", 0x27fc90u, "194a5ea7ab", NULL,
+     "194a5ea7ab0007174a5ea7ab13050000803f05cdcc4c3e05cdcc4c3d050000803f1f28000b011404bd83401f16001b95fc2700"},
+    {"mortar shell smoke colour 3", 0x27fcb0u, "19d865b437", NULL,
+     "19d865b437000717d865b4371305cdcccc3d05cdcccc3d05cdcccc3d050000803f1f28000b011404bd83401f16001bb5fc2700"},
+    {"mortar shell flame colour 4", 0x27ff7cu, "194a5ea7ab", NULL,
+     "194a5ea7ab0007174a5ea7ab13050000803f05cdcc4c3e05cdcc4c3d050000803f1f28000b011404bd83401f16001b81ff2700"},
+    {"mortar shell smoke colour 4", 0x27ff9cu, "19d865b437", NULL,
+     "19d865b437000717d865b4371305cdcccc3d05cdcccc3d05cdcccc3d050000803f1f28000b011404bd83401f16001ba1ff2700"},
+    {"Square takes the core out of its slot", 0x509d7u, "1df6020500", NULL,
+     "1cb209050017a84cc0461112dec4e11df602050017cb4ae3b306002e1df6020500000317e2c2737e11de8c491e17cb4ae3b31f49000b0012"
+     "158811871c@00000480f011bf602050010c5d5df971df602050000040801311fee001317de06d200401137d3d6720b0011948495140b0214"
+     "9484951411d271b5bb0b0114d271b5bb17cb4ae3b30b0114ec8c0fd808c7000b0114e444f739420b01149cb26dba08c2100b0114b718adec"
+     "080f000d011f31001bf6020500"},
+    {"a core taken out goes back to the stock", 0x12534du, "0b0010c5d5", NULL,
+     "0b03105a7d99a11c@0000149000e1f41000b0411ec8c0fd806000b0411de8c491e1f320006012a1faf000b000b0411de8c491e1f3200311d"
+     "@00001420b0311de8c491e0b011f49000b0010c5d5df971d@00001380b0310251d2fee1c@000006c0b0010251d2fee1d@000009d0b031225"
+     "1d2fee0b0112251d2fee2c1c@000009d0b0010251d2fee1d@00001380b020b0111251d2fee1f2f001d@00001380b00103fb2643d1d@00000"
+     "b50b020b01113fb2643d1f1d000b0011c5d5df973d0208210706010d010d02230d020d010d023c021f68000b061185132af6330b0035@000"
+     "01060f010b061185132af6130b020b0114ad32e60406010b01144905ac9d1f1d001b@000012f0b0011ad32e6040b032c1c@000011c0f011b"
+     "@00000db0b00114905ac9d0601220d01144905ac9d0f010f010b0015c5d5df970f010601221b@000002a0f021bdf5112000b0010c5d5df97"
+     "1df55112001b8f521200"},
+    {"the core page remembers the slot", 0x2a698bu, "10f0a8296e", NULL,
+     "00020b0012cb4ae3b319c5d5df9710f0a8296e1b90692a00"},
+    {"the guide offers to take a core out", 0x29e6d9u, "1ddce52900", NULL,
+     "1ddce52900000918c5d5df97021c41e629001737d3d67211e2c2737e11de8c491e0b001f320017c5d5df972f1c@00000380f011b41e62900"
+     "17c5d5df971f490010c5d5df971d41e6290008030708070708b12c089400174c5b8a4d0a0209@000006d0d010d020d011b07cb2900080507"
+     "082a041f95003c031f68001b63e62900"},
+    {"an active beacon ends when another one is activated", 0x7b4c3au, "06000000c54e4d006aa52f60", "03000000c54e4d006aa52f60", NULL},
+    {"a beacon that ends explodes", 0x4d49cbu, "0f01096a49", NULL,
+     "0f010419071dde7f16785a1e251d106b4d00096a494d001bcd434d00"},
+    {"the bestiary tells how many aliens were killed", 0x4a9fb6u, "0b010d011f", NULL,
+     "00030b010d011f680008b4001f27001199a12b403300010b0035@00000250f011bbd9f4a0000020b0011ad32e6040b0811080548462c1c@0"
+     "0000420f011b@000001500021126daabd21f22010894020a020e0108dd1c081a0e09@00000631ba09c4a000002086b070b030a040e011bbd"
+     "9f4a00"},
+    {"recoil seen by others 1", 0x71cbe8u, "087b1108eb043f02", NULL,
+     "0040087b1108eb043f02088d3e085d413f021bf0cb7100"},
+    {"recoil seen by others 2", 0x71cd2du, "3f2d1f3203", "3f2e1f3203", NULL},
+    {"recoil seen by others 3", 0x18d3dfu, "000109ebd31800", NULL,
+     "000116cb1d163b1c@00000150001060019cb1d163b000117cb1d163b19cf20ebc5000109ebd318001be6d31800"},
+    {"recoil seen by others 4", 0x1962f7u, "000217419ea32b", NULL,
+     "000217cb1d163b06012206642619cb1d163b000117cb1d163b19cf20ebc5000217419ea32b1bfe621900"},
+    {"recoil seen by others 5", 0x19627au, "0001090e631900", NULL,
+     "000217cf20ebc517cb1d163b2c1c@000002b000117cb1d163b19cf20ebc5000217419ea32b0817141fb1010001090e6319001b81621900"},
+};
+
+/* 1.06 empties the XP of every older hero from level 250 on, the old limit; with a limit of 300 only what goes past a level is excess. */
+static const ParityEdit kFixes106[] = {
+    {"XP inside a level above the old limit", 0x134d3fu, "07f9000000", NULL,
+     "07f90000000b02301d@000004c072b0100000b02301c@000004c00040b091123c6d3d8110e4e2cd7129b57db6e0b00021c@000004a0b0206"
+     "012209@00000441b658214002e1b474d13000f01031b474d1300"},
+};
+
+static const ParityEdit kFixesKr[] = {
+    {"damage of an explosion above level 35 1", 0x28b853u, "050000a03f", NULL,
+     "00080d01050000a03f0b0106231f39001ff70005cdcc8c3f0b0206232a06001f19001ff700280e011b5fb82800"},
+    {"damage of an explosion above level 35 2", 0x28e208u, "050000a03f", NULL,
+     "00080d01050000a03f0b0106231f39001ff70005cdcc8c3f0b0206232a06001f19001ff700280e011b14e22800"},
+    {"every reward room gives its reward", 0x639bf8u, "1c2a9c6300", "1c039c6300", NULL},
+    {"combat music follows aliens only", 0x4a5741u, "1251451d3410df74b3c7", NULL,
+     "000312e444f7390813002c1d@000001c0b001251451d341b46574a000001031b4b574a00"},
+    {"empty weapon clicks at most every 0.2 s", 0x9cb11u, "18ad32e6040849052c1c", NULL,
+     "000216b8d2c84d1d@0000025000217a35e180017b8d2c84d2a05cdcc4c3e2f1c@000002538000217a35e180019b8d2c84d18ad32e6041b16cb0900"},
+    {"dead players get no prompt", 0xb3596u, "124d1ba48f1db3350b00", NULL,
+     "0003123bfa0eed042c1da0350b000b00124d1ba48f1b9b350b00"},
+    {"dead players get no prompt of an activator", 0x4933deu, "1839ffd84e042c1c0634", NULL,
+     "00030b00123bfa0eed042c1d@000001a1839ffd84e1be333490000010f011bcc334900"},
+    {"meta_Havre_ambush leaves on a restart", 0x5a8250u, "030b0114d5d510e40962825a00", NULL,
+     "0003030b0114c48896d6030b0114d5d510e41b58825a00"},
+    {"meta_Havre_ambush_02 leaves on a restart", 0x5a82c7u, "030b0114d5d510e409d9825a00", NULL,
+     "0003030b0114c48896d6030b0114d5d510e41bcf825a00"},
+    {"havre_growth leaves on a restart", 0x5b1a10u, "085f3b0b0114a1b026d7", NULL,
+     "0003030b0114c48896d6085f3b0b011b151a5b00"},
+    {"explosive trophy counts kills 1", 0x5a870u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b70f9050000030b07301d77a805000b0e0601221b75a80500"},
+    {"explosive trophy counts kills 2", 0xacafdu, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b78f80c0000030b07301d04cb0a000b0e0601221b02cb0a00"},
+    {"explosive trophy counts kills 3", 0x1432b1u, "0b090601220e0a0f061b", NULL,
+     "000409@00000100b060d011b720d140000030b02301db83214000b090601221bb6321400"},
+    {"explosive trophy counts kills 4", 0x16c8abu, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b720d140000030b07301db2c816000b0e0601221bb0c81600"},
+    {"explosive trophy counts kills 5", 0x1806f5u, "0b090601220e0a0f061b", NULL,
+     "000409@00000100b060d011b720d140000030b02301dfc0618000b090601221bfa061800"},
+    {"explosive trophy counts kills 6", 0x1f6677u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b2eaf1f0000030b07301d7e661f000b0e0601221b7c661f00"},
+    {"explosive trophy counts kills 7", 0x229c5du, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b2f6d210000030b07301d649c22000b0e0601221b629c2200"},
+    {"explosive trophy counts kills 8", 0x26b224u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011bc79a260000030b07301d2bb226000b0e0601221b29b22600"},
+    {"explosive trophy counts kills 9", 0x28bce0u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011bc79a260000030b07301de7bc28000b0e0601221be5bc2800"},
+    {"explosive trophy counts kills 10", 0x49c1a9u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b64824c0000030b07301db0c149000b0e0601221baec14900"},
+    {"explosive trophy counts kills 11", 0x4b6ca8u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b64824c0000030b07301daf6c4b000b0e0601221bad6c4b00"},
+    {"explosive trophy counts kills 12", 0x4f1edbu, "0b090601220e0a0f061b", NULL,
+     "000409@00000100b060d011b4b3a4f0000030b02301de21e4f000b090601221be01e4f00"},
+    {"explosive trophy counts kills 13", 0x52a8c1u, "0b090601220e0a0f061b", NULL,
+     "000409@00000100b060d011b2085520000030b02301dc8a852000b090601221bc6a85200"},
+    {"explosive trophy counts kills 14", 0x58fc32u, "0b090601220e0a0f061b", NULL,
+     "000409@00000100b060d011b24c9570000030b02301d39fc58000b090601221b37fc5800"},
+    {"explosive trophy counts kills 15", 0x5e0b14u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011bc6635d0000030b07301d1b0b5e000b0e0601221b190b5e00"},
+    {"explosive trophy counts kills 16", 0x62ee5au, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b91d8630000030b07301d61ee62000b0e0601221b5fee6200"},
+    {"explosive trophy counts kills 17", 0x662322u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b95d5650000030b07301d292366000b0e0601221b27236600"},
+    {"explosive trophy counts kills 18", 0x67a437u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b450f670000030b07301d3ea467000b0e0601221b3ca46700"},
+    {"explosive trophy counts kills 19", 0x69096cu, "0b090601220e0a0f061b", NULL,
+     "000409@00000100b060d011b09f2680000030b02301d730969000b090601221b71096900"},
+    {"explosive trophy counts kills 20", 0x712549u, "0b0e0601220e0f0f0b1b", NULL,
+     "000409@00000100b0b0d011b4a09710000030b07301d502571000b0e0601221b4e257100"},
+    {"negative bonus stays within its value 1", 0x21c94u, "0b061228e7a0b11f79001caa", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31fb0000b0114a789408e00020b061228e7a0b11b9b1c0200"},
+    {"negative bonus stays within its value 2", 0x34c1fu, "0b061228e7a0b11f79001c35", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31fb0000b0114a789408e00020b061228e7a0b11b264c0300"},
+    {"negative bonus stays within its value 3", 0x8a3bcu, "0b061228e7a0b11f79001cd2", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31fb0000b0114a789408e00020b061228e7a0b11bc3a30800"},
+    {"negative bonus stays within its value 4", 0x97266u, "0b061228e7a0b11f79001c7c", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31fb0000b0114a789408e00020b061228e7a0b11b6d720900"},
+    {"negative bonus stays within its value 5", 0x119e12u, "0b061228e7a0b11f79001c28", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31fb0000b0114a789408e00020b061228e7a0b11b199e1100"},
+    {"negative bonus stays within its value 6", 0x17d3dcu, "0b061228e7a0b11f79001cf2", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31fb0000b0114a789408e00020b061228e7a0b11be3d31700"},
+    {"negative bonus stays within its value 7", 0x1a9f29u, "0b061228e7a0b11f79001c3f", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31fb0000b0114a789408e00020b061228e7a0b11b309f1a00"},
+    {"negative bonus stays within its value 8", 0x254a63u, "0b061228e7a0b11f79001c79", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31fb0000b0114a789408e00020b061228e7a0b11b6a4a2500"},
+    {"negative bonus stays within its value 9", 0x2a8f9eu, "0b061228e7a0b11f79001cb4", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31fb0000b0114a789408e00020b061228e7a0b11ba58f2a00"},
+    {"negative bonus stays within its value 10", 0x6e8f7cu, "0b061228e7a0b11f79001c92", NULL,
+     "00040b0010a789408e1d@000004100040b0011a789408e0600311d@000004100040b0011a789408e0b0111ecc2e9c3210b0211ecc2e9c31fb0000b0114a789408e00020b061228e7a0b11b838f6e00"},
+    {"default_armor_props.paragon_level_cap", 0x70c571u, "07f90000000b0114466412a9", "072b0100000b0114466412a9", NULL},
+    {"health_regen_props.poison_cone_slowdown_multiplier", 0x70bd7eu, "053333333f0b0114693c67b2", "059a99193f0b0114693c67b2", NULL},
+    {"down is free once the stick is let go", 0x6a9ca2u, "1c2ca16a00", NULL, "1c2ca16a000600197f0e10931ba79c6a00"},
+    {"up is free once the stick is let go", 0x6a9cc6u, "1cd8a06a00", NULL, "1cd8a06a000600190ae14b1b1bcb9c6a00"},
+    {"left is free once the stick is let go", 0x6a9ceau, "1c84a06a00", NULL, "1c84a06a000600199144a33c1bef9c6a00"},
+    {"right is free once the stick is let go", 0x6a9d0eu, "1c30a06a00", NULL, "1c30a06a000600190d4001181b139d6a00"},
+    {"a slowed Brute rushes slower", 0x53bb80u, "00031751451d34", NULL, "00031751451d34186d74352c12becbdf7a042c1d87bb530000030d01176d74352c11572ffc37280d011b87bb5300"},
+    {"a Wraith target needs a place", 0x570a8du, "000217730950ad123bfa0eed042c1d3c0a57001b5f0a5700", NULL,
+     "000118730950ad10dceae9401d3c0a5700000217730950ad123bfa0eed042c1d3c0a57001b5f0a5700"},
+    {"effects of no player use the first camera", 0x6010d5u, "00030b0011c244a7b00b021f4900", NULL, "00040b0011c244a7b006000b030d011f19001be0106000"},
+    {"text box background", 0x492278u, "1783ab0698", "17eb34e5e5", NULL},
+    {"shield size", 0x103272u, "1751451d341155fe2ed6", "171ebe69e91f3a010001", NULL},
+    {"way out of an empty hive", 0xbc6fdu, "1c3cc70b0038", NULL, "1c3cc70b00176a14684206002c1d02c70b0000021f5a0005000020412f1d02c70b001b3cc70b00"},
+    {"melee kills counted once", 0x8c8cbu, "00030b020b011126daabd21fc9010d0111e0c7db001fc9010e021b51c60800", "00030b020d011126daabd21fc9010e021b51c60800", NULL},
+    {"hive boss comes first", 0x53dc1bu, "00010319ea99dfe438", "00010419ea99dfe438", NULL},
+    {"second weapon upgrade 1", 0x121142u, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 2", 0x1231b6u, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 3", 0x123fedu, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 4", 0x124d3fu, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 5", 0x126b58u, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 6", 0x127c9au, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 7", 0x12814bu, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 8", 0x1285fcu, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"second weapon upgrade 9", 0x12aae1u, "050000003f0b0114d971320a", "050000403f0b0114d971320a", NULL},
+    {"poison cloud hurts every 0.25 s", 0x4bf998u, "17809402c71f3800", NULL,
+     "00020b0011a35e1800050000803e261f3800311c@000002100000f011bfcfb4b00000217809402c7050000803e1ba0f94b00"},
+    {"toxic pool hurts below it as in 1.06", 0x4c53b3u, "201751451d341105afff13060224311c6c514c00", NULL,
+     "0003211751451d341105afff130602240b012f1c@000001f0f011bc7534c0000021751451d341105afff13210b01310e011c6c514c001bc7"
+     "534c00"},
+    {"a toxic pool far from the players sleeps", 0x4c4e45u, "1c4c4e4c0038", NULL, "1c4c4e4c00000217dceae94005000020421f020138"},
+    {"a toxic pool shows its effect within 30", 0x4c5591u, "06281f3c01", "061e1f3c01", NULL},
+    {"mortar shell flame colour 1", 0xbe43du, "194a5ea7ab", NULL,
+     "194a5ea7ab0007174a5ea7ab13050000803f05cdcc4c3e05cdcc4c3d050000803f1f28000b011404bd83401f16001b42e40b00"},
+    {"mortar shell smoke colour 1", 0xbe45du, "19d865b437", NULL,
+     "19d865b437000717d865b4371305cdcccc3d05cdcccc3d05cdcccc3d050000803f1f28000b011404bd83401f16001b62e40b00"},
+    {"mortar shell flame colour 2", 0xc1bceu, "194a5ea7ab", NULL,
+     "194a5ea7ab0007174a5ea7ab13050000803f05cdcc4c3e05cdcc4c3d050000803f1f28000b011404bd83401f16001bd31b0c00"},
+    {"mortar shell smoke colour 2", 0xc1bdeu, "19d865b437", NULL,
+     "19d865b4370007174a5ea7ab1305cdcccc3d05cdcccc3d05cdcccc3d050000803f1f28000b011404bd83401f16001be31b0c00"},
+    {"mortar shell flame colour 3", 0x287edcu, "194a5ea7ab", NULL,
+     "194a5ea7ab0007174a5ea7ab13050000803f05cdcc4c3e05cdcc4c3d050000803f1f28000b011404bd83401f16001be17e2800"},
+    {"mortar shell smoke colour 3", 0x287efcu, "19d865b437", NULL,
+     "19d865b437000717d865b4371305cdcccc3d05cdcccc3d05cdcccc3d050000803f1f28000b011404bd83401f16001b017f2800"},
+    {"mortar shell flame colour 4", 0x2881cdu, "194a5ea7ab", NULL,
+     "194a5ea7ab0007174a5ea7ab13050000803f05cdcc4c3e05cdcc4c3d050000803f1f28000b011404bd83401f16001bd2812800"},
+    {"mortar shell smoke colour 4", 0x2881edu, "19d865b437", NULL,
+     "19d865b437000717d865b4371305cdcccc3d05cdcccc3d05cdcccc3d050000803f1f28000b011404bd83401f16001bf2812800"},
+    {"recoil seen by others 1", 0x73005au, "08a21108ea043f02", NULL,
+     "004008a21108ea043f0208213f08dd413f021b62007300"},
+    {"recoil seen by others 2", 0x73019fu, "3f2d1f3603", "3f2e1f3603", NULL},
+    {"recoil seen by others 3", 0x197e92u, "0001099e7e1900", NULL,
+     "000116cb1d163b1c@00000150001060019cb1d163b000117cb1d163b19cf20ebc50001099e7e19001b997e1900"},
+    {"recoil seen by others 4", 0x1a0f94u, "000217419ea32b", NULL,
+     "000217cb1d163b06012206642619cb1d163b000117cb1d163b19cf20ebc5000217419ea32b1b9b0f1a00"},
+    {"recoil seen by others 5", 0x1a0f17u, "000109ab0f1a00", NULL,
+     "000217cf20ebc517cb1d163b2c1c@000002b000117cb1d163b19cf20ebc5000217419ea32b0849141fb401000109ab0f1a001b1e0f1a00"},
+};
+
+static const ParityEdit kDifficulties100[] = {
+    {"six difficulty levels", 0x11a48bu, "3f030b0114b1ac7e59", NULL,
+     "00081306080b0114a08462e11307400600000b01145cf6ec360b011432d8d73f13060e0b0114a08462e11306030b0114ce9030d30b011432"
+     "d8d73f1306140b0114a08462e11306040b0114ce9030d30b011432d8d73f3f060b0114b1ac7e591b94a41100"},
+    {"a won difficulty level is completed", 0x128d37u, "0b06128f7afecb", NULL,
+     "00050b061f72001d@000010100010b16105753f4a21d@000010100010b0610b1ac7e591d@000010100020b0611b1ac7e591f32000b171157"
+     "53f4a22f1d@000010100020b0611b1ac7e590b17115753f4a21f490000010b00128f7afecb1c@00000c400010b001032d8d73f1d@00000f7"
+     "00020b001132d8d73f0b0010ce9030d31d@00000a700020b0811b1ac7e590b0111ce9030d31f4900128f7afecb1d@00000c01b@00000f300"
+     "0108b5001f270011e44f9e343300010b0035@00000cd0f0100000f0100000f011b@000010100020b0011b718adec0b03115cf6ec362c1d@0"
+     "00010f00010b00128f7afecb1d@000010f0f0200000f010001040d01148f7afecb00010b06128f7afecb1b3e8d120000000f011b@00000b5"},
+    {"locked difficulty levels cannot be chosen", 0x6e389cu, "0b030b011f1d00", NULL,
+     "000217b078ffd211a46075d711b1ac7e590b031f49000b0010aeff3f3f1c@000003400000f0100020b030b011f1d001ba3386e00000406ff"
+     "0b0214e444f739030b0214c8cf6eea08e5310b021161a96ffc0b0211aeff3f3f3c021f68000b021461a96ffc0f011b@0000026"},
+    {"icons and locks of the difficulty levels", 0x6e35ceu, "09d8356e00", NULL,
+     "00021f41000b0414c3e862050b031931f49453060000020b0017b078ffd211a46075d711b1ac7e591f3200311d@000021e000217b078ffd2"
+     "11a46075d711b1ac7e590b011f49000b0015aeff3f3f0b001032d8d73f1d@000016400020b001132d8d73f0b0010ce9030d31d@00000e600"
+     "0217b078ffd211a46075d711b1ac7e590b0111ce9030d31f4900128f7afecb1c@0000160000408a83f0b0111ce9030d318b078ffd212a460"
+     "75d712e74adee610a0ae88511c@00000c10601221b@00000c706032806032200001f6800089400174c5b8a4d0a0209@000014e0d010d020d"
+     "011bdc426d00000108b5001f270011e44f9e343300010b0035@00001070f0108ba011b@000014e00020b0011b718adec0b03115cf6ec362c"
+     "1c@000012600000f011b@00000f400010b00128f7afecb1c@000015c0001116f9dccd80b001f74001c@000014a00001f950000000e010001"
+     "0b0214aeff3f3f1b@000016000000f0200000f01000109@00001701b3a436d0000020b0110aeff3f3f1c@00001c700030b0218b078ffd212"
+     "a46075d712e74adee610a0ae88511c@00001a30601221b@00001a9060328060322000106022f1c@00001bd0001086c331b@00001cc000108"
+     "6d331b@00001cc000108af3f000313082c0e0b0114f151a5431f3d001731f4945311c3e862050b011f1d00000708db3f08210708dd3f0b05"
+     "0601223c021f680005cdccccbd1f370009@00002121b04ca6d0000010f020601221b@000001500000f011b67366e00"},
+    {"icon colours of the difficulty levels", 0x6e6c34u, "0f011731f49453", NULL,
+     "00010f01060000020b001731f4945311c3e862051f3200311d@00000f700021731f4945311c3e862050b011f490000020b030b022c1c@000"
+     "00d8000217b078ffd211a46075d711b1ac7e590b021f490010aeff3f3f1c@00000ea000206010b022c1c@0000094000206030b022c1c@000"
+     "0094000206040b022c1c@00000a9000206050b022c1c@00000bb00011f37001b@00000cb0004060105cdcccc3e060006011f28001b@00000"
+     "cb000406010600060006011f28001b@00000cb0004060105cdcc4c3f060006011f280000011fff010601221b@00000060004060006000600"
+     "06011f28001b@00000cb00021f37000603241b@00000cb000201011ba76c6e00"},
+    {"large icon of a difficulty level", 0x6e6bc3u, "1f370009326c6e00", NULL,
+     "000206010b062c1c@000003a000206030b062c1c@000003a000206040b062c1c@000004f000206050b062c1c@000006100011f37001b@000"
+     "00710004060105cdcccc3e060006011f28001b@0000071000406010600060006011f28001b@00000710004060105cdcc4c3f060006011f28"
+     "00000109326c6e001bcb6b6e00"},
+    {"last chosen difficulty is focused", 0x6e3767u, "0b031f3200", NULL,
+     "00011851451d341237edf471105753f4a21c@000001f000106011b72376e0000041751451d341137edf471115753f4a206000b051f320006"
+     "012a1faf001b72376e00"},
+    {"last chosen difficulty is focused in a squad", 0x6e392au, "0b031f3200", NULL,
+     "00011851451d341237edf471105753f4a21c@000001f000106011b35396e0000041751451d341137edf471115753f4a206000b051f320006"
+     "012a1faf001b35396e00"},
+    {"last chosen difficulty is kept", 0x6e58dbu, "08480d0b01", NULL,
+     "000118b078ffd212a46075d7105753f4a21d@000003500020b001137edf47117b078ffd211a46075d7115753f4a20d01145753f4a2000208"
+     "480d0b011be0586e00"},
+    {"two difficulty levels of the Ark Ship", 0x11a267u, "14cb5b3dde", NULL,
+     "000814cb5b3dde13030b01148f7afecb06040b0114a08462e113030b01148f7afecb06140b0114a08462e11306000b0114ce9030d30b0114"
+     "32d8d73f3f020b0114b1ac7e591b6ca21100"},
+    {"names of the Ark Ship levels in the list", 0x6e3871u, "0b03060122", NULL,
+     "00020b0318b078ffd212a46075d712e74adee610a0ae88511c@00000250601221b@000002b06032806032200001b76386e00"},
+    {"names of the Ark Ship levels on the map", 0x6dbe6bu, "0601221f6800", NULL,
+     "0002182ab042ba12e74adee610a0ae88511c@000001e0601221b@000002406032806032200001f68001b71be6d00"},
+    {"names of the Ark Ship levels in open games", 0x6e0060u, "0601221f6800", NULL,
+     "00020b0d12e74adee610a0ae88511c@000001b0601221b@000002106032806032200001f68001b66006e00"},
+    {"names of the added difficulty levels", 0x236e21u, "0b0114bfa77f1c", NULL,
+     "00040b0114bfa77f1c087e24060006201f9e0008d00b0a02087f2409@00000251b95b4220000030b011485f9ea0c087e24060006201f9e"
+     "0008d10b0a02087f2409@000004a1b95b4220000030b011460a39212087e24060006201f9e0008d20b0a0208ff2109@000006f1b95b422"
+     "0000010b0114be9c6b7c1b286e2300"},
+    {"difficulty levels are saved", 0x122aadu, "0b01107895e26c", NULL,
+     "00010b0110b1ac7e591c@000001c00010b01107895e26c1bb42a12000002360b0211b1ac7e593300010b0035@00000460f0100010b000e01"
+     "00010b0114b1ac7e591b@000000e0001128f7afecb042c0b02371b@0000027"},
+    {"difficulty levels are loaded", 0x11d5adu, "00010b02107895e26c", NULL,
+     "00010b0210b1ac7e591d@000007400010b0010b1ac7e591d@000007400020b0211b1ac7e591fc4013300010b0035@00000390f011b@00000"
+     "7400033d020b0311b1ac7e591f32000b022f1c@00000560f021b@000002900030b0311b1ac7e590b021f49000b010d01148f7afecb0f021b"
+     "@000002900010b02107895e26c1bb6d51100"},
+    {"Ark Ship heroes count as level 30 in the level of a mission", 0x24c2c6u, "00010b0310a759438b", NULL,
+     "00040b0312e74adee610a0ae88511d@0000042061d08a9001f2700120e4e2cd70b00021c@000003911b044b7e02a06001f1900221b@00000"
+     "420f0106001b@000002d00010b0310a759438b1bcfc22400"},
+    {"Ark Ship heroes count as level 30 in a random game", 0x27a5c1u, "00010b0210a759438b", NULL,
+     "00040b0212e74adee610a0ae88511d@0000042061d08a9001f2700120e4e2cd70b00021c@000003911b044b7e02a06001f1900221b@00000"
+     "420f0106001b@000002d00010b0210a759438b1bcaa52700"},
+    {"Ark Ship heroes count as level 30 in a started mission", 0x6c1e57u, "00010b0210a759438b", NULL,
+     "00040b0212e74adee610a0ae88511d@0000042061d08a9001f2700120e4e2cd70b00021c@000003911b044b7e02a06001f1900221b@00000"
+     "420f0106001b@000002d00010b0210a759438b1b601e6c00"},
+    {"Ark Ship heroes count as level 30 in the shown level", 0x6d4aebu, "00010b0210a759438b", NULL,
+     "00040b0212e74adee610a0ae88511d@0000042061d08a9001f2700120e4e2cd70b00021c@000003911b044b7e02a06001f1900221b@00000"
+     "420f0106001b@000002d00010b0210a759438b1bf44a6d00"},
+    {"the second level of the Ark Ship has its own rewards", 0x243a54u, "1717f558f3118db8b52f", NULL,
+     "000409@000000c1bf22a2400000312e74adee60b0012a0ae8851042c1d@000006400020b00105753f4a21d@000006400030b00115753f4a2"
+     "06002f1d@000006400020f011717f558f310625477fd1d@000006600011717f558f311625477fd1b5e3a24000f0100011717f558f3118db8"
+     "b52f1b5e3a2400"},
+    {"rewards of the second level of the Ark Ship 1", 0x6f0b10u, "0b01148db8b52f", NULL,
+     "0b01148db8b52f0012081b0506040604050000803f06ff3c05081b0506020604050000803f06ff3c05081b0506010604050000803f06ff3c"
+     "0508aa040604060a050000803f06ff3c0508aa040604060a050000803f06ff3c0508aa040603060a050000003f06013c0508aa040603060a"
+     "050000003f06023c0508aa040603060a050000003f06033c053f080b0114625477fd1b170b6f00"},
+    {"rewards of the second level of the Ark Ship 2", 0x6f0bfdu, "0b01148db8b52f", NULL,
+     "0b01148db8b52f0012081b0506040604050000803f06ff3c05081b0506030604050000803f06ff3c05081b0506010604050000803f06ff3c"
+     "0508aa040604060a050000803f06ff3c0508aa040604060a050000803f06ff3c0508aa040603060a050000003f06013c0508aa040603060a"
+     "050000003f06023c0508aa040603060a050000003f06033c053f080b0114625477fd1b040c6f00"},
+    {"rewards of the second level of the Ark Ship 3", 0x6f0cfau, "0b01148db8b52f", NULL,
+     "0b01148db8b52f0012081b0506040604050000803f06ff3c05081b0506040604050000803f06ff3c05081b0506010604050000803f06ff3c"
+     "0508aa040604060a050000803f06ff3c0508aa040604060a050000803f06ff3c0508aa040603060a050000003f06013c0508aa040603060a"
+     "050000003f06023c0508aa040603060a050000003f06033c053f080b0114625477fd1b010d6f00"},
+    {"rewards of the second level of the Ark Ship 4", 0x6f0df7u, "0b01148db8b52f", NULL,
+     "0b01148db8b52f0012081b0506040604050000803f06ff3c05081b0506040604050000803f06ff3c05081b0506040604050000803f06ff3c"
+     "0508aa040604060a050000803f06ff3c0508aa040604060a050000803f06ff3c0508aa040603060a050000003f06013c0508aa040603060a"
+     "050000003f06023c0508aa040603060a050000003f06033c053f080b0114625477fd1bfe0d6f00"},
+    {"rewards of the second level of the Ark Ship 5", 0x6f0ef4u, "0b01148db8b52f", NULL,
+     "0b01148db8b52f0012081b0506040604050000803f06ff3c05081b0506040604050000803f06ff3c05081b0506040604050000803f06ff3c"
+     "05081b0506040604050000803f06ff3c0508aa040604060a050000803f06ff3c0508aa040604060a050000803f06ff3c0508aa040603060a"
+     "050000003f06013c0508aa040603060a050000003f06023c0508aa040603060a050000003f06033c053f090b0114625477fd1bfb0e6f00"},
+};
+static const ParityEdit kDifficultiesKr[] = {
+    {"six difficulty levels", 0x122844u, "3f030b0114b1ac7e59", NULL,
+     "00081306080b0114a08462e11307400600000b01145cf6ec360b011432d8d73f13060e0b0114a08462e11306030b0114ce9030d30b011432"
+     "d8d73f1306140b0114a08462e11306040b0114ce9030d30b011432d8d73f3f060b0114b1ac7e591b4d281200"},
+    {"a won difficulty level is completed", 0x13242au, "0b06128f7afecb", NULL,
+     "00050b061f72001d@000010100010b16105753f4a21d@000010100010b0610b1ac7e591d@000010100020b0611b1ac7e591f32000b171157"
+     "53f4a22f1d@000010100020b0611b1ac7e590b17115753f4a21f490000010b00128f7afecb1c@00000c400010b001032d8d73f1d@00000f7"
+     "00020b001132d8d73f0b0010ce9030d31d@00000a700020b0811b1ac7e590b0111ce9030d31f4900128f7afecb1d@00000c01b@00000f300"
+     "0108b7001f270011e44f9e343300010b0035@00000cd0f0100000f0100000f011b@000010100020b0011b718adec0b03115cf6ec362c1d@0"
+     "00010f00010b00128f7afecb1d@000010f0f0200000f010001040d01148f7afecb00010b06128f7afecb1b3124130000000f011b@00000b5"},
+    {"locked difficulty levels cannot be chosen", 0x6f609eu, "0b030b011f1d00", NULL,
+     "000217b078ffd211a46075d711b1ac7e590b031f49000b0010aeff3f3f1c@000003400000f0100020b030b011f1d001ba5606f00000406ff"
+     "0b0214e444f739030b0214c8cf6eea0878320b021161a96ffc0b0211aeff3f3f3c021f68000b021461a96ffc0f011b@0000026"},
+    {"icons and locks of the difficulty levels", 0x6f5dd0u, "09da5d6f00", NULL,
+     "00021f41000b0414c3e862050b031931f49453060000020b0017b078ffd211a46075d711b1ac7e591f3200311d@000021e000217b078ffd2"
+     "11a46075d711b1ac7e590b011f49000b0015aeff3f3f0b001032d8d73f1d@000016400020b001132d8d73f0b0010ce9030d31d@00000e600"
+     "0217b078ffd211a46075d711b1ac7e590b0111ce9030d31f4900128f7afecb1c@00001600004083a400b0111ce9030d318b078ffd212a460"
+     "75d712e74adee610a0ae88511c@00000c10601221b@00000c706032806032200001f6800089600174c5b8a4d0a0209@000014e0d010d020d"
+     "011b5f666e00000108b7001f270011e44f9e343300010b0035@00001070f01084e011b@000014e00020b0011b718adec0b03115cf6ec362c"
+     "1c@000012600000f011b@00000f400010b00128f7afecb1c@000015c0001116f9dccd80b001f74001c@000014a00001f950000000e010001"
+     "0b0214aeff3f3f1b@000016000000f0200000f01000109@00001701bbd666e0000020b0110aeff3f3f1c@00001c700030b0218b078ffd212"
+     "a46075d712e74adee610a0ae88511c@00001a30601221b@00001a9060328060322000106022f1c@00001bd00010802341b@00001cc000108"
+     "03341b@00001cc0001084140000313084b0e0b0114f151a5431f3d001731f4945311c3e862050b011f1d000007086d40082d07086f400b05"
+     "0601223c021f680005cdccccbd1f370009@00002121bf7ed6e0000010f020601221b@000001500000f011b695e6f00"},
+    {"icon colours of the difficulty levels", 0x6f9470u, "0f011731f49453", NULL,
+     "00010f01060000020b001731f4945311c3e862051f3200311d@00000f700021731f4945311c3e862050b011f490000020b030b022c1c@000"
+     "00d8000217b078ffd211a46075d711b1ac7e590b021f490010aeff3f3f1c@00000ea000206010b022c1c@0000094000206030b022c1c@000"
+     "0094000206040b022c1c@00000a9000206050b022c1c@00000bb00011f37001b@00000cb0004060105cdcccc3e060006011f28001b@00000"
+     "cb000406010600060006011f28001b@00000cb0004060105cdcc4c3f060006011f280000011f0a020601221b@00000060004060006000600"
+     "06011f28001b@00000cb00021f37000603241b@00000cb000201011be3946f00"},
+    {"large icon of a difficulty level", 0x6f93ffu, "1f3700096e946f00", NULL,
+     "000206010b062c1c@000003a000206030b062c1c@000003a000206040b062c1c@000004f000206050b062c1c@000006100011f37001b@000"
+     "00710004060105cdcccc3e060006011f28001b@0000071000406010600060006011f28001b@00000710004060105cdcc4c3f060006011f28"
+     "000001096e946f001b07946f00"},
+    {"last chosen difficulty is focused", 0x6f5f69u, "0b031f3200", NULL,
+     "00011851451d341237edf471105753f4a21c@000001f000106011b745f6f0000041751451d341137edf471115753f4a206000b051f320006"
+     "012a1fb0001b745f6f00"},
+    {"last chosen difficulty is focused in a squad", 0x6f612cu, "0b031f3200", NULL,
+     "00011851451d341237edf471105753f4a21c@000001f000106011b37616f0000041751451d341137edf471115753f4a206000b051f320006"
+     "012a1fb0001b37616f00"},
+    {"last chosen difficulty is kept", 0x6f80e2u, "086b0d0b01", NULL,
+     "000118b078ffd212a46075d7105753f4a21d@000003500020b001137edf47117b078ffd211a46075d7115753f4a20d01145753f4a2000208"
+     "6b0d0b011be7806f00"},
+    {"two difficulty levels of the Ark Ship", 0x122620u, "14cb5b3dde", NULL,
+     "000814cb5b3dde13030b01148f7afecb06040b0114a08462e113030b01148f7afecb06140b0114a08462e11306000b0114ce9030d30b0114"
+     "32d8d73f3f020b0114b1ac7e591b25261200"},
+    {"names of the Ark Ship levels in the list", 0x6f6073u, "0b03060122", NULL,
+     "00020b0318b078ffd212a46075d712e74adee610a0ae88511c@00000250601221b@000002b06032806032200001b78606f00"},
+    {"names of the Ark Ship levels on the map", 0x6ee25eu, "0601221f6800", NULL,
+     "0002182ab042ba12e74adee610a0ae88511c@000001e0601221b@000002406032806032200001f68001b64e26e00"},
+    {"names of the Ark Ship levels in open games", 0x6f2469u, "0601221f6800", NULL,
+     "00020b0d12e74adee610a0ae88511c@000001b0601221b@000002106032806032200001f68001b6f246f00"},
+    {"names of the added difficulty levels", 0x23de96u, "0b0114bfa77f1c", NULL,
+     "00040b0114bfa77f1c08e524060006201f9e0008eb16061206131f9e000a0208e62409@000002c1bac22230000030b011485f9ea0c08e5"
+     "24060006201f9e0008e80b0a0208e62409@00000511bac22230000030b011460a3921208e524060006201f9e0008e90b0a0208642209"
+     "@00000761bac22230000010b0114be9c6b7c1b9dde2300"},
+    {"difficulty levels are saved", 0x12b512u, "0b01107895e26c", NULL,
+     "00010b0110b1ac7e591c@000001c00010b01107895e26c1b19b512000002360b0211b1ac7e593300010b0035@00000460f0100010b000e01"
+     "00010b0114b1ac7e591b@000000e0001128f7afecb042c0b02371b@0000027"},
+    {"difficulty levels are loaded", 0x125a36u, "00010b02107895e26c", NULL,
+     "00010b0210b1ac7e591d@000007400010b0010b1ac7e591d@000007400020b0211b1ac7e591fcd013300010b0035@00000390f011b@00000"
+     "7400033d020b0311b1ac7e591f32000b022f1c@00000560f021b@000002900030b0311b1ac7e590b021f49000b010d01148f7afecb0f021b"
+     "@000002900010b02107895e26c1b3f5a1200"},
+    {"the second level of the Ark Ship has its own rewards", 0x24ace4u, "1717f558f3118db8b52f", NULL,
+     "000409@000000c1b829d2400000312e74adee60b0012a0ae8851042c1d@000006400020b00105753f4a21d@000006400030b00115753f4a2"
+     "06002f1d@000006400020f011717f558f310625477fd1d@000006600011717f558f311625477fd1beeac24000f0100011717f558f3118db8"
+     "b52f1beeac2400"},
+    {"rewards of the second level of the Ark Ship 1", 0x7036fcu, "0b01148db8b52f", NULL,
+     "0b01148db8b52f0012081a0506040604050000803f06ff3c05081a0506020604050000803f06ff3c05081a0506010604050000803f06ff3c"
+     "0508a9040604060a050000803f06ff3c0508a9040604060a050000803f06ff3c0508a9040603060a050000003f06013c0508a9040603060a"
+     "050000003f06023c0508a9040603060a050000003f06033c053f080b0114625477fd1b03377000"},
+    {"rewards of the second level of the Ark Ship 2", 0x7037e9u, "0b01148db8b52f", NULL,
+     "0b01148db8b52f0012081a0506040604050000803f06ff3c05081a0506030604050000803f06ff3c05081a0506010604050000803f06ff3c"
+     "0508a9040604060a050000803f06ff3c0508a9040604060a050000803f06ff3c0508a9040603060a050000003f06013c0508a9040603060a"
+     "050000003f06023c0508a9040603060a050000003f06033c053f080b0114625477fd1bf0377000"},
+    {"rewards of the second level of the Ark Ship 3", 0x7038e6u, "0b01148db8b52f", NULL,
+     "0b01148db8b52f0012081a0506040604050000803f06ff3c05081a0506040604050000803f06ff3c05081a0506010604050000803f06ff3c"
+     "0508a9040604060a050000803f06ff3c0508a9040604060a050000803f06ff3c0508a9040603060a050000003f06013c0508a9040603060a"
+     "050000003f06023c0508a9040603060a050000003f06033c053f080b0114625477fd1bed387000"},
+    {"rewards of the second level of the Ark Ship 4", 0x7039e3u, "0b01148db8b52f", NULL,
+     "0b01148db8b52f0012081a0506040604050000803f06ff3c05081a0506040604050000803f06ff3c05081a0506040604050000803f06ff3c"
+     "0508a9040604060a050000803f06ff3c0508a9040604060a050000803f06ff3c0508a9040603060a050000003f06013c0508a9040603060a"
+     "050000003f06023c0508a9040603060a050000003f06033c053f080b0114625477fd1bea397000"},
+    {"rewards of the second level of the Ark Ship 5", 0x703ae0u, "0b01148db8b52f", NULL,
+     "0b01148db8b52f0012081a0506040604050000803f06ff3c05081a0506040604050000803f06ff3c05081a0506040604050000803f06ff3c"
+     "05081a0506040604050000803f06ff3c0508a9040604060a050000803f06ff3c0508a9040604060a050000803f06ff3c0508a9040603060a"
+     "050000003f06013c0508a9040603060a050000003f06023c0508a9040603060a050000003f06033c053f090b0114625477fd1be73a7000"},
+};
+
+static const ParityEdit kStatus100[] = {
+    {"the status page has the counters of 1.01", 0x8d90bu, "19d4dbf8ad", NULL,
+     "000819d4dbf8ad08a00808eb3113179d3d90480b011469c940cc1f37000b011405e2aafb08dd1c081a0e09@00000341b5b7a0800000808a0"
+     "0b08dd1c081b0e09@00000491b5b7a0800000808a00b08dd1c081c0e09@000005e1b5b7a080000080a050b011461a96ffc1fa50019b76ab2"
+     "ef08a00808a30a13179d3d90480b011469c940cc1f37000b011405e2aafb06001f0f0208b4001f27001199a12b403300080b0035@00000af"
+     "0f011b@00000ce00080b020b011126daabd21f13020d0111e0c7db001f13020e021b@000009f00081f220108a00b08b4001f27001183e9d2"
+     "191f220108a00b0a0408f61908b4001f27001183e9d2191f11020601311c@0000133000808b4001f27001121aa3daf07e80300001f100208"
+     "b4001f27001183e9d2191f19021f11020500002041241b@00001370008060000081f68000a020b011461a96ffc1fa5001921e3d6031b10d9"
+     "0800"},
+};
+
+static const ParityEdit kSquads100[] = {
+    {"a squad is made on the BATTLES screen", 0x6eba10u, "18d067467d", NULL,
+     "000817de06d200401060543e0a1c@00001b2000818d067467d10298cb2541d@000003a000817d067467d11298cb2541f320006002f1c@000"
+     "01ad000817d067467d11510222cd1d@00001b2000806001f42021d@00001b2000818d067467d106aa51a911c@00001b20008080100089a00"
+     "1f47000b001f36001d@00001b200080b0010f69fc30d1d@00001b200080822071fee001308480d1f27001237edf4710b001262ac392e0b02"
+     "1462ac392e0b0012a33c7ec90b0214a33c7ec90b0012f98e98320b0214f98e98320f0108ba010b01149484951406000b0114b718adec08ba"
+     "010b0114ad93ecfd06000b01145753f4a209@00000fb1b4f446d0000080b01140f712f3700081ff2000b0006002d1c@000011c00080f011b"
+     "@000010400080b0114c2239d98130b010b01142d09115b0d010f01080c120d0109@00001421bbf436d0000080f010417d067467d146aa51a"
+     "9117d067467d11116ff66308a7241f95001f760017d067467d11116ff663130877070b01149484951406000602060206011f28000b011404"
+     "bd834006090b011465a5933806050b01141dad2c18059a99d93f0b0114fe7ebad11fad02381bc0b96e00000038"},
+    {"the offer of a squad and the wait for one", 0x6ec3dbu, "17d067467d", NULL,
+     "000817d067467d11298cb2541f70001d@00000c3000817d067467d11510222cd06001f42022d1c@00000c300080b001f36001d@00000be00"
+     "080b00102d09115b1d@00000be000818d067467d106aa51a911c@00000be00080417d067467d146aa51a9117d067467d11116ff66308a724"
+     "1f95001f760017d067467d11116ff663130877070b01149484951406000602060206011f28000b011404bd834006090b011465a593380605"
+     "0b01141dad2c18059a99d93f0b0114fe7ebad11fad0200001f9800000806001f420217d067467d14510222cd17d067467d156aa51a9117d0"
+     "67467d11116ff663011fad021f410017d067467d14298cb25417d067467d11116ff66308c53f1f95001f760017d067467d11e657cce117d0"
+     "67467d11510222cd1f8b0017d067467d11116ff66317d067467d11510222cd1f9b0017d067467d1137afa539031f9b001f980038"},
+    {"the offer returns when the squad is left", 0x6ec4cbu, "08b72d089400", NULL,
+     "000806001f420217d067467d14510222cd17d067467d156aa51a9117d067467d11116ff663011fad0217d067467d11116ff66308c53f1f95"
+     "001f760017d067467d11e657cce117d067467d11510222cd1f8b0017d067467d11116ff66317d067467d11510222cd1f9b0017d067467d11"
+     "37afa539031f9b0038"},
+    {"a squad that was made ends the wait", 0x6ec483u, "17d067467d", NULL,
+     "000817d067467d156aa51a9117d067467d11116ff663011fad0217d067467d1b88c46e00"},
+    {"the offer returns when the network fails", 0x6ec707u, "0317d067467d", NULL,
+     "000806001f420217d067467d14510222cd17d067467d156aa51a9117d067467d11116ff663011fad021f410017d067467d14298cb25417d0"
+     "67467d11116ff66308c53f1f95001f760017d067467d11e657cce117d067467d11510222cd1f8b0017d067467d11116ff66317d067467d11"
+     "510222cd1f9b0017d067467d1137afa539031f9b000b00021d45c36e001b53c36e00"},
+    {"no region is chosen while a squad is made", 0x6e649du, "1679e19bc2", NULL,
+     "00011679e19bc21c5a616e00000116d067467d1d8a646e00000118d067467d106aa51a911c5a616e001b8a646e00"},
+    {"no mission is chosen while a squad is made", 0x6eafa8u, "1679e19bc2", NULL,
+     "00011679e19bc21c66af6e00000116d067467d1d97af6e00000118d067467d106aa51a911c66af6e001b97af6e00"},
+};
+
+typedef struct {
+    const char *build;
+    uint32_t code_base, code_size;
+    const ParityEdit *edits[PARITY_GROUPS];
+    size_t counts[PARITY_GROUPS];
+} ParityBuild;
+
+static const ParityBuild kBuilds[] = {
+    {"CUSA00062-1.00", 0xf0602u, 0x72a324u, {kLeagues100, kFixes100, kDifficulties100, kStatus100, kSquads100},
+     {COUNT(kLeagues100), COUNT(kFixes100), COUNT(kDifficulties100), COUNT(kStatus100), COUNT(kSquads100)}},
+    {"CUSA00062-1.06", 0xf87c7u, 0x5ae0c6u, {NULL, kFixes106, NULL, NULL, NULL}, {0, COUNT(kFixes106), 0, 0, 0}},
+    {"CUSA04430-1.00", 0xf1b48u, 0x73d7b3u, {kLeaguesKr, kFixesKr, kDifficultiesKr, NULL, NULL},
+     {COUNT(kLeaguesKr), COUNT(kFixesKr), COUNT(kDifficultiesKr), 0, 0}},
+};
+
+/* The natives that are instructions of the interpreter, from FIRST_NUMBERED on. The game's loader writes the instruction over
+ * the call, but only inside the declared code; the function behind the call is empty. */
+static const char *const kNumbered[] = {
+    "is_deterministic", "is_reference", "delta_t", "time_in_state", "pi", "vec3_up", "vec4_0", "platform", "is_platform_windows",
+    "is_platform_orbis", "mtx_offset", "vec2", "vec3", "vec4", "vec_x", "vec_y", "vec_z", "vec_w", "vec_mod_y", "vec_mod_w",
+    "vec_length", "vec_length_sq", "vec_unit", "vec_dot", "to_2d_dir", "ignore", "hide_type_from_compiler", "q_v2", "q_v3",
+    "q_single_v2", "q_single_v3", "is_sm_locally_owned_unsynced", "is_sm_remotely_owned_synced", "debug_profile_block_start",
+    "debug_profile_block_end", "list_new", "list_size", "list_is_empty", "list_add", "list_set", "list_get", "list_back",
+    "list_join", "list_contains", "clamp01",
+};
+
+static const ParityBuild *build_of(const char *build) {
+    for (size_t i = 0; build && i < COUNT(kBuilds); ++i)
+        if (!strcmp(build, kBuilds[i].build)) return &kBuilds[i];
+    return NULL;
+}
+
+const ParityEdit *build_parity_script_edits(const char *build, ParityGroup group, size_t *count) {
+    const ParityBuild *b = build_of(build);
+    *count = b ? b->counts[group] : 0;
+    return b ? b->edits[group] : NULL;
+}
+
+int build_parity_wants(const char *build, ParityGroup group) {
+    size_t count = 0;
+    return build_parity_script_edits(build, group, &count) && count;
+}
+
+size_t build_parity_script_extra(void) {
+    return EXTRA;
+}
+
+static uint32_t read_u32(const uint8_t *at) {
+    return (uint32_t)at[0] | (uint32_t)at[1] << 8 | (uint32_t)at[2] << 16 | (uint32_t)at[3] << 24;
+}
+
+static uint8_t hex_byte(const char *hex) {
+    const int high = hex[0] <= '9' ? hex[0] - '0' : hex[0] - 'a' + 10, low = hex[1] <= '9' ? hex[1] - '0' : hex[1] - 'a' + 10;
+    return (uint8_t)(high << 4 | low);
+}
+
+static int code_is(const uint8_t *code, uint32_t code_size, uint32_t at, const char *hex) {
+    for (; *hex; hex += 2, ++at)
+        if (at >= code_size || code[at] != hex_byte(hex)) return 0;
+    return 1;
+}
+
+/* Hex digits; "@" and seven of them are the address of that byte of the new code itself, which starts at `start`. */
+static size_t write_hex(uint8_t *to, const char *hex, uint32_t start) {
+    size_t count = 0;
+    while (hex[2 * count]) {
+        const char *at = hex + 2 * count;
+        if (*at != '@') {
+            to[count++] = hex_byte(at);
+            continue;
+        }
+        uint32_t address = start;
+        for (int i = 0; i < 4; ++i) address += (uint32_t)(i ? hex_byte(at + 2 * i) : at[1] - '0') << (8 * (3 - i));
+        for (int i = 0; i < 4; ++i) to[count++] = (uint8_t)(address >> (8 * i));
+    }
+    return count;
+}
+
+const char *build_parity_numbered_native(uint8_t instruction) {
+    return instruction >= FIRST_NUMBERED && instruction - FIRST_NUMBERED < COUNT(kNumbered) ? kNumbered[instruction - FIRST_NUMBERED] : NULL;
+}
+
+uint8_t build_parity_native_instruction(const uint8_t *sdat, size_t size, uint32_t native) {
+    const uint64_t at = (uint64_t)read_u32(sdat + NATIVES_WORD) + 4u * (uint64_t)native;
+    if (native >= read_u32(sdat + NATIVE_COUNT_WORD) || at + 2 > size) return 0;
+    const uint32_t name = (uint32_t)sdat[at] | (uint32_t)sdat[at + 1] << 8;
+    const uint64_t entry = (uint64_t)read_u32(sdat + NAMES_WORD) + 8u * (uint64_t)name;
+    if (name >= read_u32(sdat + NAME_COUNT_WORD) || entry + 8 > size) return 0;
+    const uint32_t text = read_u32(sdat + entry + 4);
+    for (size_t i = 0; i < COUNT(kNumbered); ++i) {
+        const size_t length = strlen(kNumbered[i]) + 1;
+        if (text < size && length <= size - text && !memcmp(sdat + text, kNumbered[i], length)) return (uint8_t)(FIRST_NUMBERED + i);
+    }
+    return 0;
+}
+
+static void number_calls(uint8_t *sdat, size_t from, size_t size) {
+    const uint8_t *lengths = script_loader_lengths();
+    for (size_t at = from; at + CALL_LENGTH <= size; at += sdat[at] < 0x40 ? lengths[sdat[at]] : 1) {
+        if (sdat[at] != SCRIPT_LOADER_NATIVE_CALL) continue;
+        const uint8_t instruction = build_parity_native_instruction(sdat, size, (uint32_t)sdat[at + 1] | (uint32_t)sdat[at + 2] << 8);
+        if (!instruction) continue;
+        sdat[at] = instruction;
+        sdat[at + 1] = sdat[at + 2] = OP_NOTHING;
+    }
+}
+
+static size_t apply(uint8_t *sdat, size_t size, uint32_t base, const ParityEdit *edit) {
+    uint8_t *code = sdat + base + edit->at;
+    if (!edit->appended) return write_hex(code, edit->after, edit->at), size;
+    const uint32_t target = (uint32_t)(size - base);
+    code[0] = OP_JUMP;
+    for (uint32_t i = 1; i < JUMP_LENGTH; ++i) code[i] = (uint8_t)(target >> (8 * (i - 1)));
+    const size_t end = size + write_hex(sdat + size, edit->appended, target);
+    number_calls(sdat, size, end);
+    return end;
+}
+
+size_t build_parity_script_patch(uint8_t *sdat, size_t size, size_t capacity, const char *build, ParityGroup group, const char **why) {
+    const ParityBuild *b = build_of(build);
+    if (!b) return *why = "not a supported build", 0;
+    if (size < 0x40 || read_u32(sdat) != BYTECODE_MAGIC || read_u32(sdat + CODE_WORD) != b->code_base ||
+        read_u32(sdat + CODE_SIZE_WORD) != b->code_size || (uint64_t)b->code_base + b->code_size > size)
+        return *why = "not the build's bytecode", 0;
+    const ParityEdit *edits = b->edits[group];
+    size_t added = 0;
+    for (size_t i = 0; i < b->counts[group]; ++i) {
+        if (!code_is(sdat + b->code_base, (uint32_t)(size - b->code_base), edits[i].at, edits[i].before)) return *why = edits[i].name, 0;
+        if (edits[i].appended) added += strlen(edits[i].appended) / 2;
+    }
+    if (capacity < size || capacity - size < added) return *why = "no room for the patch", 0;
+    if (size - b->code_base > UINT32_MAX - EXTRA) return *why = "the block is too large", 0;
+    for (size_t i = 0; i < b->counts[group]; ++i) size = apply(sdat, size, b->code_base, &edits[i]);
+    return size;
+}

@@ -1,6 +1,7 @@
 /* POSIX implementation of runtime_log.h. */
 #define _GNU_SOURCE
 #include "runtime_log.h"
+#include "interrupted.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -74,10 +75,12 @@ int runtime_log_create(const char *dir, const char *file, char *path, size_t siz
 }
 
 static void write_all(int fd, const char *data, ssize_t size) {
+    int interruptions = 0;
     while (size > 0) {
         ssize_t n = write(fd, data, (size_t)size);
-        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && interrupted_again(&interruptions)) continue;
         if (n <= 0) return;
+        interruptions = 0;
         data += n;
         size -= n;
     }

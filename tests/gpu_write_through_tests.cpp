@@ -928,7 +928,8 @@ void TestSources() {
     const auto closed = tick.find("write_through_report_.Final(now, write_through)");
     CHECK(closed != std::string::npos && closed > tick.find("if (report != AlnFrameReport::Report::Minute) {") &&
           closed < tick.find("final_summary.Done();"));
-    CHECK(!Has(Function(driver, "void VideoOutDriver::Flip("), "write_through"));
+    const std::string flip = Function(driver, "bool VideoOutDriver::Flip(");
+    CHECK(Has(flip, "flip_filter.Presents(") && !Has(flip, "write_through"));
     for (const std::string* text : {&raster, &cache, &pages, &driver}) {
         CHECK(!Has(*text, "AlnStats::write_through") && !Has(*text, "AlnStats::fault_downloads"));
     }

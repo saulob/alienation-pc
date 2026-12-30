@@ -13,6 +13,9 @@
 #include <unistd.h>
 #ifdef _WIN32
 #include <direct.h>
+#include <fcntl.h>
+#include <io.h>
+#include <share.h>
 #define make_dir(path) _mkdir(path)
 #else
 #include <ftw.h>
@@ -125,8 +128,8 @@ static void guest_read(const char *point, char *out, size_t size) {
 }
 static int no_leftovers_of(const char *user, const char *name) {
     char path[700];
-    const char *suffixes[] = {".aln-work", ".aln-old", ".aln-commit"};
-    for (int i = 0; i < 3; ++i) {
+    const char *suffixes[] = {".aln-work", ".in-use.aln-work", ".aln-old", ".aln-commit"};
+    for (int i = 0; i < 4; ++i) {
         char leaf[64]; snprintf(leaf, sizeof(leaf), "%s%s", name, suffixes[i]);
         save_path(user, leaf, path, sizeof(path));
         if (exists(path)) return 0;
@@ -193,6 +196,18 @@ static void test_recovery(void) {
     snprintf(inner, sizeof(inner), "%s/savedata.dat", work);
     write_text(inner, "partial");
     CHECK(mount_save("savedata", MODE_RDONLY, &r) == 0);
+    guest_read(r.point.data, text, sizeof(text));
+    CHECK(!strcmp(text, "second"));
+    CHECK(save_umount(&r.point) == 0 && no_leftovers(user_a));
+
+    /* The same of this version, whose copy has a name of its own; version 0.3.0's stays another game's until then. */
+    char mine[700];
+    save_path(user_a, "savedata.in-use.aln-work", mine, sizeof(mine));
+    make_dir(mine);
+    snprintf(inner, sizeof(inner), "%s/savedata.dat", mine);
+    write_text(inner, "partial");
+    CHECK(mount_save("savedata", MODE_RDWR, &r) == 0);
+    CHECK(exists(mine) && !exists(work));
     guest_read(r.point.data, text, sizeof(text));
     CHECK(!strcmp(text, "second"));
     CHECK(save_umount(&r.point) == 0 && no_leftovers(user_a));
@@ -326,8 +341,8 @@ static void test_local_players(void) {
         snprintf(expected, sizeof(expected), "local player %d", u + 1);
         read_text(file, text, sizeof(text));
         CHECK(!strcmp(text, expected));
-        for (int s = 0; s < 3; ++s) {
-            static const char *const kLeftovers[3] = {"aln-work", "aln-old", "aln-commit"};
+        for (int s = 0; s < 4; ++s) {
+            static const char *const kLeftovers[4] = {"aln-work", "in-use.aln-work", "aln-old", "aln-commit"};
             snprintf(leaf, sizeof(leaf), "%s/savedata/%d/CUSA00062/savedata.%s", user_a, u + 1, kLeftovers[s]);
             CHECK(!exists(leaf));
         }
@@ -460,7 +475,7 @@ static void test_mount_failures_are_logged(void) {
         CHECK(chmod(locked, 0500) == 0);
         CHECK(logged_mount(8, &dir, MODE_RDWR | MODE_CREATE, &r, log, sizeof(log)) == ERR_INTERNAL);
         char expected[64];
-        snprintf(expected, sizeof(expected), "cannot create its folder (host error %d: ", EACCES);
+        snprintf(expected, sizeof(expected), "it at the same time (host error %d: ", EACCES);
         CHECK(strstr(log, expected) != NULL);
         CHECK(chmod(locked, 0755) == 0);
     }
@@ -628,7 +643,7 @@ static void test_commit_failures(void) {
     MountResult r;
     use_profile(user_a);
     save_path(user_a, "EXPLOSION/savedata.dat", file, sizeof(file));
-    save_path(user_a, "EXPLOSION.aln-work", sabotage_path, sizeof(sabotage_path));
+    save_path(user_a, "EXPLOSION.in-use.aln-work", sabotage_path, sizeof(sabotage_path));
     use_fake_clock(NULL, break_sync);
     CHECK(mount_save("EXPLOSION", MODE_RDWR, &r) == 0);
     guest_write(r.point.data, "lost");
@@ -661,6 +676,73 @@ static void test_commit_failures(void) {
     CHECK(!strcmp(text, "after the explosion"));
     CHECK(save_umount(&r.point) == 0 && no_leftovers_of(user_a, "EXPLOSION"));
 }
+
+#ifdef _WIN32
+/* Another program has a file of the save open, as a virus scanner or a backup does: Windows then moves no folder around it. */
+static int held_file = -1;
+static pthread_t releaser;
+static void hold_written_file(const char *phase) {
+    if (held_file < 0 && !strcmp(phase, "file sync")) held_file = _sopen(sabotage_path, _O_RDONLY | _O_BINARY, _SH_DENYNO, 0);
+}
+static void *release_soon(void *unused) {
+    (void)unused;
+    pause_ms(150);
+    _close(held_file);
+    return NULL;
+}
+static void hold_last_save(const char *phase) {
+    if (held_file >= 0 || strcmp(phase, "lock wait")) return;
+    held_file = _sopen(sabotage_path, _O_RDONLY | _O_BINARY, _SH_DENYRW, 0);
+    if (held_file >= 0) CHECK(pthread_create(&releaser, NULL, release_soon, NULL) == 0);
+}
+static void test_files_in_use(void) {
+    char text[64], file[700];
+    MountResult r;
+    use_profile(user_a);
+    save_path(user_a, "SCANNED/savedata.dat", file, sizeof(file));
+    use_fake_clock(NULL, NULL);
+    CHECK(mount_save("SCANNED", MODE_RDWR | MODE_CREATE, &r) == 0);
+    guest_write(r.point.data, "first");
+    CHECK(save_umount(&r.point) == 0);
+
+    save_path(user_a, "SCANNED.in-use.aln-work/savedata.dat", sabotage_path, sizeof(sabotage_path));
+    CHECK(mount_save("SCANNED", MODE_RDWR, &r) == 0);
+    guest_write(r.point.data, "second");
+    use_fake_clock(NULL, hold_written_file);
+    CHECK(save_umount(&r.point) == 0);
+    CHECK(held_file >= 0);
+    read_text(file, text, sizeof(text));
+    CHECK(!strcmp(text, "second"));
+    if (held_file >= 0) _close(held_file);
+    held_file = -1;
+
+    snprintf(sabotage_path, sizeof(sabotage_path), "%s", file);
+    use_fake_clock(NULL, NULL);
+    CHECK(mount_save("SCANNED", MODE_RDWR, &r) == 0);
+    guest_write(r.point.data, "third");
+    use_fake_clock(NULL, hold_last_save);
+    CHECK(save_umount(&r.point) == 0);
+    CHECK(held_file >= 0);
+    if (held_file >= 0) pthread_join(releaser, NULL);
+    held_file = -1;
+    use_fake_clock(NULL, NULL);
+    read_text(file, text, sizeof(text));
+    CHECK(!strcmp(text, "third") && no_leftovers_of(user_a, "SCANNED"));
+
+    const DirName dir = {"SCANNED"};
+    Delete del;
+    memset(&del, 0, sizeof(del));
+    del.user = 1;
+    del.dir = &dir;
+    held_file = _sopen(file, _O_RDONLY | _O_BINARY, _SH_DENYNO, 0);
+    CHECK(held_file >= 0 && save_delete(&del) == ERR_INTERNAL);
+    read_text(file, text, sizeof(text));
+    CHECK(!strcmp(text, "third"));
+    if (held_file >= 0) _close(held_file);
+    held_file = -1;
+    CHECK(save_delete(&del) == 0 && save_delete(&del) == ERR_NOT_FOUND);
+}
+#endif
 
 /* Two threads: one commit stuck in a slow fsync holds the save lock while another save waits for it. The watchdog's
  * report never waits for that lock and shows both; the waiter's lock wait is measured; both finish (no deadlock). */
@@ -828,6 +910,90 @@ static void test_root_guard(void) {
     }
 }
 
+static void save_as(const char *build, const char *text) {
+    MountResult r;
+    runtime_savedata_set_build(build);
+    CHECK(mount_save("savedata", MODE_RDWR, &r) == 0 || mount_save("savedata", MODE_RDWR | MODE_CREATE, &r) == 0);
+    if (text) guest_write(r.point.data, text);
+    CHECK(save_umount(&r.point) == 0);
+}
+static int kept_is(const char *user, const char *from, const char *text) {
+    char leaf[96], path[800], found[64];
+    snprintf(leaf, sizeof(leaf), "savedata.from-%s.aln-kept/savedata.dat", from);
+    save_path(user, leaf, path, sizeof(path));
+    read_text(path, found, sizeof(found));
+    return !strcmp(found, text);
+}
+
+/* EUR 1.00 shows characters saved by EUR 1.06 as empty slots, in the same save folder. */
+static void test_saves_of_other_builds(void) {
+    char user[600], path[800], text[64];
+    MountResult r;
+    snprintf(user, sizeof(user), "%s/user/builds", root);
+    use_profile(user);
+    save_as(NULL, "before the note");
+    save_path(user, "savedata.written-by-game-version.aln-build", path, sizeof(path));
+    CHECK(!exists(path));
+
+    runtime_savedata_set_build("CUSA00062-1.06");
+    CHECK(mount_save("savedata", MODE_RDONLY, &r) == 0 && save_umount(&r.point) == 0);
+    CHECK(!exists(path) && kept_is(user, "earlier-version", ""));
+
+    save_as("CUSA00062-1.06", "level 60 of 1.06");
+    CHECK(kept_is(user, "earlier-version", "before the note"));
+    save_as("CUSA00062-1.06", "level 61 of 1.06");
+    CHECK(kept_is(user, "earlier-version", "before the note") && kept_is(user, "CUSA00062-1.06", ""));
+    read_text(path, text, sizeof(text));
+    CHECK(!strcmp(text, "CUSA00062-1.06"));
+
+    save_as("CUSA00062-1.00", "a new character of 1.00");
+    CHECK(kept_is(user, "CUSA00062-1.06", "level 61 of 1.06"));
+    save_as("CUSA00062-1.00", "level 2 of 1.00");
+    CHECK(kept_is(user, "CUSA00062-1.06", "level 61 of 1.06"));
+    save_as("CUSA00062-1.06", NULL);
+    CHECK(kept_is(user, "CUSA00062-1.00", "level 2 of 1.00") && kept_is(user, "CUSA00062-1.06", "level 61 of 1.06"));
+    save_path(user, "savedata/savedata.dat", path, sizeof(path));
+    read_text(path, text, sizeof(text));
+    CHECK(!strcmp(text, "level 2 of 1.00"));
+    CHECK(no_leftovers(user));
+
+    /* Stopped while a kept copy was replaced: before the new one had its name, and before the earlier one was removed. */
+    for (int named = 0; named < 2; ++named) {
+        const char *latest = named ? "level 63 of 1.06" : "level 62 of 1.06";
+        char kept[800], earlier[800];
+        save_path(user, "savedata.from-CUSA00062-1.06.aln-kept", kept, sizeof(kept));
+        save_path(user, "savedata.from-CUSA00062-1.06.aln-kept.aln-old", earlier, sizeof(earlier));
+        save_as("CUSA00062-1.06", latest);
+        if (named) {
+            char inner[860];
+            make_dir(earlier);
+            snprintf(inner, sizeof(inner), "%s/savedata.dat", earlier);
+            write_text(inner, "level 61 of 1.06");
+        } else {
+            CHECK(rename(kept, earlier) == 0);
+        }
+        save_as("CUSA00062-1.00", "level 3 of 1.00");
+        CHECK(!exists(earlier) && kept_is(user, "CUSA00062-1.06", latest));
+    }
+
+    CHECK(mount_save("savedata.from-x.aln-kept", MODE_RDONLY, &r) == ERR_PARAMETER);
+    CHECK(mount_save("savedata.aln-work", MODE_RDONLY, &r) == ERR_PARAMETER);
+    DirName names[8]; memset(names, 0, sizeof(names));
+    SearchCond cond; memset(&cond, 0, sizeof(cond)); cond.user = 1;
+    SearchResult found; memset(&found, 0, sizeof(found));
+    found.names = names; found.names_capacity = 8;
+    CHECK(save_search(&cond, &found) == 0 && found.hits == 1 && !strcmp(names[0].data, "savedata"));
+
+    snprintf(user, sizeof(user), "%s/user/new-build", root);
+    use_profile(user);
+    save_as("CUSA04430-1.00", "a first save");
+    CHECK(kept_is(user, "earlier-version", "") && kept_is(user, "CUSA04430-1.00", ""));
+    save_path(user, "savedata.written-by-game-version.aln-build", path, sizeof(path));
+    CHECK(exists(path));
+    runtime_savedata_set_build(NULL);
+    use_profile(user_a);
+}
+
 int main(void) {
     if (!aln_test_temp_create(&fixture, "aln-savedata", ALN_SOURCE_DIR)) {
         puts("FAIL: could not create temporary fixture");
@@ -854,11 +1020,15 @@ int main(void) {
     test_recovery();
     test_profiles_and_names();
     test_local_players();
+    test_saves_of_other_builds();
     test_mount_failures_are_logged();
     test_slow_commit_summary();
     test_repeated_saves();
     test_slow_mount_line();
     test_commit_failures();
+#ifdef _WIN32
+    test_files_in_use();
+#endif
     test_lock_contention();
     runtime_savedata_set_test_hooks(NULL, NULL);
     test_root_guard();

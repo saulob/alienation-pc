@@ -52,6 +52,9 @@ constexpr std::string_view kVersionWords[] = {"amd",   "api",  "build",  "driver
 
 constexpr std::string_view kProfileRoots[] = {"/var/home/", "/run/media/", "/home/", "/Users/", "/media/"};
 
+// Fedora Atomic systems keep the player's disks and shares below /var, where the usual names only link to.
+constexpr std::string_view kLinkedPlayerRoots[] = {"/var/mnt/", "/var/srv/", "/var/roothome/"};
+
 constexpr std::string_view kPosixSystemRoots[] = {"app", "app0", "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "nix", "opt",
                                                   "proc", "run", "savedata0", "sbin", "snap", "sys", "system", "temp0", "tmp",
                                                   "usr", "var"};
@@ -184,7 +187,10 @@ std::optional<size_t> WindowsProfileEnd(std::string_view line, size_t at) {
 std::optional<size_t> PosixProfileEnd(std::string_view line, size_t at) {
     if (line[at] != '/' || (at > 0 && (IsWord(line[at - 1]) || line[at - 1] == '.'))) return std::nullopt;
     for (const std::string_view root : kProfileRoots) {
-        if (line.substr(at).starts_with(root) && at + root.size() < line.size()) return NameEnd(line, at + root.size());
+        if (!line.substr(at).starts_with(root) || at + root.size() >= line.size()) continue;
+        const size_t player = NameEnd(line, at + root.size()), drive = SkipSeparators(line, player);
+        // A removable drive is mounted below its player's folder, under a name of its own.
+        return root.ends_with("/media/") && drive > player ? NameEnd(line, drive) : player;
     }
     return std::nullopt;
 }
@@ -275,6 +281,10 @@ bool StartsPosixFolder(std::string_view line, size_t at) {
     if (line[at] != '/' || at + 1 >= line.size() || !IsWord(line[at + 1])) return false;
     if (at > 0 && !IsBlank(line[at - 1]) && line[at - 1] != '"' && line[at - 1] != '\'' && line[at - 1] != '(' && line[at - 1] != '=') {
         return false;
+    }
+    if (std::any_of(std::begin(kLinkedPlayerRoots), std::end(kLinkedPlayerRoots),
+                    [&](std::string_view root) { return line.substr(at).starts_with(root); })) {
+        return true;
     }
     const size_t name = at + 1, end = NameEnd(line, name);
     if (end >= line.size() || !IsSeparator(line[end])) return false;

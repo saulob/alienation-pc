@@ -28,11 +28,13 @@
 #include "aln_move_speed.h"
 #include "aln_noclip.h"
 #include "exit_game_script.h"
+#include "game_build_run.h"
 #include "guest_hook.h"
 #include "runtime_cheats.h"
 #include "runtime_hosting.h"
 #include "runtime_invasion.h"
 #include "script_hook.h"
+#include "aim_player.h"
 #include "unx/cheat_listener.h"
 
 using aln::cheats::Cheat;
@@ -244,7 +246,7 @@ void TestRegisteredCheatHooks() {
     CHECK(aln::cheats::SupportedCheats(key) == expected);
     for (size_t i = 0; i < build->site_count; ++i) {
       const unsigned bit = script_site_cheat_bit(build->sites[i].action);
-      CHECK(bit != 0);
+      CHECK((bit != 0) == (build->sites[i].action != SCRIPT_ACTION_AIM_PLAYER));
       CHECK((bit & expected) == bit);
     }
   }
@@ -2510,7 +2512,7 @@ std::string TakeNotice() {
 void TestInvasionHandler() {
   // Online Play is on: the cheat traps are locked, the invasion trap is not, and it never counts as a cheat.
   runtime_cheats_set_online(1);
-  aln::unx::set_cheat_listener([] { ++g_cheat_notes; });
+  aln::unx::set_cheat_listener([](uint32_t) { ++g_cheat_notes; });
   g_cheat_notes = 0;
   runtime_invasion_reset();
   InvasionVm vm;
@@ -2662,7 +2664,7 @@ void TestInvaderMission() {
 // The observed steps never change the stack or the instruction, and they count with Online play's cheat lock on.
 void TestInvasionObserved() {
   runtime_cheats_set_online(1);
-  aln::unx::set_cheat_listener([] { ++g_cheat_notes; });
+  aln::unx::set_cheat_listener([](uint32_t) { ++g_cheat_notes; });
   g_cheat_notes = 0;
   runtime_invasion_reset();
   InvasionVm vm;
@@ -3490,7 +3492,7 @@ void TestRealBytecode() {
     uLongf size = block->dsize;
     CHECK(uncompress(data.data(), &size, compressed.data(), uLong(compressed.size())) == Z_OK && size == block->dsize);
     const char* why = "";
-    const unsigned expected = kRealCheats;
+    const unsigned expected = kRealCheats | SCRIPT_AIM_BIT;
     const unsigned verified = script_sites_verify(data.data(), data.size(), build, expected, &why);
     if (verified != expected) std::printf("  %s: %s\n", key, why);
     CHECK(verified == expected);
@@ -4378,19 +4380,25 @@ bool Block(float x, float* top) {
 // The production Movement Speed function tail (getf; sub; clamp01; mul; pick 3; return), after the free-movement code.
 const std::vector<uint8_t> kLegsCode = {0x11, 0x21, 0x9a, 0x0f, 0x52, 0x2a, 0x1f, 0x0e, 0x00,
                                         0x28, 0x0b, 0x03, 0x0c, 0x03, 0x02, 0x1e, 0x00, 0x01};
+// ... and the player taking the frame's controls: ctrl = copy_as_table(message.controller_msg); getv player_idx.
+const std::vector<uint8_t> kControlsCode = {0x00, 0x02, 0x0b, 0x00, 0x11, 0x7b, 0xb2, 0xed, 0xc7, 0x1f, 0xc1,
+                                            0x00, 0x19, 0x32, 0xf7, 0xee, 0xe2, 0x17, 0xdd, 0x78, 0x8d, 0x3e};
 std::vector<uint8_t> NoClipWithLegs() {
   std::vector<uint8_t> code = kNoClipCode;
   code.insert(code.end(), kLegsCode.begin(), kLegsCode.end());
+  code.insert(code.end(), kControlsCode.begin(), kControlsCode.end());
   return code;
 }
 const uint32_t kLegsSite = uint32_t(kNoClipCode.size()) + 10;
+const uint32_t kControlsSite = uint32_t(kNoClipCode.size() + kLegsCode.size());
+constexpr uint32_t kControllerIdx = 0x0bc797e8u;
 
 struct NoClipGame {
   Fixture bytecode = MakeBytecode(NoClipWithLegs());
   std::string moving = Hex(kNoClipCode, 0, 15), idle = Hex(kNoClipCode, 15, 30), place = Hex(kNoClipCode, 30, 42),
               ground = Hex(kNoClipCode, 42, 54), entry = Hex(kNoClipCode, 54, 68), fall_window = Hex(kNoClipCode, 68, 88),
-              legs = Hex(kLegsCode, 0, kLegsCode.size());
-  std::array<ScriptSite, 11> rows{};
+              legs = Hex(kLegsCode, 0, kLegsCode.size()), controls = Hex(kControlsCode, 0, kControlsCode.size());
+  std::array<ScriptSite, 12> rows{};
   ScriptBuild build{};
   Table self, result;
   std::array<uint8_t, 0x100> machine{};
@@ -4428,6 +4436,7 @@ struct NoClipGame {
   float kick = 0.0f;  ///< a solver correction pushing the body down once, after the next physics step
   float terminal = 0.0f;  ///< > 0: with nothing holding it, the body moves this far down each step at once (a steady speed)
   Seat seat = LocalSeat(0);
+  int controller = -1;  ///< the number of the player's controller; negative: the build has none
   uint32_t machine_name = kPlayerHash;
   std::vector<uint32_t> flags;
   uint8_t last_opcode = 0;
@@ -4448,7 +4457,8 @@ struct NoClipGame {
              {SCRIPT_ACTION_NOCLIP_STEP, kTrueSite, 0x04, 7, entry.c_str()},
              {SCRIPT_ACTION_NOCLIP_STEP, kEqSite, 0x2c, 8, entry.c_str()},
              {SCRIPT_ACTION_NOCLIP_FALL, kFallSite, 0x1d, 15, fall_window.c_str()},
-             {SCRIPT_ACTION_MOVE_SPEED, kLegsSite, 0x0b, 10, legs.c_str()}}};
+             {SCRIPT_ACTION_MOVE_SPEED, kLegsSite, 0x0b, 10, legs.c_str()},
+             {SCRIPT_ACTION_AIM_PLAYER, kControlsSite, 0x00, 0, controls.c_str()}}};
     build = {"TEST", 0, 0, 0, bytecode.code_base, bytecode.code_size, 1, rows.data(), rows.size(), 0, 0, 0, 0, 0};
     constants[1] = S(kPlayerHash);
     const int32_t slot = 0;
@@ -4461,7 +4471,8 @@ struct NoClipGame {
     std::memcpy(frame.data() + frame.size() - 0x3c8, &block, 8);
     regs.rbp = reinterpret_cast<uint64_t>(frame.data() + frame.size());
     regs.r10 = reinterpret_cast<uint64_t>(machine.data());
-    if (apply) CHECK(script_sites_apply(bytecode.data.data(), bytecode.data.size(), &build, kNoClip | kMove) == (kNoClip | kMove));
+    constexpr unsigned bits = kNoClip | kMove | SCRIPT_AIM_BIT;
+    if (apply) CHECK(script_sites_apply(bytecode.data.data(), bytecode.data.size(), &build, bits) == bits);
   }
 
   uint64_t Vec(const Vec3& v) {
@@ -4543,6 +4554,7 @@ struct NoClipGame {
     if (has_view) fields.push_back({kTransform, 0, View()});
     if (seat.index) fields.push_back({kPlayerIdx, 0, seat.index});
     if (seat.local) fields.push_back({kLocalPlayer, 0, seat.local});
+    if (controller >= 0) fields.push_back({kControllerIdx, 0, I(controller)});
     if (has_marker) fields.push_back({kWallhackMarker, 0, Vec(marker)});
     for (const uint32_t flag : flags) fields.push_back({flag, 0, kTrue});
     std::sort(fields.begin(), fields.end(), [](const Entry& a, const Entry& b) { return a.hash < b.hash; });
@@ -5770,6 +5782,9 @@ void TestNoClipTables() {
     CHECK(toggles == 2 && places == 1 && grounds == 1 && entries == 1);
     int resumes = 0;
     for (size_t i = 0; i < build->site_count; ++i) resumes += build->sites[i].action == SCRIPT_ACTION_NOCLIP_RESUME;
+    int controls = 0;
+    for (size_t i = 0; i < build->site_count; ++i) controls += build->sites[i].action == SCRIPT_ACTION_AIM_PLAYER;
+    CHECK(controls == 1 && script_site_cheat_bit(SCRIPT_ACTION_AIM_PLAYER) == 0);
     CHECK(resumes == 1 && script_site_cheat_bit(SCRIPT_ACTION_NOCLIP_RESUME) == kNoClip &&
           script_site_cheat_bit(SCRIPT_ACTION_NOCLIP_STEP) == kNoClip);
   }
@@ -5842,7 +5857,9 @@ bool LoadRealBlock(const char* key, std::vector<uint8_t>& data) {
   in.read(reinterpret_cast<char*>(compressed.data()), std::streamsize(compressed.size()));
   data.assign(block->dsize, 0);
   uLongf size = block->dsize;
-  return uncompress(data.data(), &size, compressed.data(), uLong(compressed.size())) == Z_OK && size == block->dsize;
+  if (uncompress(data.data(), &size, compressed.data(), uLong(compressed.size())) != Z_OK || size != block->dsize) return false;
+  GameBuildRead(key);
+  return true;
 }
 
 std::vector<const ScriptSite*> NoClipSites(const ScriptBuild& build) {
@@ -6620,12 +6637,15 @@ struct HostingVm {
 
   // The store at `action`'s site of `value` into a table holding `fields`; returns the value the game then stores.
   uint64_t Store(ScriptAction action, uint64_t value, std::vector<Entry> fields = {}, size_t pushed = 2, int nth = 0) {
+    return StoreAt(HostingOffset(action, nth), value, std::move(fields), pushed);
+  }
+  uint64_t StoreAt(uint32_t offset, uint64_t value, std::vector<Entry> fields = {}, size_t pushed = 2) {
     std::sort(fields.begin(), fields.end(), [](const Entry& a, const Entry& b) { return a.hash < b.hash; });
     target.Set(fields);
     stack = {value, target.Value(), 0, 0};
     const uint64_t top = reinterpret_cast<uint64_t>(stack.data() + pushed);
     std::memcpy(machine.data() + 0x98, &top, 8);
-    regs.r11 = reinterpret_cast<uint64_t>(bytecode.data.data() + bytecode.code_base + HostingOffset(action, nth));
+    regs.r11 = reinterpret_cast<uint64_t>(bytecode.data.data() + bytecode.code_base + offset);
     regs.rbx = SCRIPT_TRAP_OPCODE;
     script_trap_handler(&regs);
     CHECK(regs.rbx == 0x14);
@@ -6744,6 +6764,38 @@ void TestHostingInvasionChoices() {
   runtime_hosting_reset();
 }
 
+// The squad message the port adds to 1.00 (build_parity_script.h) is outside the code the sites are listed for.
+void TestHostingSquadOfThePort() {
+  const char* windows[] = {"0b001262ac392e0b021462ac392e", "0b0012a33c7ec90b0214a33c7ec9", "0b0012f98e98320b0214f98e9832"};
+  runtime_hosting_configure("invite", "on");
+  HostingVm vm("normal");
+  std::vector<uint8_t>& block = vm.bytecode.data;
+  const size_t from = block.size();
+  std::vector<uint32_t> stores;
+  for (const char* window : windows) {
+    CHECK(!script_squad_sites_add(block.data(), block.size(), &vm.build, from));
+    const std::vector<uint8_t> code = Unhex(window);
+    stores.push_back(uint32_t(block.size() + 9 - vm.bytecode.code_base));
+    block.insert(block.end(), code.begin(), code.end());
+  }
+  const std::vector<uint8_t> before = block;
+  CHECK(!script_squad_sites_add(block.data(), block.size() - 1, &vm.build, from) && block == before);
+  CHECK(!script_squad_sites_add(block.data(), block.size(), &vm.build, vm.bytecode.code_base) && block == before);
+  const unsigned listed = script_traps_of(SCRIPT_HOSTING_BIT, nullptr);
+  CHECK(script_squad_sites_add(block.data(), block.size(), &vm.build, from) && script_traps_of(SCRIPT_HOSTING_BIT, nullptr) == listed + 3);
+  for (uint32_t store : stores) CHECK(block[vm.bytecode.code_base + store] == SCRIPT_TRAP_OPCODE);
+  const uint64_t moved = reinterpret_cast<uint64_t>(block.data());
+  std::memcpy(vm.frame.data() + vm.frame.size() - 0x3c8, &moved, 8);
+  CHECK(vm.StoreAt(stores[0], kFalse) == kTrue && vm.StoreAt(stores[1], kTrue) == kFalse);
+  CHECK(vm.StoreAt(stores[2], kTrue, {{kIsPrivateName, 0, kTrue}}) == kFalse);
+  runtime_hosting_configure("game", "on");
+  CHECK(vm.StoreAt(stores[0], kFalse) == kFalse && vm.StoreAt(stores[2], kFalse, {{kIsPrivateName, 0, kFalse}}) == kTrue);
+  script_traps_reset();
+  block = before;
+  CHECK(!script_squad_sites_add(block.data(), block.size(), &vm.build, from) && block == before);
+  runtime_hosting_reset();
+}
+
 void TestHostingInGameChanges() {
   runtime_hosting_configure("friends", "off");
   HostingVm vm("normal");
@@ -6852,9 +6904,80 @@ void TestRealHostingSites() {
   }
 }
 
+// Mouse aiming: the player's place is read where their script takes the frame's controls, offline and online, whatever the
+// cheats are, and only for Player 1 of this computer.
+void TestMouseAimPosition() {
+  const auto seen = [](bool online, Seat seat, int controller, uint32_t machine_name, unsigned bits, uint32_t site, float* at) {
+    StartCheats(kNoClip | kMove, 0, 0, online);
+    aln::aim::ForgetPlayers();
+    NoClipGame game(false);
+    CHECK(script_sites_apply(game.bytecode.data.data(), game.bytecode.data.size(), &game.build, bits) == bits);
+    game.seat = seat;
+    game.controller = controller;
+    game.machine_name = machine_name;
+    game.pos = {3.0f, 4.0f, 5.0f};
+    game.Sync();
+    game.Run(site, 1);
+    const bool found = aln::aim::ReadPlayer(at);
+    script_traps_reset();
+    return found;
+  };
+  float at[3] = {};
+  constexpr unsigned aim = SCRIPT_AIM_BIT;
+  for (const unsigned bits : {aim, aim | kNoClip}) {
+    CHECK(seen(false, LocalSeat(0), -1, kPlayerHash, bits, kControlsSite, at) && at[0] == 3.0f && at[1] == 4.0f && at[2] == 5.0f);
+    for (int slot = 0; slot < 4; ++slot) {
+      for (const bool online : {false, true}) {
+        for (const int controller : {-1, 0}) CHECK(seen(online, LocalSeat(slot), controller, kPlayerHash, bits, kControlsSite, at) && at[0] == 3.0f);
+        for (const int controller : {1, 2, 3}) CHECK(!seen(online, LocalSeat(slot), controller, kPlayerHash, bits, kControlsSite, at));
+        CHECK(!seen(online, NonLocalSeat(slot), 0, kPlayerHash, bits, kControlsSite, at));
+        CHECK(!seen(online, {I(slot), 0}, 0, kPlayerHash, bits, kControlsSite, at)); // nobody knows whose it is
+      }
+    }
+    CHECK(!seen(false, LocalSeat(0), 0, 0x22222222u, bits, kControlsSite, at)); // not a player
+    CHECK(!seen(false, LocalSeat(0), 0, kPlayerHash, bits, kResumeSite, at));   // it moves, without the controls
+  }
+  StartCheats(kScriptCheats, 0, 0);
+}
+
+void TestMouseAimRealSite() {
+  for (const char* key : {"CUSA00062-1.00", "CUSA00062-1.06", "CUSA04430-1.00"}) {
+    const std::filesystem::path stream = std::filesystem::path(ALN_SOURCE_DIR) / "game" / "prepared" / key / "stream.dat";
+    const ExitGameScriptSite* block = exit_game_script_site(key);
+    const ScriptBuild* build = script_hook_build(key);
+    CHECK(build && script_build_aim(build) == SCRIPT_AIM_BIT);
+    if (!block || !build || !std::filesystem::exists(stream)) {
+      std::printf("  skipped real bytecode of %s: not prepared\n", key);
+      continue;
+    }
+    std::ifstream in(stream, std::ios::binary);
+    in.seekg(std::streamoff(block->block + EXIT_GAME_BLOCK_HEADER));
+    std::vector<uint8_t> compressed(block->zsize);
+    in.read(reinterpret_cast<char*>(compressed.data()), std::streamsize(compressed.size()));
+    std::vector<uint8_t> data(block->dsize);
+    uLongf size = block->dsize;
+    CHECK(uncompress(data.data(), &size, compressed.data(), uLong(compressed.size())) == Z_OK && size == block->dsize);
+    const std::vector<uint8_t> original = data;
+    const char* why = "";
+    CHECK(script_sites_verify(data.data(), data.size(), build, SCRIPT_AIM_BIT, &why) == SCRIPT_AIM_BIT);
+    CHECK(script_sites_apply(data.data(), data.size(), build, SCRIPT_AIM_BIT) == SCRIPT_AIM_BIT);
+    // One byte, already in the block the game loads: nothing waits for another trap to run.
+    size_t changed = 0;
+    for (size_t i = 0; i < data.size(); ++i) changed += data[i] != original[i];
+    CHECK(changed == 1 && script_traps_deferred() == 0);
+    script_traps_reset();
+  }
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   script_resolver_set_verified(1);
+  if (argc > 1 && std::strcmp(argv[1], "--aim") == 0) {
+    TestMouseAimPosition();
+    TestMouseAimRealSite();
+    std::printf("mouse aiming position: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+  }
   if (argc > 1 && std::strcmp(argv[1], "--stealth") == 0) {
     TestStealth();
     std::printf("stealth: %d checks, %d failures\n", g_checks, g_failures);
@@ -6888,6 +7011,8 @@ int main(int argc, char** argv) {
   TestHandlerDamage();
   RunCoop();
   RunNoClip();
+  TestMouseAimPosition();
+  TestMouseAimRealSite();
   TestTableStub();
   TestRealBytecode();
   TestInvasionSiteTables();
@@ -6914,6 +7039,7 @@ int main(int argc, char** argv) {
   TestHostingVisibilityChoices();
   TestHostingInvasionChoices();
   TestHostingInGameChanges();
+  TestHostingSquadOfThePort();
   TestHostingStackGuards();
   TestRealHostingSites();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);

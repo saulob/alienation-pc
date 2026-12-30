@@ -113,6 +113,21 @@ with isolated_temp_directory(ROOT, 'tree-snapshot-tests') as fixture:
         (work / 'z.txt').write_bytes(b'z')
         (work / 'a.txt').write_bytes(b'a')
         check(list(tree.snapshot(work)['files']) == ['a.txt', 'tracked.txt', 'z.txt'], 'ordering')
+        def run_tool(*arguments):
+            return subprocess.run([sys.executable, '-I', '-B', str(ROOT / 'tools' / 'tree_snapshot.py'), *map(str, arguments)],
+                                  env=env, check=False, capture_output=True, text=True)
+        first, second, third = (fixture / f'{name}.json' for name in ('first', 'second', 'third'))
+        check(run_tool('snapshot', work, first).returncode == 0, 'snapshot alone')
+        same = run_tool('snapshot', work, second, first, 'suite B')
+        check(same.returncode == 0 and not same.stdout.strip() and second.is_file(), 'snapshot with nothing changed')
+        (work / 'left.txt').write_text('x', encoding='utf-8')
+        changed = run_tool('snapshot', work, third, second, 'suite B')
+        check(changed.returncode == 1 and changed.stdout.splitlines() ==
+              ['working tree changed during suite B:', 'added: left.txt'], 'snapshot with a change')
+        apart = run_tool('compare', second, third, 'suite B')
+        check((apart.returncode, apart.stdout) == (changed.returncode, changed.stdout), 'and as two calls say it')
+        check(run_tool('snapshot', work, third, fixture / 'missing.json', 'suite B').returncode == 2, 'a lost earlier snapshot is an error')
+        (work / 'left.txt').unlink()
         empty = work / 'empty-residue'
         empty.mkdir()
         with_empty = tree.snapshot(work)

@@ -1,0 +1,27 @@
+diff --git a/include/trg/layout.h b/include/trg/layout.h
+--- a/include/trg/layout.h
++++ b/include/trg/layout.h
+@@ -102,8 +102,9 @@
+   return std::clamp(scroll, 0.0f, SidebarScrollMax(pages, row, body_height));
+ }
+ 
++// At most this part of the row, so that labels stay readable in a window as narrow as a small display at a high scale.
+ inline float ControlColumnWidth(float row_width, float scale) {
+-  return std::clamp(row_width * 0.34f, 280.0f * scale, 360.0f * scale);
++  return std::min(std::clamp(row_width * 0.34f, 280.0f * scale, 360.0f * scale), row_width * 0.6f);
+ }
+ 
+ // A whole number of pixels, so that lines stay crisp at any display scale.
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -370,7 +370,9 @@
+     ImGui::PushFont(fonts().semibold, label_size);
+     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, layout::kLabelGap * scale_));
+     ImGui::PushStyleColor(ImGuiCol_Text, label_color ? *label_color : theme().text);
++    ImGui::PushTextWrapPos(0.0f);
+     ImGui::TextUnformatted(T(label));
++    ImGui::PopTextWrapPos();
+     ImGui::PopStyleColor();
+     ImGui::PopStyleVar();
+     ImGui::PopFont();

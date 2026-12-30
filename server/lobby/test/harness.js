@@ -4,25 +4,25 @@ import { LocalConn, LocalHost, sqliteStore } from '../local/host.js';
 
 let accounts = 0;
 
-export function makeLobby({ local = false, rankingPolicy, log = (text) => { throw new Error(text); } } = {}) {
-  const clock = { now: 1_700_000_000_000 };
+export function makeLobby({ local = false, rankingPolicy, now = 1_700_000_000_000, log = (text) => { throw new Error(text); } } = {}) {
+  const clock = { now };
   const host = new LocalHost(sqliteStore(), { now: () => clock.now, log });
-  const lobby = new Lobby(host, { local, rankingPolicy });
-  return {
-    lobby,
+  const env = {
+    lobby: new Lobby(host, { local, rankingPolicy }),
     host,
     clock,
     advance(ms) {
       clock.now += ms;
       if (host.alarmAt !== null && host.alarmAt <= clock.now) {
         host.alarmAt = null;
-        lobby.alarm();
+        env.lobby.alarm();
       }
     },
     connect(ip = '203.0.113.7', country) {
-      return new Client(lobby, host, ip, country);
+      return new Client(env.lobby, host, ip, country);
     },
   };
+  return env;
 }
 
 export class Client {

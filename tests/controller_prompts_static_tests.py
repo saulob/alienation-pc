@@ -103,6 +103,13 @@ for old in ("SHARE", "OPTIONS", "TOUCHPAD"):
 for label in ("Throw Grenade", "Switch Grenade", "Switch Weapon", "Interaction", "Melee", "Shoot"):
     check(label in generator, f"the labeled controller art lost the action {label}")
 
+# The game shoots with R2, hits with R1, throws grenades with L2 and rushes with L1 (aln-mouse-input-tests asks its code).
+labels = generator.split("LABELS = {", 1)[1].split("\n}\n", 1)[0]
+for button, action in (("lt", '"Throw Grenade"'), ("rt", '"Shoot"'), ("rb", '"Melee"')):
+    check(labels.count(f'"{button}": [{action}') == 3, f"the help images give {button.upper()} another action")
+check(all("Rush" in line or "Warp" in line for line in labels.splitlines() if '"lb":' in line),
+      "the help images give LB another action")
+
 check("tutorial_lineart" in generator and "LINEART_CONTROLLER" in generator,
       "the tutorial line art is not part of the generation")
 check("LINEART_CONTROLLER" in generator and "xbox-series-lineart" in generator,

@@ -42,6 +42,7 @@ void Record(Event event, u64 a = 0, u64 b = 0, u64 c = 0, u64 d = 0) noexcept;
 // Shaders recorded into the draw submission being built. A pipeline notes itself once per
 // generation; a draw-timeline SetSubmittedTick keeps the set under that tick and starts a new one.
 u64 ShaderGeneration() noexcept;
+// Compute: `second` is the revision of the shader's cached SPIR-V name, 0 for none, and `third` its LaneMasks.
 void NoteShaders(PipelineKind kind, u64 first, u64 second = 0, u64 third = 0) noexcept;
 // A shader of the submission being built that reads guest memory through raw device addresses
 // (the BDA page table): the only reads robustness does not bound.
@@ -113,8 +114,9 @@ void SetPendingWork(u64 pending_operations, u64 queued_record_chunks) noexcept;
 // changes were takeovers by the GPU command thread with the draw pipeline idle.
 void SetRecordingOwner(u32 owner, u64 changes, u64 takeovers) noexcept;
 void SetLastGraphics(u64 vs, u64 gs, u64 ps) noexcept;
-// Also kept in order with the submission being built: its newest 32 dispatches are traced.
-// `groups` is PackGroups(x, y, z), or IndirectGroups.
+// Also kept in order with the submission being built, up to its newest DispatchesPerSet.
+// `groups` is PackGroups(x, y, z), or PackIndirect(guest address of the arguments).
+inline constexpr u32 DispatchesPerSet = 128;
 void SetLastDispatch(u64 cs, u64 groups) noexcept;
 // Where the command being replayed into the command buffer was recorded; null when idle.
 void SetReplaySite(const char* file, u32 line) noexcept;
@@ -145,6 +147,11 @@ constexpr u64 PackGroups(u32 x, u32 y, u32 z) noexcept {
 
 // An indirect dispatch: its group counts live in a GPU buffer, unknown when it is recorded.
 constexpr u64 IndirectGroups = 1ull << 63;
+constexpr u64 IndirectAddressMask = (1ull << 48) - 1;
+
+constexpr u64 PackIndirect(u64 guest_address) noexcept {
+    return IndirectGroups | (guest_address & IndirectAddressMask);
+}
 
 // CopyLayersCoerced arguments: a[0] and a[1] are PackCopySide of the source and destination, with
 // the copy kind and copied layers in a[0]'s high bits and the destination's prior layout in a[1]'s;

@@ -10,8 +10,9 @@
 #ifdef _WIN32
 #include <io.h>
 #else
-#include <errno.h>
 #include <unistd.h>
+
+#include "interrupted.h"
 #endif
 
 /* Longer lines are cut to ALN_LOG_LINE_MAX - 1 bytes, newline included. */
@@ -25,12 +26,16 @@ static inline void aln_log_write(FILE *stream, const char *data, size_t size) {
     const int fd = fileno(stream);
 #endif
     if (fd < 0) return;
+#ifndef _WIN32
+    int interruptions = 0;
+#endif
     while (size > 0) {
 #ifdef _WIN32
         const int written = _write(fd, data, (unsigned)size);
 #else
         const ssize_t written = write(fd, data, size);
-        if (written < 0 && errno == EINTR) continue;
+        if (written < 0 && interrupted_again(&interruptions)) continue;
+        interruptions = 0;
 #endif
         if (written <= 0) return;
         data += written;

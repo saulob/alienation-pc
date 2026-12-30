@@ -122,6 +122,22 @@ void TestDataRootValidation(const fs::path& scratch) {
     CHECK(!ec && refused(scratch / "link-to-release", "program's folder"));
     if (!ec) CHECK(fs::remove(scratch / "link-to-release"));
 #endif
+
+    // Issue #27: a folder named through a link above it is used by its physical path, which the installer accepts.
+    const fs::path linked = scratch / "linked-home";
+#ifdef _WIN32
+    CHECK(CreateJunction(linked, release));
+#else
+    fs::create_directory_symlink(release, linked, ec);
+    CHECK(!ec);
+#endif
+    found = RecompLauncherDataOf("1", linked / "recompdata", release);
+    CHECK(found.requested && found.error.empty() && found.root == data);
+#ifdef _WIN32
+    CHECK(RemoveDirectoryW(linked.c_str()));
+#else
+    CHECK(fs::remove(linked));
+#endif
 }
 
 void TestResolvedFolders(const fs::path& scratch) {
@@ -353,7 +369,7 @@ void TestPrepare(const fs::path& scratch) {
     WriteSfoOnlyPackage(copies / "base.pkg", FinishedSfo(base));
     CHECK(rejected({copies / "update.pkg", {}}, kPrepareRejected, "Game not installed: This is an update package"));
     CHECK(rejected({copies / "garbage.pkg", {}}, kPrepareRejected, "Game not installed: Not a PS4 package"));
-    CHECK(rejected({copies / "absent.pkg", {}}, kPrepareRejected, "Game not installed: Not a PS4 package"));
+    CHECK(rejected({copies / "absent.pkg", {}}, kPrepareRejected, "Game not installed: Package or folder not found"));
     CHECK(rejected({copies / "not-a-game", {}}, kPrepareRejected, "Game not installed: Not a game folder"));
     CHECK(rejected({copies / "usa.pkg", {}}, kPrepareRejected, "Game not installed: Wrong game"));
     // A supported title ID with an unknown executable is never accepted.
@@ -562,18 +578,21 @@ void TestFrameRateInterpretation(const fs::path& scratch) {
 
 } // namespace
 
-int main() {
+// --issue27 runs what issue #27 touches: the data folder and the setup step.
+int main(int argc, char** argv) {
     std::srand(unsigned(std::random_device{}()));
     const TestTempDir fixture("aln-recomplauncher");
     const auto& scratch = fixture.path;
     TestDataRootValidation(scratch);
     TestResolvedFolders(scratch);
-    TestUpdaterOwnership();
     TestPrepareArguments(scratch);
     TestPrepare(scratch);
-    TestManifestSettings();
-    TestSettingsRoundTrip(scratch);
-    TestFrameRateInterpretation(scratch);
+    if (argc < 2 || std::string_view(argv[1]) != "--issue27") {
+        TestUpdaterOwnership();
+        TestManifestSettings();
+        TestSettingsRoundTrip(scratch);
+        TestFrameRateInterpretation(scratch);
+    }
     ClearEnvironment();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     std::printf("%s\n", g_failures ? "FAILED" : "RecompLauncher tests passed");

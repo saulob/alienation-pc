@@ -156,6 +156,7 @@ const char* RecordOutcome(const net::Json& answer) {
     const net::Json& result = answer["result"];
     if (answer["status"].as_string() != "ok" || !result.is_object()) return "";
     if (result["recorded"].as_bool()) return "stored";
+    if (result["excluded"].as_bool() && !result["reason"].is_null()) return "not stored: the mission did not begin after the character's recovery";
     if (result["excluded"].as_bool()) return "not stored: this character is excluded from the boards";
     if (!result["encounter"].is_null() && !result["encounter"].as_bool())
         return "not stored: the online service admitted no invasion of this side";

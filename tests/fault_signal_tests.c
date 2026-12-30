@@ -18,7 +18,8 @@
 #include <unistd.h>
 
 static int failures;
-#define CHECK(condition) do { if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
+static int checks;
+#define CHECK(condition) do { ++checks; if (!(condition)) { printf("FAILED: %s (line %d)\n", #condition, __LINE__); ++failures; } } while (0)
 
 static const char *mode = "";
 static char *volatile guarded_page;
@@ -320,6 +321,6 @@ int main(int argc, char **argv) {
     } else {
         printf("note: core_pattern \"%s\" writes outside the test folder; the core file itself was not checked\n", pattern);
     }
-    if (!failures) puts("fault signal tests passed");
+    printf("fault signal tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

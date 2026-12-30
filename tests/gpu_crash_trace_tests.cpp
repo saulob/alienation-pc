@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -21,11 +22,15 @@
 #include "common/assert.h"
 #include "common/gpu_address_map.h"
 #include "common/gpu_trace.h"
+#include "common/lane_masks.h"
+#include "common/thread.h"
 #include "log_line.h"
 #include "test_child_process.h"
 #include "shader_recompiler/backend/spirv/geometry_output.h"
+#include "video_core/pipeline_cache_policy.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
+#include "video_core/renderer_vulkan/vk_spirv_revision.h"
 #include "video_core/texture_cache/image.h"
 
 extern "C" void alngpu_set_fatal_stop(void (*stop)(const char* what, int status));
@@ -129,8 +134,90 @@ size_t Count(const std::string& text, const std::string& needle) {
     return count;
 }
 
+std::string NameOfThread(u32 tid) {
+    char name[64];
+    std::memset(name, 'x', sizeof(name));
+    Common::GpuTrace::ThreadName(tid, name, sizeof(name));
+    return {name, strnlen(name, sizeof(name))};
+}
+
+// A thread that names itself and stays until it is told to end.
+class NamedThread {
+public:
+    explicit NamedThread(const char* name)
+        : thread{[this, name] {
+              Common::SetCurrentThreadName(name);
+              started.set_value(Common::GpuTrace::CurrentThreadId());
+              ending.get_future().wait();
+          }},
+          tid{started.get_future().get()} {}
+    ~NamedThread() {
+        if (!ended) {
+            End();
+        }
+        thread.join();
+    }
+    u32 Id() const {
+        return tid;
+    }
+    void End() {
+        ended = true;
+        ending.set_value();
+    }
+
+private:
+    std::promise<u32> started;
+    std::promise<void> ending;
+    std::thread thread;
+    u32 tid;
+    bool ended{};
+};
+
+void ThreadsAreNamed() {
+    using namespace Common::GpuTrace;
+    std::string own;
+    std::thread{[&own] {
+        Common::SetCurrentThreadName("aln:TraceOwn");
+        own = NameOfThread(CurrentThreadId());
+    }}.join();
+    CHECK(own == "aln:TraceOwn");
+
+    NamedThread other{"aln:TraceOther"};
+    CHECK(other.Id() != CurrentThreadId());
+    CHECK(NameOfThread(other.Id()) == "aln:TraceOther");
+    char cut[8];
+    std::memset(cut, 'x', sizeof(cut));
+    ThreadName(other.Id(), cut, 4);
+    CHECK(std::memchr(cut, '\0', 4) != nullptr && cut[4] == 'x');
+
+    NamedThread nameless{""};
+    CHECK(NameOfThread(nameless.Id()) == "unnamed");
+    CHECK(NameOfThread(0) == "unnamed");
+    CHECK(NameOfThread(0xFFFFFFF0u) == "unnamed");
+
+    u32 ended = 0;
+    for (int i = 0; i < 32; ++i) {
+        NamedThread brief{"aln:TraceBrief"};
+        ended = brief.Id();
+        CHECK(NameOfThread(ended) == "aln:TraceBrief");
+        brief.End();
+        for (int lookup = 0; lookup < 16; ++lookup) {
+            const std::string name = NameOfThread(ended);
+            CHECK(!name.empty() && name.size() < 64);
+        }
+    }
+    // A joined thread can stay listed for a moment.
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (NameOfThread(ended) == "aln:TraceBrief" && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    CHECK(NameOfThread(ended) != "aln:TraceBrief");
+    CHECK(NameOfThread(other.Id()) == "aln:TraceOther");
+}
+
 void TraceIsBoundedAndPrintedOnce(const char* path) {
     using namespace Common::GpuTrace;
+    Common::SetCurrentThreadName("aln:TraceTest");
     SetDeviceIdentity("Test GPU (driver 1.0, Vulkan 1.3)");
     SetLayerSummary("requested none; implicit VK_LAYER_TEST (test.dll, loaded)");
     Record(Event::ShaderCompile, 0x73f13959, Tag("gs"), 0);
@@ -139,7 +226,7 @@ void TraceIsBoundedAndPrintedOnce(const char* path) {
         Record(Event::Submit, tick, 1, tick - 1, 0);
     }
     Record(Event::RenderingMismatch, 1);
-    Record(Event::NonUniformSubgroupOp, 0x1234, Tag("Ballot"));
+    Record(Event::NonUniformSubgroupOp, 0x1234, Tag("Ballot"), u64(Common::LaneMasks::Divergent), 64 | (32ull << 32));
     Record(Event::AllocationFallback, 1920, 1080, u64(Fallback::ImageInSystemMemory));
     Record(Event::AllocationFallback, 128ull << 20, Tag("Stream"), u64(Fallback::BufferOverBudget));
     Record(Event::AllocationFallback, 96ull << 20, 0, u64(Fallback::SparseBackingRecovered), 3 | (1ull << 32));
@@ -170,7 +257,7 @@ void TraceIsBoundedAndPrintedOnce(const char* path) {
     SetSubmittedTick(Timeline::SparseBind, 213);
     NoteShaders(PipelineKind::Compute, 0x03813bb4);
     // Issue #10: every compute shader of an unfinished submission is named, graphics pipelines are capped
-    // and the newest 32 dispatches keep their order and group counts.
+    // and the dispatches keep their order and group counts.
     for (u64 i = 0; i < 20; ++i) {
         NoteShaders(PipelineKind::Graphics, 0x2000 + i, 0, 0x5000);
     }
@@ -246,7 +333,8 @@ void TraceIsBoundedAndPrintedOnce(const char* path) {
     CHECK(text.find("Vulkan dispatch vkQueueSubmit test.dll, vkCmdDraw driver.dll") != std::string::npos);
     CHECK(text.find("3 operations waited for GPU ticks, 2 recorded chunks were queued") != std::string::npos);
     CHECK(text.find("unpaired dynamic rendering (kind 1), corrected") != std::string::npos);
-    CHECK(text.find("shader 0x0000000000001234: Ballot in non-uniform control flow") != std::string::npos);
+    CHECK(text.find("shader 0x0000000000001234: Ballot INCOMPLETE in non-uniform control flow, 64 threads on 32-lane "
+                    "subgroups") != std::string::npos);
     CHECK(text.find("image 1920x1080 allocated in system memory") != std::string::npos);
     CHECK(text.find("Stream buffer of 128 MiB allocated over the memory budget") != std::string::npos);
     CHECK(text.find("buffer arena backing of 98304 KiB placed after device memory was full: 3 piece(s), memory type 0, after waiting for the GPU") != std::string::npos);
@@ -261,11 +349,11 @@ void TraceIsBoundedAndPrintedOnce(const char* path) {
     CHECK(text.find("vs 0x0000200e gs 0000000000 ps 0x00005000\n") != std::string::npos);
     CHECK(text.find("vs 0x0000200f") == std::string::npos);
     CHECK(text.find("and 5 more graphics pipelines\n") != std::string::npos);
-    CHECK(text.find("dispatches 9..40 of 40 (oldest first):\n"
-                    "GPU trace:     cs 0x00003008 9x2x1 cs 0x00003009 10x2x1 cs 0x0000300a 11x2x1 cs 0x0000300b "
-                    "12x2x1\n") != std::string::npos);
+    CHECK(text.find("dispatches 1..40 of 40 (oldest first):\n"
+                    "GPU trace:     cs 0x00003000 1x2x1 cs 0x00003001 2x2x1 cs 0x00003002 3x2x1 cs 0x00003003 "
+                    "4x2x1\n") != std::string::npos);
     CHECK(text.find("cs 0x00003027 40x2x1\n") != std::string::npos);
-    CHECK(text.find("cs 0x00003007 ") == std::string::npos);
+    CHECK(text.find("GPU trace:   of these ") == std::string::npos);
     CHECK(text.find("tick 34966 was not completed") == std::string::npos);
     CHECK(text.find("0x8c0c9537") == std::string::npos);
     CHECK(text.find("300 pipelines recorded since the last submission\n"
@@ -284,9 +372,9 @@ void TraceIsBoundedAndPrintedOnce(const char* path) {
     CHECK(Count(text, "GPU trace:   cs ") <= 32 * 5);
     CHECK(text.find("recorded while thread 7 owns recording, at vk_rasterizer.cpp:99") !=
           std::string::npos);
-    CHECK(text.find("GPU trace: thread " + std::to_string(CurrentThreadId()) + " is ") !=
+    CHECK(text.find("GPU trace: thread " + std::to_string(CurrentThreadId()) + " is aln:TraceTest\n") !=
           std::string::npos);
-    CHECK(text.find("detected on thread " + std::to_string(CurrentThreadId()) + " (") !=
+    CHECK(text.find("detected on thread " + std::to_string(CurrentThreadId()) + " (aln:TraceTest)") !=
           std::string::npos);
     // ALN-PJ28VW: of the 500 draw submits in the ring, the newest 48 events are printed in full (11 are not submits).
     CHECK(Count(text, " submit tick ") == 37);
@@ -1343,6 +1431,8 @@ void TraceLinesStayWhole(const char* self, const std::string& path) {
           std::string::npos);
     CHECK(text.find("\nGPU trace:     cs 0x00000002 0x0x0 cs 0xf05de2d5 64x1x1 cs 0x31f41dfe indirect\n") !=
           std::string::npos);
+    CHECK(text.find("GPU trace:   of these 3: 1 indirect (group counts unknown to the CPU), 0 after a barrier (*); "
+                    "0 older omitted\n") != std::string::npos);
     CHECK(text.find("dispatch cs 0x31f41dfe groups indirect\n") != std::string::npos);
     CHECK(text.find("first use of compute pipeline cs 0x31f41dfe, groups indirect\n") != std::string::npos);
 }
@@ -1413,10 +1503,134 @@ void ModuleLabels() {
 #endif
 }
 
+// The report names, and the store looks up, SPIR-V by the revision of the passes that may have changed it.
+void SpirvRevisionsTellTranslationsApart() {
+    using PipelineCachePolicy::ShaderBinaryName;
+    using Vulkan::SpirvRevision;
+    const auto shader = [](HwStage stage, bool gds, bool wave64) {
+        Info info{};
+        info.hw_stage = stage;
+        info.buffers.push_back(BufferResource{.buffer_type = gds ? BufferType::GdsBuffer : BufferType::Guest});
+        info.wave64_fallback_ballot = wave64;
+        return info;
+    };
+    CHECK(SpirvRevision(shader(HwStage::Compute, false, false)) == 0);
+    CHECK(SpirvRevision(shader(HwStage::Compute, true, false)) == 7);
+    CHECK(SpirvRevision(shader(HwStage::Compute, false, true)) == 107);
+    CHECK(SpirvRevision(shader(HwStage::Compute, true, true)) == 114);
+    for (const HwStage graphics : {HwStage::Vertex, HwStage::Geometry, HwStage::Fragment}) {
+        CHECK(SpirvRevision(shader(graphics, true, false)) == 0);
+        CHECK(SpirvRevision(shader(graphics, true, true)) == 0);
+    }
+
+    // A stored entry keeps the wave64 revision it was saved with.
+    Info stored = shader(HwStage::Compute, true, true);
+    stored.cached_wave64_revision = 0;
+    CHECK(SpirvRevision(stored) == 7);
+    stored.cached_wave64_revision = 107;
+    CHECK(SpirvRevision(stored) == 114);
+
+    // Of a translated shader the store keeps InfoPersistent and the wave64 revision, not the wave64 flags.
+    for (const bool gds : {false, true}) {
+        for (const bool wave64 : {false, true}) {
+            const Info fresh = shader(HwStage::Compute, gds, wave64);
+            Info restored{};
+            static_cast<InfoPersistent&>(restored) = fresh;
+            restored.cached_wave64_revision = Optimization::Wave64BinaryRevision(fresh);
+            CHECK(SpirvRevision(restored) == SpirvRevision(fresh));
+            restored.cached_wave64_revision.reset();
+            CHECK((SpirvRevision(restored) == SpirvRevision(fresh)) == !wave64);
+            for (const u32 lowering : {100u, 104u, 105u, 106u}) {
+                restored.cached_wave64_revision = lowering;
+                CHECK(SpirvRevision(restored) != SpirvRevision(fresh));
+            }
+        }
+    }
+
+    // What 0.1.0 to 0.3.0 and the builds after it stored for a shader with GDS appends, with and without the wave64
+    // lowering: issue #26's shader, the seven whose loops revision 5 changed, the one of revision 6 and
+    // the four of revision 7 with their hashes in the European 1.00.
+    for (const u32 hash : {0x2d04be9fu, 0x75b5dfe2u, 0x00ef4d71u, 0x5c7533eeu, 0x878fd566u, 0x262174e9u, 0x71a55369u,
+                           0xde5cc361u, 0x8c0c9537u, 0x898d5278u, 0xe8ebd68fu, 0xc6ca9ba2u, 0x1d92192bu, 0x5a5761c1u,
+                           0xb1331f67u, 0x6bd822e2u, 0x4b2a26eeu}) {
+        for (const size_t permutation : {size_t{0}, size_t{1}}) {
+            for (const u32 earlier : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 104u, 106u, 109u, 110u, 111u, 112u, 113u}) {
+                for (const bool wave64 : {false, true}) {
+                    CHECK(ShaderBinaryName(hash, permutation, SpirvRevision(shader(HwStage::Compute, true, wave64))) !=
+                          ShaderBinaryName(hash, permutation, earlier));
+                }
+            }
+        }
+    }
+
+    // Shaders the passes leave alone keep the names 0.3.0 gave them.
+    CHECK(ShaderBinaryName(0xe89ed7bb, 0, SpirvRevision(shader(HwStage::Compute, false, false))) ==
+          "0x00000000e89ed7bb_0");
+    CHECK(ShaderBinaryName(0xe89ed7bb, 0, SpirvRevision(shader(HwStage::Compute, false, true))) ==
+          "0x00000000e89ed7bb_0_r107");
+    CHECK(ShaderBinaryName(0xe89ed7bb, 0, SpirvRevision(shader(HwStage::Fragment, false, false))) ==
+          "0x00000000e89ed7bb_0");
+}
+
+// A shader some lanes of which read an incomplete mask is named with every submission it is pending in, however long ago
+// it was translated or restored from the cache; one with whole or unread masks is not.
+int LaneMasksChild(const std::string& path) {
+    using namespace Common::GpuTrace;
+    if (!std::freopen(path.c_str(), "w", stderr)) {
+        return 2;
+    }
+    SetDeviceIdentity("Test GPU (driver 1.0, Vulkan 1.3)");
+    for (u32 i = 0; i < 7; ++i) {
+        NoteShaders(PipelineKind::Compute, 0xA0000000ull + i, 112, i);
+    }
+    SetSubmittedTick(Timeline::Draw, 41);
+    NoteShaders(PipelineKind::Compute, 0xB0000000ull, 112, u64(Common::LaneMasks::Divergent));
+    SetSubmittedTick(Timeline::Draw, 42);
+    SetCompletedTick(Timeline::Draw, 40);
+    VulkanFailure("semwait", -4, 42);
+    std::fflush(stderr);
+    return 0;
+}
+
+void IncompleteMasksAreNamed(const char* self, const std::string& path) {
+    CHECK(RunTestChild(self, "--lane-masks-child", path) == 0);
+    const std::string text = ReadFile(path.c_str());
+    CHECK(Count(text, ": 64-lane masks ") == 4);
+    CHECK(text.find("cs 0xa0000004: 64-lane masks INCOMPLETE in non-uniform control flow") != std::string::npos);
+    CHECK(text.find("cs 0xa0000005: 64-lane masks INCOMPLETE without shared memory left") != std::string::npos);
+    CHECK(text.find("cs 0xa0000006: 64-lane masks INCOMPLETE on this subgroup width") != std::string::npos);
+    CHECK(text.find("cs 0xb0000000: 64-lane masks INCOMPLETE in non-uniform control flow") != std::string::npos);
+}
+
+int LaneMaskTests(const char* self) {
+    const TestTempDir fixture("aln-gpu-crash-trace");
+    SpirvRevisionsTellTranslationsApart();
+    IncompleteMasksAreNamed(self, (fixture.path / "lane_masks.txt").string());
+    std::printf("%d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
+
+// The part tools/test.ps1 -Issue 26 runs: what a device lost report says about unfinished submissions.
+int UnfinishedSubmissionTests(const char* self) {
+    SpirvRevisionsTellTranslationsApart();
+    ThreadsAreNamed();
+    const TestTempDir fixture("aln-gpu-crash-trace");
+    const auto output = [&](const char* leaf) { return (fixture.path / leaf).string(); };
+    TimelinesStaySeparate(self, output("timeline.txt"));
+    TraceLinesStayWhole(self, output("lines.txt"));
+    ReportShapeIsTimedAndBounded(self, output("report_shape.txt"));
+    EarliestUnfinishedSubmissionIsPreserved(self, output("earliest.txt"));
+    TraceIsBoundedAndPrintedOnce(output("trace.txt").c_str());
+    std::printf("%d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     constexpr auto prefix = "aln-gpu-crash-trace-";
+    if (argc == 2 && std::string{argv[1]} == "--issue26") return UnfinishedSubmissionTests(argv[0]);
+    if (argc == 2 && std::string{argv[1]} == "--wave64-ballot") return LaneMaskTests(argv[0]);
     if (argc > 1) {
         if (argc != 3 || !ValidTestChildOutput(argv[2], prefix)) return 2;
         const std::string mode = argv[1], path = argv[2];
@@ -1427,10 +1641,13 @@ int main(int argc, char** argv) {
         if (mode == "--earliest-submission-child") return EarliestSubmissionChild(path);
         if (mode == "--report-transition-child") return ReportTransitionChild(path);
         if (mode == "--copy-event-child") return CopyEventChild(path);
+        if (mode == "--lane-masks-child") return LaneMasksChild(path);
         return 2;
     }
     const TestTempDir fixture("aln-gpu-crash-trace");
     const auto output = [&](const char* leaf) { return (fixture.path / leaf).string(); };
+    SpirvRevisionsTellTranslationsApart();
+    ThreadsAreNamed();
     FaultAddressesArePlaced();
     AddressMapStaysBoundedUnderConcurrency();
     InstrumentationCost();
@@ -1460,6 +1677,7 @@ int main(int argc, char** argv) {
     TraceLinesStayWhole(argv[0], output("lines.txt"));
     ReportShapeIsTimedAndBounded(argv[0], output("report_shape.txt"));
     EarliestUnfinishedSubmissionIsPreserved(argv[0], output("earliest.txt"));
+    IncompleteMasksAreNamed(argv[0], output("lane_masks.txt"));
     SubgroupSummaries();
     LogLineFormatting(output("format.txt"));
     LayersFromTheEnvironment();

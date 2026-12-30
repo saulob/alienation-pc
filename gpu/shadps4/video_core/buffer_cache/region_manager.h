@@ -42,6 +42,7 @@ public:
         gpu.Clear();
         writeable.Fill();
         readable.Fill();
+        landed.Clear();
     }
     explicit RegionManager() = default;
 
@@ -95,6 +96,7 @@ public:
         RegionBits& bits = GetRegionBits<type>();
         if constexpr (type == Type::CPU && enable) {
             CountWriteFaults(start_page, end_page);
+            landed.UnsetRange(start_page, end_page);
         }
         if constexpr (enable) {
             bits.SetRange(start_page, end_page);
@@ -123,7 +125,22 @@ public:
             return;
         }
         cpu |= add;
+        landed &= ~add;
         UpdateProtection<false, false>();
+    }
+
+    /// aln: guest memory got the pages' GPU data before the guest asked for it (ReadbackAhead).
+    void MarkLanded(u64 addr, u64 size) noexcept {
+        ChangeRegionState<Type::GPU, false>(addr, size);
+        const size_t offset = addr - cpu_addr;
+        const size_t end_page = Common::DivCeil(offset + size, TRACKER_BYTES_PER_PAGE);
+        landed.SetRange(offset / TRACKER_BYTES_PER_PAGE, end_page);
+    }
+
+    /// aln: whether a guest write to the range found a page that MarkLanded left clean.
+    [[nodiscard]] bool HasLanded(u64 offset, u64 size) const noexcept {
+        return landed.AnyInRange(offset / TRACKER_BYTES_PER_PAGE,
+                                 Common::DivCeil(offset + size, TRACKER_BYTES_PER_PAGE));
     }
 
     /**
@@ -230,6 +247,7 @@ private:
     RegionBits gpu;
     RegionBits writeable;
     RegionBits readable;
+    RegionBits landed; ///< clean since MarkLanded
 };
 
 } // namespace VideoCore

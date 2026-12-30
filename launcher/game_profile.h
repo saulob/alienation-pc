@@ -34,6 +34,12 @@ struct PackageAlias {
     const char* sfo_version;
 };
 
+// A file of an installed game, by its name in the game folder.
+struct KnownFile {
+    const char* name;
+    uint64_t size;
+};
+
 struct GameBuild {
     const char* title_id;
     const char* content_id;
@@ -47,6 +53,7 @@ struct GameBuild {
     std::span<const AlnResolutionSite> resolution_sites; // empty until verified in this build's executable
     const AlnFrameRatePatch* frame_rate;                 // the verified engine_set_fps binding
     std::span<const PackageAlias> package_aliases = {};
+    std::span<const std::span<const KnownFile>> known_files = {}; // a name may be there with several sizes
 };
 
 // "CUSA00062 1.06 · EUR": the build and its region, as the launcher shows them.

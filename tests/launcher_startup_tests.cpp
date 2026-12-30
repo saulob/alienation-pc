@@ -363,6 +363,12 @@ void TestRendererOption() {
     CHECK((game == std::vector<std::string>{"boot.bin", "--user", "u", "--strict-imports", "--aln-game", "--log",
                                             "logs/alienation_042.log"}));
     CHECK((GameProcessArguments({"--launcher-renderer", "direct3d11"}, "") == std::vector<std::string>{"--aln-game"}));
+    // A game installation that failed in the launcher keeps the log detailed in the game's own process too.
+    CHECK((GameProcessArguments({"--user", "u"}, "a.log", true) ==
+           std::vector<std::string>{"--user", "u", "--aln-game", "--log", "a.log", "--aln-detailed-log"}));
+    const std::string game_start = ReadAll(std::filesystem::path(ALN_SOURCE_DIR) / "src" / "loader.c");
+    CHECK(Contains(game_start, std::string{"!strcmp(argv[i], \""} + aln::kDetailedLogArgument + "\")) detailed_log = 1;"));
+    CHECK(Contains(game_start, "runtime_log_set_detailed(aln_detailed_logging(settings_file) || detailed_log);"));
     // An update restart is the same player's start: the recovery mode stays, the launcher is forced as before.
     CHECK((UpdateRestartArguments({"--launcher-renderer", "software", "--aln-skip-launcher"}) ==
            std::vector<std::string>{"--launcher-renderer", "software", "--launcher"}));

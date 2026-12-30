@@ -32,6 +32,7 @@
 extern char** environ;
 #endif
 
+#include "../../src/disk_sync.h"
 #include "updater/sha256.h"
 #include "updater/update_paths.h"
 
@@ -337,6 +338,24 @@ bool WaitForProcess(unsigned long pid, int timeout_ms, std::string& error) {
   return false;
 }
 
+namespace {
+
+int (*g_update_sync)(int) = disk_sync_call;
+
+bool FlushToDisk(const std::filesystem::path& path) {
+  const int descriptor = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (descriptor < 0) {
+    return false;
+  }
+  const bool flushed = disk_sync_with(g_update_sync, descriptor) == 0;
+  close(descriptor);
+  return flushed;
+}
+
+}  // namespace
+
+void SetUpdateSyncForTests(int (*sync)(int)) { g_update_sync = sync ? sync : disk_sync_call; }
+
 bool ApplyAppImageUpdate(const std::filesystem::path& downloaded, const std::filesystem::path& appimage,
                          const std::vector<std::string>& arguments, std::string& error) {
   error.clear();
@@ -388,9 +407,10 @@ bool ApplyAppImageUpdate(const std::filesystem::path& downloaded, const std::fil
     error = "Cannot make the updated AppImage executable.";
     return false;
   }
-  if (const int descriptor = open(temporary.c_str(), O_RDONLY); descriptor >= 0) {
-    fsync(descriptor);
-    close(descriptor);
+  if (!FlushToDisk(temporary)) {
+    std::filesystem::remove(temporary, ec);
+    error = "The updated AppImage could not be written to the disk.";
+    return false;
   }
 
   std::string hash_error;
@@ -421,10 +441,8 @@ bool ApplyAppImageUpdate(const std::filesystem::path& downloaded, const std::fil
   }
 
   const std::filesystem::path folder = appimage.parent_path();
-  if (const int descriptor = open(folder.c_str(), O_RDONLY | O_DIRECTORY); descriptor >= 0) {
-    fsync(descriptor);
-    close(descriptor);
-  }
+  // The new one is in place: without its name on the disk, the previous one stays beside it.
+  const bool name_on_disk = FlushToDisk(folder);
 
   std::string launch_error;
   if (!LaunchApplication(appimage, arguments, folder, launch_error, true)) {
@@ -435,7 +453,9 @@ bool ApplyAppImageUpdate(const std::filesystem::path& downloaded, const std::fil
     }
     return false;
   }
-  std::filesystem::remove(backup, ec);
+  if (name_on_disk) {
+    std::filesystem::remove(backup, ec);
+  }
   return true;
 }
 

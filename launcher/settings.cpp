@@ -17,6 +17,7 @@
 #include "aln_frame_rate.h"
 #include "aln_keys.h"
 #include "aln_launcher.h"
+#include "aln_mouse_binds.h"
 #include "aln_resolution.h"
 #include "game_files.h"
 #include "game_process.h"
@@ -52,6 +53,7 @@ constexpr ManagedSetting kBaseSettings[] = {
     {kSkipIntroKey, "0"},
     {kUnlockUnxAssignmentsEarlyKey, "0"},
     {kAsianMenuButtonsKey, "0"},
+    {kMouseEnabledKey, "0"},
     {kControllerOptionsMenuKey, "l3+r3"},
     {kVisualDiagKeyKey, ALN_VISUAL_DIAG_KEY_DEFAULT},
     {kDetailedLoggingKey, "1"},
@@ -123,6 +125,9 @@ std::span<const ManagedSetting> ManagedSettings() {
             default_names.emplace_back(aln_key_name(action.default_scancode, name, sizeof(name)));
             all.push_back({action.ini_key, default_names.back()});
         }
+        for (int input = 0; input < ALN_MOUSE_INPUTS; ++input) {
+            all.push_back({aln_mouse_input_keys[input], aln_mouse_action_names[aln_mouse_input_defaults[input]]});
+        }
         return all;
     }();
     return settings;
@@ -135,6 +140,9 @@ bool IsValidSetting(std::string_view key, std::string_view value) {
     if (std::any_of(std::begin(aln_key_actions), std::end(aln_key_actions),
                     [&](const AlnKeyInfo& action) { return key == action.ini_key; })) {
         return aln_key_from_name(std::string(value).c_str()) != 0;
+    }
+    if (std::find(std::begin(aln_mouse_input_keys), std::end(aln_mouse_input_keys), key) != std::end(aln_mouse_input_keys)) {
+        return aln_mouse_action_from_name(std::string(value).c_str()) >= 0;
     }
     if (key == kControllerPromptsKey) {
         return AlnParsePromptStyle(std::string(value).c_str(), nullptr) != 0;
@@ -470,7 +478,7 @@ std::string SettingsSummary(const LauncherSettings& settings, const GameBuild* b
     net::OnlineConfig online = ReadOnlineConfig(settings.file());
     net::apply_environment(online);
     line(!online.enabled ? std::string("Online Play off")
-                         : "Online Play on, online protocol " + std::to_string(net::kOnlineProtocolVersion) +
+                         : "Online Play on, online protocol " + std::to_string(net::online_protocol(build ? build->folder : "")) +
                                (online.lobby == net::kDefaultLobbyUrl ? std::string() : ", lobby override " + online.lobby) +
                                ", cheats locked for Online Play");
     line(std::string("Controller prompts ") + AlnPromptStyleLabel(aln_controller_prompts_style(Utf8(settings.file()).c_str())));

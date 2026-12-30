@@ -6,17 +6,17 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
-#include <deque>
 #include <functional>
 
+#include "aln_flip_slots.h"
 #include "aln_frame_pacing.h"
+#include "aln_present.h"
 #include "common/debug.h"
 #include "common/polyfill_thread.h"
 #include "core/libraries/videoout/video_out.h"
 
 #include <condition_variable>
 #include <mutex>
-#include <queue>
 
 namespace VideoCore {
 struct PresentFrame;
@@ -116,7 +116,7 @@ private:
         }
     };
 
-    void Flip(const Request& req);
+    bool Flip(const Request& req, const AlnFlipSlots::Slot& slot); ///< whether the frame is shown
     void DrawBlankFrame(); // Video port out not open
     void DrawLastFrame();  // Used when there is no flip request
     void RepeatLastFrame(); // Frame rate above 60: the last frame again between two flips
@@ -126,21 +126,25 @@ private:
     /// acquire and present block while the GPU is the bottleneck, which delayed the guest's
     /// vblank events on the vblank thread.
     void SwapThread(std::stop_token token);
-    void RunPresenter(std::function<void()> work, bool if_idle = false);
-    bool FlipWaitsForPresenter();
+    /// Without `flip` the work redraws an old frame and runs only when the swap thread is idle.
+    void RunPresenter(std::function<void()> work, VideoCore::PresentFrame* flip = nullptr);
+
+    struct SwapWork {
+        std::function<void()> run;
+        VideoCore::PresentFrame* flip;
+    };
 
     std::mutex swap_mutex;
     std::condition_variable_any swap_cv;
-    std::deque<std::function<void()>> swap_queue;
-    bool swap_busy = false;
+    AlnPresent::SwapQueue<SwapWork> swap_queue;
     std::jthread swap_thread; ///< before present_thread: destroyed after it
 
-    std::mutex mutex;
     VideoOutPort main_port{};
-    std::jthread present_thread;
-    std::queue<Request> requests;
-    AlnFramePacing::FlipFilter flip_filter; ///< present thread only
+    AlnFlipSlots::FlipQueue<Request> flips{AlnFlipSlots::pace};
+    AlnFramePacing::FlipFilter flip_filter; ///< inside flips only: one flip at a time
+    AlnFramePacing::LateFrame late_frame;
     std::atomic<unsigned> repeat_cadence{0};
+    std::jthread present_thread; ///< last: stopped before what it uses
 };
 
 } // namespace Libraries::VideoOut

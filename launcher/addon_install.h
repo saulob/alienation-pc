@@ -89,12 +89,14 @@ struct AddonRemoveResult {
     std::string display_name;
     std::string label;
     std::string detail;
+    std::filesystem::path kept; // where files that were not the package's went, empty without any
     bool ok() const { return status == AddonRemoveStatus::kRemoved; }
 };
 
 struct AddonRemoveAllResult {
     size_t removed = 0;
     size_t failed = 0;
+    size_t kept = 0; // removed add-ons whose folder held files that were not the package's
     bool blocked_by_game = false;
     std::string detail;
     std::vector<std::string> log_lines;

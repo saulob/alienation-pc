@@ -358,7 +358,7 @@ test('released clients: a plain leave, a kick and cooperative play take nothing 
   const joined = mate.call('room.join', { room });
   assert.equal(joined.code, 'ok');
   assert.ok(joined.room.members.every((m) => !('admission' in m)));
-  assert.deepEqual(env.host.sql.all('SELECT DISTINCT admission FROM members'), [{ admission: '' }]);
+  for (const { admission } of env.host.sql.all('SELECT admission FROM members')) assert.deepEqual(Object.keys(JSON.parse(admission)), ['login']);
   mate.drop();
   const back = verified(env, 'Mate', mate);
   assert.equal(back.call('room.resume', { room, member: joined.me }).code, 'ok');
@@ -371,7 +371,7 @@ test('a schema 18 database gains the admission column without touching its seats
   env.host.sql.run('ALTER TABLE members DROP COLUMN admission');
   env.lobby.setMeta('schema', 18);
   const earned = rows(env);
-  assert.equal(new Lobby(env.host).meta('schema'), '19');
+  assert.equal(new Lobby(env.host).meta('schema'), '20');
   assert.equal(seats(env, room).length, 2);
   assert.deepEqual(rows(env), earned);
   // A seat admitted before has no record: a cancel of it changes nothing.

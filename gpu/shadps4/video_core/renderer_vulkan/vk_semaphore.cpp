@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <limits>
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -10,7 +9,7 @@
 
 namespace Vulkan {
 
-constexpr u64 WAIT_TIMEOUT = std::numeric_limits<u64>::max();
+constexpr u64 WAIT_SLICE = Common::DeviceLost::WaitSliceNanoseconds;
 
 Semaphore::Semaphore(const Instance& instance_, Common::GpuTrace::Timeline timeline_)
     : instance{instance_}, timeline{timeline_} {
@@ -56,7 +55,7 @@ void Semaphore::Wait(u64 tick) {
     };
     WaitForTick(
         ticks, Common::DeviceLost::Global(), timeline, tick,
-        [&] { return instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT); },
+        [&] { return instance.GetDevice().waitSemaphores(&wait_info, WAIT_SLICE); },
         [this](u64& counter) { return ReadCounter(counter); },
         [this](const char* site, s32 result, u64 failed_tick) { Fail(site, result, failed_tick); });
 }

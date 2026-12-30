@@ -3,14 +3,16 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 
 namespace aln::unx {
 
-using CheatListener = void (*)();
+// `cheats`: the aln_cheats.h bits of the hook that changed the game.
+using CheatListener = void (*)(uint32_t cheats);
 inline std::atomic<CheatListener> g_cheat_listener{nullptr};
 inline void set_cheat_listener(CheatListener listener) { g_cheat_listener.store(listener); }
-inline void note_cheat_applied() {
-    if (const CheatListener listener = g_cheat_listener.load()) listener();
+inline void note_cheat_applied(uint32_t cheats) {
+    if (const CheatListener listener = g_cheat_listener.load()) listener(cheats);
 }
 
 } // namespace aln::unx

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include "common/gpu_trace.h"
 #include "common/types.h"
@@ -21,6 +22,8 @@ inline constexpr s32 Timeout = 2;
 inline constexpr s32 DeviceLostResult = -4;
 inline constexpr int ExitStatus = 25;
 inline constexpr u32 MaxSecondaryLines = 4;
+// A stalled wait looks at the device this often.
+inline constexpr u64 WaitSliceNanoseconds = 100'000'000;
 
 enum class Phase : u32 { Healthy, Detected, DiagnosticsCaptured, ShutdownRequested };
 
@@ -215,11 +218,13 @@ s32 CallWhileHealthy(Monitor& monitor, Operation operation, const char* site, u6
 template <typename WaitOnce>
 s32 WaitWhileHealthy(Monitor& monitor, Operation operation, const char* site, u64 tick,
                      GpuTrace::Timeline timeline, WaitOnce&& wait_once) {
+    bool first = true;
     for (;;) {
         if (monitor.IsLost()) {
             monitor.Observe(OperationName(operation));
         }
-        const s32 result = monitor.Simulate(operation) ? DeviceLostResult : static_cast<s32>(wait_once());
+        const bool simulated = std::exchange(first, false) && monitor.Simulate(operation);
+        const s32 result = simulated ? DeviceLostResult : static_cast<s32>(wait_once());
         if (result != Timeout) {
             monitor.OnResult(operation, site, result, tick, timeline);
             return result;

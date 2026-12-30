@@ -63,6 +63,10 @@ when Wrangler is installed) checks the bug report tables, and an invasion's memb
 folder files reports on the Worker from before Lote 11, then opens the same Durable Object storage with this one, twice.
 It deploys nothing and keeps Wrangler's configuration, logs and registry in that folder.
 
+`node --no-warnings bench/country_report.mjs [missions,...]` compares the country statistics of the 0.3.0 Worker and this one
+on made-up missions (2,000 to 1,000,000): time, statements and memory, with 1 to 100 subscribers. With `--rows <workerd program>`
+before the list it counts the rows read and written on a local workerd. Both check that the figures are equal and use nothing of Cloudflare.
+
 `tools\online-lobby.ps1` wraps the `--db` form with `user\online-test-lobby\lobby.sqlite` (`-Reset`, `-SeedTestFriends`,
 `-Memory`, `-Lan`). `tools\test.ps1` runs the tests above and the game-side HLE test against a loopback lobby it starts
 and stops itself.
