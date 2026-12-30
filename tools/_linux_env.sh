@@ -12,6 +12,59 @@ has_sha256() { # file sha256
     [[ -f $1 && $(sha256sum <"$1" | cut -d' ' -f1) == "$2" ]]
 }
 
+# Sets PYTHON to the interpreter of the Python test suites, or PYTHON_PROBLEM to what is wrong with it.
+find_linux_python() { # checkout
+    local test_tools=${UB_PROJECT_CACHE:-/nonexistent}/test-tools
+    PYTHON=${ALN_TEST_PYTHON:-$1/.venv/bin/python} PYTHON_PROBLEM=''
+    if [[ -z ${ALN_TEST_PYTHON:-} && ! -x $PYTHON ]]; then
+        PYTHON=$test_tools/venv/bin/python
+        [[ -x $PYTHON ]] || PYTHON=${ALN_WSL_BUILD_DIR:-${UB_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/alienation-pc-build}}/.venv/bin/python
+    fi
+    if [[ ! -x $PYTHON ]]; then
+        PYTHON_PROBLEM='the Python environment with cryptography, pillow and numpy was not found'
+    elif ! "$PYTHON" -I -B -c 'import cryptography, PIL, numpy' >/dev/null 2>&1; then
+        PYTHON_PROBLEM="$PYTHON cannot import cryptography, PIL and numpy"
+    fi
+    [[ -z $PYTHON_PROBLEM ]]
+}
+
+WRANGLER_VERSION=4.160.1
+
+# Sets WRANGLER_JS to the Wrangler of packaging/linux/test-deps.sh, else one of this Linux in PATH; nothing is installed.
+find_linux_wrangler() {
+    local found
+    WRANGLER_JS=${UB_PROJECT_CACHE:-/nonexistent}/test-tools/wrangler/node_modules/wrangler/bin/wrangler.js
+    [[ ! -f $WRANGLER_JS ]] || return 0
+    found=$(command -v wrangler) && found=$(readlink -f "$found") || found=''
+    WRANGLER_JS=''
+    [[ $found == *.js ]] && WRANGLER_JS=$found
+}
+
+# A development lobby in memory on a free loopback port, with an /admin token of its own; never the production service.
+start_test_lobby() { # checkout log
+    local port token
+    port=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })') || return 1
+    token=$(node -e 'console.log(require("crypto").randomBytes(16).toString("hex"))') || return 1
+    ALN_TEST_ADMIN_TOKEN=$token node --no-warnings "$1/server/lobby/local/server.js" --host 127.0.0.1 --port "$port" --test-admin >"$2" 2>&1 &
+    lobby_pid=$!
+    for _ in $(seq 1 60); do
+        if curl -fs --max-time 2 "http://127.0.0.1:$port/" >/dev/null 2>&1; then
+            export ALN_TEST_LOBBY="ws://127.0.0.1:$port/" ALN_TEST_ADMIN_TOKEN=$token
+            return 0
+        fi
+        kill -0 "$lobby_pid" 2>/dev/null || break
+        sleep 0.25
+    done
+    stop_test_lobby
+    return 1
+}
+
+stop_test_lobby() {
+    [[ -z ${lobby_pid:-} ]] || { kill "$lobby_pid" 2>/dev/null || true; wait "$lobby_pid" 2>/dev/null || true; }
+    lobby_pid=
+    unset ALN_TEST_LOBBY ALN_TEST_ADMIN_TOKEN
+}
+
 # TARGET is only ever absent, its previous file or the complete verified copy, also when this is interrupted.
 copy_pinned() { # source target sha256 [mode]
     local part

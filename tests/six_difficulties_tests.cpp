@@ -44,6 +44,8 @@ constexpr Change Changes[] = {
     {"focus-past-the-last-level", "last chosen difficulty is focused", "06012a", "06002a"},
     {"ark-ship-heroes-from-level-20", "Ark Ship heroes count as level 30 in the level of a mission", "061d08", "061408"},
     {"locked-level-can-be-chosen", "locked difficulty levels cannot be chosen", "030b0214c8cf6eea", "040b0214c8cf6eea"},
+    {"first-level-has-the-rewards-of-the-second", "the second level of the Ark Ship has its own rewards", "06002f", "06ff2f"},
+    {"any-mission-has-the-rewards", "the second level of the Ark Ship has its own rewards", "042c1d", "032d1d"},
 };
 
 } // namespace
@@ -776,6 +778,50 @@ std::string LayoutFitsItsBlock() {
     return {};
 }
 
+/// What a chest of the Ark Ship gives at a level of the mission; no level: a mission without one.
+std::string Rewards(size_t build, int chest, bool ark, int level) {
+    constexpr Pair chests{{0x6f0ab7, 0x7036a3, 0x572244}, {0x6f0f58, 0x703b44, 0x572a42}}, opened{{0x243a54, 0x24ace4, 0x2426a0}, {0x243a5e, 0x24acee, 0x2426ac}};
+    Game game(build);
+    Runner& run = game.run;
+    run.natives["vec4"] = [](Runner& r) { r.Pop(), r.Pop(), r.Pop(), r.Pop(), r.Push(1.0); };
+    run.natives["is_deterministic"] = [](Runner& r) { r.Push(true); };
+    Table &all = run.New(), &systems = run.New(), &extra = run.New();
+    run.stack = {&all};
+    run.Run(chests.In(build));
+    if (run.stack.size() != 1) throw std::runtime_error("the chests leave the stack changed");
+    if (ark) run.Set(extra, "dreadnought", true);
+    if (level >= 0) run.Set(extra, "difficulty", double(level));
+    run.Set(systems, "extra_params", &extra);
+    run.Set(run.self, "gamesystems", &systems);
+    run.Set(run.self, "quality_info", run.Get(all, "dreadnought_reward_" + std::to_string(chest)));
+    run.stack.clear();
+    run.Run(opened.In(build));
+    if (run.stack.size() != 1) throw std::runtime_error("the open chest leaves the stack changed");
+    std::string given;
+    for (const Cell& cell : Runner::Held(run.At(0))) {
+        const std::vector<Cell> item = Runner::Held(cell);
+        const std::string kind = std::get<std::string>(item.at(0));
+        if (kind == "color_pack") continue; // armor paint, which only 1.06 has
+        given += given.empty() ? kind : " " + kind;
+        for (size_t i = 1; i < item.size(); ++i) given += "," + std::to_string(std::lround(std::get<double>(item[i]) * 10));
+    }
+    return given;
+}
+std::string ArkShipRewardsAreThoseOf106() {
+    for (int chest = 1; chest <= 5; ++chest) {
+        const std::string first = Rewards(2, chest, true, 0), second = Rewards(2, chest, true, 1);
+        if (first == second || first.empty()) return "1.06 itself gives " + first;
+        for (size_t b = 0; b < kOlder; ++b) {
+            const std::string where = "chest " + std::to_string(chest) + " of the Ark Ship ";
+            if (const std::string seen = Rewards(b, chest, true, 1); seen != second) return In(b, where + "at its second level gives " + seen + ", in 1.06 " + second);
+            if (const std::string seen = Rewards(b, chest, true, 0); seen != first) return In(b, where + "at its first level gives " + seen + ", in 1.06 " + first);
+            if (const std::string seen = Rewards(b, chest, true, -1); seen != first) return In(b, where + "without a level gives " + seen);
+            if (const std::string seen = Rewards(b, chest, false, 1); seen != first) return In(b, "chest " + std::to_string(chest) + " of another mission gives " + seen);
+        }
+    }
+    return {};
+}
+
 struct Property {
     const char* name;
     std::string (*check)();
@@ -798,6 +844,7 @@ constexpr Property Properties[] = {
     {"the status page has the counters of 1.01", StatusHasTheCounters},
     {"the counters of the status page have a place", StatusCountersHaveTheirPlace},
     {"a page of another layout goes without its boxes alone", PagesStandAlone},
+    {"the second level of the Ark Ship gives the rewards of 1.06", ArkShipRewardsAreThoseOf106},
 };
 
 struct Proof {
@@ -842,6 +889,14 @@ constexpr Proof Proofs[] = {
     {"no-accuracy-once-shots-were-fired", "nan", 14},
     {"counters-over-the-name", "Value covers another box", 15},
     {"one-page-needs-the-other", "without \"Difficulty_Image\" the pages 0 have their boxes", 16},
+    {"without-the-second-level-of-the-Ark-Ship-has-its-own-rewards", "chest 1 of the Ark Ship at its second level gives", 17},
+    {"without-rewards-of-the-second-level-of-the-Ark-Ship-1", "chest 1 of the Ark Ship at its second level gives", 17},
+    {"without-rewards-of-the-second-level-of-the-Ark-Ship-2", "chest 2 of the Ark Ship at its second level gives", 17},
+    {"without-rewards-of-the-second-level-of-the-Ark-Ship-3", "chest 3 of the Ark Ship at its second level gives", 17},
+    {"without-rewards-of-the-second-level-of-the-Ark-Ship-4", "chest 4 of the Ark Ship at its second level gives", 17},
+    {"without-rewards-of-the-second-level-of-the-Ark-Ship-5", "chest 5 of the Ark Ship at its second level gives", 17},
+    {"first-level-has-the-rewards-of-the-second", "chest 1 of the Ark Ship at its first level gives", 17},
+    {"any-mission-has-the-rewards", "chest 1 of another mission gives", 17},
 };
 
 void TestProperties() {

@@ -533,8 +533,8 @@ void SessionTracker::mounted(const std::string& save, std::optional<std::vector<
     }
     const auto previous = before_.find(save);
     const bool first = previous == before_.end();
-    // A save swapped in only now (its commit was deferred) is the first view of what the cheating session wrote.
-    if (!first && cheated_) mark_cheated(&previous->second, *characters);
+    // The first view of what the cheating session wrote. Any other change since is another game's of this profile.
+    if (!first && cheated_ && unseen_.erase(save)) mark_cheated(&previous->second, *characters);
     if (first) {
         size_t clean = 0, unknown = 0, modified = 0;
         for (const SaveCharacter& c : *characters) {
@@ -563,10 +563,14 @@ void SessionTracker::saved(const std::string& save, std::optional<std::vector<Sa
     if (!characters) {
         unreadable(save, problem);
         // Not understood: if a cheat ran, no character this PC vouched for can still be called clean.
-        if (cheated_) store_.mark_all_known_cheat();
+        if (cheated_) {
+            store_.mark_all_known_cheat();
+            unseen_.insert(save);
+        }
         return;
     }
     unreadable_.erase(save);
+    unseen_.erase(save);
     const auto previous = before_.find(save);
     const std::vector<SaveCharacter>* before = previous != before_.end() ? &previous->second : nullptr;
     if (cheated_) {

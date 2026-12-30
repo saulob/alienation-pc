@@ -57,6 +57,10 @@ constexpr Swap Swaps[] = {
     {"cloud-strikes-with-the-damage-of-a-step", "poison cloud hurts every 0.25 s", "050000803e1b", "1f38001b"},
     {"cloud-strikes-in-every-step", "poison cloud hurts every 0.25 s", "1f3800311c", "060147311c"},
     {"cloud-strikes-by-its-own-age", "poison cloud hurts every 0.25 s", "0b0011a35e1800", "000217a35e1800"},
+    {"pool-turned-upside-down", "toxic pool hurts below it as in 1.06", "000321", "000347"},
+    {"pool-hurts-past-its-end", "toxic pool hurts below it as in 1.06", "310e01", "300e01"},
+    {"pool-sleeps-near-the-players", "a toxic pool far from the players sleeps", "0500002042", "050000a041"},
+    {"recoil-of-every-shot-twice", "recoil seen by others 4", "17cb1d163b19cf20ebc5", "17cb1d163b19cb1d163b"},
     {"squad-forgotten-by-another-screen", "the offer of a squad and the wait for one", "102d09115b1d@", "106aa51a911d@"},
 };
 
@@ -1834,6 +1838,192 @@ std::string NothingStartsWhileASquadIsMade() {
     return {};
 }
 
+/// The height test of a toxic pool, from a target that is alive to its damage or the next one.
+struct PoolSite {
+    uint32_t start, hurt, next;
+};
+constexpr PoolSite Pools[] = {{0x4bbbc6, 0x4bb997, 0x4bb974}, {0x4c539b, 0x4c516c, 0x4c5149}, {0x319c59, 0x319a2a, 0x319a07}};
+
+/// Whether a pool at `pool` hurts a target at `target`, both by their height.
+bool PoolHurts(const std::vector<uint8_t>& block, size_t build, float height, float pool, float target) {
+    Runner run{block};
+    run.single = true;
+    run.natives["mtx_offset"] = [](Runner&) {};
+    run.natives["vec_y"] = [](Runner&) {};
+    Table &props = run.New(), &other = run.New();
+    run.Set(props, "damage_area_height", double(height));
+    run.Set(run.self, "props", &props);
+    run.Set(run.self, "transform", double(pool));
+    run.Set(other, "transform", double(target));
+    run.stack.assign(1, Cell{1.0});
+    run.Push(&other);
+    const PoolSite& site = Pools[build];
+    const bool hurts = run.Run({site.start, {site.hurt, site.next}}) == site.hurt;
+    if (run.stack.size() != (hurts ? 2u : 1u)) throw std::runtime_error("a toxic pool leaves the stack changed");
+    return hurts;
+}
+std::string PoolHurtsAsFarAsIn106() {
+    const std::vector<uint8_t>& official = Original(Builds[2]);
+    if (!PoolHurts(official, 2, 0.6f, 0, -0.5f) || PoolHurts(official, 2, 0.6f, 0, 0.5f)) return In(2, "the toxic pool was not read");
+    for (const size_t b : {0, 1}) {
+        const std::vector<uint8_t> block = PatchedBlock(b);
+        for (const float height : {0.6f, 1.5f})
+            for (const float pool : {0.0f, 12.0f, -7.5f})
+                for (const float part : {-2.0f, -1.01f, -1.0f, -0.99f, -0.75f, -0.51f, -0.5f, -0.49f, 0.0f, 0.49f, 0.5f, 0.51f, 0.75f, 1.0f, 2.0f}) {
+                    const float target = pool + part * height;
+                    const bool wanted = PoolHurts(official, 2, height, pool, target);
+                    if (PoolHurts(block, b, height, pool, target) != wanted)
+                        return In(b, "a target " + Short(part) + " heights from a toxic pool is " + (wanted ? "spared" : "hurt"));
+                }
+    }
+    return {};
+}
+
+/// A pool's look at its time, and at the players before it shows its effect.
+struct PoolRestSite {
+    uint32_t start, passing, effect, hidden, shown;
+};
+constexpr PoolRestSite PoolRests[] = {{0x4bb666, 0x4bb677, 0x4bbdb2, 0x4bbd9f, 0x4bbdc6},
+                                      {0x4c4e3b, 0x4c4e4c, 0x4c5587, 0x4c5574, 0x4c559b},
+                                      {0x319685, 0x3196a5, 0x319dd3, 0x319dc0, 0x319de7}};
+
+/// How far from the players a pool with `auto_off` sleeps, or 0.
+double PoolSleepsPast(const std::vector<uint8_t>& block, size_t build, double auto_off) {
+    Runner run{block};
+    double past = 0;
+    run.natives["hibernation_hibernate_mtx"] = [&past](Runner& r) {
+        past = r.Pop<double>();
+        if (r.Pop<std::string>() != "the pool") throw std::runtime_error("something else than the pool sleeps");
+    };
+    run.Set(run.self, "auto_off", auto_off);
+    run.Set(run.self, "transform", std::string{"the pool"});
+    const PoolRestSite& site = PoolRests[build];
+    if ((run.Run({site.start, {site.passing}}) == site.passing) != (auto_off > 0)) throw std::runtime_error("a toxic pool ends at the wrong time");
+    if (!run.stack.empty()) throw std::runtime_error("a toxic pool leaves the stack changed");
+    return past;
+}
+/// Whether the effect of a pool is shown to a player at `distance`.
+bool PoolIsShown(const std::vector<uint8_t>& block, size_t build, double distance) {
+    Runner run{block};
+    run.natives["proximity_manager_is_anything_in_range"] = [distance](Runner& r) {
+        const double range = r.Pop<double>();
+        r.Pop<std::string>(), r.Pop<std::string>();
+        r.Push(distance <= range);
+    };
+    Table& world = run.New();
+    run.Set(world, "player_proximity_manager", std::string{"the players"});
+    run.Set(run.self, "transform", std::string{"the pool"});
+    run.Push(&world);
+    const PoolRestSite& site = PoolRests[build];
+    return run.Run({site.effect, {site.hidden, site.shown}}) == site.shown;
+}
+std::string PoolRestsAsIn106() {
+    const std::vector<uint8_t>& official = Original(Builds[2]);
+    if (PoolSleepsPast(official, 2, 0) != 40 || !PoolIsShown(official, 2, 30) || PoolIsShown(official, 2, 31)) return In(2, "the toxic pool was not read");
+    for (const size_t b : {0, 1}) {
+        const std::vector<uint8_t> block = PatchedBlock(b);
+        for (const double auto_off : {-1.0, 0.0, 0.5, 6.0}) {
+            const double past = PoolSleepsPast(block, b, auto_off);
+            if (past != PoolSleepsPast(official, 2, auto_off)) return In(b, "a toxic pool that lasts " + Short(float(auto_off)) + " sleeps past " + Short(float(past)));
+        }
+        for (const double distance : {0.0, 29.0, 30.0, 31.0, 39.0, 40.0, 41.0})
+            if (PoolIsShown(block, b, distance) != PoolIsShown(official, 2, distance)) return In(b, "the effect of a toxic pool is wrong at " + Short(float(distance)));
+    }
+    return {};
+}
+
+struct RecoilSite {
+    uint32_t start, started, voice, handler, done, prompt, fields, sent; // voice, prompt: functions a test stands in for
+};
+constexpr RecoilSite Recoils[] = {{0x18d3df, 0x18d3eb, 0x16f65f, 0x19625d, 0x19630e, 0x17e08c, 0x71cbb0, 0x71cd32},
+                                  {0x197e92, 0x197e9e, 0x179acd, 0x1a0efa, 0x1a0fab, 0x188868, 0x730022, 0x7301a4},
+                                  {0x1cae1c, 0x1cae47, 0x1abd8b, 0x1d4174, 0x1d426c, 0x1bb05d, 0x59fed9, 0x5a006b}};
+
+/// The fields of a player the build sends to the others.
+std::multiset<std::string> FieldsSent(Runner& run, size_t build) {
+    std::multiset<std::string> names;
+    run.natives["substated_register_output_fields_for_sm"] = [&names](Runner& r) {
+        for (const Cell& field : Runner::Held(r.Pop())) {
+            std::string name;
+            for (const Cell& part : Runner::Held(field)) name += (name.empty() ? "" : " ") + std::get<std::string>(part);
+            names.insert(name);
+        }
+        if (r.Pop<std::string>() != "AN.Player.Player_Character") throw std::runtime_error("the fields of another object");
+    };
+    run.stack.clear();
+    run.Run({Recoils[build].fields, {Recoils[build].sent}});
+    if (!run.stack.empty()) throw std::runtime_error("the fields leave the stack changed");
+    return names;
+}
+
+/// A player as one machine of a session has it.
+struct Shooter {
+    Shooter(const std::vector<uint8_t>& block, size_t build_, double counter) : build{build_}, run{block} {
+        const RecoilSite& site = Recoils[build];
+        run.functions[site.voice] = [](Runner&) {};
+        run.functions[site.prompt] = [](Runner& r) { r.Push(false); };
+        run.natives["is_reference"] = [](Runner& r) { r.Push(std::holds_alternative<Table*>(r.Pop())); };
+        run.natives["havok_behavior_character_trigger_event"] = [this](Runner& r) { recoils += r.Pop<std::string>() == "to_recoil", r.Pop(); };
+        run.Set(run.self, "beh_char", 1.0);
+        if (counter >= 0) run.Set(run.self, "recoil_counter", counter);
+        run.Run({site.start, {site.started}});
+    }
+    void Step(bool shot) {
+        run.natives["q_single_v3"] = [shot](Runner& r) {
+            r.stack.resize(r.stack.size() - 6);
+            r.Push(shot ? Cell{&r.New()} : Cell{});
+        };
+        run.stack.clear();
+        const RecoilSite& site = Recoils[build];
+        run.Run({site.handler, build == 2 ? std::set<uint32_t>{site.done, 0x1d4282} : std::set<uint32_t>{site.done}});
+        if (run.stack.size() != 1) throw std::runtime_error("a shot leaves the stack changed");
+    }
+    size_t build;
+    Runner run;
+    int recoils = 0;
+};
+
+std::string RecoilIsSeen(const std::vector<uint8_t>& block, size_t build) {
+    Runner fields{block};
+    const std::multiset<std::string> names = FieldsSent(fields, build);
+    if (names.size() != (build == 2 ? 47u : 46u)) return "a player has " + std::to_string(names.size()) + " fields";
+    const bool sent = names.contains("recoil_counter int8");
+    Shooter shooter(block, build, -1), other(block, build, -1);
+    const auto told = [&](Shooter& to) {
+        if (const Cell counter = shooter.run.Get(shooter.run.self, "recoil_counter"); sent && !std::holds_alternative<std::monostate>(counter)) to.run.Set(to.run.self, "recoil_counter", counter);
+    };
+    const auto play = [&](int frames, std::vector<Shooter*> watching) {
+        int shots = 0;
+        for (int frame = 0; frame < frames; ++frame) {
+            const bool shot = frame % 3 == 0;
+            shots += shot;
+            shooter.Step(shot);
+            for (Shooter* one : watching) told(*one), one->Step(false);
+        }
+        return shots;
+    };
+    int shots = play(630, {&other});
+    if (shooter.recoils != shots) return "a player who shoots " + std::to_string(shots) + " times recoils " + std::to_string(shooter.recoils) + " times";
+    if (other.recoils != shots) return "others see " + std::to_string(other.recoils) + " of " + std::to_string(shots) + " shots";
+    Shooter late(block, build, std::get<double>(shooter.run.Get(shooter.run.self, "recoil_counter")));
+    late.Step(false);
+    if (late.recoils) return "who joins later sees a shot of before";
+    shots = play(9, {&late});
+    if (late.recoils != shots) return "who joins later sees " + std::to_string(late.recoils) + " of " + std::to_string(shots) + " shots";
+    return {};
+}
+std::string OthersSeeTheRecoil() {
+    for (size_t b = std::size(Builds); b-- > 0;) {
+        if (const std::string seen = RecoilIsSeen(b == 2 ? Original(Builds[b]) : PatchedBlock(b), b); !seen.empty()) return In(b, seen);
+        if (b == 2) continue;
+        Runner released{Original(Builds[b])}, patched = Patched(b);
+        std::multiset<std::string> before = FieldsSent(released, b);
+        before.insert("recoil_counter int8");
+        if (FieldsSent(patched, b) != before) return In(b, "another field of a player is sent");
+    }
+    return {};
+}
+
 struct Property {
     const char* name;
     std::string (*check)();
@@ -1882,6 +2072,9 @@ constexpr Property Properties[] = {
     {"a poison cloud hurts as often however many frames are drawn", PoisonCloudFollowsTheSteps},
     {"a poison cloud hurts each target by its own age", PoisonCloudKnowsItsTargets},
     {"the six difficulties are named in every language as in 1.06", LevelsHaveTheirNames},
+    {"a toxic pool hurts as far above and below as in 1.06", PoolHurtsAsFarAsIn106},
+    {"the others see a player's recoil, each shot once", OthersSeeTheRecoil},
+    {"a toxic pool far from the players sleeps and hides its effect as in 1.06", PoolRestsAsIn106},
 };
 
 struct Proof {
@@ -1978,6 +2171,15 @@ constexpr Proof Proofs[] = {
     {"professional-left-as-normal", "wanted \"專業\", is \"正常\"", 42},
     {"name-without-its-end", "cannot be told apart", 42},
     {"regional-name-written-over", "another text", 38},
+    {"without-toxic-pool-hurts-below-it-as-in-1.06", "a target -0.99 heights from a toxic pool is spared", 43},
+    {"pool-turned-upside-down", "a target -0.99 heights from a toxic pool is spared", 43},
+    {"pool-hurts-past-its-end", "a target -1 heights from a toxic pool is hurt", 43},
+    {"without-recoil-seen-by-others-all", "a player has 45 fields", 44},
+    {"without-recoil-seen-by-others-5", "others see 0 of 210 shots", 44},
+    {"recoil-of-every-shot-twice", "recoils", 44},
+    {"without-a-toxic-pool-far-from-the-players-sleeps", "a toxic pool that lasts -1 sleeps past 0", 45},
+    {"pool-sleeps-near-the-players", "a toxic pool that lasts -1 sleeps past 20", 45},
+    {"without-a-toxic-pool-shows-its-effect-within-30", "the effect of a toxic pool is wrong at 31", 45},
 };
 
 void TestProperties() {

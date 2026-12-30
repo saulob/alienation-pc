@@ -205,6 +205,7 @@ class Runner {
       case 0x1d: return True(Pop()) ? pc + 5 : Word(arg);
       case 0x1e: return Pop<Address>().at;
       case 0x1f: return Call(Half(arg), pc), pc + 3;
+      case 0x20: return Push(std::fabs(Pop<double>())), pc + 1;
       case 0x21: return Push(-Pop<double>()), pc + 1;
       case 0x22:
       case 0x23:
@@ -258,9 +259,13 @@ class Runner {
         return pc + 2;
       }
       case 0x3f: {
-        List list(Byte(arg));
-        for (size_t i = list.size(); i-- > 0;) list[i] = Pop<Table*>();
-        return Push(std::move(list)), pc + 2;
+        std::vector<Cell> cells(Byte(arg));
+        for (size_t i = cells.size(); i-- > 0;) cells[i] = Pop();
+        List list;
+        for (const Cell& cell : cells)
+          if (Table* const* table = std::get_if<Table*>(&cell)) list.push_back(*table);
+        if (list.size() == cells.size()) return Push(std::move(list)), pc + 2;
+        return Push(&NewItems(std::move(cells))), pc + 2;
       }
       case 0x40: return pc + 1; // the machine behind a reference
       case 0x42: return Push(&self), pc + 1;

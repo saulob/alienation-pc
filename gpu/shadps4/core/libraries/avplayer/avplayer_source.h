@@ -29,6 +29,9 @@ struct SwsContext;
 
 namespace Libraries::AvPlayer {
 
+// Setting the computer's clock (time sync, resume) must not move a video.
+using PlaybackClock = std::chrono::steady_clock;
+
 class AvPlayerStateCallback {
 public:
     virtual ~AvPlayerStateCallback() = default;
@@ -254,10 +257,10 @@ private:
     SWSContextPtr m_sws_context{nullptr, &ReleaseSWSContext};
 
     std::optional<u64> m_last_audio_ts{};
-    std::optional<std::chrono::high_resolution_clock::time_point> m_last_data_time{};
-    std::optional<std::chrono::high_resolution_clock::time_point> m_start_time{};
-    std::chrono::high_resolution_clock::time_point m_pause_time{};
-    std::chrono::high_resolution_clock::duration m_pause_duration{};
+    std::optional<PlaybackClock::time_point> m_last_data_time{};
+    std::optional<PlaybackClock::time_point> m_start_time{};
+    PlaybackClock::time_point m_pause_time{};
+    PlaybackClock::duration m_pause_duration{};
 };
 
 } // namespace Libraries::AvPlayer

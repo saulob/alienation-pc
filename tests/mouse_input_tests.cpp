@@ -1738,7 +1738,23 @@ std::string Clean(Stage& s, std::string (*run)(Stage&)) {
 }
 
 // Under Gamescope the window may never be told it has the focus: the mouse plays on.
+std::string GamescopeCursor(Stage& s) {
+    s.Reset();
+    s.Point(Aim::Right);
+    s.SwitchAway();
+    s.Point(Aim::Left);
+    s.Frame();
+    NEED(g_desk.crosshair && g_desk.cursor_shown, "unfocused under Gamescope: no crosshair while the mouse aims");
+    return {};
+}
+
 int GamescopeChild(Stage& s) {
+    constexpr const char* Cursor = "the crosshair under Gamescope without a focused window";
+    const std::string cursor = CheckProperty(Cursor, [&] { return GamescopeCursor(s); });
+    CheckMutant({"cursor-waits-for-the-focus", Cursor, "no crosshair while the mouse aims"}, cursor, [&] {
+        ActiveMutant active("cursor-waits-for-the-focus");
+        return GamescopeCursor(s);
+    });
     CheckProperty("Gamescope without a focused window", [&]() -> std::string {
         s.Reset();
         s.Point(Aim::Right);

@@ -95,21 +95,11 @@ int NormalizeSave(const char* dir) {
     const auto stripped = aln::unx::strip_preview_assignments(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
     if (!stripped || stripped->removed == 0) return 0;
     const std::filesystem::path temp = file.string() + ".aln-tmp", backup = file.string() + ".aln-preview-backup";
-    if (!std::filesystem::exists(backup, ec)) std::filesystem::copy_file(file, backup, ec);
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(stripped->bytes.data()), std::streamsize(stripped->bytes.size()));
-        if (!out) {
-            out.close();
-            std::filesystem::remove(temp, ec);
-            return 0;
-        }
-    }
-    std::filesystem::rename(temp, file, ec);
-    if (ec) {
-        std::filesystem::remove(temp, ec);
+    if (!std::filesystem::exists(backup, ec) && !std::filesystem::copy_file(file, backup, ec)) {
+        std::filesystem::remove(backup, ec);
         return 0;
     }
+    if (!aln::unx::ReplaceWhole(file, temp, stripped->bytes.data(), stripped->bytes.size(), aln::unx::g_flush_records)) return 0;
     std::printf("Save: %d preview assignment entries removed from %s\n", stripped->removed, file.string().c_str());
     return 1;
 }

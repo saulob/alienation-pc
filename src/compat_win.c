@@ -7,7 +7,10 @@
 #include <bcrypt.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 #include "compat_win.h"
+#include "long_path.h"
+#include "long_path_dir.h"
 
 /* aln_jmp_buf: rbx rbp rdi rsi r12-r15 (0-56), rsp after return (64), return address (72),
  * xmm6-15 (80-239), mxcsr (240), x87 control word (244). */
@@ -124,30 +127,97 @@ void compat_sleep_ns(uint64_t ns) {
         Sleep((DWORD)((ns + 999999) / 1000000));
 }
 
-int compat_remove_tree(const char *path) {
-    DWORD attributes = GetFileAttributesA(path);
+static wchar_t *child_path(const wchar_t *folder, const wchar_t *name) {
+    const size_t a = wcslen(folder), b = wcslen(name);
+    wchar_t *path = malloc((a + b + 2) * sizeof(*path));
+    if (!path) return NULL;
+    memcpy(path, folder, a * sizeof(*path));
+    path[a] = L'\\';
+    memcpy(path + a + 1, name, (b + 1) * sizeof(*path));
+    return path;
+}
+
+static int remove_tree(const wchar_t *path) {
+    DWORD attributes = GetFileAttributesW(path);
     if (attributes == INVALID_FILE_ATTRIBUTES) return 0;
     if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        if (attributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesA(path, attributes & ~FILE_ATTRIBUTE_READONLY);
-        if (attributes & FILE_ATTRIBUTE_DIRECTORY) return RemoveDirectoryA(path) ? 0 : -1;
-        return DeleteFileA(path) ? 0 : -1;
+        if (attributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(path, attributes & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+        if (attributes & FILE_ATTRIBUTE_DIRECTORY) return RemoveDirectoryW(path) ? 0 : -1;
+        return DeleteFileW(path) ? 0 : -1;
     }
-    char pattern[MAX_PATH * 4];
-    snprintf(pattern, sizeof(pattern), "%s\\*", path);
-    WIN32_FIND_DATAA entry;
-    HANDLE find = FindFirstFileA(pattern, &entry);
+    wchar_t *pattern = child_path(path, L"*");
+    if (!pattern) return -1;
+    WIN32_FIND_DATAW entry;
+    HANDLE find = FindFirstFileW(pattern, &entry);
+    free(pattern);
     int result = 0;
     if (find != INVALID_HANDLE_VALUE) {
         do {
-            if (!strcmp(entry.cFileName, ".") || !strcmp(entry.cFileName, "..")) continue;
-            char child[MAX_PATH * 4];
-            snprintf(child, sizeof(child), "%s\\%s", path, entry.cFileName);
-            if (compat_remove_tree(child)) result = -1;
-        } while (FindNextFileA(find, &entry));
+            if (!wcscmp(entry.cFileName, L".") || !wcscmp(entry.cFileName, L"..")) continue;
+            wchar_t *child = child_path(path, entry.cFileName);
+            if (!child || remove_tree(child)) result = -1;
+            free(child);
+        } while (FindNextFileW(find, &entry));
         FindClose(find);
     }
-    if (!RemoveDirectoryA(path)) result = -1;
+    if (!RemoveDirectoryW(path)) result = -1;
     return result;
+}
+
+int compat_remove_tree(const char *path) {
+    wchar_t *wide = long_path_wide(path);
+    if (!wide) return -1;
+    const int result = remove_tree(wide);
+    free(wide);
+    return result;
+}
+
+int compat_replace_file(const char *from, const char *to, int durable) {
+    wchar_t *source = long_path_wide(from), *target = source ? long_path_wide(to) : NULL;
+    const DWORD flags = MOVEFILE_REPLACE_EXISTING | (durable ? MOVEFILE_WRITE_THROUGH : 0);
+    const DWORD error = !target ? ERROR_NOT_ENOUGH_MEMORY : MoveFileExW(source, target, flags) ? ERROR_SUCCESS : GetLastError();
+    free(source);
+    free(target);
+    if (!error) return 0;
+    errno = compat_errno_from_win32(error);
+    return -1;
+}
+
+typedef struct { HANDLE find; WIN32_FIND_DATAW found; int first; struct dirent entry; } FolderList;
+
+DIR *compat_opendir(const char *path) {
+    wchar_t *folder = long_path_wide(path), *pattern = folder ? child_path(folder, L"*") : NULL;
+    FolderList *list = pattern ? calloc(1, sizeof(*list)) : NULL;
+    free(folder);
+    if (!list) { free(pattern); errno = ENOMEM; return NULL; }
+    list->first = 1;
+    list->find = FindFirstFileW(pattern, &list->found);
+    const DWORD error = GetLastError();
+    free(pattern);
+    if (list->find != INVALID_HANDLE_VALUE) return (DIR *)list;
+    free(list);
+    errno = compat_errno_from_win32(error);
+    return NULL;
+}
+
+struct dirent *compat_readdir(DIR *dir) {
+    FolderList *list = (FolderList *)dir;
+    if (!list->first && !FindNextFileW(list->find, &list->found)) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_NO_MORE_FILES) errno = compat_errno_from_win32(error);
+        return NULL;
+    }
+    list->first = 0;
+    if (WideCharToMultiByte(CP_ACP, 0, list->found.cFileName, -1, list->entry.d_name, (int)sizeof(list->entry.d_name), NULL, NULL)) return &list->entry;
+    errno = ENAMETOOLONG;
+    return NULL;
+}
+
+int compat_closedir(DIR *dir) {
+    FolderList *list = (FolderList *)dir;
+    FindClose(list->find);
+    free(list);
+    return 0;
 }
 
 int compat_cpu_times(int who, int64_t *user_us, int64_t *kernel_us) {

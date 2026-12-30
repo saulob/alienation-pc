@@ -69,7 +69,7 @@ bool SeparateGameProcessWanted(bool overlays_allowed, bool available) {
 }
 
 std::vector<std::string> GameProcessArguments(const std::vector<std::string>& launcher_arguments,
-                                              const std::string& log_file) {
+                                              const std::string& log_file, bool detailed_log) {
     std::vector<std::string> arguments;
     for (size_t i = 0; i < launcher_arguments.size(); ++i) {
         if (launcher_arguments[i] == "--log" || launcher_arguments[i] == "--launcher-renderer") {
@@ -82,6 +82,9 @@ std::vector<std::string> GameProcessArguments(const std::vector<std::string>& la
     if (!log_file.empty()) {
         arguments.emplace_back("--log");
         arguments.push_back(log_file);
+    }
+    if (detailed_log) {
+        arguments.emplace_back(kDetailedLogArgument);
     }
     return arguments;
 }

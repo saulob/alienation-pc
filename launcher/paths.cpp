@@ -18,6 +18,7 @@
 
 #include "aln_launcher.h"
 #include "game_files.h"
+#include "long_path.h"
 #include "path_links.h"
 #include "recomplauncher.h"
 #include "utf8.h"
@@ -57,7 +58,23 @@ bool Copy(char (&out)[4096], const fs::path& path) {
     return true;
 }
 
+// Room for the longest name a save, its lock and its copies add to the user folder.
+constexpr size_t kLongestAdded = 100, kShortPath = 259;
+
 } // namespace
+
+std::string FolderPathProblem(const fs::path& folder, const char* what, bool long_paths) {
+    const size_t length = Utf8(folder).size();
+    if (length > ALN_FOLDER_PATH_MAX) {
+        return std::string("The path of the ") + what + " folder is too long (" + std::to_string(length) + " bytes, at most " +
+               std::to_string(ALN_FOLDER_PATH_MAX) + "). Move Alienation PC to a folder with a shorter path.";
+    }
+    if (!long_paths && folder.native().size() + kLongestAdded > kShortPath) {
+        return std::string("The path of the ") + what + " folder is too long for this version of Windows. "
+               "Move Alienation PC to a folder with a shorter path.";
+    }
+    return {};
+}
 
 Paths ResolvePaths(const PathRequest& request, const fs::path& exe_dir) {
     const Defaults defaults = DefaultsFor(exe_dir);
@@ -216,10 +233,17 @@ extern "C" int aln_resolve_paths(const AlnPathRequest* request, AlnPaths* out) {
         std::snprintf(out->error, sizeof(out->error), "%s", error.c_str());
         return 0;
     }
+    const bool long_paths = long_paths_enable() != 0;
     const auto text = [](const char* value) { return std::string(value ? value : ""); };
     const aln::PathRequest asked{text(request->boot), text(request->content_profile), text(request->app0),
                                  text(request->user_dir), text(request->logs_dir)};
-    const aln::Paths paths = aln::ResolvePaths(asked, exe_dir);
+    aln::Paths paths = aln::ResolvePaths(asked, exe_dir);
+    if (paths.error.empty()) {
+        paths.error = aln::FolderPathProblem(paths.user_dir, "user", long_paths);
+    }
+    if (paths.error.empty()) {
+        paths.error = aln::FolderPathProblem(paths.app0, "game", true);
+    }
     std::snprintf(out->error, sizeof(out->error), "%s", paths.error.c_str());
     if (!paths.error.empty()) {
         return 0;

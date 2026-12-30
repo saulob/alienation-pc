@@ -20,12 +20,13 @@
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "disk_sync.h"
 #include "file_lock.h"
+#include "long_path_dir.h"
 #ifndef _WIN32
 #include <ftw.h>
 #endif
@@ -116,7 +117,9 @@ static uint64_t host_clock_ms(void) {
 static uint64_t (*clock_ms)(void)=host_clock_ms;
 static int flushing=1;
 void runtime_savedata_set_test_flush(int on) { flushing=on; }
-static int flush_file(int fd) { return flushing ? fsync(fd) : 0; }
+static DiskSyncCall sync_call=disk_sync_call;
+void runtime_savedata_set_test_sync(int (*sync)(int fd)) { sync_call=sync ? sync : disk_sync_call; }
+static int flush_file(int fd) { return flushing ? disk_sync_with(sync_call,fd) : 0; }
 static void (*phase_entered)(const char *phase);
 void runtime_savedata_set_test_hooks(uint64_t (*clock)(void), void (*phase)(const char *)) {
     clock_ms=clock ? clock : host_clock_ms;
@@ -187,8 +190,9 @@ static RuntimeSaveBridge bridge;
 void runtime_savedata_set_bridge(RuntimeSaveBridge settle) { bridge=settle; }
 
 static int make_dirs(const char *path) {
-    char buffer[700];
-    snprintf(buffer,sizeof(buffer),"%s",path);
+    char buffer[1100];
+    if (strlen(path)>=sizeof(buffer)) { errno=ENAMETOOLONG; return -1; }
+    strcpy(buffer,path);
     for (char *p=buffer+1;*p;++p) if (*p=='/') { *p=0; mkdir(buffer,0755); *p='/'; }
     return mkdir(buffer,0755) && errno!=EEXIST ? -1 : 0;
 }
@@ -212,23 +216,61 @@ static int internal_name(const char *name) {
            ends_with(name,TEMP_SUFFIX) || ends_with(name,BUILD_SUFFIX) || ends_with(name,KEPT_SUFFIX) ||
            ends_with(name,LOCK_SUFFIX);
 }
+/* A virus scanner or a backup has a file of the save open for a moment, and Windows then moves or removes nothing around it. */
+#define BUSY_TRIES 25
+static int busy_again(int *tries) {
+    if (++*tries>=BUSY_TRIES) return 0;
+    const struct timespec pause={0,20000000};
+    nanosleep(&pause,NULL);
+    return 1;
+}
 #ifdef _WIN32
 static void remove_tree(const char *path) { compat_remove_tree(path); }
 static int replace_file(const char *from, const char *to) {
-    return MoveFileExA(from,to,MOVEFILE_REPLACE_EXISTING|(flushing ? MOVEFILE_WRITE_THROUGH : 0)) ? 0 : -1;
+    int failed, tries=0;
+    while ((failed=compat_replace_file(from,to,flushing)) && errno==EACCES && busy_again(&tries)) {}
+    return failed;
 }
-static void sync_dir(const char *path) { (void)path; } /* MOVEFILE_WRITE_THROUGH flushes the rename */
+static int sync_dir(const char *path) { (void)path; return 0; } /* MOVEFILE_WRITE_THROUGH flushes the rename */
 #else
 static int remove_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw) {
     (void)st; (void)flag; (void)ftw; return remove(path);
 }
 static void remove_tree(const char *path) { nftw(path,remove_entry,16,FTW_DEPTH|FTW_PHYS); }
 static int replace_file(const char *from, const char *to) { return rename(from,to); }
-static void sync_dir(const char *path) {
-    int fd=open(path,O_RDONLY);
-    if (fd>=0) { fsync(fd); close(fd); }
+/* File systems refuse folders in ways of their own: only a disk that failed or is full counts. One that turned read-only
+ * failed after the folder was written. A name nobody confirms is told once. */
+static int sync_dir(const char *path) {
+    static int told;
+    const int fd=open(path,O_RDONLY|O_CLOEXEC);
+    const int error=fd<0 || flush_file(fd) ? errno : 0;
+    if (fd>=0) close(fd);
+    if (error && !__atomic_exchange_n(&told,1,__ATOMIC_RELAXED)) printf("Save: the disk does not confirm the names in a folder (error %d)\n",error);
+    errno=error;
+    return error==EIO || error==ENOSPC || error==EDQUOT || error==EROFS || error==EINTR || error==EBADF ? -1 : 0;
 }
 #endif
+static int remove_when_free(const char *path) {
+    int tries=0;
+    do remove_tree(path); while (is_dir(path) && busy_again(&tries));
+    return is_dir(path) ? -1 : 0;
+}
+static const char *leaf(const char *path) { const char *slash=strrchr(path,'/'); return slash ? slash+1 : path; }
+/* -1: a path that does not fit is refused, because a cut one names another file. */
+static int child_of(const char *folder, const char *name, char *out, size_t size) {
+    const int n=snprintf(out,size,"%s/%s",folder,name);
+    if (n>=0 && (size_t)n<size) return 0;
+    errno=ENAMETOOLONG;
+    return -1;
+}
+/* The end of a folder is told from an entry that cannot be read, which must not go missing in a copy. */
+static struct dirent *next_entry(DIR *d, int *failed) {
+    struct dirent *e;
+    errno=0;
+    while ((e=readdir(d)) && (!strcmp(e->d_name,".") || !strcmp(e->d_name,".."))) {}
+    if (!e && errno) *failed=-1;
+    return e;
+}
 static void parent_of(const char *path, char *out, size_t size) {
     snprintf(out,size,"%s",path);
     char *slash=strrchr(out,'/');
@@ -239,8 +281,9 @@ static int sync_file(const char *path, SaveTiming *t) {
     if (fd<0) return errno==EACCES ? 0 : -1; /* a read-only file was copied, not written */
     struct stat st;
     if (!fstat(fd,&st)) { ++t->files; t->bytes+=(uint64_t)st.st_size; }
-    int r=flush_file(fd);
-    close(fd);
+    int r=flush_file(fd), error=errno;
+    if (close(fd) && !r && errno!=EINTR) { r=-1; error=errno; }
+    errno=error;
     return r;
 }
 /* Temporary file, flushed to disk, then renamed over `path`: a reader sees the old file or the new one. */
@@ -253,7 +296,7 @@ static int write_file_atomic(const char *path, const void *data, size_t size) {
     ok&=!fclose(f);
     if (!ok || replace_file(temp,path)) { remove(temp); return -1; }
     parent_of(path,dir,sizeof(dir));
-    sync_dir(dir);
+    if (sync_dir(dir)) printf("Save: the disk did not confirm the new name of '%s'\n",leaf(path));
     return 0;
 }
 static int copy_file(const char *from, const char *to) {
@@ -276,12 +319,10 @@ static int copy_tree(const char *from, const char *to) {
     DIR *d=opendir(from);
     if (!d) return -1;
     int r=0;
-    for (struct dirent *e;!r && (e=readdir(d));) {
-        if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..")) continue;
+    for (struct dirent *e;!r && (e=next_entry(d,&r));) {
         char a[1100], b[1100];
-        snprintf(a,sizeof(a),"%s/%s",from,e->d_name);
-        snprintf(b,sizeof(b),"%s/%s",to,e->d_name);
-        r=is_dir(a) ? copy_tree(a,b) : copy_file(a,b);
+        if (child_of(from,e->d_name,a,sizeof(a)) || child_of(to,e->d_name,b,sizeof(b))) r=-1;
+        else r=is_dir(a) ? copy_tree(a,b) : copy_file(a,b);
     }
     closedir(d);
     return r;
@@ -290,18 +331,15 @@ static int sync_tree(const char *path, SaveTiming *t) {
     DIR *d=opendir(path);
     if (!d) return -1;
     int r=0;
-    for (struct dirent *e;!r && (e=readdir(d));) {
-        if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..")) continue;
+    for (struct dirent *e;!r && (e=next_entry(d,&r));) {
         char child[1100];
-        snprintf(child,sizeof(child),"%s/%s",path,e->d_name);
-        r=is_dir(child) ? sync_tree(child,t) : sync_file(child,t);
+        if (child_of(path,e->d_name,child,sizeof(child))) r=-1;
+        else r=is_dir(child) ? sync_tree(child,t) : sync_file(child,t);
     }
     closedir(d);
-    sync_dir(path);
-    return r;
+    return r ? r : sync_dir(path);
 }
 static void sibling(const char *host, const char *suffix, char *out, size_t size) { snprintf(out,size,"%s%s",host,suffix); }
-static const char *leaf(const char *path) { const char *slash=strrchr(path,'/'); return slash ? slash+1 : path; }
 
 /* Two games of one profile use a save one after the other: the second waits, then its request fails. A folder that takes
  * no lock file (FILE_LOCK_NONE) is only read. */
@@ -311,28 +349,36 @@ static int lock_save(const char *host, FileLock *held) {
     return file_lock_take(path,LOCK_WAIT_MS,held);
 }
 
-/* A save folder that is a link is used where it leads: every way to it has one lock, and the link stays. */
-static void follow_link(char *host, size_t size) {
+/* A save folder that is a link is used where it leads: every way to it has one lock, and the link stays. -1: the path it
+ * leads to does not fit. */
+static int follow_link(char *host, size_t size) {
 #ifdef _WIN32
-    const DWORD attributes=GetFileAttributesA(host);
-    if (attributes==INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return;
-    const HANDLE h=CreateFileA(host,0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,NULL);
-    if (h==INVALID_HANDLE_VALUE) return;
-    char target[700];
-    const DWORD n=GetFinalPathNameByHandleA(h,target,sizeof(target),FILE_NAME_NORMALIZED);
+    const DWORD attributes=long_path_attributes(host);
+    if (attributes==INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+    const HANDLE h=long_path_open(host,0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS);
+    if (h==INVALID_HANDLE_VALUE) return 0;
+    wchar_t wide[1024];
+    char target[2048];
+    const DWORD n=GetFinalPathNameByHandleW(h,wide,1024,FILE_NAME_NORMALIZED);
     CloseHandle(h);
-    if (!n || n>=sizeof(target) || strncmp(target,"\\\\?\\",4)) return;
+    if (!n) return 0;
+    if (n>=1024 || !WideCharToMultiByte(CP_ACP,0,wide,-1,target,(int)sizeof(target),NULL,NULL)) return -1;
+    if (strncmp(target,"\\\\?\\",4)) return 0;
     const int share=!strncmp(target+4,"UNC\\",4);
     char *path=target+(share ? 6 : 4);
     if (share) *path='\\';
     for (char *p=path;*p;++p) if (*p=='\\') *p='/';
-    if (strlen(path)<size) memcpy(host,path,strlen(path)+1);
+    if (strlen(path)>=size) return -1;
+    memcpy(host,path,strlen(path)+1);
+    return 0;
 #else
     struct stat st;
-    if (lstat(host,&st) || !S_ISLNK(st.st_mode)) return;
+    if (lstat(host,&st) || !S_ISLNK(st.st_mode)) return 0;
     char *path=realpath(host,NULL);
-    if (path && strlen(path)<size) memcpy(host,path,strlen(path)+1);
+    const int fits=!path || strlen(path)<size;
+    if (path && fits) memcpy(host,path,strlen(path)+1);
     free(path);
+    return fits ? 0 : -1;
 #endif
 }
 
@@ -347,10 +393,10 @@ static uint64_t content_of(const char *path) {
     DIR *d=opendir(path);
     if (!d) return 0;
     uint64_t sum=1;
-    for (struct dirent *e;(e=readdir(d));) {
-        if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..")) continue;
+    int failed=0;
+    for (struct dirent *e;(e=next_entry(d,&failed));) {
         char child[1100], buffer[16384];
-        snprintf(child,sizeof(child),"%s/%s",path,e->d_name);
+        if (child_of(path,e->d_name,child,sizeof(child))) { failed=-1; break; }
         uint64_t h=hash_bytes(HASH_START,e->d_name,strlen(e->d_name)+1);
         if (is_dir(child)) {
             const uint64_t inner=content_of(child);
@@ -364,6 +410,12 @@ static uint64_t content_of(const char *path) {
         sum+=h;
     }
     closedir(d);
+    return failed ? 0 : sum;
+}
+static uint64_t content_when_free(const char *path) {
+    uint64_t sum;
+    int tries=0;
+    while (!(sum=content_of(path)) && is_dir(path) && busy_again(&tries)) {}
     return sum;
 }
 
@@ -424,6 +476,18 @@ static int recover(const char *host) {
     if (is_dir(old)) { if (is_dir(host)) remove_tree(old); else rename(old,host); }
     return 0;
 }
+/* 0: the flushed copy is at `work`, moved there or, where the folder cannot be moved, copied. */
+static int place_work(const char *used, const char *work) {
+    int tries=0;
+    do {
+        if (is_dir(work)) remove_tree(work);
+        if (!rename(used,work)) return 0;
+    } while ((errno==EACCES || errno==EBUSY) && busy_again(&tries));
+    SaveTiming unused={0};
+    if (is_dir(work) || copy_tree(used,work) || sync_tree(work,&unused)) { remove_tree(work); return -1; }
+    remove_tree(used);
+    return 0;
+}
 /* The work copy is flushed, marked complete, then renamed in place of the save. 0: done; 1: complete but not swapped
  * in yet (the next mount finishes it); -1: nothing saved, the previous save stays. */
 static int commit(const char *host, const char *used, Stopwatch *w) {
@@ -433,19 +497,17 @@ static int commit(const char *host, const char *used, Stopwatch *w) {
     sibling(host,COMMIT_SUFFIX,marker,sizeof(marker));
     parent_of(host,dir,sizeof(dir));
     enter(w,PH_SYNC);
-    int failed=sync_tree(used,w->timing);
-    if (!failed) {
-        if (is_dir(work)) remove_tree(work);
-        failed=rename(used,work);
-    }
-    if (failed) { enter(w,PH_CLEANUP); remove_tree(used); return -1; }
+    if (sync_tree(used,w->timing) || place_work(used,work)) { enter(w,PH_CLEANUP); remove_tree(used); return -1; }
     enter(w,PH_MARK);
     if (write_file_atomic(marker,"",0)) { enter(w,PH_CLEANUP); remove(marker); remove_tree(work); return -1; }
     enter(w,PH_SWAP);
     if (is_dir(old)) remove_tree(old);
     if (is_dir(host) && rename(host,old)) return 1;
     if (rename(work,host)) { rename(old,host); return 1; }
-    sync_dir(dir);
+    if (sync_dir(dir)) { /* it is in place; the next mount removes the previous one */
+        printf("Save: the disk did not confirm the place of '%s'; the previous save stays beside it for now\n",leaf(host));
+        return 0;
+    }
     enter(w,PH_CLEANUP);
     remove(marker);
     remove_tree(old);
@@ -541,7 +603,7 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64
     root(user,title,base,sizeof(base));
     snprintf(host,sizeof(host),"%s/%s",base,dir->data);
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,dir->data);
-    follow_link(host,sizeof(host));
+    if (follow_link(host,sizeof(host))) return mount_failed(why,ERR_INTERNAL,"its folder is a link to a path that is too long",ENAMETOOLONG);
     sibling(host,USE_SUFFIX,work,sizeof(work));
     const int writable=!(mode & MODE_RDONLY);
     enter(w,PH_LOCK);
@@ -588,7 +650,7 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint64
     if (asked<0) REFUSE(ERR_INTERNAL,"a newer version of Alienation PC wrote it",0);
     const int view=asked>0;
     if (view && !alone) REFUSE(ERR_INTERNAL,"its characters cannot be prepared: its folder takes no lock file",lock_error);
-    const uint64_t content=writable ? content_of(host) : 0;
+    const uint64_t content=writable ? content_when_free(host) : 0;
     if ((writable || view) && copy_tree(host,work)) {
         const int e=errno;
         remove_tree(work);
@@ -754,7 +816,7 @@ static ABI int32_t save_umount_untimed(const MountPoint *point) {
         runtime_file_unmount(point->data);
         writable=slots[slot].writable;
         if (writable && bridge && bridge(slots[slot].work,RUNTIME_SAVE_REST)<0) { remove_tree(slots[slot].work); committed=-1; }
-        else if (writable && content_of(slots[slot].host)!=slots[slot].content && keep_other_save(slots[slot].host)) {
+        else if (writable && content_when_free(slots[slot].host)!=slots[slot].content && keep_other_save(slots[slot].host)) {
             printf("Save: another program wrote '%s' and no copy of that could be kept, so it is not written over\n",slots[slot].name);
             remove_tree(slots[slot].work);
             committed=-1;
@@ -795,7 +857,7 @@ static uint64_t used_blocks(const char *dir) {
     if (!d) return 0;
     for (struct dirent *e;(e=readdir(d));) {
         char path[1100]; struct stat st;
-        snprintf(path,sizeof(path),"%s/%s",dir,e->d_name);
+        if (child_of(dir,e->d_name,path,sizeof(path))) continue;
         if (strcmp(e->d_name,".") && strcmp(e->d_name,"..") && strcmp(e->d_name,"aln-characters.dat") && !stat(path,&st) && S_ISREG(st.st_mode)) bytes+=(uint64_t)st.st_size;
     }
     closedir(d);
@@ -855,7 +917,7 @@ static ABI int32_t save_delete(const Delete *d) {
     root(d->user,d->title ? d->title->data : NULL,base,sizeof(base));
     snprintf(host,sizeof(host),"%s/%s",base,d->dir->data);
     memcpy(named,host,sizeof(named));
-    follow_link(host,sizeof(host));
+    if (follow_link(host,sizeof(host))) return ERR_INTERNAL;
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,d->dir->data);
     pthread_mutex_lock(&lock);
     for (int i=0;i<SLOTS;++i)
@@ -866,7 +928,12 @@ static ABI int32_t save_delete(const Delete *d) {
     else if (recover(host)) failed=ERR_INTERNAL;
     else if (!is_dir(host)) failed=ERR_NOT_FOUND;
     if (failed) { file_lock_release(&held); pthread_mutex_unlock(&lock); return failed; }
-    remove_tree(host);
+    if (remove_when_free(host)) {
+        file_lock_release(&held);
+        pthread_mutex_unlock(&lock);
+        printf("Save: '%s' could not be deleted: another program has one of its files open\n",d->dir->data);
+        return ERR_INTERNAL;
+    }
     if (strcmp(named,host)) remove_tree(named);
     remove_tree(meta);
     sibling(host,WORK_SUFFIX,leftover,sizeof(leftover));
@@ -957,7 +1024,7 @@ static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write)
     int32_t r=ERR_INTERNAL;
     if (f && !fseek(f,offset,SEEK_SET) &&
         (write ? fwrite(buffer,1,size,f) : fread(buffer,1,size,f))==size) r=0;
-    if (f) fclose(f);
+    if (f && fclose(f) && write) r=ERR_INTERNAL;
     if (!r && write) ++memory_writes;
     pthread_mutex_unlock(&lock);
     return r;

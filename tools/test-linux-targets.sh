@@ -7,6 +7,10 @@
 #   tools/test-linux-targets.sh lobby SECONDS TARGET [ARGUMENT...]     the same with a loopback development lobby of its own
 #   tools/test-linux-targets.sh node SECONDS server/lobby/test/X.test.js   run one test file of the Worker with Node.js,
 #                                                  or with server/lobby/test all of them, four at a time (its npm test)
+#   tools/test-linux-targets.sh python SECONDS FILE [ARGUMENT...]   one Python suite
+#   tools/test-linux-targets.sh shell SECONDS tests/ubuntubuild_tests.sh
+#   tools/test-linux-targets.sh workerd SECONDS tests/worker_do_migration_tests.mjs   the Worker on workerd
+#   tools/test-linux-targets.sh ready python|workerd   say whether what those need is prepared
 #   tools/test-linux-targets.sh nodejs [--fetch]   prepare the Node.js of lobby and node: from the shared download cache, or
 #                                                  with --fetch from the network too; then say if there is one
 #
@@ -21,7 +25,7 @@ require_ub_run
 . "$root/tools/_test_temp.sh"
 build_dir=$root/build/cmake/linux
 
-usage() { sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
 check_targets() {
@@ -75,25 +79,9 @@ prepare_nodejs() {
     return 1
 }
 
-# In memory, on a free loopback port and with an /admin token of this run only.
 start_lobby() {
-    local port token
     use_node
-    port=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')
-    token=$(node -e 'console.log(require("crypto").randomBytes(16).toString("hex"))')
-    ALN_TEST_ADMIN_TOKEN=$token node --no-warnings "$root/server/lobby/local/server.js" --host 127.0.0.1 --port "$port" --test-admin \
-        >"$work/lobby.log" 2>&1 &
-    lobby_pid=$!
-    for _ in $(seq 1 60); do
-        if curl -fs --max-time 2 "http://127.0.0.1:$port/" >/dev/null 2>&1; then
-            export ALN_TEST_LOBBY="ws://127.0.0.1:$port/" ALN_TEST_ADMIN_TOKEN=$token
-            return
-        fi
-        kill -0 "$lobby_pid" 2>/dev/null || break
-        sleep 0.25
-    done
-    cat "$work/lobby.log"
-    fail 'the development lobby did not start'
+    start_test_lobby "$root" "$work/lobby.log" || { cat "$work/lobby.log"; fail 'the development lobby did not start'; }
 }
 
 run_target() {
@@ -118,6 +106,27 @@ run_node_file() {
     run_isolated "$limit" "$root/server/lobby" node --no-warnings --test-reporter=spec "test/${file##*/}"
 }
 
+# A Python or shell test file of the repository, with the interpreter tools/build.sh --test gives it.
+run_python_file() {
+    local limit=${1:-} file=${2:-}
+    [[ $limit =~ ^[1-9][0-9]*$ && $file =~ ^(tests|tools/prompts|scripts)/[a-z0-9_]+\.py$ && -f $root/$file ]] || fail "'$file' is not a Python suite"
+    shift 2
+    find_linux_python "$root" || fail "$PYTHON_PROBLEM (packaging/linux/test-deps.sh prepares it)"
+    run_isolated "$limit" "$root" "$PYTHON" -I -B "$root/$file" "$@"
+}
+
+run_shell_file() {
+    [[ $# == 2 && ${1:-} =~ ^[1-9][0-9]*$ && ${2:-} == tests/ubuntubuild_tests.sh ]] || { usage >&2; exit 2; }
+    run_isolated "$1" "$root" bash "$root/$2"
+}
+
+run_workerd() {
+    [[ $# == 2 && ${1:-} =~ ^[1-9][0-9]*$ && ${2:-} == tests/worker_do_migration_tests.mjs ]] || { usage >&2; exit 2; }
+    use_node
+    find_linux_wrangler || fail 'Wrangler is not prepared (packaging/linux/test-deps.sh --wrangler)'
+    run_isolated "$1" "$root" node --no-warnings "$root/$2" "$WRANGLER_JS"
+}
+
 run_isolated() { # seconds folder command...
     local limit=$1 folder=$2 code=0
     shift 2
@@ -133,12 +142,11 @@ run_isolated() { # seconds folder command...
 }
 
 mode=${1:-}
-[[ $mode =~ ^(build|check|run|lobby|node|nodejs)$ ]] || { usage >&2; exit 2; }
+[[ $mode =~ ^(build|check|run|lobby|node|nodejs|python|shell|workerd|ready)$ ]] || { usage >&2; exit 2; }
 shift
 work=$(new_test_temp_directory "$root" aln-linux) || fail 'could not create an isolated test directory'
 lobby_pid=
-stop_lobby() { [[ -z $lobby_pid ]] || { kill "$lobby_pid" 2>/dev/null || true; wait "$lobby_pid" 2>/dev/null || true; }; }
-trap 'stop_lobby; remove_owned_test_tree "$root" "$work" || echo "ERROR: unsafe test cleanup path: $work" >&2' EXIT
+trap 'stop_test_lobby; remove_owned_test_tree "$root" "$work" || echo "ERROR: unsafe test cleanup path: $work" >&2' EXIT
 trap 'exit 143' INT TERM HUP
 
 case $mode in
@@ -163,4 +171,13 @@ case $mode in
     lobby) [[ ${1:-} =~ ^[1-9][0-9]*$ ]] || { usage >&2; exit 2; }; check_targets "${@:2:1}"; start_lobby; run_target "$@" ;;
     node) run_node_file "$@" ;;
     nodejs) prepare_nodejs "$@" ;;
+    python) run_python_file "$@" ;;
+    shell) run_shell_file "$@" ;;
+    workerd) run_workerd "$@" ;;
+    ready)
+        case ${1:-} in
+            python) if find_linux_python "$root"; then echo '@@aln-linux python current'; else echo "ERROR: $PYTHON_PROBLEM"; fi ;;
+            workerd) if find_linux_wrangler; then echo '@@aln-linux workerd current'; else echo '@@aln-linux workerd missing'; fi ;;
+            *) usage >&2; exit 2 ;;
+        esac ;;
 esac

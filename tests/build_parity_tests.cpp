@@ -595,6 +595,29 @@ std::string PreferencesReachEverySquad() {
     return {};
 }
 
+/// Without the interpreter hook nothing in the scripts asks for it; with it every trap of the start is there.
+std::string TrapsNeedTheirHook() {
+    const QuickPacking quick;
+    for (const char* build : Builds)
+        for (const int online : {0, 1})
+            for (const int hosting : {0, 1})
+                for (const int hooked : {0, 1}) {
+                    int traps = aln_script_traps_wanted(hooked, online, hosting);
+                    if (MutantOn("aim-trap-without-the-hook")) traps |= ALN_SCRIPT_AIM;
+                    AlnScriptPatches done;
+                    script_traps_reset();
+                    StartGame(build, ALN_SCRIPT_STORE_SHORTCUT | ALN_SCRIPT_OFFICIAL_FIXES | traps, done);
+                    const unsigned trapped = script_traps_of(~0u, nullptr);
+                    script_traps_reset();
+                    const int expected = !hooked ? 0 : ALN_SCRIPT_AIM | (!online ? ALN_SCRIPT_CHEATS : ALN_SCRIPT_INVASION | ALN_SCRIPT_MISSION | (hosting ? ALN_SCRIPT_HOSTING : 0));
+                    constexpr int every = ALN_SCRIPT_AIM | ALN_SCRIPT_CHEATS | ALN_SCRIPT_INVASION | ALN_SCRIPT_MISSION | ALN_SCRIPT_HOSTING;
+                    const std::string where = std::string{build} + (hooked ? " with" : " without") + " the interpreter hook: ";
+                    if ((trapped != 0) != (hooked != 0)) return where + std::to_string(trapped) + " traps";
+                    if ((done.applied & every) != expected) return where + "the traps are " + std::to_string(done.applied & every) + ", not " + std::to_string(expected);
+                }
+    return {};
+}
+
 /// Other code at one place of a group keeps that whole group out, and no other one.
 std::string GroupsStandAlone() {
     for (const char* build : {Builds[0], Builds[1]})
@@ -798,6 +821,7 @@ constexpr Property Properties[] = {
     {"the online protocol tells what the scripts of this start have", ProtocolFollowsTheScripts},
     {"a group with other code at one place stays out alone", GroupsStandAlone},
     {"the hosting preferences reach a squad made on the BATTLES screen", PreferencesReachEverySquad},
+    {"no script asks for the interpreter hook without it", TrapsNeedTheirHook},
     {"the natives with a number have the one of the executable", NativesHaveTheirNumbers},
     {"the code of the port calls natives that work", NewCodeCallsWorkingNatives},
     {"a packing is reused only for the very same content", PackingsAreReusedExactly},
@@ -811,6 +835,7 @@ struct Proof {
     std::string (*check)();
 };
 constexpr Proof Proofs[] = {
+    {"aim-trap-without-the-hook", "CUSA00062-1.00 without the interpreter hook: ", TrapsNeedTheirHook},
     {"squads-without-the-preferences", "CUSA00062-1.00: the preferences reach 8 of 11 stores", PreferencesReachEverySquad},
     {"without-alien_core_props.collect_distance", "alien_core_props.collect_distance is 1.5", ValuesAreThoseOf106},
     {"without-key_props.collect_distance", "key_props.collect_distance is 1.5", ValuesAreThoseOf106},
@@ -926,7 +951,7 @@ void TestInventory() {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();
         std::printf("%s: %u bytes of code, %u names, %zu bytes added by every script patch together, %.0f ms\n", Builds[b], unsigned(Get32(&original[0x18])),
                     unsigned(Get32(&original[0x24])), started.size() - original.size(), ms);
-        CHECK_SEEN(started.size() - original.size() < 10240, "the patches add too much");
+        CHECK_SEEN(started.size() - original.size() < 12288, "the patches add too much");
         for (const bool port : {false, true}) {
             const std::vector<uint8_t>& block = port ? started : original;
             CHECK_SEEN(SettingOf(block, kLeague) == (port && b < 2 ? 1 : settings[b][0]), std::to_string(SettingOf(block, kLeague)));

@@ -10,6 +10,7 @@ $script:LinuxRunning = $false
 $script:LinuxStates = @{}
 $script:LinuxNotBuilt = $false
 $script:LinuxNodeProblem = ''
+$script:LinuxPythonProblem = ''
 
 function Get-LinuxProblem {
     if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { return 'WSL is not installed: wsl.exe was not found' }
@@ -55,6 +56,31 @@ function Update-LinuxNode {
     $script:LinuxNodeProblem = if ($said.Count) { $said[-1] -creplace '^ERROR: ' } else { "Node.js in $script:LinuxDistro could not be checked (exit code $($run.Code))" }
     $how = "wsl.exe -d $script:LinuxDistro --exec /bin/bash $script:LinuxScript nodejs --fetch"
     Add-ValidationProblem "Node.js in $script:LinuxDistro" "$script:LinuxNodeProblem; one run with -Build prepares it`nThat uses the network and changes only the cache of this project. Without building anything:`n$how" -InSuites
+}
+
+# The Python environment of the Linux suites, before anything is built; test.ps1 installs nothing in it.
+function Update-LinuxPython {
+    Set-RunStage 'Preparing' "Python of $script:LinuxDistro"
+    if (-not (Test-Linux)) { return }
+    $run = Invoke-Linux @('ready', 'python') 900
+    if ($run.Code -eq 0 -and $run.Lines -ccontains '@@aln-linux python current') { return }
+    $said = @($run.Lines | Where-Object { $_ -cmatch '^(ERROR|TIMEOUT): ' })
+    $script:LinuxPythonProblem = if ($said.Count) { $said[-1] -creplace '^ERROR: ' } else { "Python in $script:LinuxDistro could not be checked (exit code $($run.Code))" }
+    $checkout = $script:LinuxScript -creplace '/tools/[^/]+$'
+    $how = "wsl.exe -d $script:LinuxDistro --exec /bin/bash $checkout/packaging/linux/test-deps.sh --wrangler $checkout"
+    Add-ValidationProblem "Python in $script:LinuxDistro" "$script:LinuxPythonProblem`nOne command prepares it (network; changes only the cache of this project):`n$how" -InSuites
+}
+
+# A test file of the repository run in Linux: nothing to build.
+function Invoke-LinuxFileSuite([string]$Mode, [string]$File, [string[]]$Arguments, [int]$TimeoutSec) {
+    if (-not (Test-Linux)) { return New-Result 127 @($script:LinuxProblem) 'Linux unavailable' }
+    if ($Mode -eq 'python' -and $script:LinuxPythonProblem) { return New-Result 127 @($script:LinuxPythonProblem) 'Linux unavailable' }
+    if ($Mode -eq 'workerd') {
+        if ($script:LinuxNodeProblem) { return New-Result 127 @($script:LinuxNodeProblem) 'Linux unavailable' }
+        $ready = Invoke-Linux @('ready', 'workerd') 300
+        if ($ready.Lines -cnotcontains '@@aln-linux workerd current') { return New-Result 127 @("Wrangler is not prepared in $script:LinuxDistro (packaging/linux/test-deps.sh --wrangler)") 'Linux unavailable' }
+    }
+    return Invoke-LinuxProgram (@($Mode, "$TimeoutSec", ($File -replace '\\', '/')) + $Arguments) $TimeoutSec
 }
 
 # Builds the targets, or with -NoBuild only looks at them, and keeps what test-linux-targets.sh says of each.

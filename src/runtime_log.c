@@ -1,5 +1,6 @@
 #include "runtime_log.h"
-#include <windows.h>
+#include "long_path.h"
+#include <direct.h>
 #include <fcntl.h>
 #include <io.h>
 #include <stdio.h>
@@ -11,8 +12,8 @@ static char direct_log_path[4200];
 
 int runtime_log_write_direct(const char *text) {
     if (!text || !direct_log_path[0]) return 0;
-    HANDLE file = CreateFileA(direct_log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE file = long_path_open(direct_log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL);
     if (file == INVALID_HANDLE_VALUE) return 0;
     const DWORD size = (DWORD)strlen(text);
     DWORD written = 0;
@@ -28,11 +29,11 @@ static void make_directories(const char *dir) {
         if ((*p == '\\' || *p == '/') && p > path && p[-1] != ':') {
             char separator = *p;
             *p = 0;
-            CreateDirectoryA(path, NULL);
+            _mkdir(path);
             *p = separator;
         }
     }
-    CreateDirectoryA(path, NULL);
+    _mkdir(path);
 }
 
 /* The number of alienation_N.log, alienation_N.dmp or alienation_N_K.dmp (a second dump of one session), else 0. */
@@ -50,14 +51,18 @@ static unsigned session_file_number(const char *name) {
 static unsigned last_number(const char *dir) {
     char pattern[4200];
     snprintf(pattern, sizeof(pattern), "%s\\alienation_*", dir);
-    WIN32_FIND_DATAA found;
-    HANDLE find = FindFirstFileA(pattern, &found);
+    WIN32_FIND_DATAW found;
+    wchar_t *wide = long_path_wide(pattern);
+    HANDLE find = wide ? FindFirstFileW(wide, &found) : INVALID_HANDLE_VALUE;
+    free(wide);
     unsigned last = 0;
     if (find == INVALID_HANDLE_VALUE) return 0;
     do {
-        const unsigned number = session_file_number(found.cFileName);
+        char name[MAX_PATH * 3];
+        if (!WideCharToMultiByte(CP_ACP, 0, found.cFileName, -1, name, (int)sizeof(name), NULL, NULL)) continue;
+        const unsigned number = session_file_number(name);
         if (number > last) last = number;
-    } while (FindNextFileA(find, &found));
+    } while (FindNextFileW(find, &found));
     FindClose(find);
     return last;
 }
@@ -73,13 +78,13 @@ int runtime_log_create(const char *dir, const char *file, char *path, size_t siz
             make_directories(path);
             *separator = folder;
         }
-        *handle = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        *handle = long_path_open(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
         return *handle != INVALID_HANDLE_VALUE;
     }
     make_directories(dir);
     for (unsigned number = last_number(dir) + 1, tries = 0; tries < 1000; ++number, ++tries) {
         if (snprintf(path, size, "%s\\alienation_%03u.log", dir, number) >= (int)size) return 0;
-        *handle = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        *handle = long_path_open(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
         if (*handle != INVALID_HANDLE_VALUE) return 1;
         if (GetLastError() != ERROR_FILE_EXISTS) return 0;
     }
@@ -121,7 +126,7 @@ static int redirect_to_log(const char *path, int append) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
     if (_fileno(stdin) < 0 && freopen("NUL", "r", stdin)) setvbuf(stdin, NULL, _IONBF, 0);
-    HANDLE reader = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE reader = long_path_open(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
     LARGE_INTEGER existing = {0};
     if (append && reader != INVALID_HANDLE_VALUE && GetFileSizeEx(reader, &existing)) {
         SetFilePointerEx(reader, existing, NULL, FILE_BEGIN);
@@ -145,7 +150,7 @@ int runtime_log_start(const char *dir, const char *file, char *path, size_t size
 }
 
 int runtime_log_continue(const char *file, char *path, size_t size) {
-    if (!file || GetFileAttributesA(file) == INVALID_FILE_ATTRIBUTES) return 0;
+    if (!file || long_path_attributes(file) == INVALID_FILE_ATTRIBUTES) return 0;
     if (snprintf(path, size, "%s", file) >= (int)size) return 0;
     return redirect_to_log(path, 1);
 }

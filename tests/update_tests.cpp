@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "long_folder.h"
 #include "update_restart_arguments.h"
 #include "updater/github_release.h"
 #include "updater/install_transaction.h"
@@ -516,11 +517,10 @@ void TestSameVersionReplacement() {
   CHECK(ReadFile(install / "notes.txt") == "keep me");
 }
 
-void TestRollback() {
+void TestRollback(const std::filesystem::path& folder) {
   std::printf("install and rollback\n");
-  TempDir temp;
   UpdateJob job;
-  const std::filesystem::path install = MakeJob(job, temp.path, "");
+  const std::filesystem::path install = MakeJob(job, folder, "");
   const std::filesystem::path staging = job.staging_dir;
   const std::filesystem::path manifest = job.manifest_file;
   WriteFile(install / "alienation.exe", "old launcher");
@@ -748,6 +748,23 @@ void TestUrlPolicy() {
 
 }  // namespace
 
+void TestLongFolders() {
+  std::printf("long folders\n");
+  TempDir temp;
+  CHECK(long_paths_enable());
+  for (const size_t length : LongPathLengths()) {
+    const LongFolder folder(temp.path, length, std::string("/install dir/alienation.exe").size(), std::filesystem::path(u8"com espa\u00e7os"));
+    TestRollback(folder.path);
+    CHECK((folder.path / "install dir" / "alienation.exe").native().size() == length);
+    UpdateJob job;
+    MakeJob(job, folder.path, "alienation.exe\n");
+    std::string error;
+    CHECK(WriteUpdateJob(folder.path / "job.txt", job, error));
+    const std::optional<UpdateJob> read = ReadUpdateJob(folder.path / "job.txt", error);
+    CHECK(read && read->install_dir == job.install_dir && read->backup_dir == job.backup_dir);
+  }
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   TestVersions();
@@ -758,7 +775,11 @@ int main() {
   TestJobs();
   TestManifest();
   TestSameVersionReplacement();
-  TestRollback();
+  {
+    TempDir temp;
+    TestRollback(temp.path);
+  }
+  TestLongFolders();
   TestPackagingNames();
   TestPaths();
   TestRestartArguments();

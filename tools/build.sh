@@ -110,6 +110,17 @@ printf 'Project: %s\nStarted: %s\nConfiguration: %s\nMode: %s\n\n' "$project" "$
     "$( ((clean)) && echo 'complete (--clean)' || echo incremental)"
 # END build log
 
+# Said before anything is built: a missing test dependency would otherwise fail its suites at the end of a long run.
+if ((test)); then
+    absent=()
+    find_linux_python "$root" || absent+=("$PYTHON_PROBLEM")
+    find_linux_node || absent+=("$NODE_PROBLEM")
+    if ((${#absent[@]})); then
+        printf 'MISSING: %s\n' "${absent[@]}" >&2
+        die "nothing was built or run. Prepare them (uses the network, installs no system package): bash $root/packaging/linux/test-deps.sh $root"
+    fi
+fi
+
 cc=${CC:-clang} cxx=${CXX:-clang++}
 missing=()
 for tool in "$cc" "$cxx" cmake ninja pkg-config git; do
@@ -178,7 +189,7 @@ if ! grep -qs "CMAKE_BUILD_TYPE:STRING=$config" "$build_dir/CMakeCache.txt" || [
 fi
 step 'Building'
 targets=(alienation)
-tests=(aln-image-format-tests aln-custom-value-guard-tests aln-resolution-patch-tests aln-frame-pacing-tests aln-gameplay-frame-rate-tests aln-runtime-tests aln-sigpipe-tests aln-fault-signal-tests aln-runtime-overlay-tests aln-savedata-tests aln-save-builds-tests aln-shared-profile-tests aln-stall-diag-tests aln-content-tests aln-addon-install-tests aln-np-tests aln-online-status-tests aln-online-view-tests aln-rankings-tests aln-unx-tests aln-abi-probe-tests aln-score-tests aln-local-pad-tests aln-controller-prompts-tests aln-true-ultrawide-tests aln-exit-game-tests aln-exit-game-menu-tests aln-store-shortcut-tests aln-unx-assignments-tests aln-build-parity-tests aln-build-parity-behaviour-tests aln-six-difficulties-tests aln-level-cap-tests aln-departed-player-tests aln-bugreports02-phasing-tests aln-text-fix-tests aln-text-languages-tests aln-menu-buttons-tests aln-options-shortcut-tests aln-cheats-tests aln-script-hook-tests aln-skip-intro-tests aln-stepper-diag-tests aln-module-history-tests aln-rtc-tests aln-ime-keyboard-tests aln-json2-tests aln-thread-cancel-tests aln-guest-wait-chain-tests aln-avplayer-thread-tests aln-tiling-tests aln-gds-lane-offset-tests aln-spawn-loop-bound-tests aln-gpu-crash-trace-tests aln-issue26-shader-tests aln-issue26-trace-tests aln-bugreports01-shader-tests aln-particle-loop-hardening-tests aln-bugreports01-trace-tests aln-issue25-particle-lifetime-tests aln-issue11-pickup-residue-tests aln-issue23-transient-lighting-tests aln-particle-effects-common-tests aln-bugreports02-effects-tests aln-issue13-memory-coherence-tests aln-issue13-readback-tests aln-issue13-performance-tests aln-issue5-frame-pacing-tests aln-bugreports03-performance-tests aln-bugreports06-stepper-tests aln-bugreports06-menu-tests aln-bugreports06-simulation-tests aln-bugreports06-original-tests aln-bugreports06-video-tests aln-gpu-fault-artifact-tests aln-gpu-recording-tests aln-pipeline-cache-tests aln-renderer-selection-tests aln-opengl-backend-tests aln-opengl-perf-tests aln-cursor-tests aln-aim-camera-tests aln-mouse-aim-tests aln-mouse-input-tests aln-mouse-session-tests aln-mouse-launcher-tests aln-cheat-integrity-tests aln-cheat-integrity-proof-tests aln-integrity-released-tests aln-integrity-recovery-tests aln-integrity-amnesty-tests aln-effect-counts-tests aln-pr30-particle-memory-tests aln-window-tests aln-sdl-compat-tests aln-present-tests aln-trophy-tests aln-incident-tests aln-paths-tests aln-game-install-tests aln-issue27-game-install-tests aln-recomplauncher-tests aln-build-diagnostics-tests aln-update-tests aln-update-network-tests aln-audio-backlog-tests aln-texel-readback-tests aln-buffer-arena-tests aln-gpu-write-through-tests aln-gpu-readback-tests aln-visual-diag-tests aln-perf-monitor-tests aln-gpu-write-through-settings-tests aln-command-snapshot-tests aln-device-lost-tests aln-launcher-renderer-tests aln-launcher-startup-tests aln-launcher-ui-tests aln-bugreports07-launcher-tests aln-render-lifetime-tests aln-shader-interface-tests aln-video-frame-tests aln-wave64-lowering-tests aln-wave64-ballot-tests aln-shader-translate-tests)
+tests=(aln-image-format-tests aln-custom-value-guard-tests aln-resolution-patch-tests aln-frame-pacing-tests aln-gameplay-frame-rate-tests aln-runtime-tests aln-sigpipe-tests aln-fault-signal-tests aln-runtime-overlay-tests aln-savedata-tests aln-save-builds-tests aln-shared-profile-tests aln-load-exec-tests aln-stall-diag-tests aln-content-tests aln-addon-install-tests aln-np-tests aln-online-status-tests aln-online-view-tests aln-rankings-tests aln-unx-tests aln-abi-probe-tests aln-score-tests aln-local-pad-tests aln-controller-prompts-tests aln-true-ultrawide-tests aln-exit-game-tests aln-exit-game-menu-tests aln-store-shortcut-tests aln-unx-assignments-tests aln-build-parity-tests aln-build-parity-behaviour-tests aln-six-difficulties-tests aln-level-cap-tests aln-balance-parity-tests aln-departed-player-tests aln-bugreports02-phasing-tests aln-text-fix-tests aln-text-languages-tests aln-menu-buttons-tests aln-options-shortcut-tests aln-cheats-tests aln-script-hook-tests aln-skip-intro-tests aln-stepper-diag-tests aln-module-history-tests aln-rtc-tests aln-ime-keyboard-tests aln-json2-tests aln-thread-cancel-tests aln-guest-wait-chain-tests aln-avplayer-thread-tests aln-tiling-tests aln-gds-lane-offset-tests aln-spawn-loop-bound-tests aln-gpu-crash-trace-tests aln-issue26-shader-tests aln-issue26-trace-tests aln-bugreports01-shader-tests aln-particle-loop-hardening-tests aln-bugreports01-trace-tests aln-issue25-particle-lifetime-tests aln-issue11-pickup-residue-tests aln-issue23-transient-lighting-tests aln-particle-effects-common-tests aln-bugreports02-effects-tests aln-issue13-memory-coherence-tests aln-issue13-readback-tests aln-issue13-performance-tests aln-issue5-frame-pacing-tests aln-bugreports03-performance-tests aln-bugreports06-stepper-tests aln-bugreports06-menu-tests aln-bugreports06-simulation-tests aln-bugreports06-original-tests aln-bugreports06-video-tests aln-gpu-fault-artifact-tests aln-gpu-recording-tests aln-pipeline-cache-tests aln-renderer-selection-tests aln-opengl-backend-tests aln-opengl-perf-tests aln-cursor-tests aln-aim-camera-tests aln-mouse-aim-tests aln-mouse-input-tests aln-mouse-session-tests aln-mouse-launcher-tests aln-cheat-integrity-tests aln-cheat-integrity-proof-tests aln-integrity-released-tests aln-integrity-recovery-tests aln-integrity-amnesty-tests aln-effect-counts-tests aln-pr30-particle-memory-tests aln-window-tests aln-sdl-compat-tests aln-present-tests aln-trophy-tests aln-incident-tests aln-paths-tests aln-game-install-tests aln-issue27-game-install-tests aln-recomplauncher-tests aln-build-diagnostics-tests aln-update-tests aln-update-network-tests aln-audio-backlog-tests aln-texel-readback-tests aln-buffer-arena-tests aln-gpu-write-through-tests aln-gpu-readback-tests aln-visual-diag-tests aln-perf-monitor-tests aln-gpu-write-through-settings-tests aln-command-snapshot-tests aln-device-lost-tests aln-launcher-renderer-tests aln-launcher-startup-tests aln-launcher-ui-tests aln-bugreports07-launcher-tests aln-render-lifetime-tests aln-shader-interface-tests aln-video-frame-tests aln-wave64-lowering-tests aln-wave64-ballot-tests aln-shader-translate-tests)
 # Run with a loopback development lobby below. The Windows-only suites (memory, log, crash guard, update helper) are
 # not defined here; tests/feature_parity_tests.py names their Linux counterparts.
 lobby_tests=(aln-online-hle-tests aln-incident-upload-tests aln-bugreports04-xp-tests aln-bugreports07-league-xp-tests aln-league-parity-tests aln-integrity-amnesty-worker-tests)
@@ -226,11 +237,11 @@ if ((test)); then
         if ((code != 0)); then printf 'Suite exit code: %d\n' "$code"; fi
         count=$(grep -oE '[0-9]+ checks' "$out" | tail -1 | grep -oE '^[0-9]+' || true)
         checks=$((checks + ${count:-0}))
-        grep -E '^\s*skipped\b' "$out" | sed "s|^ *|$name: |" >>"$out.skipped" || true
+        grep -iE '^\s*skipped\b' "$out" | sed "s|^ *|$name: |" >>"$out.skipped" || true
         if ((code != 0)) || grep -qE '^\s*(FAIL|FAILED)\b' "$out"; then
             failed+=("$name")
         elif [[ "$*" == *"$build_dir/bin/"* ]] && ((${count:-0} == 0)); then # a test program that checked nothing
-            if grep -qE '^\s*skipped\b' "$out"; then
+            if grep -qiE '^\s*skipped\b' "$out"; then
                 skipped+=("$name")
             else
                 echo 'Exit code 0, but no check was reported'
@@ -271,58 +282,24 @@ if ((test)); then
 
     suite tests/ubuntubuild_tests.sh timed_suite_command bash "$root/tests/ubuntubuild_tests.sh"
 
-    # A checkout on a Windows drive has no Linux .venv: packaging/linux/test-deps.sh keeps the test tools in the project's
-    # UbuntuBuild cache, or the .venv in the WSL mirror of another distribution.
-    test_tools=${UB_PROJECT_CACHE:-/nonexistent}/test-tools
-    venv_python=${ALN_TEST_PYTHON:-$root/.venv/bin/python}
-    if [[ -z ${ALN_TEST_PYTHON:-} && ! -x $venv_python ]]; then
-        venv_python=$test_tools/venv/bin/python
-        [[ -x $venv_python ]] || venv_python=${ALN_WSL_BUILD_DIR:-${UB_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/alienation-pc-build}}/.venv/bin/python
-    fi
-    if [[ ! -x $venv_python ]]; then
-        for t in "${python_tests[@]}" "$prompt_test"; do missing "$t" 'the project .venv with cryptography, pillow and numpy (packaging/linux/test-deps.sh prepares it)'; done
-    elif ! "$venv_python" -I -B -c 'import cryptography, PIL, numpy'; then
-        for t in "${python_tests[@]}" "$prompt_test"; do missing "$t" 'cryptography, pillow or numpy in .venv'; done
-    else
-        for t in "${python_tests[@]}"; do suite "$t" timed_suite_command "$venv_python" -I -B "$root/$t"; done
-        suite "$prompt_test" timed_suite_command "$venv_python" -I -B "$root/$prompt_test" --no-export
-    fi
+    for t in "${python_tests[@]}"; do suite "$t" timed_suite_command "$PYTHON" -I -B "$root/$t"; done
+    suite "$prompt_test" timed_suite_command "$PYTHON" -I -B "$root/$prompt_test" --no-export
 
-    if ! find_linux_node; then
-        for t in 'lobby backend tests' "${lobby_tests[@]}"; do missing "$t" "$NODE_PROBLEM (packaging/linux/test-deps.sh prepares it)"; done
+    PATH=${NODE%/*}:$PATH
+    suite 'lobby backend tests' timed_suite_command bash -c \
+        'cd -- "$1" && exec node --no-warnings --test --test-concurrency=4 "test/*.test.js"' bash "$root/server/lobby"
+    # A lobby of its own for each suite: a league takes ten characters, and none may find those another suite left.
+    lobby_suite() { # name command...
+        if start_test_lobby "$root" "$test_dir/lobby.log"; then suite "$1" in_test_directory "${@:2}"
+        else missing "$1" 'the development lobby did not start'; fi
+        stop_test_lobby
+    }
+    for t in "${lobby_tests[@]}"; do lobby_suite "$t" "$build_dir/bin/$t"; done
+    lobby_suite 'aln-online-hle-tests (--world-level)' "$build_dir/bin/aln-online-hle-tests" --world-level
+    if find_linux_wrangler; then
+        suite 'Worker on workerd (Durable Object SQLite)' timed_suite_command node --no-warnings "$root/tests/worker_do_migration_tests.mjs" "$WRANGLER_JS"
     else
-        PATH=${NODE%/*}:$PATH
-        suite 'lobby backend tests' timed_suite_command bash -c \
-            'cd -- "$1" && exec node --no-warnings --test --test-concurrency=4 "test/*.test.js"' bash "$root/server/lobby"
-        # The development lobby in memory on a free loopback port; it never reaches the production service.
-        port=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')
-        # A token of this run only, for the lobby's loopback /admin API (the developer's side of Bug Report tests).
-        admin_token=$(node -e 'console.log(require("crypto").randomBytes(16).toString("hex"))')
-        ALN_TEST_ADMIN_TOKEN="$admin_token" node --no-warnings "$root/server/lobby/local/server.js" --host 127.0.0.1 --port "$port" \
-            --test-admin >/dev/null 2>&1 &
-        lobby_pid=$!
-        for _ in $(seq 1 40); do
-            curl -fs --max-time 2 "http://127.0.0.1:$port/" >/dev/null 2>&1 && break
-            sleep 0.25
-        done
-        if curl -fs --max-time 2 "http://127.0.0.1:$port/" >/dev/null; then
-            for t in "${lobby_tests[@]}"; do
-                suite "$t" in_test_directory env ALN_TEST_LOBBY="ws://127.0.0.1:$port/" ALN_TEST_ADMIN_TOKEN="$admin_token" "$build_dir/bin/$t"
-            done
-            suite 'aln-online-hle-tests (--world-level)' in_test_directory env ALN_TEST_LOBBY="ws://127.0.0.1:$port/" \
-                ALN_TEST_ADMIN_TOKEN="$admin_token" "$build_dir/bin/aln-online-hle-tests" --world-level
-        else
-            for t in "${lobby_tests[@]}"; do missing "$t" 'the development lobby did not start'; done
-        fi
-        kill "$lobby_pid" 2>/dev/null || true
-        lobby_pid=
-        # The Worker on workerd needs the Wrangler already installed; nothing is installed for it.
-        wrangler_js=$(command -v wrangler >/dev/null && readlink -f "$(command -v wrangler)" || true)
-        if [[ $wrangler_js == *.js ]]; then
-            suite 'Worker on workerd (Durable Object SQLite)' timed_suite_command node --no-warnings "$root/tests/worker_do_migration_tests.mjs" "$wrangler_js"
-        else
-            echo 'Worker on workerd (Durable Object SQLite): skipped, Wrangler is not installed (npm install -g wrangler)' >>"$out.skipped"
-        fi
+        echo 'Worker on workerd (Durable Object SQLite): skipped, Wrangler is not prepared (packaging/linux/test-deps.sh --wrangler)' >>"$out.skipped"
     fi
 
     if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -332,9 +309,7 @@ if ((test)); then
         echo "git diff --check: skipped, $root is not a git checkout (tools/test.ps1 checks the checkout)" >>"$out.skipped"
     fi
 
-    if [[ -x $venv_python ]]; then
-        suite 'platform parity summary' timed_suite_command "$venv_python" -I -B "$root/scripts/feature_parity.py" --summary
-    fi
+    suite 'platform parity summary' timed_suite_command "$PYTHON" -I -B "$root/scripts/feature_parity.py" --summary
 
     step 'Summary'
     printf 'total suites: %d   passed: %d   failed: %d   checks counted: %d\n' \

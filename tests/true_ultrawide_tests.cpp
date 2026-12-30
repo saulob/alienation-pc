@@ -21,6 +21,7 @@
 #include "aln_ultrawide.h"
 #include "controller_prompts.h"
 #include "exit_game_script.h"
+#include "game_build_run.h"
 #include "online_status_script.h"
 #include "runtime.h"
 #include "video_side_fill.h"
@@ -981,6 +982,8 @@ int main() {
         TestRealBytecode(build, file);
         TestRealMenuScreen(build, file);
         TestMenuScriptsRetail(build, file);
+        // The other half is the executable, which TestRealCameraSites read.
+        if (!ReadImage(build).empty()) GameBuildRead(build);
         if (!overlay_build) overlay_build = build;
     }
     if (overlay_build) TestOverlay(overlay_build, kRoot / "game" / "prepared" / overlay_build);

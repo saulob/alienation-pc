@@ -137,7 +137,7 @@
         {
           "target": "aln-mouse-input-tests",
           "description": "the mouse, the keyboard and up to four virtual controllers through the real window, F1 menu and pad code: every input bound to every action, devices taking turns and all at once, focus, minimise, resize, display and scale changes, touch and trackpad, clicks kept by F1 and the text dialog, the F1 page drawn at ten sizes and three scales, two threads, and the game's own controls tables of each build naming what every button does (R2 shoots, R1 is melee); the cost of a frame with the mouse off and on",
-          "mutations": 30,
+          "mutations": 31,
           "minChecks": 52
         },
         {

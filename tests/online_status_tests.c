@@ -867,6 +867,7 @@ static void test_script(const char *build, int with_exit_game) {
         printf("skipped %s: not prepared\n", build);
         return;
     }
+    if (with_exit_game) printf("GAME BUILD %s read\n", build);
     const char *why = "";
     Colours colours;
     Places places;

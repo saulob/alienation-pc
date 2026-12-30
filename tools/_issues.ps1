@@ -39,12 +39,20 @@ $script:WorkerTests = 'server/lobby/test'
 
 $script:ScriptTestPattern = '^tests/[a-z0-9_]+_tests\.ps1$'
 
+# Python suites run on both platforms with the project's environment; these two files run in Linux only.
+$script:PythonTestPattern = '^(tests/[a-z0-9_]+_tests\.py|tools/prompts/verify_prompts\.py|scripts/feature_parity\.py)$'
+$script:LinuxFileTests = @{ 'tests/ubuntubuild_tests.sh' = 'linux-shell'; 'tests/worker_do_migration_tests.mjs' = 'linux-workerd' }
+
+function Test-PythonTarget([string]$Target) { return $Target -cmatch $script:PythonTestPattern }
+function Test-FileTarget([string]$Target) { return (Test-PythonTarget $Target) -or $script:LinuxFileTests.ContainsKey($Target) }
 function Test-ScriptTarget([string]$Target) { return $Target -cmatch $script:ScriptTestPattern }
 function Test-WorkerTarget([string]$Target) { return $Target -cmatch $script:WorkerTestPattern -or $Target -ceq $script:WorkerTests }
 
 function Get-RegisteredKind($Suite) {
     if (Test-WorkerTarget $Suite.Target) { if ($Suite.Platform -eq 'Linux') { return 'linux-node' } else { return 'node' } }
     if (Test-ScriptTarget $Suite.Target) { return 'script' }
+    if (Test-PythonTarget $Suite.Target) { if ($Suite.Platform -eq 'Linux') { return 'linux-python' } else { return 'python' } }
+    if ($script:LinuxFileTests.ContainsKey($Suite.Target)) { return $script:LinuxFileTests[$Suite.Target] }
     if ($Suite.Platform -eq 'Linux') { return 'linux' }
     if ($Suite.Lobby) { return 'hle' }
     return 'exe'
@@ -55,21 +63,26 @@ function Get-RegisteredSuites($Record, [string]$Where) {
     $platforms = 'Windows', 'Linux'
     $suites = New-Object System.Collections.Generic.List[object]
     $seen = @{}
+    $prepared = @(Get-IssueField $Record 'gameBuilds' @())
     foreach ($platform in $platforms) {
         foreach ($row in @(Get-IssueField $Record 'suites' @())) {
             $target = "$(Get-IssueField $row 'target')"
-            if ($target -cnotmatch '^aln-[a-z0-9-]+-tests$' -and -not (Test-WorkerTarget $target) -and -not (Test-ScriptTarget $target)) { throw "${Where}: '$target' is not a test target" }
-            $on = @(Get-IssueField $row 'platforms' $(if (Test-ScriptTarget $target) { 'Windows' } else { $platforms }))
+            if ($target -cnotmatch '^aln-[a-z0-9-]+-tests$' -and -not (Test-WorkerTarget $target) -and -not (Test-ScriptTarget $target) -and -not (Test-FileTarget $target)) { throw "${Where}: '$target' is not a test target" }
+            $on = @(Get-IssueField $row 'platforms' $(if (Test-ScriptTarget $target) { 'Windows' } elseif ($script:LinuxFileTests.ContainsKey($target)) { 'Linux' } else { $platforms }))
             if ((Test-ScriptTarget $target) -and $on -contains 'Linux') { throw "${Where}: $target runs on Windows only" }
+            if ($script:LinuxFileTests.ContainsKey($target) -and $on -contains 'Windows') { throw "${Where}: $target runs on Linux only" }
             if (-not $on.Count -or @($on | Where-Object { $platforms -notcontains $_ }).Count) { throw "${Where}: $target runs on '$($on -join ', ')'" }
             $arguments = @(Get-IssueField $row 'arguments' @())
             $key = (@($platform, $target) + $arguments) -join "`n"
+            $builds = @(Get-IssueField $row 'builds' @())
+            $foreign = @($builds | Where-Object { $prepared -cnotcontains $_ })
+            if ($foreign.Count) { throw "${Where}: $target reads '$($foreign -join ', ')', which is not in gameBuilds" }
             if ($on -notcontains $platform -or $seen.ContainsKey($key)) { continue }
             $seen[$key] = $true
             $suites.Add([pscustomobject]@{
                     Platform = $platform; Target = $target; Arguments = $arguments; Description = "$(Get-IssueField $row 'description')"
-                    MinChecks = [int](Get-IssueField $row 'minChecks' 1); Mutations = [int](Get-IssueField $row 'mutations' 0)
-                    Lobby = [bool](Get-IssueField $row 'lobby' $false); MinTests = [int](Get-IssueField $row 'minTests' 0)
+                    MinChecks = [int](Get-IssueField $row 'minChecks' $(if (Test-FileTarget $target) { 0 } else { 1 })); Mutations = [int](Get-IssueField $row 'mutations' 0)
+                    Lobby = [bool](Get-IssueField $row 'lobby' $false); MinTests = [int](Get-IssueField $row 'minTests' 0); Builds = $builds
                 })
         }
     }
@@ -98,13 +111,14 @@ function Get-RegisteredIssues([string]$Path, [int[]]$Numbers) {
             foreach ($suite in @($issue.Suites | Where-Object { $_.Platform -eq $platform })) {
                 $key = (@($platform, $suite.Target) + $suite.Arguments) -join "`n"
                 if (-not $seen.ContainsKey($key)) {
-                    $seen[$key] = [pscustomobject]@{ Platform = $platform; Target = $suite.Target; Arguments = $suite.Arguments; Description = $suite.Description; MinChecks = 0; Mutations = 0; Lobby = $suite.Lobby; MinTests = $suite.MinTests; Issues = @() }
+                    $seen[$key] = [pscustomobject]@{ Platform = $platform; Target = $suite.Target; Arguments = $suite.Arguments; Description = $suite.Description; MinChecks = 0; Mutations = 0; Lobby = $suite.Lobby; MinTests = $suite.MinTests; Builds = @(); Issues = @() }
                     $suites.Add($seen[$key])
                 }
                 $seen[$key].MinChecks = [Math]::Max($seen[$key].MinChecks, $suite.MinChecks)
                 $seen[$key].Mutations = [Math]::Max($seen[$key].Mutations, $suite.Mutations)
                 $seen[$key].MinTests = [Math]::Max($seen[$key].MinTests, $suite.MinTests)
                 $seen[$key].Lobby = $seen[$key].Lobby -or $suite.Lobby
+                $seen[$key].Builds = @(@($seen[$key].Builds) + @($suite.Builds) | Select-Object -Unique)
                 $seen[$key].Issues += $issue.Number
             }
         }

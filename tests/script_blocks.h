@@ -10,6 +10,7 @@
 
 #include "build_parity_script.h"
 #include "exit_game_script.h"
+#include "game_build_run.h"
 #include "league_row_script.h"
 #include "online_status_script.h"
 #include "room_leave_script.h"
@@ -33,8 +34,10 @@ inline bool LoadBlock(const char* build, std::vector<uint8_t>& out) {
   std::fclose(f);
   out.assign(site->dsize, 0);
   uLongf size = site->dsize;
-  return ok && crc32(0L, packed.data(), uInt(packed.size())) == site->crc &&
-         uncompress(out.data(), &size, packed.data(), uLong(packed.size())) == Z_OK && size == site->dsize;
+  const bool read = ok && crc32(0L, packed.data(), uInt(packed.size())) == site->crc &&
+                    uncompress(out.data(), &size, packed.data(), uLong(packed.size())) == Z_OK && size == site->dsize;
+  if (read) GameBuildRead(build);
+  return read;
 }
 
 // Every script patch of a game start, in the order of aln_script_stream_install; false when one does not apply.

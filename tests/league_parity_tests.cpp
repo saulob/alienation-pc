@@ -1,6 +1,7 @@
 // The leagues of CUSA00062 1.00 and CUSA04430: their own scripts, as the game has them and as the port starts them, beside
 // those of 1.06, and one league of players of all three builds on a loopback lobby running the Worker. Players are synthetic.
 //   aln-league-parity-tests      ALN_TEST_LOBBY=ws://127.0.0.1:<port>/ names the lobby (tools/test.ps1 starts one)
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -429,6 +430,14 @@ Seen LeagueOf(Player& player) {
     return seen;
 }
 
+// A league takes ten characters: one that another suite left changes every place.
+std::string Strangers(const Seen& seen, const std::vector<std::unique_ptr<Player>>& players) {
+    size_t strangers = 0;
+    for (const auto& row : seen.rows)
+        strangers += std::none_of(players.begin(), players.end(), [&](const auto& player) { return player->Id() == row.first; });
+    return strangers ? std::to_string(strangers) + " character(s) of another suite in the league" : std::string{};
+}
+
 void TestOneLeague(const std::string& url) {
     const TestTempDir folder("aln-league-parity");
     std::vector<std::unique_ptr<Player>> players;
@@ -474,6 +483,19 @@ void TestOneLeague(const std::string& url) {
         players[i]->SignIn();
         CHECK(LeagueOf(*players[i]).rows == after.rows);
     }
+
+    // last, because the stranger stays in the lobby
+    constexpr const char* Own = "the league holds the characters of this suite alone";
+    const std::string seen = CheckProperty(Own, [&] { return Strangers(LeagueOf(*players[0]), players); });
+    CheckMutant({"another-suites-character", Own, "of another suite"}, seen, [&] {
+        const ActiveMutant on("another-suites-character");
+        std::unique_ptr<Player> stranger;
+        if (MutantOn("another-suites-character")) {
+            stranger = std::make_unique<Player>(url, folder.path, "CUSA00062-1.06");
+            Finish(*stranger, 5000);
+        }
+        return Strangers(LeagueOf(*players[0]), players);
+    });
 }
 
 } // namespace

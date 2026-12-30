@@ -59,6 +59,11 @@ Set it up in Desktop Mode as above, then add the AppImage to Steam with
 to open the launcher; L3 + R3 opens the Options menu in game (Controls page,
 Options Menu Shortcut, changes it or turns it off).
 
+MOUSE AIMING
+------------
+Off by default (player 1): turn Mouse Aiming on in the launcher's Controls page
+or in the F1 menu's Controls page.
+
 ONLINE
 ------
 Turn Online play On in the launcher's Online page, run the Connection test

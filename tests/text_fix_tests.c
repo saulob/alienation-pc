@@ -118,6 +118,7 @@ static void real(const char *build) {
     }
     /* Exactly the blocks that carry the broken text are fixed, so no other language is touched. */
     CHECK(broken_blocks == (int)count && !unreadable);
+    if (!unreadable) printf("GAME BUILD %s read\n", build);
 
     for (size_t f = 0; f < count; ++f) {
         const AlnTextFix *fix = &fixes[f];

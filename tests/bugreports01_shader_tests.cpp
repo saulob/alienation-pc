@@ -1047,6 +1047,39 @@ void CheckFirstMission(const char* build, u64 hash, const std::vector<u32>& code
     check("memory of an earlier attempt", true, 1u << 20);
 }
 
+constexpr u32 OnlyIn106 = 0x878fd566; // the only one of the suspects
+
+struct BuildShaders {
+    std::string build;
+    std::set<u64> own;  ///< the suspects found by the hash 1.06 gives them
+    std::set<u64> same; ///< by their code
+};
+
+std::string SuspectsAreFound(const std::vector<BuildShaders>& builds, std::set<u64> BuildShaders::*found) {
+    for (const BuildShaders& shaders : builds) {
+        for (const Suspect& suspect : Suspects()) {
+            const bool there = suspect.hash != OnlyIn106 || shaders.build == "CUSA00062-1.06";
+            if ((shaders.*found).contains(suspect.hash) != there) {
+                return fmt::format("cs {:#010x} is {}found in {}", suspect.hash, there ? "not " : "", shaders.build);
+            }
+        }
+    }
+    return {};
+}
+
+// A search by the hashes of 1.06 in every build has to be noticed: CUSA00062 1.00 has the code under others.
+void TestSuspectsAreFound(const std::vector<BuildShaders>& builds) {
+    constexpr const char* Property = "each build is searched for the suspects it has";
+    const std::string baseline = CheckProperty(Property, [&] { return SuspectsAreFound(builds, &BuildShaders::same); });
+    if (std::ranges::none_of(builds, [](const BuildShaders& b) { return b.build == "CUSA00062-1.00"; })) {
+        return;
+    }
+    CheckMutant({"hashes-of-106-in-every-build", Property, "is not found in CUSA00062-1.00"}, baseline, [&] {
+        MutationReached();
+        return SuspectsAreFound(builds, &BuildShaders::own);
+    });
+}
+
 void TestRealShaders(const Selection& selection, const std::set<Family>& families) {
     const std::vector<Suspect> suspects = Suspects();
     const std::set<u64> named = NamedShaders(selection.report);
@@ -1057,6 +1090,9 @@ void TestRealShaders(const Selection& selection, const std::set<Family>& familie
             wanted.insert(suspect.first_release);
         }
     }
+    constexpr u32 InOlderBuilds = 219;
+    Codes reference;
+    std::vector<BuildShaders> builds;
     for (const char* build : {"CUSA00062-1.06", "CUSA04430-1.00", "CUSA00062-1.00"}) {
         const auto stream = std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared" / build / "stream.dat";
         if (!std::filesystem::exists(stream)) {
@@ -1065,8 +1101,12 @@ void TestRealShaders(const Selection& selection, const std::set<Family>& familie
         }
         const Codes codes = CollectShaders(stream, wanted);
         const bool reported = std::string_view{build} == "CUSA00062-1.06";
+        if (reported) {
+            reference = codes;
+        }
+        const Codes same = std::string_view{build} == "CUSA00062-1.00" ? CollectSameShaders(stream, reference) : codes;
         u32 present = 0;
-        for (const auto& [hash, code] : codes) {
+        for (const auto& [hash, code] : same) {
             present += named.contains(hash);
             try {
                 if (selection.first_mission) {
@@ -1080,27 +1120,106 @@ void TestRealShaders(const Selection& selection, const std::set<Family>& familie
                 ++g_failures;
             }
         }
-        CHECK_SEEN(!reported || present == named.size(), fmt::format("{} of {} named shaders in {}", present,
-                                                                     named.size(), build));
+        CHECK_SEEN(reported ? present == named.size() : selection.report ? present != 0 : present == InOlderBuilds,
+                   fmt::format("{} of {} named shaders in {}", present, named.size(), build));
         std::printf("  %s: %u of the %zu compute shaders the logs name\n", build, present, named.size());
+        builds.push_back({build, {}, {}});
         for (const Suspect& suspect : suspects) {
-            auto it = codes.find(suspect.hash);
-            if (it == codes.end() && suspect.first_release != 0) {
-                it = codes.find(suspect.first_release);
+            if (codes.contains(suspect.hash)) {
+                builds.back().own.insert(suspect.hash);
             }
+            const auto it = same.find(suspect.hash);
+            if (it == same.end()) {
+                continue;
+            }
+            builds.back().same.insert(suspect.hash);
+            CHECK(reported || codes.contains(suspect.hash) || suspect.first_release == 0 ||
+                  codes.contains(suspect.first_release));
             const bool wanted_here =
                 selection.report ? Lists(*selection.report, suspect.hash) : families.contains(suspect.family);
-            if (it != codes.end() && wanted_here && !selection.first_mission) {
-                CheckSuspect(build, suspect, u32(it->first), it->second);
+            if (wanted_here && !selection.first_mission) {
+                CheckSuspect(build, suspect, suspect.hash, it->second);
             }
         }
-        if (const auto it = codes.find(0x75b5dfe2);
-            it != codes.end() && (!selection.report || Lists(*selection.report, 0x75b5dfe2))) {
+        if (const auto it = same.find(0x75b5dfe2);
+            it != same.end() && (!selection.report || Lists(*selection.report, 0x75b5dfe2))) {
             CheckCopiedRecordInShader(build, it->second);
         }
-        if (const auto it = codes.find(PlacedOnScreen); it != codes.end() && !selection.first_mission) {
+        if (const auto it = same.find(PlacedOnScreen); it != same.end() && !selection.first_mission) {
             CheckUnseenEffect(build, it->second);
         }
+    }
+    if (!selection.report && !selection.first_mission) {
+        TestSuspectsAreFound(builds);
+    }
+}
+
+// Of the code alone: a branch back and an append to a GDS counter. A constant may look like either; the check of the
+// shader then finds no loop.
+bool LooksLikeSpawner(const std::vector<u32>& code) {
+    const auto goes_back = [](u32 word) {
+        const u32 op = (word >> 16) & 0x7F;
+        return word >> 23 == 0x17F && op >= 2 && op <= 9 && (word & 0x8000) != 0;
+    };
+    const auto appends = [](u32 word) {
+        return word >> 26 == 0x36 && ((word >> 17) & 1) != 0 && ((word >> 18) & 0xFF) == 62;
+    };
+    return std::ranges::any_of(code, goes_back) && std::ranges::any_of(code, appends);
+}
+
+bool EndsWithoutThePasses(u64 hash, const std::vector<u32>& code) {
+    const auto plain = Translate(code, hash, true, false, 32, 1024, Untouched);
+    RunConfig config = NamedShaderConfig(hash);
+    config.emitter = [](u32 index, u32 offset) { return Garbage(1, index, offset); };
+    config.counter_start = 1u << 20;
+    config.lane_mask = 0x1111;
+    return CappedLanes(Interpreter{*plain->program, config}.Run()) == 0;
+}
+
+// The spawners whose code is not the same in the three builds. No log names those of the older two.
+void TestOwnSpawners() {
+    constexpr const char* Builds[] = {"CUSA00062-1.06", "CUSA04430-1.00", "CUSA00062-1.00"};
+    std::map<std::string_view, Codes> spawners;
+    std::map<std::vector<u32>, std::set<std::string_view>> holders;
+    for (const char* build : Builds) {
+        const auto stream = std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared" / build / "stream.dat";
+        if (!std::filesystem::exists(stream)) {
+            std::printf("  SKIPPED spawners of %s: no prepared stream.dat\n", build);
+            continue;
+        }
+        Codes& found = spawners[build];
+        ForEachBlock(stream, [&](const std::vector<u8>& block) {
+            CodesInBlock(block, [&](u64 hash, std::vector<u32> code) {
+                if (LooksLikeSpawner(code)) {
+                    holders[WithoutOwnWord(code)].insert(build);
+                    found.try_emplace(hash, std::move(code));
+                }
+            });
+            return true;
+        });
+    }
+    for (const auto& [build, codes] : spawners) {
+        const std::string name{build};
+        u32 own = 0;
+        u32 endless = 0;
+        for (const auto& [hash, code] : codes) {
+            if (holders.at(WithoutOwnWord(code)).size() == std::size(Builds)) {
+                continue;
+            }
+            ++own;
+            try {
+                CheckNamedShader(name.c_str(), hash, code, true);
+                endless += !EndsWithoutThePasses(hash, code);
+            } catch (const std::exception& e) {
+                std::printf("FAIL %s cs %#010llx: NOT ANALYSED, %s\n", name.c_str(),
+                            static_cast<unsigned long long>(hash), e.what());
+                ++g_failures;
+            }
+        }
+        CHECK_SEEN(own != 0 && endless != 0, fmt::format("{} spawners not in every build, {} endless without the passes",
+                                                         own, endless));
+        std::printf("  %s: %u spawners whose code is not in every build, %u of them endless without the passes\n",
+                    name.c_str(), own, endless);
     }
 }
 
@@ -1145,6 +1264,9 @@ int main(int argc, char** argv) {
         TestCopiedRecords();
     }
     TestRealShaders(selection, families);
+    if (!selection.report && !selection.first_mission) {
+        TestOwnSpawners();
+    }
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

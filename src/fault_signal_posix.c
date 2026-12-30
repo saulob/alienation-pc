@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fault_signal.h"
+#include "interrupted.h"
 
 #include "startup_phase.h"
 
@@ -106,7 +107,8 @@ static size_t thread_name(long tid, char *out, size_t size) {
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     ssize_t got;
-    do got = read(fd, out, size - 1); while (got < 0 && errno == EINTR);
+    int interrupted = 0;
+    do got = read(fd, out, size - 1); while (got < 0 && interrupted_again(&interrupted));
     close(fd);
     size_t used = got > 0 ? (size_t)got : 0;
     while (used && (out[used - 1] == '\n' || out[used - 1] == '\r')) --used;

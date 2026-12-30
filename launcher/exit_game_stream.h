@@ -44,6 +44,12 @@ typedef struct {
 // Registers one overlay with every `wanted` patch that applies; each text says what happened to its patch.
 void aln_script_stream_install(const char *app0, const char *build_key, int wanted, AlnScriptPatches *out);
 
+// The patches that put the interpreter hook's opcode into the scripts: none while that hook is missing.
+static inline int aln_script_traps_wanted(int hooked, int online, int hosting) {
+    if (!hooked) return 0;
+    return ALN_SCRIPT_AIM | (online ? ALN_SCRIPT_INVASION | ALN_SCRIPT_MISSION | (hosting ? ALN_SCRIPT_HOSTING : 0) : ALN_SCRIPT_CHEATS);
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -126,17 +126,18 @@ std::string DescribeImplicitLayers() {
 
 std::string ModuleOf(const void* address) {
     HMODULE module{};
-    wchar_t path[MAX_PATH];
+    constexpr DWORD kLength = 4096;
+    wchar_t path[kLength];
     if (!address ||
         !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             static_cast<LPCWSTR>(address), &module) ||
-        !GetModuleFileNameW(module, path, MAX_PATH)) {
+        !GetModuleFileNameW(module, path, kLength)) {
         return "unknown";
     }
-    wchar_t executable[MAX_PATH];
-    const DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
-    return ModuleLabel(path, length && length < MAX_PATH ? std::filesystem::path{executable} : std::filesystem::path{});
+    wchar_t executable[kLength];
+    const DWORD length = GetModuleFileNameW(nullptr, executable, kLength);
+    return ModuleLabel(path, length && length < kLength ? std::filesystem::path{executable} : std::filesystem::path{});
 }
 
 } // namespace AlnVkLayers

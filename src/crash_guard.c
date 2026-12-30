@@ -311,6 +311,12 @@ int aln_crash_dump_path(char *out, size_t size, const char *log_path, int attemp
     return written > 0 && (size_t)written < size;
 }
 
+/* No memory is taken in a crash. */
+static const wchar_t *wide_dump_path(const char *path) {
+    static wchar_t wide[4300];
+    return MultiByteToWideChar(CP_ACP, 0, path, -1, wide, 4300) ? wide : L"";
+}
+
 static void write_dump(void) {
     static char path[4300];
     Text text;
@@ -323,7 +329,7 @@ static void write_dump(void) {
     HANDLE file = INVALID_HANDLE_VALUE;
     for (int attempt = 1; attempt < 20 && file == INVALID_HANDLE_VALUE; ++attempt) {
         if (!aln_crash_dump_path(path, sizeof(path), runtime_log_session_path(), attempt)) break;
-        file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        file = CreateFileW(wide_dump_path(path), GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
         if (file == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_EXISTS) break;
     }
     if (file == INVALID_HANDLE_VALUE) {
@@ -365,7 +371,7 @@ static void write_dump(void) {
         text_str(&text, " failed, error ");
         text_hex(&text, error);
         text_char(&text, '\n');
-        DeleteFileA(path);
+        DeleteFileW(wide_dump_path(path));
     }
     write_text(&text);
 }
@@ -577,7 +583,7 @@ void aln_crash_guard_install(const AlnCrashHooks *installed) {
     const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const char *)exe + ((const IMAGE_DOS_HEADER *)exe)->e_lfanew);
     exe_base = (uintptr_t)exe;
     exe_end = exe_base + nt->OptionalHeader.SizeOfImage;
-    char exe_path[MAX_PATH];
+    static char exe_path[4300];
     if (GetModuleFileNameA(NULL, exe_path, sizeof(exe_path))) {
         const char *name = strrchr(exe_path, '\\');
         snprintf(exe_name, sizeof(exe_name), "%s", name ? name + 1 : exe_path);

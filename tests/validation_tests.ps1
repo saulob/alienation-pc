@@ -300,6 +300,16 @@ try {
         Check ("$(if ($found) { $found.Status })" -ceq $case[4]) "$($case[0]) with $($case[1]) checks of $($case[2]) and '$($case[3])' is '$($case[4])', not '$(if ($found) { $found.Status })'"
     }
 
+    # A build no line names was not read, whatever the count says.
+    $three = 'CUSA00062-1.06', 'CUSA00062-1.00', 'CUSA04430-1.00'
+    $named = @($three | ForEach-Object { "GAME BUILD $_ read" })
+    foreach ($case in @(@($named, $three, ''), @(@('9 checks', $named[0], $named[2]), $three, $three[1]), @(@($named[0], $named[1], "  SKIPPED $($three[2]): no prepared stream.dat"), $three, $three[2]),
+            @(@("GAME BUILD $($three[0]) read twice", "the GAME BUILD $($three[0]) read"), $three[0], $three[0]), @(@('9 checks'), $three, ($three -join ',')), @(@('9 checks'), @(), ''), @(@(), $three[0], $three[0]))) {
+        $unread = @(Get-ValidationUnreadBuilds $case[0] $case[1]) -join ','
+        Check ($unread -ceq $case[2]) "of '$($case[1] -join ',')' the builds never read are '$($case[2])', not '$unread'"
+    }
+    Check (@(Get-ValidationUnreadBuilds @('9 checks') $null).Count -eq 0) 'a suite without builds needs none'
+
     $suites = @((New-ValidationSuite 1 's' 'a (Windows PowerShell 5.1)' 'a (Windows PowerShell 5.1)' 'a' $five), (New-ValidationSuite 2 's' 'a (PowerShell 7.7.1)' 'a (PowerShell 7.7.1)' 'a7' $seven), (New-ValidationSuite 3 's' 'b' 'b'))
     Start-Validation $work $reports ([ordered]@{ Project = 'Test'; Version = '1' }) (New-ValidationSelection '' 0 3 3) $suites
     Complete-TestSuite $suites[0] 'PASS' @('4 checks') 0 4

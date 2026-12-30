@@ -32,6 +32,9 @@ struct Paths {
 // lexically normalized; an explicit relative path is resolved against the current working directory.
 Paths ResolvePaths(const PathRequest& request, const std::filesystem::path& exe_dir);
 
+// Why `folder` cannot hold the game's files, for the player; empty when it can. `long_paths`: long_paths_enable (long_path.h).
+std::string FolderPathProblem(const std::filesystem::path& folder, const char* what, bool long_paths);
+
 // The game\prepared and game\image folders ResolvePaths uses for this folder.
 GameRoots DefaultGameRoots(const std::filesystem::path& exe_dir);
 

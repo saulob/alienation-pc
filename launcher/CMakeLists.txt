@@ -43,7 +43,7 @@ target_include_directories(aln_site_checks PUBLIC ${PROJECT_SOURCE_DIR}/src PRIV
 set_target_properties(aln_site_checks PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(aln_site_checks PRIVATE -Wall -Wextra)
 
-add_library(aln_launcher_core STATIC addon_install.cpp boot_image.cpp build_diagnostics.cpp build_features.cpp build_scan.cpp
+add_library(aln_launcher_core STATIC addon_install.cpp balance_tables.cpp boot_image.cpp build_diagnostics.cpp build_features.cpp build_scan.cpp
     dlc_catalog.cpp dlc_diagnostics.cpp dlc_view.cpp
     file_browser.cpp game_files.cpp game_install.cpp game_process.cpp
     game_profile.cpp header_art.cpp incident_report.cpp install_source.cpp installed_files.cpp log_scrubber.cpp report_history.cpp online_client.cpp online_settings.cpp
@@ -144,7 +144,7 @@ add_executable(aln-update-tests EXCLUDE_FROM_ALL ../tests/update_tests.cpp
     updater/github_release.cpp updater/install_transaction.cpp updater/json.cpp updater/sha256.cpp
     updater/update_job.cpp updater/update_paths.cpp updater/update_platform.cpp updater/update_zip.cpp
     updater/version.cpp updater/third_party/miniz/miniz.c)
-target_include_directories(aln-update-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(aln-update-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src)
 target_compile_definitions(aln-update-tests PRIVATE ALN_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
     ALN_UPDATER_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 if (WIN32)
@@ -159,9 +159,10 @@ add_executable(aln-update-network-tests EXCLUDE_FROM_ALL ../tests/update_network
     updater/github_release.cpp updater/install_transaction.cpp updater/json.cpp updater/sha256.cpp
     updater/update_controller.cpp updater/update_job.cpp updater/update_paths.cpp updater/update_platform.cpp
     updater/update_zip.cpp updater/version.cpp updater/third_party/miniz/miniz.c)
-target_include_directories(aln-update-network-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(aln-update-network-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_BINARY_DIR}/generated)
 target_compile_definitions(aln-update-network-tests PRIVATE ALN_PORT_VERSION="${ALN_PORT_VERSION}")
-target_link_libraries(aln-update-network-tests PRIVATE trg_core)
+target_link_libraries(aln-update-network-tests PRIVATE trg_core aln_net)
 if (WIN32)
     target_link_libraries(aln-update-network-tests PRIVATE shell32 ws2_32)
 else()

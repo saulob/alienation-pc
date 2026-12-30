@@ -30,7 +30,9 @@
 #include "exit_game.h"
 #include "online_status.h"
 #include "custom_value_guard.h"
+#include "balance_tables.h"
 #include "departed_player.h"
+#include "loot_rarity.h"
 #include "build_parity_script.h"
 #include "exit_game_stream.h"
 #include "text_fix.h"
@@ -42,6 +44,7 @@
 #include "gpu_fault_artifact.h"
 #include "aln_image_format.h"
 #include "isa_emulate.h"
+#include "run_header.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error Alienation PC requires x86-64 GCC or Clang (including MinGW).
 #endif
@@ -63,6 +66,7 @@
 #include <sys/uio.h>
 #include "fault_signal.h"
 #endif
+#include "long_path.h"
 
 typedef struct { uint64_t address, size, flags; } Segment;
 typedef struct { uint64_t target, kind, value, addend; } Reloc;
@@ -486,15 +490,19 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
     if (online_status_install(code, size, build_key, runtime_online_status, status_stubs, status_stubs_size))
         wanted |= ALN_SCRIPT_ONLINE_STATUS;
     const int online = runtime_online_requested();
-    if (cheat_stubs_size && script_hook_install(code, size, build_key, cheat_stubs, cheat_stubs_size))
-        wanted |= online ? ALN_SCRIPT_INVASION | ALN_SCRIPT_MISSION | (runtime_hosting_wanted() ? ALN_SCRIPT_HOSTING : 0) : ALN_SCRIPT_CHEATS;
-    else if (online)
+    const int hooked = cheat_stubs_size && script_hook_install(code, size, build_key, cheat_stubs, cheat_stubs_size);
+    wanted |= aln_script_traps_wanted(hooked, online, runtime_hosting_wanted());
+    if (!hooked && online)
         printf("Invasion: unavailable: the script interpreter is not hooked; joins stay cooperative\n");
     const int ultrawide_key = !strcmp(aspect_ratio->key, "21:9") || !strcmp(aspect_ratio->key, "32:9");
     const int ultrawide = ultrawide_key && aln_ultrawide_active(render_target.width, render_target.height);
     if (ultrawide) wanted |= ALN_SCRIPT_ULTRAWIDE;
     video_side_fill_enable(ultrawide);
-    wanted |= ALN_SCRIPT_STORE_SHORTCUT | ALN_SCRIPT_UNX_EVENT | ALN_SCRIPT_AIM | ALN_SCRIPT_OFFICIAL_FIXES;
+    wanted |= ALN_SCRIPT_STORE_SHORTCUT | ALN_SCRIPT_UNX_EVENT;
+    /* The corrected scripts and the corrected numbers belong together: neither goes in without the other. */
+    char numbers[160] = "";
+    const int balance = aln_balance_prepare(app0, build_key, numbers, sizeof(numbers));
+    if (balance >= 0) wanted |= ALN_SCRIPT_OFFICIAL_FIXES;
     if (unx_assignments_early) wanted |= ALN_SCRIPT_UNX_ASSIGNMENTS;
     if (online) wanted |= ALN_SCRIPT_ROOM_LEAVE | ALN_SCRIPT_STALE_MISSIONS | ALN_SCRIPT_LEAGUE_ROW | ALN_SCRIPT_LEAGUES;
     /* What draws in new places goes in only with them, and what says new words only with the words. */
@@ -508,7 +516,14 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
     if (squads && menu_texts_installed) wanted |= ALN_SCRIPT_SQUADS;
     AlnScriptPatches patches;
     aln_script_stream_install(app0, build_key, wanted, &patches);
-    runtime_online_scripts_ready((patches.applied & ALN_SCRIPT_OFFICIAL_FIXES) != 0, (patches.applied & ALN_SCRIPT_DIFFICULTIES) != 0);
+    const int corrected = (patches.applied & ALN_SCRIPT_OFFICIAL_FIXES) != 0;
+    /* Corrected scripts with the released numbers would be neither game, and no online protocol says so. */
+    if (!aln_balance_follow(balance, corrected))
+        fail_running("the balance numbers of the later updates could not be put in place beside the corrected scripts; start the game again");
+    if (balance)
+        printf("Balance numbers: %s%s\n", balance > 0 && corrected ? "" : "as released: ",
+               balance > 0 && !(patches.applied & ALN_SCRIPT_OFFICIAL_FIXES) ? "the scripts are not corrected" : numbers);
+    runtime_online_scripts_ready(corrected, (patches.applied & ALN_SCRIPT_DIFFICULTIES) != 0);
     if (difficulties)
         printf("Difficulty levels: %s%s\n", patches.applied & ALN_SCRIPT_DIFFICULTIES ? "" : "three: ",
                wanted & ALN_SCRIPT_DIFFICULTIES ? patches.difficulties : places);
@@ -534,7 +549,8 @@ static void install_scripts(const char *app0, const char *build_key, uint8_t *co
         printf("League rows: %s%s\n", patches.applied & ALN_SCRIPT_LEAGUE_ROW ? "" : "unavailable: ", patches.league_row);
     if (wanted & ALN_SCRIPT_LEAGUES)
         printf("Leagues: %s%s\n", patches.applied & ALN_SCRIPT_LEAGUES ? "" : "unavailable: ", patches.leagues);
-    printf("Official fixes: %s%s\n", patches.applied & ALN_SCRIPT_OFFICIAL_FIXES ? "" : "unavailable: ", patches.official_fixes);
+    printf("Official fixes: %s%s\n", patches.applied & ALN_SCRIPT_OFFICIAL_FIXES ? "" : "unavailable: ",
+           balance < 0 ? numbers : patches.official_fixes);
     if (!unx_assignments_early)
         printf("UNX Assignments: early unlock off; the game's own World Level 2 requirement is kept\n");
     else if (patches.applied & ALN_SCRIPT_UNX_ASSIGNMENTS)
@@ -607,6 +623,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     /* tools\build.ps1: the launcher's boot image builder on a prepared game folder, without starting anything. */
     if (argc == 4 && !strcmp(argv[1], "--prepare-image")) {
+        long_paths_enable();
         char error[1024];
         if (aln_build_boot_image(argv[2], argv[3], error, sizeof(error))) {
             fprintf(stderr, "Boot image failed: %s\n", error);
@@ -631,7 +648,7 @@ int main(int argc, char **argv) {
 #endif
     int cpu_only = 0, strict_imports = 0, check_imports = 0;
     unsigned timeout_seconds = 0;
-    int skip_launcher = 0, force_launcher = 0, game_child = 0;
+    int skip_launcher = 0, force_launcher = 0, game_child = 0, detailed_log = 0;
     const char *boot=NULL, *content_profile=NULL, *app0=NULL, *user_dir=NULL, *logs_dir=NULL, *log_file=NULL, *launcher_renderer=NULL;
     int first_option = 1;
     const char *session_cheats[ALN_SESSION_CHEAT_ARGUMENTS_MAX];
@@ -650,6 +667,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--launcher")) force_launcher = 1;
         else if (!strcmp(argv[i], "--launcher-renderer") && i+1<argc) launcher_renderer=argv[++i];
         else if (!strcmp(argv[i], "--aln-game")) game_child = 1;
+        else if (!strcmp(argv[i], "--aln-detailed-log")) detailed_log = 1;
         else if (!strncmp(argv[i], ALN_SESSION_CHEAT_ARGUMENT, strlen(ALN_SESSION_CHEAT_ARGUMENT)) &&
                  session_cheat_count < ALN_SESSION_CHEAT_ARGUMENTS_MAX)
             session_cheats[session_cheat_count++] = argv[i];
@@ -680,10 +698,10 @@ int main(int argc, char **argv) {
         time_t now=time(NULL);
         char stamp[32];
         strftime(stamp,sizeof(stamp),"%Y-%m-%dT%H:%M:%S",localtime(&now));
-        printf("[run] %s\n[run] %s\n[run] log %s\n[run] prepared root %s\n",stamp,command_line(argc,argv),log_path,app0);
+        aln_write_run_header(stdout,stamp,command_line(argc,argv),log_path,app0);
         atexit(runtime_log_flush);
         atexit(log_process_exit);
-        runtime_log_set_detailed(aln_detailed_logging(settings_file));
+        runtime_log_set_detailed(aln_detailed_logging(settings_file) || detailed_log);
         runtime_log_install_cleanup();
         if (!aln_logs_directory(paths.logs_dir,log_path,log_folder,sizeof(log_folder)))
             snprintf(log_folder,sizeof(log_folder),"%s",paths.logs_dir);
@@ -783,7 +801,7 @@ int main(int argc, char **argv) {
         runtime_content_configure(values);
     }
     if (app0) {
-        runtime_file_configure(app0, user_dir ? user_dir : "user");
+        if (runtime_file_configure(app0, user_dir ? user_dir : "user") != 0) fail("The path of the game or user folder is too long.");
         runtime_content_load_addons(app0);
         if (known_build) {
             char prompts_detail[160]="";
@@ -936,8 +954,9 @@ int main(int argc, char **argv) {
     const size_t aim_camera_bytes = known_build ? aim_camera_stub_bytes() : 0;
     const size_t effect_count_bytes = known_build ? effect_counts_stub_bytes() : 0;
     const size_t departed_bytes = known_build ? departed_player_stub_bytes(build_key) : 0;
+    const size_t rarity_bytes = known_build ? loot_rarity_stub_bytes(build_key) : 0;
     const size_t all_hook_bytes = skip_intro_bytes + exit_game_bytes + status_bytes + stepper_bytes + cheat_bytes +
-        ultrawide_camera_bytes + custom_value_bytes + aim_camera_bytes + effect_count_bytes + departed_bytes;
+        ultrawide_camera_bytes + custom_value_bytes + aim_camera_bytes + effect_count_bytes + rarity_bytes + departed_bytes;
     const size_t hook_bytes = all_hook_bytes ? round_page(all_hook_bytes) : 0;
     /* The hook stubs follow the image, within a jump of it. */
     image = allocate(round_page(size) + hook_bytes);
@@ -1113,6 +1132,12 @@ int main(int argc, char **argv) {
         effect_counts_install(image,!segments[0].address && (segments[0].flags & 1) ? segments[0].size : size,
             image+round_page(size)+skip_intro_bytes+exit_game_bytes+status_bytes+stepper_bytes+cheat_bytes+ultrawide_camera_bytes+
             custom_value_bytes+aim_camera_bytes,effect_count_bytes,alngpu_write_new_buffer,alngpu_note_own_pages);
+    if (rarity_bytes) {
+        const char *why = "";
+        if (loot_rarity_install(image,size,build_key,image+round_page(size)+all_hook_bytes-departed_bytes-rarity_bytes,rarity_bytes,&why))
+            printf("Rarity of gear: difficulties 4 to 6 have the chances of 1.06 (%s)\n",build_key);
+        else printf("Rarity of gear: difficulties 4 to 6 keep the chances of the third for %s: %s\n",build_key,why);
+    }
     if (departed_bytes) {
         const char *why = "";
         if (departed_player_install(image,size,build_key,image+round_page(size)+all_hook_bytes-departed_bytes,departed_bytes,&why))

@@ -1,25 +1,44 @@
 // Several games of one profile at the same time, each a process of its own: they write, read, delete and stop on one save and
 // one integrity record, through the real save library and record, in a temporary folder. With counter-proofs.
+#include <sys/stat.h>
+
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <random>
 #include <string>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <dlfcn.h>
+#include <sys/file.h>
+#endif
 
 #include "helper_process.h"
 #include "junction.h"
+#include "long_path.h"
 #include "mutant_switch.h"
 #include "save_builds_game.h"
 #include "unx/unx_integrity.h"
 #include "unx/whole_file.h"
 
 namespace { const char* g_failing_step = nullptr; }
+extern "C" int lock_once(const char* path);
+extern "C" int calls_until_it_gives_up(int most);
+#ifndef _WIN32
+namespace { int g_lock_interruptions = 0; }
+extern "C" int flock(int fd, int operation) noexcept {
+  static const auto real = reinterpret_cast<int (*)(int, int)>(dlsym(RTLD_NEXT, "flock"));
+  if (g_lock_interruptions > 0) return --g_lock_interruptions, errno = EINTR, -1;
+  return real(fd, operation);
+}
+#endif
 extern "C" int mutant_on(const char* id) { return MutantOn(id) || (g_failing_step && std::strcmp(g_failing_step, id) == 0); }
 
 namespace {
@@ -41,6 +60,7 @@ struct DeleteRequest { int32_t user, pad; const char* title; const char* dir; ui
 using DeleteFn = int32_t(ABI*)(const DeleteRequest*);
 
 bool StartLibrary() {
+  long_paths_enable();
   g_mount = MountFn(runtime_savedata_resolve("sceSaveDataMount2"));
   g_umount = UmountFn(runtime_savedata_resolve("sceSaveDataUmount"));
   const auto init = reinterpret_cast<int32_t(ABI*)(const void*)>(runtime_savedata_resolve("sceSaveDataInitialize3"));
@@ -627,12 +647,22 @@ std::string SaveWithoutALock() {
   return "";
 }
 
+// The test runner refuses to clean a folder that has a link in it.
+struct LinkRemoved {
+  const fs::path link;
+  ~LinkRemoved() {
+    std::error_code ignored;
+    fs::remove(link, ignored);
+  }
+};
+
 // The save folder of one profile is a link to the one of another.
 std::string TwoWaysToOneSave() {
   Profile a;
   { Game g(a, kEur106); g.Play("anna", 9000); }
   Profile b;
   fs::create_directories(b.dir.parent_path());
+  const LinkRemoved removed{b.dir};
 #ifdef _WIN32
   EXPECT(install_fixtures::CreateJunction(b.dir, a.dir), "the test cannot make a link");
 #else
@@ -783,6 +813,293 @@ std::string CopiesOfTheHistory() {
   return "";
 }
 
+// ---- long folders ----
+// A folder below `base` whose whole path has `length` characters.
+fs::path Below(fs::path base, size_t length) {
+  while (base.native().size() + 1 < length) {
+    const size_t left = length - base.native().size() - 1;
+    size_t name = std::min<size_t>(left, 100);
+    if (left - name == 1) --name;
+    base /= std::string(name, 'd');
+  }
+  return base;
+}
+
+// The save file at and past 260 characters; its lock, its copies and their temporary files are up to 60 longer.
+std::string LongFolders() {
+  constexpr size_t kAdded = sizeof("/savedata/1/CUSA00062/savedata/savedata.dat") - 1;
+  const auto remove = reinterpret_cast<DeleteFn>(runtime_savedata_resolve("sceSaveDataDelete"));
+  int number = 0;
+  for (const fs::path& name : {fs::path("long"), fs::path(u8"com espa\u00e7os e a\u00e7\u00e3o")})
+    for (const size_t length : std::initializer_list<size_t>{220, 259, 260, 261, 295, 400}) {
+      Profile p(Below(g_root / name / std::to_string(++number), length - kAdded), "CUSA00062");
+      EXPECT(p.file().native().size() == length, Tell("the test's folder is too long for a path of", (long long)length));
+      { Game g(p, kEur100); g.Play("carl", 5); }
+      { Game g(p, kEur106); g.Play("anna", 9000); }
+      EXPECT(PlayInside(kEur106, "dora", 7) == 0, Tell("it cannot be saved with a path of", (long long)length));
+      EXPECT(XpIn(p, kEur106, "anna") == 9000 && XpIn(p, kEur106, "dora") == 7 && XpIn(p, kEur100, "carl") == 5, Tell("progress is lost with a path of", (long long)length));
+      const fs::path record = p.user / "unx_integrity.json";
+      IntegrityStore(record).mark_cheat("anna", "god mode");
+      EXPECT(Cheater(IntegrityStore(record), "anna"), Tell("the record is lost with a path of", (long long)length));
+      char dir[32] = "savedata";
+      const DeleteRequest request{1, 0, nullptr, dir, 0, {}, 0};
+      EXPECT(remove && remove(&request) == 0 && !fs::exists(p.dir), Tell("the save is not deleted with a path of", (long long)length));
+    }
+  return "";
+}
+
+// Windows as it is without its LongPathsEnabled setting: nothing is saved, and nothing is lost.
+std::string WithoutLongPaths() {
+#ifdef _WIN32
+  Profile p(Below(g_root / "off", 330), "CUSA00062");
+  { Game g(p, kEur106); g.Play("anna", 9000); }
+  const Bytes before = Contents(p.file());
+  unsigned char* const flags = long_path_flags();
+  EXPECT(flags, "the setting of this process is not found");
+  *flags &= static_cast<unsigned char>(~LONG_PATH_FLAG);
+  const bool off = !long_paths_work(), refused = PlayInside(kEur106, "dora", 7) != 0;
+  const bool on = long_paths_enable() != 0;
+  EXPECT(on, "long paths cannot be switched on");
+  EXPECT(off && refused, "a long path works without its setting: these checks prove nothing");
+  EXPECT(Contents(p.file()) == before, "a refused save changed the file");
+  EXPECT(PlayInside(kEur106, "dora", 7) == 0 && XpIn(p, kEur106, "anna") == 9000, "it cannot be saved later");
+#endif
+  return "";
+}
+
+std::string FoldersThatDoNotFit() {
+  Profile p;
+  { Game g(p, kEur106); g.Play("anna", 9000); }
+  const std::string longer(ALN_FOLDER_PATH_MAX + 1, 'u'), user = p.user.string();
+  const int answer = runtime_file_configure("app0", longer.c_str());
+  const bool kept = user == runtime_file_user_dir();
+  p.Use(p.user, "CUSA00062");
+  EXPECT(answer == -1 && kept, "a user folder that was cut is used");
+  EXPECT(runtime_file_configure(longer.c_str(), user.c_str()) == -1, "a game folder that was cut is used");
+  char host[1100];
+  const std::string fits(719, 'h');
+  EXPECT(runtime_file_mount("/long", fits.c_str()) == 0 && runtime_file_mount("/long", (fits + "h").c_str()) == -1, "a folder that does not fit is mounted");
+  EXPECT(runtime_file_translate("/long/x", host, sizeof(host)) == 0 && host == fits + "/x", "the mount is changed by one that was refused");
+  runtime_file_unmount("/long");
+  EXPECT(runtime_file_translate(("/data/" + std::string(1020, 'n')).c_str(), host, sizeof(host)) == ENAMETOOLONG, "a guest path that was cut is used");
+  EXPECT(XpIn(p, kEur106, "anna") == 9000, "the save is gone");
+  return "";
+}
+
+std::string LinkToAFarFolder() {
+  Profile p;
+  const fs::path target = Below(g_root / "distant", 700);
+  fs::create_directories(target);
+  fs::create_directories(p.dir.parent_path());
+  const LinkRemoved removed{p.dir};
+#ifdef _WIN32
+  EXPECT(install_fixtures::CreateJunction(p.dir, target), "the test cannot make a link");
+#else
+  fs::create_directory_symlink(target, p.dir);
+#endif
+  EXPECT(PlayInside(kEur106, "anna", 1) == kInternal, "a link is used although the path it leads to does not fit");
+  std::error_code ec;
+  EXPECT(fs::is_empty(target) && fs::equivalent(target, p.dir, ec), "a refused save changed the folder");
+  return "";
+}
+
+// ---- what a disk answers to a flush ----
+int g_sync_error = 0, g_interruptions = 0;
+bool g_only_folders = false;
+int AnswerSync([[maybe_unused]] int fd) {
+  if (g_interruptions > 0) return --g_interruptions, errno = EINTR, -1;
+  if (!g_sync_error) return 0;
+#ifndef _WIN32
+  struct stat status{};
+  if (g_only_folders && (fstat(fd, &status) != 0 || !S_ISDIR(status.st_mode))) return 0;
+#endif
+  errno = g_sync_error;
+  return -1;
+}
+constexpr int kNoSuchOperation[] = {EINVAL, ENOSYS, ENOTSUP, EOPNOTSUPP};
+constexpr int kLostWrites[] = {EIO, ENOSPC, EROFS, EACCES, EPERM, EBADF,
+#ifdef EDQUOT
+                               EDQUOT
+#endif
+};
+struct Flushes {
+  explicit Flushes(bool save) {
+    if (save) runtime_savedata_set_test_flush(1), runtime_savedata_set_test_sync(AnswerSync);
+    else aln::unx::g_flush_records = true, aln::unx::g_sync_call = AnswerSync;
+  }
+  ~Flushes() {
+    runtime_savedata_set_test_flush(0), runtime_savedata_set_test_sync(nullptr);
+    aln::unx::g_flush_records = false, aln::unx::g_sync_call = nullptr;
+    g_sync_error = g_interruptions = 0, g_only_folders = false;
+  }
+  Flushes(const Flushes&) = delete;
+  Flushes& operator=(const Flushes&) = delete;
+};
+
+std::string FlushOfASave() {
+  Profile p;
+  { Game g(p, kEur106); g.Play("anna", 9000); }
+  const Flushes flushes(true);
+  const auto save = [](int error) {
+    g_sync_error = error;
+    const uint32_t answer = PlayInside(kEur106, "dora", 1);
+    g_sync_error = 0;
+    return answer;
+  };
+  uint32_t saved = 0;
+  for (const int error : kNoSuchOperation) EXPECT(save(error) == 0 && XpIn(p, kEur106, "dora") == ++saved, Tell("nothing is saved on a disk without a flush, error", error));
+  const Bytes before = Contents(p.file());
+  for (const int error : kLostWrites) {
+    EXPECT(save(error) == kInternal, Tell("a save the disk did not take is reported as written, error", error));
+    EXPECT(Contents(p.file()) == before && !fs::exists(p.dir.string() + ".in-use.aln-work") && !fs::exists(p.dir.string() + ".aln-commit"), Tell("the last save is changed, error", error));
+  }
+  g_interruptions = 3;
+  EXPECT(save(0) == 0 && g_interruptions == 0 && XpIn(p, kEur106, "dora") == ++saved, "an interrupted flush is not made again");
+  const Bytes finished = Contents(p.file());
+  g_interruptions = 5000;
+  const uint32_t interrupted = save(0);
+  g_interruptions = 0;
+  EXPECT(interrupted == kInternal && Contents(p.file()) == finished, "a save whose flush is interrupted each time is reported as written");
+#ifndef _WIN32
+  const Bytes last = Contents(p.file());
+  g_only_folders = true;
+  for (const int error : {EIO, ENOSPC, EDQUOT, EROFS, EBADF, EINTR}) EXPECT(save(error) == kInternal && Contents(p.file()) == last, Tell("a folder the disk did not take is reported as written, error", error));
+  for (const int error : {EPERM, EACCES, EINVAL, ENOTSUP}) EXPECT(save(error) == 0 && XpIn(p, kEur106, "dora") == ++saved, Tell("nothing is saved where folders cannot be flushed, error", error));
+  g_only_folders = false;
+#endif
+  EXPECT(save(0) == 0 && XpIn(p, kEur106, "dora") == ++saved && XpIn(p, kEur106, "anna") == 9000, "it cannot be saved later");
+  return "";
+}
+
+std::string FlushOfTheRecord() {
+  const Flushes flushes(false);
+  const auto marked = [](const fs::path& record) { return Text(record).find("\"anna\"") != std::string::npos; };
+  for (const int error : kNoSuchOperation) {
+    const fs::path record = NewRecord();
+    IntegrityStore store(record);
+    g_sync_error = error;
+    store.mark_cheat("anna", "god mode");
+    g_sync_error = 0;
+    EXPECT(marked(record), Tell("the record is not written on a disk without a flush, error", error));
+  }
+  for (const int error : kLostWrites) {
+    const fs::path record = NewRecord();
+    IntegrityStore store(record);
+    store.observe_new("ben");
+    const std::string before = Text(record);
+    g_sync_error = error;
+    store.mark_cheat("anna", "god mode");
+    g_sync_error = 0;
+    EXPECT(Text(record) == before, Tell("a record the disk did not take replaces the last one, error", error));
+    store.retry();
+    EXPECT(marked(record), Tell("the mark is never written, error", error));
+  }
+  const fs::path record = NewRecord();
+  IntegrityStore store(record);
+  store.observe_new("ben");
+  const std::string before = Text(record);
+  g_interruptions = 5000;
+  store.mark_cheat("anna", "god mode");
+  g_interruptions = 0;
+  EXPECT(Text(record) == before, "a record whose flush is interrupted each time replaces the last one");
+  store.retry();
+  EXPECT(marked(record), "the mark is never written after an interruption");
+  return "";
+}
+
+std::string InterruptedEachTime() {
+  EXPECT(calls_until_it_gives_up(5000) == 100, "an interrupted call is made again without an end");
+#ifndef _WIN32
+  const std::string lock = (g_root / "interrupted.lock").string();
+  g_lock_interruptions = 5000;
+  const int taken = lock_once(lock.c_str()), left = g_lock_interruptions;
+  g_lock_interruptions = 3;
+  const int later = lock_once(lock.c_str());
+  g_lock_interruptions = 0;
+  EXPECT(taken == FILE_LOCK_BUSY && left == 4900, "a lock that is interrupted each time is called held");
+  EXPECT(later == FILE_LOCK_HELD, "a lock is not asked for again after an interruption");
+#endif
+  return "";
+}
+
+// The save is in its place and the disk does not confirm that.
+std::string NameNotConfirmed() {
+  Profile p;
+  { Game g(p, kEur106); g.Play("anna", 9000); }
+  g_failing_step = "step-name";
+  const uint32_t error = PlayInside(kEur106, "dora", 7);
+  g_failing_step = nullptr;
+  const fs::path old = p.dir.string() + ".aln-old", marker = p.dir.string() + ".aln-commit";
+  const bool kept = fs::exists(old / "savedata.dat");
+  EXPECT(error == 0, "a save in its place is reported as not written");
+  EXPECT(kept, "the last save is removed before the disk has the new one");
+  EXPECT(XpIn(p, kEur106, "dora") == 7 && XpIn(p, kEur106, "anna") == 9000 && !fs::exists(old) && !fs::exists(marker), "the new save is lost, or the last one stays for good");
+  return "";
+}
+
+// Something else has a file of the folder open, as Windows then refuses to move it.
+std::string FolderThatDoesNotMove() {
+  Profile p;
+  { Game g(p, kEur106); g.Play("anna", 9000); }
+  g_failing_step = "step-move";
+  const uint32_t error = PlayInside(kEur106, "dora", 7);
+  g_failing_step = nullptr;
+  EXPECT(error == 0 && XpIn(p, kEur106, "dora") == 7 && XpIn(p, kEur106, "anna") == 9000, "a complete save is thrown away because its folder was in use");
+  EXPECT(!fs::exists(p.dir.string() + ".in-use.aln-work") && !fs::exists(p.dir.string() + ".aln-work"), "the copy the game worked on stays");
+  return "";
+}
+
+std::string DeletionThatFails() {
+  Profile p;
+  { Game g(p, kEur106); g.Play("anna", 9000); }
+  const auto erase = DeleteFn(runtime_savedata_resolve("sceSaveDataDelete"));
+  EXPECT(erase, "no deletion in the save library");
+  char name[32] = "savedata";
+  const DeleteRequest request{1, 0, nullptr, name, 0, {}, 0};
+  g_failing_step = "step-delete";
+  const uint32_t error = uint32_t(erase(&request));
+  g_failing_step = nullptr;
+  EXPECT(error == kInternal, "a save that is still there is reported as deleted");
+  EXPECT(XpIn(p, kEur106, "anna") == 9000 && erase(&request) == 0 && !fs::exists(p.dir), "it cannot be deleted later");
+  return "";
+}
+
+std::vector<aln::unx::SaveCharacter> Stored(const Profile& p) {
+  return aln::unx::stored_characters(Contents(p.file()), Contents(p.dir / aln::unx::kHeroesFile), nullptr).value_or(std::vector<aln::unx::SaveCharacter>{});
+}
+// This game used a cheat; the other one, without any, plays its own character between two saves of this one.
+std::string HonestGameBesideACheat() {
+  Profile p;
+  const fs::path record = p.dir.parent_path() / "unx_integrity.json";
+  IntegrityStore store(record);
+  aln::unx::SessionTracker cheating(store), honest(store);
+  { Game g(p, kEur106); g.Play("anna", 1), g.Play("ben", 1); }
+  cheating.mounted("savedata", Stored(p)), cheating.cheat_used("god mode");
+  { Game g(p, kEur106); g.Play("anna", 900); }
+  cheating.saved("savedata", Stored(p));
+  honest.mounted("savedata", Stored(p));
+  { Game g(p, kEur106); g.Play("ben", 5); }
+  honest.saved("savedata", Stored(p));
+  cheating.mounted("savedata", Stored(p));
+  EXPECT(Cheater(store, "anna"), "the character of the cheat is not marked");
+  EXPECT(!Cheater(store, "ben"), "a character another game played honestly is marked");
+  return "";
+}
+
+std::string MemoryThatIsNotWritten() {
+  const Profile p;
+  const auto setup = reinterpret_cast<int32_t(ABI*)(int32_t, uint64_t, const void*)>(runtime_savedata_resolve("sceSaveDataSetupSaveDataMemory"));
+  const auto set = reinterpret_cast<int32_t(ABI*)(int32_t, void*, uint64_t, int64_t)>(runtime_savedata_resolve("sceSaveDataSetSaveDataMemory"));
+  char data[8] = "written";
+  EXPECT(setup && set && setup(1, 64, nullptr) == 0 && set(1, data, sizeof(data), 0) == 0, "the memory of a save cannot be written");
+  g_failing_step = "step-close";
+  const int32_t error = set(1, data, sizeof(data), 0);
+  g_failing_step = nullptr;
+  EXPECT(uint32_t(error) == kInternal, "a write that was lost is reported as done");
+  EXPECT(set(1, data, sizeof(data), 0) == 0, "it cannot be written later");
+  return "";
+}
+
 struct Property { const char* name; std::string (*check)(); };
 constexpr Property kProperties[] = {
     {"two games write one after the other", WritersTakeTurns},
@@ -812,6 +1129,18 @@ constexpr Property kProperties[] = {
     {"the game ends while it saves", EndDuringASave},
     {"the copy kept for another build", CopiesOfOtherBuilds},
     {"the copies of a damaged history", CopiesOfTheHistory},
+    {"folders with long paths", LongFolders},
+    {"a Windows without long paths", WithoutLongPaths},
+    {"folders that do not fit", FoldersThatDoNotFit},
+    {"a link to a folder that does not fit", LinkToAFarFolder},
+    {"the flush of a save", FlushOfASave},
+    {"the flush of the record", FlushOfTheRecord},
+    {"calls that are interrupted each time", InterruptedEachTime},
+    {"a new name the disk does not confirm", NameNotConfirmed},
+    {"a folder that does not move", FolderThatDoesNotMove},
+    {"a deletion that fails", DeletionThatFails},
+    {"an honest game beside a cheat", HonestGameBesideACheat},
+    {"the memory of a save", MemoryThatIsNotWritten},
 };
 struct Proof { const char* mutant; std::string (*check)(); const char* symptom; };
 constexpr Proof kProofs[] = {
@@ -846,6 +1175,20 @@ constexpr Proof kProofs[] = {
     {"end-does-not-wait", EndDuringASave, "the game ends before the characters"},
     {"kept-copy-removed-first", CopiesOfOtherBuilds, "although the new one failed: step-replace"},
     {"old-copies-removed-first", CopiesOfTheHistory, "an old copy is gone although the new one failed"},
+    {"cut-folder-used", FoldersThatDoNotFit, "a user folder that was cut is used"},
+    {"far-link-used", LinkToAFarFolder, "a link is used although the path it leads to does not fit"},
+    {"unsupported-sync-fails", FlushOfASave, "nothing is saved on a disk without a flush"},
+    {"failed-sync-ignored", FlushOfASave, "a save the disk did not take is reported as written"},
+    {"record-sync-strict", FlushOfTheRecord, "the record is not written on a disk without a flush"},
+    {"interruption-taken-for-written", FlushOfASave, "a save whose flush is interrupted each time is reported as written"},
+    {"save-interrupted-without-end", FlushOfASave, "a save whose flush is interrupted each time is reported as written"},
+    {"record-interrupted-without-end", FlushOfTheRecord, "a record whose flush is interrupted each time replaces the last one"},
+    {"calls-without-end", InterruptedEachTime, "an interrupted call is made again without an end"},
+    {"new-name-is-a-failure", NameNotConfirmed, "a save in its place is reported as not written"},
+    {"blocked-move-loses-save", FolderThatDoesNotMove, "a complete save is thrown away because its folder was in use"},
+    {"failed-deletion-is-done", DeletionThatFails, "a save that is still there is reported as deleted"},
+    {"other-game-marked", HonestGameBesideACheat, "a character another game played honestly is marked"},
+    {"lost-memory-write", MemoryThatIsNotWritten, "a write that was lost is reported as done"},
 };
 
 }  // namespace

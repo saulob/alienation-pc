@@ -65,7 +65,11 @@ Runs only the suites whose section, name or description contains this text. The 
 The whole name of a bug report or of a group of them that tools\bugreports.json registers (-Filter ALN-G88X4L, -Filter
 BugReports01) runs its suites on Windows and Linux, with the rules of -Issue. -Filter WorkerFinal is everything of the lobby
 Worker and of the programs that talk to it, before a deploy. -Filter CharacterIntegrityRecovery is about the characters
-version 0.3.0 marked as modified, -Filter CharacterIntegrityAmnesty about their one recovery.
+version 0.3.0 marked as modified, -Filter CharacterIntegrityAmnesty about their one recovery. -Filter Release040 is what
+version 0.4.0 has to pass before it is packaged. -Filter Release040Parity is what changed since 0.3.0 in the three game
+builds on both platforms; there a suite also has to say it read each of the builds it is for. -Filter Release040FinalReview is
+what the last review before the packages changed, with the suites Linux had never run. -Filter Release040LinuxFix is what
+the full Linux run left open: its Python suites, the video clock, the two league suites and the Linux scripts.
 
 .PARAMETER Issue
 Runs only the suites tools\issues.json registers for this issue number, on Windows and as native programs in the WSL
@@ -310,12 +314,13 @@ Add-Exes $s @(
     , @('aln-store-shortcut-tests', 'PlayStation Store shortcut of UPGRADES / STATUS: only the Triangle test and the hint lookup change on 1.06, the Triangle path no longer reaches the commerce dialog and the hint is nil, 1.00 EU and 1.00 KR have none and are left untouched, any changed byte refuses the patch, Purchased Content, controller prompts, Exit Game and True Ultrawide patches unaffected')
     , @('aln-unx-assignments-tests', 'UNX-C7E591 Unlock UNX Assignments Early on each prepared build''s real Stated bytecode: only the world level constants of the Assignments tab, its getBounties request, the bountiesUpdated event (UNX-6E2B91) and (1.06) its entry change, one byte each; the gates open for every world level when patched and stay closed below level 1 when not; a changed byte, name or header word refuses the patch and writes nothing; unknown builds refuse; Store shortcut, True Ultrawide, Exit Game, Online status and every cheat site still verify on the result; INV-F9C327: the Battles map''s room search rule runs its check while UNX is online too, one jump operand per build, a changed window or check refuses and writes nothing, the invasion sites still verify; INV-T7B492: the map''s start and both tests of Network_Manager''s Scan rule are switched with it, all four or none, each original and patched operand checked and a change before, in or after any of them refusing with nothing written; INV-N8F247: the squad host''s Leave branch of Network_Manager sends its own update_room_filters through the join path''s send helper (host only), sites pinned per build, the exact appended code, one jump operand changed, no second patch, a changed Leave, join, helper or loop byte or a short buffer refusing with nothing written, the invasion sites still verify')
     , @('aln-build-parity-tests', 'COMPLETE-GAME-BUILD-PARITY-A7E9C4: the scripts of CUSA00062 1.00 and CUSA04430 beside those of the 1.06 update on each prepared build''s real Stated bytecode: every value a later update corrected (pickup ranges of cores and keys, weapon pull, mortar and Sniper aim, Leaper, flamethrower, Blob, poison cone, teleport wait, the no-shots trophy, hit perks not for a squad mate) read through the game''s own code, before and after the port''s patch and every other script patch of a game start; the inventory of settings, difficulties and port sites of each build; refused on any other code, build or size, each of the five groups whole or not at all; a check per changed copy of the patch')
-    , @('aln-build-parity-behaviour-tests', 'COMPLETE-BUILD-PARITY-SECOND-PASS-D9E4B7: the same piece of the scripts of CUSA00062 1.00, CUSA04430 and 1.06 run on each prepared build''s real Stated bytecode, as released, with the port''s patches and beside 1.06: menus after the stick is let go, a slowed Brute, what a Wraith follows, effects of no player, the text box, a shield''s size, a hive without aliens, melee kills, cores taken out, the explosion of an old beacon, kills in the bestiary, the XP of a division for missions and HUD, the next league after a round; the league names of 1.00 in all 18 languages through the installer; squads made on the BATTLES screen of 1.00; a check per changed copy', 112)
+    , @('aln-build-parity-behaviour-tests', 'COMPLETE-BUILD-PARITY-SECOND-PASS-D9E4B7: the same piece of the scripts of CUSA00062 1.00, CUSA04430 and 1.06 run on each prepared build''s real Stated bytecode, as released, with the port''s patches and beside 1.06: menus after the stick is let go, a slowed Brute, what a Wraith follows, effects of no player, the text box, a shield''s size, a hive without aliens, melee kills, cores taken out, the explosion of an old beacon, kills in the bestiary, the XP of a division for missions and HUD, the next league after a round; the league names of 1.00 in all 18 languages through the installer; squads made on the BATTLES screen of 1.00; toxic pools far from the players; a check per changed copy', 155)
     , @('aln-bugreports02-phasing-tests', 'BugReports02 (ALN-DWGVBQ, ALN-YYXTWD): the Phasing Mutant''s own code of each prepared build, before and after every script patch of a game start: it glows and then vanishes in one step, comes back at full glow, shows itself after a hit and only near a target that sees it, and enemies without the ability never vanish; FSR 1 does not run at the output''s own size; 5 counter-proofs are noticed')
     , @('aln-text-fix-tests', 'ASIA/KR Portuguese Voice-Over Language text fix', 45)
     , @('aln-text-languages-tests', 'POST-030: new texts language by language on made-up games of 18: one that cannot be changed stays as released and stops no other; a check per changed copy', 22)
     , @('aln-six-difficulties-tests', 'COMPLETE-BUILD-PARITY-FOURTH-PASS-F7C3A9: the six difficulty levels of 1.06 in CUSA00062 1.00 and CUSA04430 through each prepared build''s own scripts: levels, unlocks, rows, icons, focus, names, wins and saves, the two levels of the Ark Ship, and the difficulty screen''s layout with both prompt styles at four widths; a check per changed copy', 53)
     , @('aln-level-cap-tests', 'COMPLETE-BUILD-PARITY-FIFTH-PASS-B9D7E3: hero levels above the 30th up to 299 in each prepared build''s own scripts beside 1.06: the limit, the XP of a level, the XP an updated hero keeps, rises, screens and the level the Worker gets; a check per changed copy', 26)
+    , @('aln-balance-parity-tests', 'RELEASE-040-PARITY: the balance tables of CUSA00062 1.00 and CUSA04430 as the port serves them beside those of the 1.06 update, read from each prepared build: health, damage, XP and timing of every alien and hazard at levels 0 to 100, nothing else changed, all tables or none, a table that is not the known one refused; a room with a reward in every battleship; the game''s own choice of a rarity run from each boot image: with the port''s hook the older builds pick as 1.06 at each of the six difficulties, and other code is refused; the game''s own health code in each build: the 28 places that make a health start it whole, healing stops at the highest health, a new highest health keeps the share at seven shares and three times over, 1.06 alone lets a returning local player start at half; the Arch Vile''s beam over a whole attack; the room of each table to the byte, a failed packing or unpacking, the soldiers put in place of others in 1.00, a revival with its share and a hit taken once; a check per changed copy')
     , @('aln-departed-player-tests', 'COMPLETE-BUILD-PARITY-FIFTH-PASS-B9D7E3: what a player who leaves takes along in CUSA00062 1.00 and CUSA04430: the game''s own function of each boot image with the port''s hook, beside 1.06''s own code, and refused on other code; a check per changed copy', 19)
     , @('aln-online-status-tests', 'network status box: states, colours, persistent text, texts per language, script patch per build')
     , @('aln-custom-value-guard-tests', 'ALN-C94WCH: the Stated custom-value destroy guard makes a destroy for an already absent value a no-op, leaves create, update, an existing value and a missing end sentinel untouched, and the guard needs room for the production hook stub')
@@ -340,7 +345,8 @@ Add-Suite $s 'exe' 'aln-cheats-tests' 'Local slot model, action round and observ
 $s = 'Save data'
 Add-Exes $s @(, @('aln-savedata-tests', 'save create, overwrite, recovery, profile isolation, four local users mounted at once; a failed mount logs one line with the save name (printable, invalid names withheld), call, error, mode, reason and host error, keeps the error the game gets, and a successful mount logs no failure; ALN-VECBNJ: on a controlled clock a 5 s fsync gives one summary line per save (operation, total, slowest phase, mount, game, commit, lock wait, files, bytes; no contents, no paths), the watchdog''s report names the phase it is stuck in and never waits for the save lock, twenty repeated saves commit once each, a mount names its time only from 250 ms, a failed file sync keeps the previous save and reports it, a failed swap is finished by a later mount, two threads contending for the save lock both finish with the wait measured, the save APIs mark the calling guest thread only while inside; a save another game version wrote last is kept beside it before this one writes it, hidden from the game; the test root guard refuses empty, relative, dot, .git, .claude, repository, parent, build folder and junction or link paths', 430))
 Add-Exes $s @(, @('aln-save-builds-tests', 'COMPLETE-BUILD-PARITY-THIRD-PASS-E8B4C2: CUSA00062 1.00 and 1.06 on one save through the real save layer: each build finds its own characters after any change of build, a hundred changes, CUSA04430 by itself, progress made in the older build, deletions, hardcore, ten characters, marked, recovered and unknown ones, damaged, cut and old copies, a full disk, a read-only file, a stop at every step, two games at once, older and newer versions of the port; made-up saves in a temporary folder; a check per changed copy', 84))
-Add-Exes $s @(, @('aln-shared-profile-tests', 'POST-030: several games of one profile, each a process of its own: saves, deletions and the integrity record take turns; a game killed, refused or failing at any step loses nothing of another; a mark outlives a game that ends without its turn; folders without a lock, links, programs without the lock and kept copies; a check per changed copy', 59))
+Add-Exes $s @(, @('aln-shared-profile-tests', 'POST-030: several games of one profile, each a process of its own: saves, deletions and the integrity record take turns; a game killed, refused or failing at any step loses nothing of another; a mark outlives a game that ends without its turn; folders without a lock, links, programs without the lock and kept copies; calls that are interrupted each time; a check per changed copy', 79))
+Add-Exes $s @(, @('aln-load-exec-tests', 'RELEASE-040: a game that ends itself through sceSystemServiceLoadExec, in a process of its own and through the port''s own end: a save in progress and its marks are finished before the log is closed, with two ends at once and with Online Play; a save that hangs does not stop the end and leaves the last save whole; a mark that waited for its file, and another game''s use of the record; the online protocol announced for the parts of its scripts a game got; a check per changed copy', 14))
 Add-Exes $s @(, @('aln-stall-diag-tests', 'ALN-VECBNJ: the stall watchdog over the real save data layer on a controlled clock: an hour of steady flips prints nothing, a stall inside a 6 s save commit gives one snapshot naming the game thread in save data unmount, the file sync phase and an idle GPU, a stall while the GPU builds pipelines during combat names the busy GPU side and no save, every stall reports when flips resume and how long they stopped, six snapshots at most and nothing after, each snapshot six lines plus its end; ALN-8EWF87: a flip event queue wait that times out after 2.4 s with no guest flip reports at once from the waiting thread (VideoOut state, GPU progress, thread waits) before the game''s own assertion can stop it; short waits, a wait during which a flip arrived, another queue and waits before the first flip report nothing; two reports at most', 30))
 
 $s = 'DLC'
@@ -407,6 +413,7 @@ Add-Suite $s 'python' 'tests\release_contract_tests.py' 'one version source, upd
 Add-Suite $s 'python' 'tests\release_config_tests.py' 'official packagers (Windows, and Linux in UbuntuBuild) build Release and keep the RelWithDebInfo development default; CMakeLists.txt sets Release to the tested -O2 -g -DNDEBUG with fixed debug paths and never -O3; the Release gate rejects the wrong configuration, another optimization level, no -g, unfixed debug paths and pending work (the shell gate is exercised on Linux)'
 Add-Suite $s 'script' 'tests\release_config_tests.ps1' 'the Release packaging gate: the CMake cache, compiler/linker commands and pending work decide; RelWithDebInfo, stale builds, -O3 or another optimization level, a build without -g or without fixed debug paths, and Windows compile commands without -fstack-protector-strong are refused; the release check''s PE protections (ASLR, DEP, high-entropy ASLR where required, GUI subsystem, asInvoker in the game''s manifest, no writable and executable section) and the game staged without a debug link, debug sections, COFF string table or data after its sections' @{ Host = $hostShell }
 Add-Suite $s 'script' 'tools\test-release-check.ps1' 'release checker: a clean folder and ZIP pass; game data, player data, logs, updater leftovers, missing licence files, debug markers and local paths are refused; ALN-ISSUE15: recomplauncher.json required at the root (folder and ZIP), the repository copy byte for byte, format 1, no other JSON' @{ Host = $hostShell }
+Add-Suite $s 'script' 'tests\release040_tests.ps1' 'version 0.4.0 from the CMake project alone, the names the packagers and the release checker derive from it, the public release notes and README without private ids, tool credits or machine paths, each noticed when wrong, and the release contract' @{ Host = $hostShell }
 Add-Suite $s 'script' 'tests\release_inputs_tests.ps1' 'reviewed AppImage runtime: the pinned runtime from the cache or an import (UbuntuBuild store), never another file; same pins and patch as the sibling ports' @{ Host = $hostShell }
 Add-Suite $s 'script' 'tests\ubuntubuild_tests.ps1' 'UbuntuBuild integration on copied trees with a fake wsl.exe, ub-run and network: detection, chosen distribution without fallback, arguments, exit codes, spaces and Unicode, shared cache (valid, missing, damaged, empty, interrupted, simultaneous), runtime SHA-256 and manifest contract, release mirror, protected shared environment, glibc baseline, Bash and PowerShell syntax, LF endings; runs tests\ubuntubuild_tests.sh in MSYS2 or Git bash' @{ Host = $hostShell; Title = 'UbuntuBuild integration' }
 
@@ -449,7 +456,7 @@ if ($registered) {
         # A test script runs with the interpreters it has in the whole run.
         $interpreters = @(if ($kind -eq 'script') { $allSuites | Where-Object { $_.Name -eq $name } | ForEach-Object { $_.Options['Host'] } } else { $null })
         foreach ($interpreter in $interpreters) {
-            $options = @{ Label = $label; Args = $row.Arguments; MinChecks = $row.MinChecks; Mutations = $row.Mutations; Lobby = $row.Lobby; MinTests = $row.MinTests; Platform = $row.Platform; Issues = $row.Issues }
+            $options = @{ Label = $label; Args = $row.Arguments; MinChecks = $row.MinChecks; Mutations = $row.Mutations; Lobby = $row.Lobby; MinTests = $row.MinTests; Builds = $row.Builds; Platform = $row.Platform; Issues = $row.Issues }
             if ($interpreter) { $options['Host'] = $interpreter }
             Add-Suite $row.Platform $kind $name $row.Description $options
         }
@@ -644,7 +651,7 @@ function Test-Coverage {
     $isRun = {
         param($Row)
         if (Test-ScriptTarget $Row.Target) { return $listed -contains ($Row.Target -replace '/', '\') }
-        if (Test-WorkerTarget $Row.Target) { return Test-Path -LiteralPath (Join-Path $root $Row.Target) }
+        if ((Test-WorkerTarget $Row.Target) -or (Test-FileTarget $Row.Target)) { return Test-Path -LiteralPath (Join-Path $root $Row.Target) }
         if ($runTargets -contains $Row.Target) { return $true }
         return $Row.Platform -eq 'Linux' -and $linuxBuild -cmatch "(?<![\w-])$([regex]::Escape($Row.Target))(?![\w-])"
     }
@@ -939,6 +946,9 @@ function Invoke-SuiteRun($Suite) {
         }
         'linux' { return Invoke-LinuxSuite $Suite.Name $extra $limit $Suite.Options['Lobby'] }
         'linux-node' { return Invoke-LinuxNodeSuite $Suite.Name $limit }
+        'linux-python' { return Invoke-LinuxFileSuite 'python' $Suite.Name $extra $limit }
+        'linux-shell' { return Invoke-LinuxFileSuite 'shell' $Suite.Name @() $limit }
+        'linux-workerd' { return Invoke-LinuxFileSuite 'workerd' $Suite.Name @() $limit }
         'python' {
             $python = Get-VenvPythonOrNull
             if (-not $python) {
@@ -1056,7 +1066,7 @@ function Test-NotBuilt($Suite) {
 
 function Get-SuiteTitle($Suite) {
     if ($Suite.Options['Title']) { return $Suite.Options['Title'] + $Suite.Options['Label'] }
-    $name = if ($Suite.Kind -in 'python', 'script') { (($Suite.Name -split '[\\/]')[-1] -replace '(_tests)?\.(ps1|py)$', '') -replace '_', ' ' } else { $Suite.Name }
+    $name = if ($Suite.Kind -in 'python', 'linux-python', 'script') { (($Suite.Name -split '[\\/]')[-1] -replace '(_tests)?\.(ps1|py)$', '') -replace '_', ' ' } else { $Suite.Name }
     return $name + $Suite.Options['Label']
 }
 
@@ -1184,7 +1194,8 @@ try {
             Add-ValidationProblem 'prepared game builds' (@($data.Lines | ForEach-Object { $_.Trim() }) -join ' ') -Issues $needed
         }
     }
-    $linuxNodeSuites = @($suites | Where-Object { $_.Kind -eq 'linux-node' -or ($_.Kind -eq 'linux' -and $_.Options['Lobby']) })
+    if (@($suites | Where-Object { $_.Kind -eq 'linux-python' }).Count) { Update-LinuxPython }
+    $linuxNodeSuites = @($suites | Where-Object { $_.Kind -in 'linux-node', 'linux-workerd' -or ($_.Kind -eq 'linux' -and $_.Options['Lobby']) })
     if ($linuxNodeSuites.Count) { Update-LinuxNode }
     $cppSuites = @($suites | Where-Object { $_.Kind -in 'exe', 'hle' } | ForEach-Object { $_.Name } | Sort-Object -Unique)
     Update-TestBinaries $cppSuites
@@ -1215,13 +1226,13 @@ try {
 
         $afterSuite = Join-Path $diagnostics.Path ('{0:D3}-after-suite.json' -f ($index + 2))
         $treeProblem = @()
-        $snapshot = Invoke-TreeSnapshot @('snapshot', $root, $afterSuite)
-        if ($snapshot.Code -ne 0) {
+        $snapshot = Invoke-TreeSnapshot @('snapshot', $root, $afterSuite, $script:TreeCurrent, $label)
+        if ($snapshot.Code -notin 0, 1) {
             $treeProblem = @("working tree snapshot failed after ${label}:") + $snapshot.Lines
         } else {
-            Write-Validation $snapshot.Lines
-            $comparison = Invoke-TreeSnapshot @('compare', $script:TreeCurrent, $afterSuite, $label)
-            if ($comparison.Code -ne 0) { $treeProblem = @($comparison.Lines) }
+            Write-Validation @($snapshot.Lines | Where-Object { $_ -match '^git warning: ' })
+            if ($snapshot.Code -ne 0) { $treeProblem = @($snapshot.Lines | Where-Object { $_ -and $_ -notmatch '^git warning: ' }) }
+            if ($snapshot.Code -ne 0 -and -not $treeProblem.Count) { $treeProblem = @("working tree comparison failed after ${label}") }
             $script:TreeCurrent = $afterSuite
         }
         if ($treeProblem.Count) {
@@ -1243,6 +1254,8 @@ try {
         if ($status -eq 'PASS' -and @($lines | Where-Object { $_ -match '^\s*(FAIL|FAILED)\b' }).Count) { $status = 'FAIL'; Write-Validation 'exit code 0, but the output reports FAIL' }
         $short = if ($status -eq 'PASS') { Get-ValidationCheckProblem $suite.Kind $reported ([int]$suite.Options['MinChecks']) $lines }
         if ($short) { $status = $short.Status; $problem = $short.Text }
+        $unread = @(Get-ValidationUnreadBuilds $lines $suite.Options['Builds'])
+        if ($status -eq 'PASS' -and $unread.Count) { $status = 'FAIL'; $problem = "game build(s) never read: $($unread -join ', ')" }
         $entry.Mutations = @(Get-ValidationMutations $lines)
         $missed = @($entry.Mutations | Where-Object { -not $_.Detected })
         $torn = @(Get-ValidationTornMutations $lines)

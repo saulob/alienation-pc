@@ -30,6 +30,9 @@ on_test_desktop("#include \"aln_sdl_compat.h\"")
 switched(click-goes-through-f1
     "text_active || AlnOverlay::CapturesInput() ||"
     "text_active || (AlnOverlay::CapturesInput() && !::MutantOn(\"click-goes-through-f1\")) ||")
+switched(cursor-waits-for-the-focus
+    "SDL_WINDOW_INPUT_FOCUS) != 0 || AlnPresent::SessionAlwaysFocused();"
+    "SDL_WINDOW_INPUT_FOCUS) != 0 ||\n        (AlnPresent::SessionAlwaysFocused() && !::MutantOn(\"cursor-waits-for-the-focus\"));")
 switched(focus-loss-keeps-the-button
     "((SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) == 0 && !AlnPresent::SessionAlwaysFocused())"
     "((SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) == 0 && !AlnPresent::SessionAlwaysFocused() &&\n            !::MutantOn(\"focus-loss-keeps-the-button\"))")

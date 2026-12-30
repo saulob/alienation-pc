@@ -319,6 +319,12 @@ function Get-ValidationCheckProblem([string]$Kind, [int]$Checks, [int]$MinChecks
     if ($MinChecks -gt 0 -and $Checks -lt $MinChecks) { return & $problem 'FAIL' "only $([Math]::Max($Checks, 0)) checks ran; this suite has at least $MinChecks (coverage shrank)" }
 }
 
+# The builds a suite is for and never named in its output (tests\game_build_run.h); a suite that passed without them checked less.
+function Get-ValidationUnreadBuilds([string[]]$Lines, [string[]]$Builds) {
+    $read = @($Lines | ForEach-Object { if ($_ -cmatch '^\s*GAME BUILD (\S+) read\s*$') { $Matches[1] } })
+    return @($Builds | Where-Object { $_ -and $read -cnotcontains $_ })
+}
+
 # Records another message of the program tore: what they said is lost, so they never pass unnoticed.
 function Get-ValidationTornMutations([string[]]$Lines) {
     return @($Lines | Where-Object { $_ -cmatch "MUTATION $script:MutationOutcomes " -and ($_ -cnotmatch $script:MutationRecord -or $_ -cmatch 'GPU \[[\w.]+\] <\w+>') })

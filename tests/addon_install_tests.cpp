@@ -1,5 +1,6 @@
 #include "test_temp_dir.h"
 #include "install_fixtures.h"
+#include "long_folder.h"
 #include "addon_install.h"
 #include "dlc_catalog.h"
 #include "dlc_diagnostics.h"
@@ -1766,6 +1767,27 @@ extern "C" int runtime_content_addon(const char* label, const char*) {
     return 0;
 }
 
+void TestLongFolders(const fs::path& scratch) {
+    CHECK(long_paths_enable());
+    const DlcProfile& profile = DlcCatalog()[0];
+    for (const size_t length : LongPathLengths()) {
+        const std::string file = "/addcont/CUSA00062/" + std::string(profile.label) + "/sce_sys/param.sfo";
+        const LongFolder folder(scratch, length, file.size(), fs::path(u8"com espa\u00e7os"));
+        const GameRoots roots{folder.path / "prepared", folder.path / "image"};
+        const fs::path addon = AddonRoot(roots, "CUSA00062") / profile.label;
+        PlaceValidInstalledAddon(roots, profile);
+        const auto installed = InstalledAddons(roots, "CUSA00062");
+        CHECK(installed.size() == 1);
+        const fs::path sfo = folder.path / "addcont" / "CUSA00062" / profile.label / "sce_sys" / "param.sfo";
+        CHECK(sfo.native().size() == length && fs::exists(sfo));
+        const fs::path staged = folder.path / ".install-long";
+        Write(staged / "sce_sys" / std::string(100, 's'), "part");
+        CHECK(CleanupAddonStaging(staged).empty() && !fs::exists(staged));
+        CHECK(RemoveAddon(roots, "CUSA00062", profile.label).status == AddonRemoveStatus::kRemoved);
+        CHECK(!fs::exists(addon));
+    }
+}
+
 int main(int argc, char** argv) {
     const TestTempDir fixture("aln-addon");
     const auto& scratch = fixture.path;
@@ -1776,6 +1798,7 @@ int main(int argc, char** argv) {
     TestInstalledContractAndRuntime(scratch);
     TestBatchAndPageViews(scratch);
     TestAddonRemoval(scratch);
+    TestLongFolders(scratch);
     TestBundlesAndCatalogConsistency(scratch);
     TestPackageIntegrityAndStorage(scratch);
     TestSupportedBuildParity(scratch);

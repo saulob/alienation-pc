@@ -21,6 +21,7 @@
 
 #include "aln_launcher.h"
 #include "game_install.h"
+#include "long_path.h"
 #include "path_links.h"
 #include "paths.h"
 #include "utf8.h"
@@ -291,6 +292,7 @@ int RunPrepare(const PrepareRequest& request, const GameRoots& roots, const std:
 
 extern "C" int aln_recomplauncher_prepare(int argc, char** argv) {
     using namespace aln;
+    long_paths_enable();
     const std::vector<std::string> args(argv + (argc > 2 ? 2 : argc), argv + argc);
     PrepareRequest request;
     if (const std::string error = ParsePrepareArguments(args, request); !error.empty()) {

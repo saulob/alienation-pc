@@ -16,6 +16,7 @@
 #include "game_profile.h"
 #include "aln_visual_timeline.h"
 #include "incident_report.h"
+#include "long_folder.h"
 #include "legacy_report_history/legacy_report_history.h"
 #include "net/crypto.h"
 #include "localization/ui_text.h"
@@ -1250,6 +1251,29 @@ void TestSentReportIsRemembered() {
     const std::string saved = ReadAll(file);
     CHECK(Has(saved, kReceipt) && !Has(saved, "Launcher: shown") && !Has(saved, "account") && !Has(saved, "secret"));
     CHECK(!fs::exists(fs::path(file).concat(".new")));
+}
+
+void TestReportsWithLongPaths() {
+    TempFolder temp;
+    CHECK(long_paths_enable());
+    for (const size_t length : LongPathLengths()) {
+        const LongFolder folder(temp.path, length, std::string("/alienation_001.log").size(), fs::path(u8"com espa\u00e7os"));
+        const fs::path log = WriteLog(folder.path, LogName(1), kGameSession, 1);
+        CHECK(log.native().size() == length);
+        const std::vector<GameLog> logs = FindGameLogs(folder.path, {});
+        CHECK(Names(logs) == std::vector<std::string>{LogName(1)});
+        const auto package = logs.empty() ? std::nullopt : BuildIncidentPackage("Long path", logs[0], SampleFacts(), {});
+        CHECK(package && package->Value("log_text") == kGameSession);
+        const fs::path file = folder.path / kReportHistoryFile;
+        {
+            ReportHistory history(file);
+            history.Load();
+            CHECK(history.Add(Tracked("ALN-AAAAAA", 1000)));
+        }
+        ReportHistory restarted(file);
+        restarted.Load();
+        CHECK(restarted.reports().size() == 1 && !fs::exists(fs::path(file).concat(".new")));
+    }
 }
 
 void TestHistoryIsBounded() {
@@ -2698,9 +2722,15 @@ void TestDamagedHistoryIsKeptByBothLaunchers() {
 int main(int argc, char** argv) {
     const bool performance_report = argc == 2 && std::string_view(argv[1]) == "--performance-report";
     const bool mission_totals = argc == 2 && std::string_view(argv[1]) == "--mission-totals";
-    if (argc > 1 && !performance_report && !mission_totals) {
-        std::printf("usage: %s [--performance-report|--mission-totals]\n", argv[0]);
+    const bool long_folders = argc == 2 && std::string_view(argv[1]) == "--long-paths";
+    if (argc > 1 && !performance_report && !mission_totals && !long_folders) {
+        std::printf("usage: %s [--performance-report|--mission-totals|--long-paths]\n", argv[0]);
         return 2;
+    }
+    if (long_folders) {
+        TestReportsWithLongPaths();
+        std::printf("%d checks, %d failures\n", g_checks, g_failures);
+        return g_failures ? 1 : 0;
     }
     TestMissionTotalsInReport();
     if (mission_totals) {
@@ -2753,6 +2783,7 @@ int main(int argc, char** argv) {
     TestResultComesIntoView();
     TestNoQuotaOnThePage();
     TestSentReportIsRemembered();
+    TestReportsWithLongPaths();
     TestHistoryIsBounded();
     TestHistorySaveFailureKeepsThePrevious();
     TestDamagedHistoryIsSetAside();

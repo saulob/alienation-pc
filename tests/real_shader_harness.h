@@ -25,6 +25,7 @@
 #include <miniz.h>
 
 #include "common/object_pool.h"
+#include "game_build_run.h"
 #include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/structured_control_flow.h"
@@ -118,6 +119,7 @@ inline void ForEachBlock(const std::filesystem::path& stream, const std::functio
     if (!file) {
         return;
     }
+    GameBuildFileRead(stream);
     file.seekg(0, std::ios::end);
     const u64 size = file.tellg();
     constexpr size_t Chunk = 16u << 20;
@@ -157,6 +159,34 @@ inline void ForEachBlock(const std::filesystem::path& stream, const std::functio
             }
         }
     }
+}
+
+// The fourth word of a shader goes with its hash. CUSA00062 1.00 holds the shaders of 1.06 with other words there, so
+// none of them under the hash 1.06 has.
+inline std::vector<u32> WithoutOwnWord(std::vector<u32> code) {
+    if (code.size() > 3) {
+        code[3] = 0;
+    }
+    return code;
+}
+
+// The shaders of `stream` whose code is that of one in `reference`, under the hashes `reference` has.
+inline std::map<u64, std::vector<u32>> CollectSameShaders(const std::filesystem::path& stream,
+                                                          const std::map<u64, std::vector<u32>>& reference) {
+    std::map<std::vector<u32>, u64> wanted;
+    for (const auto& [hash, code] : reference) {
+        wanted.try_emplace(WithoutOwnWord(code), hash);
+    }
+    std::map<u64, std::vector<u32>> found;
+    ForEachBlock(stream, [&](const std::vector<u8>& block) {
+        CodesInBlock(block, [&](u64, std::vector<u32> code) {
+            if (const auto it = wanted.find(WithoutOwnWord(code)); it != wanted.end()) {
+                found.try_emplace(it->second, std::move(code));
+            }
+        });
+        return found.size() < wanted.size();
+    });
+    return found;
 }
 
 // What the recompiler runs behind the wave64 lowering, in its order (recompiler.cpp).

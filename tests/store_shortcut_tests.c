@@ -294,6 +294,7 @@ static void test_build(const char *build) {
         free(original.data);
         return;
     }
+    printf("GAME BUILD %s read\n", build);
     if (s->guide_store) test_removed(&original, s);
     else test_absent(&original, s);
     ++checked;

@@ -9,6 +9,7 @@
 namespace aln {
 
 inline constexpr char kGameProcessArgument[] = "--aln-game";
+inline constexpr char kDetailedLogArgument[] = "--aln-detailed-log";
 
 #ifdef _WIN32
 inline constexpr bool kSeparateGameProcessAvailable = true;
@@ -19,9 +20,10 @@ inline constexpr bool kSeparateGameProcessAvailable = false;
 bool SeparateGameProcessWanted(bool overlays_allowed, bool available = kSeparateGameProcessAvailable);
 
 // launcher_arguments: this process's arguments, without the program. The game process gets them without the ones that
-// choose the launcher, its renderer or the log, then --aln-game and, when log_file is set, --log <log_file> (it continues that log).
+// choose the launcher, its renderer or the log, then --aln-game and, when log_file is set, --log <log_file> (it continues that log), detailed
+// whatever the setting when `detailed_log` says so.
 std::vector<std::string> GameProcessArguments(const std::vector<std::string>& launcher_arguments,
-                                              const std::string& log_file);
+                                              const std::string& log_file, bool detailed_log = false);
 
 #ifdef _WIN32
 std::wstring WindowsCommandLine(const std::filesystem::path& executable, const std::vector<std::string>& arguments);

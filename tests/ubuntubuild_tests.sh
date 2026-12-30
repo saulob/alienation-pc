@@ -450,6 +450,13 @@ check 'test-deps.sh prepares the test tools in UbuntuBuild' env WSL_DISTRO_NAME=
 check 'in the cache of this project' test -x "$tools_dir/node/bin/node" -a -x "$tools_dir/venv/bin/python"
 check_not 'with no package or shared tool changed' grep -qE '^(apt|apt-get|dpkg-reconfigure|update-alternatives|add-apt-repository|sudo|ln) ' "$FAKE_LOG"
 check_not 'and nothing in the checkout' test -e "$tree/.venv"
+printf '#!/usr/bin/env bash\necho "npm $*" >>"$FAKE_LOG"\nmkdir -p "$3/node_modules/wrangler/bin" && : >"$3/node_modules/wrangler/bin/wrangler.js"\n' >"$work/bin/npm"
+chmod +x "$work/bin/npm"
+check 'test-deps.sh --wrangler adds the Wrangler of the workerd suite' env WSL_DISTRO_NAME=UbuntuBuild UB_RUN_ID=1 UB_PROJECT_CACHE="$work/project cache" \
+    UB_DL_CACHE="$dl" bash "$tree/packaging/linux/test-deps.sh" --wrangler "$tree"
+check 'at its pinned version' grep -q '^npm install --prefix .* wrangler@4\.160\.1$' "$FAKE_LOG"
+check 'where the tests look for it' test "$(UB_PROJECT_CACHE="$work/project cache" bash -c '. "$1" && find_linux_wrangler && echo "$WRANGLER_JS"' x "$tree/tools/_linux_env.sh")" = \
+    "$tools_dir/wrangler/node_modules/wrangler/bin/wrangler.js"
 # --- which Node.js the Linux tests take: only programs below $work are seen here, whatever this machine has
 find_node() { # program folders...
     (
@@ -552,9 +559,58 @@ for args in '--offline x' '--node-only' '--node-only --unknown x' 'x y'; do
     FAKE_UB_RUN=/nonexistent bash "$tree/packaging/linux/test-deps.sh" $args >/dev/null 2>&1
     check "test-deps.sh refuses '$args'" test $? = 1
 done
-check 'tools/build.sh --test looks for Node.js the same way' eval 'grep -q "^    if ! find_linux_node; then$" "$root/tools/build.sh" && ! grep -q "command -v node" "$root"/tools/*.sh'
+check 'tools/build.sh --test looks for Node.js the same way' eval 'grep -q "^    find_linux_node || absent+=" "$root/tools/build.sh" && ! grep -q "command -v node" "$root"/tools/*.sh'
 
-check 'tools/build.sh --test looks for them there' eval 'grep -q "test_tools=\${UB_PROJECT_CACHE:-/nonexistent}/test-tools" "$root/tools/build.sh" && grep -q "\$test_tools/venv/bin/python" "$root/tools/build.sh"'
+# --- which interpreter the Python suites take, and what is said when there is none
+find_python() { # cache folder
+    (
+        set -euo pipefail
+        UB_PROJECT_CACHE=$1 ALN_TEST_PYTHON='' ALN_WSL_BUILD_DIR="$work/no mirror"
+        . "$tree/tools/_linux_env.sh"
+        if find_linux_python "$work/no checkout"; then echo "found $PYTHON"; else echo "$PYTHON_PROBLEM"; exit 1; fi
+    ) 2>&1
+}
+said=$(find_python "$work/no cache")
+check 'without the Python environment the reason says so' test "$? $said" = '1 the Python environment with cryptography, pillow and numpy was not found'
+check 'the one test-deps.sh prepared is taken' test "$(find_python "$work/project cache")" = "found $tools_dir/venv/bin/python"
+broken="$work/broken cache"
+mkdir -p "$broken/test-tools/venv/bin" && printf '#!/usr/bin/env bash\nexit 1\n' >"$broken/test-tools/venv/bin/python" && chmod +x "$broken/test-tools/venv/bin/python"
+said=$(find_python "$broken")
+check 'one without its packages is named' eval '[[ $said == "$broken/test-tools/venv/bin/python cannot import "* ]]'
+# --- tools/build.sh --test says what is missing before it builds anything
+: >"$FAKE_LOG"
+said=$(cd "$tree" && env -u ALN_TEST_PYTHON FAKE_UB_RUN=/nonexistent WSL_DISTRO_NAME=UbuntuBuild UB_RUN_ID=1 UB_PROJECT_CACHE="$work/no cache" \
+    ALN_WSL_BUILD_DIR="$work/no mirror" bash "$tree/tools/build.sh" --test 2>&1)
+check 'a missing dependency ends the run' test $? != 0
+check 'is named with what prepares it' eval '[[ $said == *"MISSING: the Python environment"*"packaging/linux/test-deps.sh"* ]]'
+check_not 'and nothing was built' grep -q '^ninja ' "$FAKE_LOG"
+
+# --- each lobby is new: nothing of one suite reaches the next, and a lobby that does not start is no lobby
+printf '#!/usr/bin/env bash\ncase $* in *createServer*) echo 1 ;; *randomBytes*) echo abc ;; *) [[ -z ${FAKE_LOBBY_DIES:-} ]] || exit 1; exec sleep 30 ;; esac\n' >"$work/bin/lobby-node"
+printf '#!/usr/bin/env bash\n[[ -z ${FAKE_LOBBY_DIES:-} ]]\n' >"$work/bin/lobby-curl"
+chmod +x "$work/bin/lobby-node" "$work/bin/lobby-curl"
+lobbies() {
+    (
+        set -euo pipefail
+        . "$tree/tools/_linux_env.sh"
+        node() { exec "$work/bin/lobby-node" "$@"; }
+        curl() { "$work/bin/lobby-curl" "$@"; }
+        lobby_pid=
+        start_test_lobby "$tree" "$work/lobby.log"
+        first=$lobby_pid
+        stop_test_lobby
+        ! kill -0 "$first" 2>/dev/null || { echo 'the first lobby is still running'; exit 1; }
+        [[ -z ${ALN_TEST_LOBBY:-} && -z ${ALN_TEST_ADMIN_TOKEN:-} ]] || { echo 'its address is still set'; exit 1; }
+        start_test_lobby "$tree" "$work/lobby.log"
+        [[ $lobby_pid != "$first" && $ALN_TEST_LOBBY == ws://127.0.0.1:1/ ]] || { echo 'no new lobby'; exit 1; }
+        stop_test_lobby
+        ! FAKE_LOBBY_DIES=1 start_test_lobby "$tree" "$work/lobby.log" || { echo 'a dead lobby was taken'; exit 1; }
+        [[ -z ${lobby_pid:-} ]] && echo alone
+    ) 2>&1
+}
+check 'every suite gets a lobby of its own' test "$(lobbies)" = alone
+check 'tools/build.sh gives one to each suite that needs a lobby' eval \
+    'grep -q "do lobby_suite \"\$t\" \"\$build_dir/bin/\$t\"; done" "$root/tools/build.sh" && ! grep -q "server/lobby/local/server.js" "$root/tools/build.sh"'
 check_not 'no script upgrades or removes packages, or stops a distribution' grep -nE \
     'apt(-get)? +(-[^ ]+ +)*(upgrade|dist-upgrade|full-upgrade|remove|purge|autoremove)|wsl(\.exe)? +--(shutdown|terminate|unregister|import|install)' \
     "$root"/tools/*.sh "$root"/tools/*.ps1 "$root"/packaging/linux/*.sh

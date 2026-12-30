@@ -28,6 +28,7 @@
 #include "aln_move_speed.h"
 #include "aln_noclip.h"
 #include "exit_game_script.h"
+#include "game_build_run.h"
 #include "guest_hook.h"
 #include "runtime_cheats.h"
 #include "runtime_hosting.h"
@@ -5856,7 +5857,9 @@ bool LoadRealBlock(const char* key, std::vector<uint8_t>& data) {
   in.read(reinterpret_cast<char*>(compressed.data()), std::streamsize(compressed.size()));
   data.assign(block->dsize, 0);
   uLongf size = block->dsize;
-  return uncompress(data.data(), &size, compressed.data(), uLong(compressed.size())) == Z_OK && size == block->dsize;
+  if (uncompress(data.data(), &size, compressed.data(), uLong(compressed.size())) != Z_OK || size != block->dsize) return false;
+  GameBuildRead(key);
+  return true;
 }
 
 std::vector<const ScriptSite*> NoClipSites(const ScriptBuild& build) {

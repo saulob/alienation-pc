@@ -133,6 +133,7 @@ private:
     std::map<std::string, std::string> unreadable_;
     std::mutex mutex_;
     std::map<std::string, std::vector<SaveCharacter>> before_;
+    std::set<std::string> unseen_; // written with a cheat, and not readable then
     bool cheated_ = false;
     std::string cause_;
 };

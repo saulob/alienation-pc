@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(alienation_pc VERSION 0.3.0 LANGUAGES C CXX)
+project(alienation_pc VERSION 0.4.0 LANGUAGES C CXX)
 set(ALN_PORT_VERSION "${PROJECT_VERSION}")
 
 if (NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
@@ -146,6 +146,7 @@ set(ALN_RUNTIME_SOURCES
     src/online_status.c
     src/custom_value_guard.c
     src/departed_player.c
+    src/loot_rarity.c
     src/skip_intro.c
     src/ultrawide_camera.c
     src/aim_camera.cpp
@@ -634,7 +635,7 @@ target_link_libraries(aln-perf-monitor-tests PRIVATE Threads::Threads)
 # warm-up mode, failure policy (tools/test.ps1); not part of the default build.
 add_executable(aln-pipeline-cache-tests EXCLUDE_FROM_ALL tests/pipeline_cache_tests.cpp)
 set_target_properties(aln-pipeline-cache-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_include_directories(aln-pipeline-cache-tests PRIVATE gpu/shadps4)
+target_include_directories(aln-pipeline-cache-tests PRIVATE gpu/shadps4 src)
 target_compile_definitions(aln-pipeline-cache-tests PRIVATE ALN_SOURCE_DIR="${CMAKE_SOURCE_DIR}" NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(aln-pipeline-cache-tests PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aln-pipeline-cache-tests PRIVATE Threads::Threads)
@@ -1160,16 +1161,17 @@ add_executable(aln-save-builds-tests EXCLUDE_FROM_ALL tests/save_builds_tests.cp
 # Several games of one profile, each a process (tools/test.ps1 -Filter Post030Review), on switched copies.
 set(SHARED_PROFILE_COPIES ${CMAKE_BINARY_DIR}/generated/shared_profile)
 add_custom_command(OUTPUT ${SHARED_PROFILE_COPIES}/runtime_savedata.c ${SHARED_PROFILE_COPIES}/unx_integrity.cpp
-        ${SHARED_PROFILE_COPIES}/unx/whole_file.h
+        ${SHARED_PROFILE_COPIES}/unx/whole_file.h ${SHARED_PROFILE_COPIES}/runtime_file.c
     COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${SHARED_PROFILE_COPIES}
             -P ${CMAKE_SOURCE_DIR}/tests/shared_profile_mutants.cmake
     DEPENDS tests/shared_profile_mutants.cmake tests/switches.cmake tests/mutants.cmake src/runtime_savedata.c
-            src/unx/unx_integrity.cpp src/unx/whole_file.h
+            src/runtime_file.c src/unx/unx_integrity.cpp src/unx/whole_file.h src/disk_sync.h src/file_lock.h src/interrupted.h
     COMMENT "Generating the shared profile counter-proofs"
     VERBATIM)
 add_executable(aln-shared-profile-tests EXCLUDE_FROM_ALL tests/shared_profile_tests.cpp
     ${SHARED_PROFILE_COPIES}/runtime_savedata.c ${SHARED_PROFILE_COPIES}/unx_integrity.cpp
-    ${SHARED_PROFILE_COPIES}/unx/whole_file.h src/unx/save_heroes.cpp src/runtime_save_builds.cpp src/runtime_file.c
+    ${SHARED_PROFILE_COPIES}/unx/whole_file.h src/unx/save_heroes.cpp src/runtime_save_builds.cpp
+    ${SHARED_PROFILE_COPIES}/runtime_file.c
     $<$<BOOL:${WIN32}>:src/compat_win.c>)
 foreach(target aln-save-builds-tests aln-shared-profile-tests)
     target_include_directories(${target} PRIVATE src tests)
@@ -1178,6 +1180,23 @@ foreach(target aln-save-builds-tests aln-shared-profile-tests)
     target_link_libraries(${target} PRIVATE aln_net ZLIB::ZLIB
         $<IF:$<BOOL:${WIN32}>,bcrypt;-pthread,Threads::Threads;${CMAKE_DL_LIBS}>)
 endforeach()
+# A game that ends itself during a save (tools/test.ps1 -Filter Release040Parity), on switched copies.
+set(LOAD_EXEC_COPIES ${CMAKE_BINARY_DIR}/generated/load_exec)
+add_custom_command(OUTPUT ${LOAD_EXEC_COPIES}/runtime_services.c ${LOAD_EXEC_COPIES}/runtime_online.cpp
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${LOAD_EXEC_COPIES}
+            -P ${CMAKE_SOURCE_DIR}/tests/load_exec_mutants.cmake
+    DEPENDS tests/load_exec_mutants.cmake tests/switches.cmake tests/mutants.cmake src/runtime_services.c
+            src/runtime_online.cpp
+    COMMENT "Generating the counter-proofs of a game that ends itself"
+    VERBATIM)
+add_executable(aln-load-exec-tests EXCLUDE_FROM_ALL tests/load_exec_tests.cpp ${LOAD_EXEC_COPIES}/runtime_services.c
+    ${LOAD_EXEC_COPIES}/runtime_online.cpp src/runtime_integrity.cpp src/runtime_savedata.c src/runtime_save_builds.cpp
+    src/runtime_file.c $<$<BOOL:${WIN32}>:src/compat_win.c>)
+target_include_directories(aln-load-exec-tests PRIVATE src launcher tests)
+set_target_properties(aln-load-exec-tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_compile_options(aln-load-exec-tests PRIVATE -Wall -Wextra)
+target_link_libraries(aln-load-exec-tests PRIVATE aln_unx aln_net aln_startup_phase ZLIB::ZLIB
+    $<IF:$<BOOL:${WIN32}>,ws2_32;bcrypt;-pthread,Threads::Threads;${CMAKE_DL_LIBS}>)
 # The installer of the game's texts on made-up games of 18 languages (tools/test.ps1 -Filter Post030Review).
 set(TEXT_LANGUAGES_COPY ${CMAKE_BINARY_DIR}/generated/text_languages/text_fix_stream.cpp)
 add_custom_command(OUTPUT ${TEXT_LANGUAGES_COPY}
@@ -1300,7 +1319,9 @@ set(MENU_LAYOUT_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/ultrawide_layout
 set(ONLINE_VERSION_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/online_version.cpp)
 set(UNX_VALUE_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/unx_value.cpp)
 set(DEPARTED_PLAYER_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/departed_player.cpp)
-add_custom_command(OUTPUT ${BUILD_PARITY_COPY} ${GAME_START_COPY} ${LEAGUE_NAMES_COPY} ${SCRIPT_COPIES_COPY} ${MENU_LAYOUT_COPY} ${ONLINE_VERSION_COPY} ${UNX_VALUE_COPY} ${DEPARTED_PLAYER_COPY}
+set(BALANCE_TABLES_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/balance_tables.cpp)
+set(LOOT_RARITY_COPY ${CMAKE_BINARY_DIR}/generated/build_parity/loot_rarity.cpp)
+add_custom_command(OUTPUT ${BUILD_PARITY_COPY} ${GAME_START_COPY} ${LEAGUE_NAMES_COPY} ${SCRIPT_COPIES_COPY} ${MENU_LAYOUT_COPY} ${ONLINE_VERSION_COPY} ${UNX_VALUE_COPY} ${DEPARTED_PLAYER_COPY} ${BALANCE_TABLES_COPY} ${LOOT_RARITY_COPY}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/generated/build_parity
     COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT_DIR=${CMAKE_BINARY_DIR}/generated/build_parity
             -P ${CMAKE_SOURCE_DIR}/tests/build_parity_mutants.cmake
@@ -1310,9 +1331,10 @@ add_custom_command(OUTPUT ${BUILD_PARITY_COPY} ${GAME_START_COPY} ${LEAGUE_NAMES
             ${CMAKE_SOURCE_DIR}/launcher/script_copies.c ${CMAKE_SOURCE_DIR}/launcher/script_copies.inc
             ${CMAKE_SOURCE_DIR}/launcher/ultrawide_layout.cpp ${CMAKE_SOURCE_DIR}/src/net/online_version.cpp
             ${CMAKE_SOURCE_DIR}/src/unx/unx_value.cpp ${CMAKE_SOURCE_DIR}/src/departed_player.c
+            ${CMAKE_SOURCE_DIR}/launcher/balance_tables.cpp ${CMAKE_SOURCE_DIR}/src/loot_rarity.c
     COMMENT "Generating the build parity counter-proofs"
     VERBATIM)
-add_custom_target(aln-build-parity-copy DEPENDS ${BUILD_PARITY_COPY} ${GAME_START_COPY} ${LEAGUE_NAMES_COPY} ${SCRIPT_COPIES_COPY} ${MENU_LAYOUT_COPY} ${ONLINE_VERSION_COPY} ${UNX_VALUE_COPY} ${DEPARTED_PLAYER_COPY})
+add_custom_target(aln-build-parity-copy DEPENDS ${BUILD_PARITY_COPY} ${GAME_START_COPY} ${LEAGUE_NAMES_COPY} ${SCRIPT_COPIES_COPY} ${MENU_LAYOUT_COPY} ${ONLINE_VERSION_COPY} ${UNX_VALUE_COPY} ${DEPARTED_PLAYER_COPY} ${BALANCE_TABLES_COPY} ${LOOT_RARITY_COPY})
 add_executable(aln-level-cap-tests EXCLUDE_FROM_ALL tests/level_cap_tests.cpp ${UNX_VALUE_COPY})
 target_link_libraries(aln-level-cap-tests PRIVATE aln_net)
 add_executable(aln-build-parity-tests EXCLUDE_FROM_ALL tests/build_parity_tests.cpp ${GAME_START_COPY} ${SCRIPT_COPIES_COPY} ${ONLINE_VERSION_COPY})
@@ -1322,7 +1344,8 @@ add_executable(aln-build-parity-behaviour-tests EXCLUDE_FROM_ALL tests/build_par
     src/step_recovery.c)
 add_executable(aln-six-difficulties-tests EXCLUDE_FROM_ALL tests/six_difficulties_tests.cpp ${MENU_LAYOUT_COPY}
     launcher/controller_prompts_data.c launcher/resolution.c)
-foreach(target aln-build-parity-tests aln-build-parity-behaviour-tests aln-league-parity-tests aln-six-difficulties-tests aln-level-cap-tests)
+add_executable(aln-balance-parity-tests EXCLUDE_FROM_ALL tests/balance_parity_tests.cpp ${BALANCE_TABLES_COPY} ${LOOT_RARITY_COPY})
+foreach(target aln-build-parity-tests aln-build-parity-behaviour-tests aln-league-parity-tests aln-six-difficulties-tests aln-level-cap-tests aln-balance-parity-tests)
     target_sources(${target} PRIVATE ${BUILD_PARITY_COPY}
         launcher/unx_assignments_script.c launcher/room_leave_script.c launcher/league_row_script.c launcher/exit_game_script.c
         launcher/online_status_script.c launcher/ultrawide_script.c launcher/store_shortcut_script.c src/script_hook.cpp
@@ -1334,6 +1357,8 @@ foreach(target aln-build-parity-tests aln-build-parity-behaviour-tests aln-leagu
     target_compile_options(${target} PRIVATE -Wall -Wextra)
     target_link_libraries(${target} PRIVATE ZLIB::ZLIB)
 endforeach()
+set_target_properties(aln-balance-parity-tests PROPERTIES CXX_STANDARD 23)
+target_compile_options(aln-balance-parity-tests PRIVATE -Wno-missing-field-initializers)
 target_link_libraries(aln-league-parity-tests PRIVATE aln_unx aln_net $<$<NOT:$<BOOL:${WIN32}>>:Threads::Threads>)
 add_executable(aln-departed-player-tests EXCLUDE_FROM_ALL tests/departed_player_tests.cpp ${DEPARTED_PLAYER_COPY} src/guest_hook.c)
 add_dependencies(aln-departed-player-tests aln-build-parity-copy)

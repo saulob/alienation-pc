@@ -1,8 +1,10 @@
 #include <windows.h>
+#include <direct.h>
 #include <fcntl.h>
 #include <io.h>
 #include <stdio.h>
 #include <string.h>
+#include "long_path.h"
 #include "runtime_log.h"
 #include "test_root_guard.h"
 
@@ -39,6 +41,19 @@ int main(void) {
     stale = CreateFileA(second, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     CHECK(stale != INVALID_HANDLE_VALUE, 11);
     CloseHandle(stale);
+
+    /* A log folder past 260 characters: numbered, continued and written like any other. */
+    char deep[1024], first[1024], next[1024];
+    void *made = NULL;
+    snprintf(deep, sizeof(deep), "%s\\%0200d\\%0120d", dir, 1, 2);
+    CHECK(long_paths_enable(), 13);
+    CHECK(runtime_log_create(deep, NULL, first, sizeof(first), &made) && strstr(first, "alienation_001.log"), 13);
+    CloseHandle((HANDLE)made);
+    CHECK(runtime_log_create(deep, NULL, next, sizeof(next), &made) && strstr(next, "alienation_002.log"), 13);
+    CloseHandle((HANDLE)made);
+    CHECK(!_unlink(first) && !_unlink(next) && !_rmdir(deep), 13);
+    *strrchr(deep, '\\') = 0;
+    CHECK(!_rmdir(deep), 13);
 
     const int console = _dup(1); /* the log takes the numbers of the three closed below */
     fflush(NULL);

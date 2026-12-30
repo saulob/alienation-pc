@@ -266,7 +266,8 @@ void WindowSDL::ToggleBorderless() {
 // Window thread. Visible while an overlay needs the mouse or focus is away; otherwise the last
 // gameplay input device decides, in Windowed and Borderless alike. While the mouse aims in play it is a crosshair.
 void WindowSDL::UpdateCursor() {
-    const bool focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    const bool focused =
+        (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0 || AlnPresent::SessionAlwaysFocused();
     const bool overlay = AlnOverlay::CapturesInput();
     cursor.Update(true, focused, overlay);
     auto shape = AlnMouseInput::Shape::Policy;

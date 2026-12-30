@@ -122,6 +122,7 @@ static ABI __attribute__((noreturn)) void load_exec(const char *path, char *cons
     if (path) runtime_file_translate(path,host,sizeof(host));
     aln_startup_phase("guest exit requested");
     printf("LoadExec: %s -> %s\n",path ? path : "(null)",host[0] ? host : "(no host file)");
+    runtime_online_leave();
     fflush(NULL);
     runtime_log_mark_clean_exit();
     runtime_log_finalize();

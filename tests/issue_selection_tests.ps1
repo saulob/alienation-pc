@@ -11,8 +11,10 @@ $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'tools\_validation.ps1')
 . (Join-Path $PSScriptRoot 'support\test_temp_dir.ps1')
 
+$clock = [Diagnostics.Stopwatch]::StartNew()
 $script:checks = 0
 $script:failures = 0
+$script:current = 'none yet'
 function Check([bool]$Passed, [string]$Name) {
     $script:checks++
     if (-not $Passed) {
@@ -28,6 +30,73 @@ $work = $fixture.Path
 
 function Write-Text([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, $utf8) }
 function Read-Text([string]$Path) { if (Test-Path -LiteralPath $Path) { return [IO.File]::ReadAllText($Path) }; return '' }
+# Why the full test runs would not run a registered suite on its platform; nothing when they do.
+function Get-WiringProblem($Suite, [string]$Gate, [string]$Linux, [string]$Runner, [string]$CMake) {
+    $target = $Suite.Target
+    $arguments = @($Suite.Arguments)
+    $tail = -join @($arguments | ForEach-Object { " $([regex]::Escape($_))" })
+    if (Test-WorkerTarget $target) {
+        if ((Test-Path -LiteralPath (Join-Path $root $target)) -and $Gate.Contains("'server\lobby (npm test)'") -and $Linux.Contains('"test/*.test.js"')) { return '' }
+        return "$target is not a Worker test of both full test runs"
+    }
+    if ((Test-ScriptTarget $target) -or (Test-FileTarget $target)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $root $target) -PathType Leaf)) { return "$target does not exist" }
+    }
+    if (Test-ScriptTarget $target) {
+        if ($Suite.Platform -ceq 'Windows' -and -not $arguments.Count -and $Gate.Contains("'$($target -replace '/', '\')'")) { return '' }
+        return "$target is not a script of the Windows test run"
+    }
+    if (Test-PythonTarget $target) {
+        if ($Suite.Platform -ceq 'Windows') {
+            $declared = [regex]::Match($Gate, "(?m)^\s*Add-Suite \`$s 'python' '$([regex]::Escape(($target -replace '/', '\')))'[^\r\n]*")
+            $given = [regex]::Match($declared.Value, 'Args = @\(([^)]*)\)').Groups[1].Value
+            if ($declared.Success -and $given -ceq (@($arguments | ForEach-Object { "'$_'" }) -join ', ')) { return '' }
+        } elseif (([regex]::Match($Linux, '(?m)^python_tests=\(([^)]*)\)').Groups[1].Value.Trim() -split '\s+') -ccontains $target) {
+            if (-not $tail -and $Linux.Contains('for t in "${python_tests[@]}"; do suite ')) { return '' }
+        } else {
+            $word = if ($Linux -cmatch "(?m)^prompt_test=$([regex]::Escape($target))\r?$") { '\$prompt_test' } else { [regex]::Escape($target) }
+            if ($Linux -cmatch "(?m)^\s*suite [^\r\n]*`"\`$root/$word`"$tail\r?$") { return '' }
+        }
+        return "$target is not run on $($Suite.Platform) with these arguments"
+    }
+    if (Test-FileTarget $target) {
+        if ($Suite.Platform -cne 'Linux') { return "$target runs on Linux only" }
+        if ($tail -or $Linux -cnotmatch "(?m)^\s*suite [^\r\n]*`"\`$root/$([regex]::Escape($target))`"") { return "$target is not run on Linux with these arguments" }
+        if ($Runner -cnotmatch "(?m)^(?!\s*#)[^\r\n]*$([regex]::Escape($target))") { return "$target is not known to tools/test-linux-targets.sh" }
+        return ''
+    }
+    $listed = if ($Suite.Platform -ceq 'Windows') { $Gate -match "(?:@\(|'(?:exe|hle)' )'$target'" } else { $Linux -match "[( ]$target[ )]" }
+    if ($CMake.Contains("add_executable($target ") -and $listed) { return '' }
+    return "$target is not a CMake target of the full test run on $($Suite.Platform)"
+}
+
+# What the histories of the scenarios lost or mixed. Each file of a concurrent one holds the seeds and at most its own run.
+function Get-HistoryProblems([object[]]$Files, [string[]]$Runs, [string[]]$Seeds, [string[]]$Suites) {
+    $keys = @($Files | ForEach-Object { $_.Runs } | Select-Object -Unique)
+    $names = @($Files | ForEach-Object { $_.Suites } | Select-Object -Unique)
+    $shared = @($Files | Where-Object { $_.Name -ceq 'timings' } | ForEach-Object { $_.Runs })
+    $Runs | Where-Object { $keys -cnotcontains $_ } | ForEach-Object { "no history of $_" }
+    $keys | Where-Object { $Runs -cnotcontains $_ } | ForEach-Object { "unexpected history of $_" }
+    $Seeds | Where-Object { $shared -cnotcontains $_ } | ForEach-Object { "the shared file lost $_" }
+    foreach ($file in $Files | Where-Object { $_.Name -cne 'timings' }) {
+        $Seeds | Where-Object { @($file.Runs) -cnotcontains $_ } | ForEach-Object { "$($file.Name) lost the seeded $_" }
+    }
+    $Files | Where-Object { $_.Name -cne 'timings' -and @($_.Runs).Count -gt $Seeds.Count + 1 } | ForEach-Object { "$($_.Name) records more than its own run" }
+    $Suites | Where-Object { $names -cnotcontains $_ } | ForEach-Object { "no history of suite $_" }
+    $names | Where-Object { $_ -notmatch ' \((Windows|Linux)\)' -and $_ -cne 'aln-log-tests' } | ForEach-Object { "suite without a platform: $_" }
+}
+
+# Where an unexpected exception came from, in either PowerShell; the exception itself is thrown on.
+function Get-FailureReport($Record, [string]$Scenario) {
+    $at = $Record.InvocationInfo
+    $frame = @("$($Record.ScriptStackTrace)" -split "\r?\n")[0]
+    "UNEXPECTED $($Record.Exception.GetType().FullName): $($Record.Exception.Message)"
+    "file $($at.ScriptName) | line $($at.ScriptLineNumber), column $($at.OffsetInLine) | function $($frame -replace '^\S+ (.*?), .*$', '$1')"
+    "source $("$($at.Line)".Trim())"
+    "last scenario $Scenario"
+    "$($Record.ScriptStackTrace)"
+}
+
 function Get-RegistryProblem([string]$Json, [int]$Number = 26) {
     $file = Join-Path $work 'registry.json'
     Write-Text $file $Json
@@ -148,11 +217,12 @@ try {
     $names = Get-SuiteNames $lot.Suites
     $targets = 'aln-bugreports01-shader-tests', 'aln-bugreports01-trace-tests', 'aln-spawn-loop-bound-tests --bugreports01', 'aln-device-lost-tests'
     Check ($lot.Name -ceq 'BugReports01' -and $lot.GameBuilds.Count -eq 3 -and ($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { foreach ($target in $targets) { "$platform $target" } }) -join '|')) "BugReports01 has exactly its suites, on both platforms: $($names -join '|')"
-    Check ($lot.Suites[0].Mutations -eq $written['spawn'] + $written['copy'] -and $lot.Suites[1].Mutations -eq $written['trace'] + $written['wait']) "with as many counter-proofs as the generator writes: $($lot.Suites[0].Mutations) and $($lot.Suites[1].Mutations)"
+    $hashes = [regex]::Matches($shaders, 'CheckMutant\(\{"hashes-of-106-').Count
+    Check ($hashes -eq 1 -and $lot.Suites[0].Mutations -eq $written['spawn'] + $written['copy'] + $hashes -and $lot.Suites[1].Mutations -eq $written['trace'] + $written['wait']) "with as many counter-proofs as the generator writes: $($lot.Suites[0].Mutations) and $($lot.Suites[1].Mutations)"
     $tickets = @([regex]::Matches($facts, '(?m)^    \{"(ALN-[A-Z0-9]{6})", (\d+), ') | ForEach-Object { $_.Groups[1].Value })
     $second = 'ALN-93LGF5', 'ALN-F7ALZY', 'ALN-SWWCCQ', 'ALN-DWGVBQ', 'ALN-YYXTWD'
     $third = 'ALN-NSELDD', 'ALN-C7FG6B', 'ALN-39TDJL', 'ALN-5SDHA5'
-    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'BugReports06', 'BugReports07', 'ALN-B2J5JN', 'ALN-M6M8EG', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery', 'CharacterIntegrityAmnesty', 'GameBuildParity', 'LeagueBuildParity', 'PR32', 'Post030Review') + $second + $third) } | Sort-Object)
+    $known = @((Read-ReportRegistry $reports).Keys | Where-Object { $_ -notin (@('BugReports01', 'BugReports02', 'BugReports03', 'BugReports04', 'BugReports05', 'BugReports06', 'BugReports07', 'ALN-B2J5JN', 'ALN-M6M8EG', 'ALN-Q9NHM3-XP', 'Wave64Ballot', 'WorkerFinal', 'ParticleLoopHardening', 'PR30ParticleMemory', 'PR29MouseAiming', 'CharacterIntegrityRecovery', 'CharacterIntegrityAmnesty', 'GameBuildParity', 'LeagueBuildParity', 'PR32', 'Post030Review', 'Release040', 'Release040Parity', 'Release040FinalReview', 'Release040LinuxFix') + $second + $third) } | Sort-Object)
     Check ($tickets.Count -eq 6 -and ($known -join '|') -eq (@($tickets | Sort-Object) -join '|')) "each report of the lot has a selection of its own: $($known -join ', ')"
     foreach ($ticket in $tickets) {
         $listed = @([regex]::Matches($facts, "(?ms)^inline constexpr u32 Listed_$($ticket.Substring(4))_\d+\[\] = \{(.*?)^\};") | ForEach-Object { $_.Groups[1].Value }) -join ''
@@ -167,17 +237,35 @@ try {
         Check ($own[0].Mutations -eq $expected -and $own[1].Mutations -eq $written['wait'] + $between) "with the counter-proofs of the shaders it lists: $($own[0].Mutations) of $expected, $($own[1].Mutations)"
     }
     $registeredSuites = @((Read-ReportRegistry $reports).Keys | ForEach-Object { (Get-RegisteredReport $reports $_).Suites })
-    foreach ($target in @($registeredSuites | ForEach-Object { $_.Target } | Select-Object -Unique)) {
-        if ($target -like 'server/*') {
-            Check ((Test-Path -LiteralPath (Join-Path $root $target)) -and $gate.Contains("'server\lobby (npm test)'") -and $linux.Contains('"test/*.test.js"')) "bug reports: $target is a Worker test of both full test runs"
-            continue
-        }
-        if (Test-ScriptTarget $target) {
-            Check ($gate.Contains("'$($target -replace '/', '\')'")) "bug reports: $target is a script of the Windows test run"
-            continue
-        }
-        $on = @($registeredSuites | Where-Object { $_.Target -eq $target } | ForEach-Object { $_.Platform })
-        Check ($cmake.Contains("add_executable($target ") -and ($on -notcontains 'Windows' -or $gate -match "(?:@\(|'(?:exe|hle)' )'$target'") -and ($on -notcontains 'Linux' -or $linux -match "[( ]$target[ )]")) "bug reports: $target is a CMake target of the full test run of its platforms"
+    $runner = Read-Text (Join-Path $root 'tools\test-linux-targets.sh')
+    foreach ($group in $registeredSuites | Group-Object Target -CaseSensitive) {
+        $problems = @($group.Group | ForEach-Object { Get-WiringProblem $_ $gate $linux $runner $cmake } | Where-Object { $_ } | Select-Object -Unique)
+        Check ($problems.Count -eq 0) "bug reports: $($group.Name) is run by the full test runs: $($problems -join '; ')"
+    }
+    $row = { param($Platform, $Target, $Arguments) [pscustomobject]@{ Platform = $Platform; Target = $Target; Arguments = @($Arguments | Where-Object { $_ }) } }
+    $unwired = @(
+        @((& $row 'Linux' 'tests/no_such_tests.py'), $gate, $linux, $runner, '*does not exist'),
+        @((& $row 'Windows' 'tests/no_such_tests.ps1'), $gate, $linux, $runner, '*does not exist'),
+        @((& $row 'Linux' 'server/lobby/test/no_such.test.js'), $gate, $linux, $runner, '*not a Worker test*'),
+        @((& $row 'Windows' 'aln-no-such-tests'), $gate, $linux, $runner, '*not a CMake target*'),
+        @((& $row 'Linux' 'tests/game_profile_tests.py'), $gate, $linux.Replace('tests/game_profile_tests.py ', ''), $runner, '*not run on Linux*'),
+        @((& $row 'Linux' 'tests/game_profile_tests.py' '--other'), $gate, $linux, $runner, '*not run on Linux*'),
+        @((& $row 'Windows' 'tests/release_config_tests.py'), $gate.Replace("Add-Suite `$s 'python' 'tests\release_config_tests.py'", '# left out'), $linux, $runner, '*not run on Windows*'),
+        @((& $row 'Linux' 'tools/prompts/verify_prompts.py'), $gate, $linux, $runner, '*not run on Linux*'),
+        @((& $row 'Windows' 'tools/prompts/verify_prompts.py'), $gate, $linux, $runner, '*not run on Windows*'),
+        @((& $row 'Linux' 'scripts/feature_parity.py'), $gate, $linux, $runner, '*not run on Linux*'),
+        @((& $row 'Linux' 'tests/ubuntubuild_tests.sh'), $gate, $linux.Replace('suite tests/ubuntubuild_tests.sh', '# suite tests/ubuntubuild_tests.sh'), $runner, '*not run on Linux*'),
+        @((& $row 'Windows' 'tests/ubuntubuild_tests.sh'), $gate, $linux, $runner, '*runs on Linux only'),
+        @((& $row 'Linux' 'tests/worker_do_migration_tests.mjs'), $gate, $linux, $runner.Replace('tests/worker_do_migration_tests.mjs', 'tests/other.mjs'), '*not known to*'))
+    foreach ($case in $unwired) {
+        $problem = Get-WiringProblem $case[0] $case[1] $case[2] $case[3] $cmake
+        Check ($problem -like $case[4]) "a suite no full run runs is named: $($case[0].Target) ($($case[0].Platform)): '$problem'"
+    }
+    $refused = @(@('{ "target": "tests/made_tests.txt" }', '*is not a test target'), @('{ "target": "tests/other_tests.sh" }', '*is not a test target'),
+        @('{ "target": "tests/ubuntubuild_tests.sh", "platforms": ["Windows"] }', '*runs on Linux only'))
+    foreach ($case in $refused) {
+        $said = Get-RegistryProblem "{ `"issues`": [ { `"number`": 26, `"suites`": [ $($case[0]) ] } ] }"
+        Check ($said -like $case[1]) "and a registration that cannot run is refused: $($case[0]): $said"
     }
     Check ((Read-Text (Join-Path $root 'tests\spawn_loop_bound_tests.cpp')).Contains('"--bugreports01"') -and $shaders.Contains('"--first-mission"')) 'their programs take the selectors'
     # --- the second lot: effects that stay or end too soon, and enemies out of sight
@@ -375,6 +463,8 @@ try {
         $twice = @($ids | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
         Check ($ids.Count -gt 0 -and $twice.Count -eq 0) "$file names every changed copy once: $($twice -join ', ')"
     }
+    # one changed copy of the league suite is written where it runs, not in its table
+    $written['aln-league-parity-tests'] += [regex]::Matches((Read-Text (Join-Path $root 'tests\league_parity_tests.cpp')), "CheckMutant\(\{`"$id`"").Count
     foreach ($name in $parity.Keys) {
         $whole = Get-RegisteredReport $reports $name.ToLowerInvariant()
         $names = Get-SuiteNames $whole.Suites
@@ -397,6 +487,55 @@ try {
         $found = @($review.Suites | Where-Object { $_.Target -eq $target })
         Check ($found.Count -eq 2 -and $counted[$target] -gt 0 -and @($found | Where-Object { $_.Mutations -ne $counted[$target] }).Count -eq 0) "$target counts every changed copy on both platforms: $($found[0].Mutations) of $($counted[$target])"
     }
+
+    # --- what changed since version 0.3.0, in every build on both platforms
+    $release = Get-RegisteredReport $reports 'release040parity'
+    $three = 'CUSA00062-1.06', 'CUSA00062-1.00', 'CUSA04430-1.00'
+    $programs = @($release.Suites | Where-Object { -not (Test-ScriptTarget $_.Target) })
+    $onWindows, $onLinux = foreach ($platform in 'Windows', 'Linux') { (@($programs | Where-Object { $_.Platform -eq $platform } | ForEach-Object { "$($_.Target) $($_.Arguments -join ' ') $($_.Mutations) $($_.MinChecks) $($_.Builds -join ',')" }) -join '|') }
+    Check ($release.Name -ceq 'Release040Parity' -and ($release.GameBuilds -join ',') -ceq ($three -join ',') -and $onWindows -and $onWindows -ceq $onLinux) "Release040Parity asks the same of Windows and Linux: $onWindows"
+    $unnamed = @($programs | Where-Object { ($_.Builds -join ',') -cne ($three -join ',') } | ForEach-Object { $_.Target } | Select-Object -Unique) -join '|'
+    Check ($unnamed -ceq 'aln-text-languages-tests|aln-pr30-particle-memory-tests|aln-save-builds-tests|aln-shared-profile-tests|aln-load-exec-tests|aln-update-network-tests|aln-launcher-startup-tests|aln-paths-tests|aln-update-tests|aln-pipeline-cache-tests|aln-gpu-fault-artifact-tests|aln-incident-tests|aln-addon-install-tests|aln-mouse-aim-tests|aln-mouse-launcher-tests|aln-recomplauncher-tests|aln-shader-translate-tests') "every suite that reads the game names the three builds; those on made-up data are: $unnamed"
+    $readers = @{ 'script_blocks.h' = 1; 'effect_counts_image.h' = 1; 'real_shader_harness.h' = 1; 'game_buttons.h' = 1; 'script_hook_tests.cpp' = 1; 'aim_camera_tests.cpp' = 1; 'true_ultrawide_tests.cpp' = 1 }
+    $silent = @($readers.Keys | Where-Object { [regex]::Matches((Read-Text (Join-Path $root "tests\$_")), '\bGameBuild(?:File)?Read\(').Count -lt $readers[$_] })
+    Check ($silent.Count -eq 0) "each reader of the prepared builds names the build: $($silent -join ', ')"
+    foreach ($target in $counted.Keys | Where-Object { $_ -like 'aln-*' }) {
+        $found = @($release.Suites | Where-Object { $_.Target -eq $target })
+        Check ($found.Count -eq 2 -and @($found | Where-Object { $_.Mutations -ne $counted[$target] }).Count -eq 0) "and $target counts every changed copy there too"
+    }
+    # --- the final review: what it changed on both platforms, and what Linux had not run
+    $final = Get-RegisteredReport $reports 'release040finalreview'
+    foreach ($target in 'aln-save-builds-tests', 'aln-shared-profile-tests') {
+        $found = @($final.Suites | Where-Object { $_.Target -eq $target })
+        Check (((@($found | ForEach-Object { $_.Platform }) -join ',') -ceq 'Windows,Linux') -and @($found | Where-Object { $_.Mutations -ne $counted[$target] }).Count -eq 0) "Release040FinalReview runs $target on both platforms with every changed copy"
+    }
+    $late = @($final.Suites | Where-Object { $_.Platform -eq 'Linux' -and $_.Target -in 'aln-true-ultrawide-tests', 'aln-update-network-tests', 'aln-launcher-startup-tests', 'aln-addon-install-tests' })
+    Check ($late.Count -eq 4) "the four suites without a pass on Linux are in it: $(($late | ForEach-Object { $_.Target }) -join ', ')"
+
+    # --- what the full Linux run left open: every Python suite of tools/build.sh, and no file that is not there
+    $fix = Get-RegisteredReport $reports 'release040linuxfix'
+    $python = @($fix.Suites | Where-Object { (Get-RegisteredKind $_) -ceq 'linux-python' } | ForEach-Object { $_.Target } | Sort-Object)
+    $inBuild = [regex]::Match((Read-Text (Join-Path $root 'tools\build.sh')), '(?m)^python_tests=\(([^)]*)\)').Groups[1].Value.Trim() -split '\s+'
+    $inBuild = @(@($inBuild) + 'tools/prompts/verify_prompts.py', 'scripts/feature_parity.py' | Sort-Object)
+    Check ($python.Count -eq 20 -and ($python -join '|') -ceq ($inBuild -join '|')) "Release040LinuxFix runs every Python suite of tools/build.sh: $($python -join ', ')"
+    $absent = @($fix.Suites | Where-Object { $_.Target -notlike 'aln-*' -and -not (Test-Path -LiteralPath (Join-Path $root $_.Target)) })
+    Check ($absent.Count -eq 0) "and names only files that exist: $(($absent | ForEach-Object { $_.Target }) -join ', ')"
+    $kinds = @($fix.Suites | Where-Object { $_.Target -like '*.sh' -or $_.Target -like '*.mjs' } | ForEach-Object { "$($_.Platform) $(Get-RegisteredKind $_)" })
+    Check (($kinds -join '|') -ceq 'Linux linux-shell|Linux linux-workerd') "the shell and workerd files run in Linux only: $($kinds -join ', ')"
+    $ends = [regex]::Matches((Read-Text (Join-Path $root 'tests\load_exec_tests.cpp')), $rows['aln-level-cap-tests'][1]).Count
+    $found = @($release.Suites | Where-Object { $_.Target -eq 'aln-load-exec-tests' })
+    Check ($found.Count -eq 2 -and $ends -gt 0 -and @($found | Where-Object { $_.Mutations -ne $ends }).Count -eq 0) "aln-load-exec-tests counts every changed copy on both platforms: $ends"
+    # A build dropped from the lot while a suite still needs it is a broken registry, not a shorter run.
+    foreach ($dropped in $three) {
+        $record = [pscustomobject]@{ gameBuilds = @($three | Where-Object { $_ -ne $dropped }); suites = @([pscustomobject]@{ target = 'aln-aim-camera-tests'; description = 'x'; builds = $three }) }
+        $refusal = try { $null = Get-RegisteredSuites $record 'here'; '' } catch { "$_" }
+        Check ($refusal -clike "here: aln-aim-camera-tests reads '$dropped'*") "a lot without $dropped is refused: $refusal"
+    }
+    $record = [pscustomobject]@{ gameBuilds = $three; suites = @([pscustomobject]@{ target = 'aln-aim-camera-tests'; description = 'x'; builds = $three }) }
+    Check (@(Get-RegisteredSuites $record 'here' | Where-Object { $_.Builds.Count -eq 3 }).Count -eq 2) 'and a whole one asks for the three on both platforms'
+    Check ($gate.Contains('Builds = $row.Builds') -and $gate.Contains('Get-ValidationUnreadBuilds $lines $suite.Options[''Builds'']')) 'the test run fails a suite that never read one of its builds'
+    $quiet = [regex]::Matches($linux, "grep -q?E '\^\\s\*skipped").Count
+    Check ([regex]::Matches($linux, "grep -q?iE '\^\\s\*skipped").Count -eq 2 -and $quiet -eq 0) 'the Linux run lists SKIPPED parts whatever their case'
 
     # --- the effects' counters on pages of their own (PR #30)
     $memory = Get-RegisteredReport $reports 'pr30particlememory'
@@ -435,7 +574,7 @@ try {
     $issue = Get-RegisteredIssue $registry 8
     $names = Get-SuiteNames $issue.Suites
     Check (($names -join '|') -eq (@(foreach ($platform in 'Windows', 'Linux') { "$platform aln-bugreports01-shader-tests --first-mission"; "$platform aln-bugreports01-trace-tests" }) -join '|') -and $issue.Title -like '*nothing here confirms its cause*') "issue 8 has the part of a first mission and claims no cause: $($issue.Title) $($names -join '|')"
-    Check ($issue.Suites[0].Mutations -eq $lot.Suites[0].Mutations -and $issue.Suites[1].Mutations -eq $lot.Suites[1].Mutations) 'with the same counter-proofs'
+    Check ($issue.Suites[0].Mutations -eq $lot.Suites[0].Mutations - $hashes -and $issue.Suites[1].Mutations -eq $lot.Suites[1].Mutations) 'with the same counter-proofs, but for the hashes of each build'
     foreach ($name in 'BugReports', 'BugReports011', 'ALN-G88X4', '*', 'issue #26') { Check ($null -eq (Get-RegisteredReport $reports $name)) "'$name' is no report, but text for the whole table" }
 
     # --- the numbers as they are typed
@@ -495,13 +634,14 @@ try {
     Check ((Get-ReportProblem '{ "reports": [ { "name": "ALN-AAAAAA", "suites": [ { "target": "alienation" } ] } ] }') -like 'tools\bugreports.json, ALN-AAAAAA*is not a test target') 'only test targets are suites of a report'
     Check ((Get-ReportProblem '{ not json') -like 'tools\bugreports.json cannot be read*') 'a damaged report registry is refused'
 
+    Write-Host ('{0,6:N1} s | registries' -f $clock.Elapsed.TotalSeconds)
+
     # --- tools\test.ps1 on a copied tree
     $tree = Join-Path $work ('tree a' + [char]0x00e7 + [char]0x65e5)
     $temp = Join-Path $work 'temp'
-    $marks = Join-Path $work 'marks'
-    $bin = Join-Path $work 'bin'
+        $bin = Join-Path $work 'bin'
     $built = Join-Path $tree 'build\cmake\clang64\bin'
-    New-Item -ItemType Directory -Path (Join-Path $tree 'tools'), (Join-Path $tree 'tests\support'), (Join-Path $tree 'gpu'), $built, $temp, $marks, $bin | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $tree 'tools'), (Join-Path $tree 'tests\support'), (Join-Path $tree 'gpu'), $built, $temp, $bin | Out-Null
     Copy-Item -Path (Join-Path $root 'tools\*.ps1'), (Join-Path $root 'tools\tree_snapshot.py') -Destination (Join-Path $tree 'tools')
     Copy-Item -LiteralPath (Join-Path $root 'tests\support\test_temp_dir.ps1') -Destination (Join-Path $tree 'tests\support')
     Write-Text (Join-Path $tree 'CMakeLists.txt') "project(alienation_pc VERSION 9.9.9 LANGUAGES C)`n"
@@ -521,6 +661,8 @@ try {
   { "name": "Crashes01", "title": "Stand-in reports", "suites": [ { "target": "aln-a-tests", "description": "first", "mutations": 2 }, { "target": "aln-b-tests", "arguments": ["--part"], "description": "second" } ] },
   { "name": "League01", "title": "Needs Node.js", "suites": [ { "target": "aln-a-tests", "description": "first", "mutations": 2 },
     { "target": "server/lobby/test/sample.test.js", "platforms": ["Linux"], "description": "Worker", "mutations": 1 }, { "target": "aln-b-tests", "platforms": ["Linux"], "lobby": true, "description": "second", "mutations": 3 } ] },
+  { "name": "Python01", "title": "Needs the Linux Python", "suites": [ { "target": "tests/made_tests.py", "platforms": ["Linux"], "description": "made" },
+    { "target": "tests/ubuntubuild_tests.sh", "description": "shell" }, { "target": "tests/worker_do_migration_tests.mjs", "description": "workerd" } ] },
   { "name": "ALN-AAAAAA", "title": "One report", "gameBuilds": ["CUSA00062-1.06"], "suites": [ { "target": "aln-b-tests", "description": "second" } ] }
 ] }
 '@
@@ -549,38 +691,134 @@ try {
             ':plan', 'if "%FAKE_WINDOWS%"=="broken" echo [1/1] Linking aln-a-tests.exe', 'if "%FAKE_WINDOWS%"=="stale" if not exist "%MARKS%\compiled" echo [1/1] Linking aln-a-tests.exe', 'exit /b 0') -join "`r`n")
     Write-Text (Join-Path $bin 'wsl.cmd') (@('@echo off', 'echo %*>>"%MARKS%\wsl.txt"', 'if "%~1"=="--list" (echo Ubuntu-24.04& if not "%FAKE_LINUX%"=="none" echo UbuntuBuild)', 'if "%~1"=="--list" exit /b 0',
             'if "%~4"=="/bin/uname" (echo Linux x86_64& exit /b 0)', 'if "%~4"=="/usr/bin/wslpath" (echo /wsl/test-linux-targets.sh& exit /b 0)',
-            'shift & shift & shift & shift & shift & shift & shift & shift', 'if "%~1"=="run" goto run', 'if "%~1"=="lobby" goto run', 'if "%~1"=="nodejs" goto nodejs', 'if "%~1"=="node" goto worker', 'set mode=%~1', ':next', 'shift', 'if "%~1"=="" goto done', 'if "%~1"=="--fetch" goto next', 'if "%~1"=="--jobs" (shift& goto next)',
+            'shift & shift & shift & shift & shift & shift & shift & shift', 'if "%~1"=="run" goto run', 'if "%~1"=="lobby" goto run', 'if "%~1"=="nodejs" goto nodejs', 'if "%~1"=="node" goto worker', 'if "%~1"=="ready" goto ready', 'if "%~1"=="python" goto file', 'if "%~1"=="shell" goto file', 'if "%~1"=="workerd" goto file', 'set mode=%~1', ':next', 'shift', 'if "%~1"=="" goto done', 'if "%~1"=="--fetch" goto next', 'if "%~1"=="--jobs" (shift& goto next)',
             'set state=current', 'if "%~1"=="aln-a-tests" (if "%FAKE_LINUX%"=="broken" set state=missing)', 'if "%~1"=="aln-a-tests" (if "%FAKE_LINUX%"=="stale" set state=stale)', 'echo @@aln-linux %~1 %state%', 'goto next',
             ':done', 'if "%mode%"=="build" if "%FAKE_LINUX%"=="broken" (echo src/linux.cpp:3:1: error: no member named ''seat''& exit /b 1)', 'exit /b 0',
             ':run', 'echo %~3>>"%MARKS%\linux.txt"', "call `"$bin\suite.cmd`" `"%FAKE_LINUX%`" %3 %4", 'if "%~1"=="lobby" for %%i in (x y z) do echo MUTATION DETECTED %%i ^| property: kept ^| expected: broken ^| observed: broken', 'exit /b %errorlevel%',
             ':nodejs', 'if "%FAKE_LINUX%"=="nonode" if not "%~2"=="--fetch" (echo ERROR: Node.js 22.13 or later for Linux was not found: none in PATH& echo @@aln-linux nodejs missing& exit /b 1)', 'echo @@aln-linux nodejs current', 'exit /b 0',
+            ':ready', 'if "%FAKE_LINUX%"=="nopython" if "%~2"=="python" (echo ERROR: the Python environment was not found& exit /b 0)', 'echo @@aln-linux %~2 current', 'exit /b 0',
+            ':file', 'echo %~3>>"%MARKS%\linux.txt"', 'echo 5 checks, 0 failures', 'exit /b 0',
             ':worker', $proofs, 'echo 3 checks, 0 failures', 'echo # tests 3', 'echo # pass 3', 'echo # fail 0', 'echo # cancelled 0', 'exit /b 0') -join "`r`n")
 
     $logs = Join-Path $tree 'build\logs\validation'
     $repository = Join-Path $work 'tree.git'
     $historyFile = Join-Path $tree 'build\test-history\timings.json'
-    $settings = @{ GIT_DIR = $repository; GIT_WORK_TREE = $tree; TEMP = $temp; TMP = $temp; MARKS = $marks; PATH = "$bin;$env:PATH"; ALN_VALIDATION_ROOT = $null; ALN_TEST_ANIMATE = $null
+    $settings = @{ GIT_DIR = $repository; GIT_WORK_TREE = $tree; TEMP = $temp; TMP = $temp; MARKS = $null; PATH = "$bin;$env:PATH"; ALN_VALIDATION_ROOT = $null; ALN_TEST_ANIMATE = $null
         ALN_TEST_HISTORY = $null; ALN_TEST_PACKAGES = $null; ALN_TEST_DLC_PACKAGES = $null; FAKE_WINDOWS = $null; FAKE_LINUX = $null }
     $before = @{}
     foreach ($name in $settings.Keys) { $before[$name] = [Environment]::GetEnvironmentVariable($name) }
 
-    function Invoke-Runner([string[]]$Arguments, [string]$Windows = '', [string]$Linux = '') {
-        Get-ChildItem -LiteralPath $marks | Remove-Item
-        $env:FAKE_WINDOWS = $Windows
-        $env:FAKE_LINUX = $Linux
-        $preference = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        $encoding = [Console]::OutputEncoding
-        try { [Console]::OutputEncoding = $utf8; $text = & $shell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $tree 'tools\test.ps1') @Arguments 2>&1 | Out-String -Width 500; $code = $LASTEXITCODE }
-        finally { [Console]::OutputEncoding = $encoding; $ErrorActionPreference = $preference }
+    # One run of the copied test.ps1. Those that need nothing of each other run several at a time (Invoke-Scenarios -Apart), each with
+    # its own marks, reports and timing history.
+    $script:scenarioCount = 0
+    $script:ready = @{}
+    $scenarioLimit = 180
+    function New-Scenario([string[]]$Arguments, [string]$Windows = '', [string]$Linux = '') {
+        $name = (@($Arguments) + @(if ($Windows) { "windows=$Windows" }; if ($Linux) { "linux=$Linux" })) -join ' '
+        return [pscustomobject]@{ Name = $name; Arguments = $Arguments; Windows = $Windows; Linux = $Linux }
+    }
+    function Start-Scenario($Scenario, [bool]$Apart) {
+        $script:scenarioCount++
+        $marks = Join-Path $work "marks\$script:scenarioCount"
+        $null = New-Item -ItemType Directory -Path $marks
+        $reports = if ($Apart) { Join-Path $tree "build\logs\scenarios\$script:scenarioCount" } else { $logs }
+        $timings = if ($Apart) { Join-Path $tree "build\test-history\scenario-$script:scenarioCount.json" } else { $historyFile }
+        if ($Apart -and (Test-Path -LiteralPath $historyFile)) { Copy-Item -LiteralPath $historyFile -Destination $timings }
+        $values = @{ MARKS = $marks; FAKE_WINDOWS = $Scenario.Windows; FAKE_LINUX = $Scenario.Linux; ALN_VALIDATION_ROOT = $(if ($Apart) { $reports }); ALN_TEST_HISTORY = $(if ($Apart) { $timings }) }
+        foreach ($name in $values.Keys) { [Environment]::SetEnvironmentVariable($name, $(if ($values[$name]) { $values[$name] } else { [NullString]::Value })) }
+        $info = New-Object Diagnostics.ProcessStartInfo($shell)
+        $info.Arguments = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $tree 'tools\test.ps1')) + $Scenario.Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+        $info.UseShellExecute = $false
+        $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+        $info.StandardOutputEncoding = $info.StandardErrorEncoding = $utf8
+        $process = [Diagnostics.Process]::Start($info)
+        return [pscustomobject]@{ Scenario = $Scenario; Process = $process; Out = $process.StandardOutput.ReadToEndAsync(); Err = $process.StandardError.ReadToEndAsync(); Watch = [Diagnostics.Stopwatch]::StartNew(); Marks = $marks; Reports = $reports }
+    }
+    # A process can end before its output does: what it started may still hold the pipe.
+    function Test-ScenarioDone($Run) { return $Run.Process.HasExited -and $Run.Out.IsCompleted -and $Run.Err.IsCompleted }
+    function Read-ScenarioOutput($Run, [int]$Milliseconds) {
+        if (-not ($Run.Err.Wait($Milliseconds) -and $Run.Out.Wait($Milliseconds))) {
+            throw "the output of '$($Run.Scenario.Name)' is not complete: stderr read $($Run.Err.IsCompleted), stdout read $($Run.Out.IsCompleted), process ended $($Run.Process.HasExited)"
+        }
+        return $Run.Err.Result + $Run.Out.Result
+    }
+    function Complete-Scenario($Run) {
+        $script:current = "'$($Run.Scenario.Name)', while its result was read"
+        $seconds = $Run.Watch.Elapsed.TotalSeconds
+        $late = -not (Test-ScenarioDone $Run)
+        if ($late -and -not $Run.Process.HasExited) { & taskkill.exe /PID $Run.Process.Id /T /F 2>&1 | Out-Null; $null = $Run.Process.WaitForExit(5000) }
+        Write-Host ('{0,6:N1} s | {1}{2}' -f $seconds, $Run.Scenario.Name, $(if ($late) { ' | stopped' }))
+        Check (-not $late) "the scenario '$($Run.Scenario.Name)' ends within $scenarioLimit s"
+        $text = Read-ScenarioOutput $Run 5000
+        $code = if ($late) { 124 } else { $Run.Process.ExitCode }
+        $Run.Process.Dispose()
         $lines = @($text -split "\r?\n" | Where-Object { $_ -and $_ -notmatch '^\d+% \|' })
         $folder = if ($lines.Count -and $lines[-1] -match '^Log: (.+)\\validation\.log$') { $Matches[1] } else { '' }
         $json = $null
         if ($folder) { $json = Read-Text (Join-Path $folder 'summary.json') | ConvertFrom-Json }
         return [pscustomobject]@{ Code = $code; Text = $text; Lines = $lines; Folder = $folder; Json = $json; Log = $(if ($folder) { Read-Text (Join-Path $folder 'validation.log') } else { '' })
-            Ninja = (Read-Text (Join-Path $marks 'ninja.txt')); Wsl = (Read-Text (Join-Path $marks 'wsl.txt')); Ran = @{ Windows = (Read-Text (Join-Path $marks 'windows.txt')); Linux = (Read-Text (Join-Path $marks 'linux.txt')) } }
+            Ninja = (Read-Text (Join-Path $Run.Marks 'ninja.txt')); Wsl = (Read-Text (Join-Path $Run.Marks 'wsl.txt')); Compiled = (Test-Path -LiteralPath (Join-Path $Run.Marks 'compiled')); Wrote = (Test-Path -LiteralPath $Run.Reports)
+            Ran = @{ Windows = (Read-Text (Join-Path $Run.Marks 'windows.txt')); Linux = (Read-Text (Join-Path $Run.Marks 'linux.txt')) } }
+    }
+    function Invoke-Scenarios([object[]]$Scenarios, [switch]$Apart) {
+        $waiting = New-Object 'System.Collections.Generic.Queue[object]'
+        foreach ($scenario in $Scenarios) { $waiting.Enqueue($scenario) }
+        $running = @()
+        $encoding = [Console]::OutputEncoding
+        $preference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            [Console]::OutputEncoding = $utf8
+            while ($waiting.Count -or $running.Count) {
+                while ($waiting.Count -and $running.Count -lt 4) { $running += Start-Scenario $waiting.Dequeue() ([bool]$Apart) }
+                $ended = @($running | Where-Object { (Test-ScenarioDone $_) -or $_.Watch.Elapsed.TotalSeconds -ge $scenarioLimit })
+                foreach ($run in $ended) {
+                    $running = @($running | Where-Object { $_ -ne $run })
+                    $script:ready[$run.Scenario.Name] = Complete-Scenario $run
+                }
+                if (-not $ended.Count) { Start-Sleep -Milliseconds 50 }
+            }
+        } finally {
+            foreach ($run in $running) { & taskkill.exe /PID $run.Process.Id /T /F 2>&1 | Out-Null }
+            [Console]::OutputEncoding = $encoding
+            $ErrorActionPreference = $preference
+        }
+    }
+    function Invoke-Runner([string[]]$Arguments, [string]$Windows = '', [string]$Linux = '') {
+        $scenario = New-Scenario $Arguments $Windows $Linux
+        if (-not $script:ready.ContainsKey($scenario.Name)) { Invoke-Scenarios @($scenario) }
+        $run = $script:ready[$scenario.Name]
+        $script:ready.Remove($scenario.Name)
+        $script:current = "'$($scenario.Name)': exit code $($run.Code), $(@($run.Lines).Count) output lines"
+        return $run
     }
     function Get-Statuses($Run) { return @($Run.Json.suites | ForEach-Object { $_.status }) -join ' ' }
+
+    function Invoke-MadeFailure { throw (New-Object IndexOutOfRangeException 'made') }
+    $caught = try { Invoke-MadeFailure } catch { $_ }
+    $report = @(Get-FailureReport $caught "'made': exit code 1, 0 output lines") -join "`n"
+    Check ($report.Contains('UNEXPECTED System.IndexOutOfRangeException: made') -and $report -match 'issue_selection_tests\.ps1 \| line [1-9]\d*, column [1-9]\d* \| function Invoke-MadeFailure' -and
+        $report.Contains("last scenario 'made': exit code 1, 0 output lines")) "an unexpected exception is located: $report"
+
+    # A program that ends while another one it started keeps its output open until released, 30 s at most.
+    $held = Join-Path $work 'held'
+    $null = New-Item -ItemType Directory -Path $held
+    Write-Text (Join-Path $held 'late.cmd') (@('@echo off', 'for /l %%i in (1,1,30) do if not exist "%~dp0release" ping -n 2 127.0.0.1 >nul', 'echo late') -join "`r`n")
+    Write-Text (Join-Path $held 'early.cmd') (@('@echo off', 'start "" /b cmd /d /c "%~dp0late.cmd"', 'echo early') -join "`r`n")
+    $info = New-Object Diagnostics.ProcessStartInfo($env:ComSpec, "/d /c `"$(Join-Path $held 'early.cmd')`"")
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($info)
+    $run = [pscustomobject]@{ Scenario = [pscustomobject]@{ Name = 'held output' }; Process = $process; Marks = $held; Reports = (Join-Path $held 'reports')
+        Out = $process.StandardOutput.ReadToEndAsync(); Err = $process.StandardError.ReadToEndAsync(); Watch = [Diagnostics.Stopwatch]::StartNew() }
+    try {
+        Check ($process.WaitForExit(20000) -and -not (Test-ScenarioDone $run)) 'a run whose output is still coming is not done'
+        $said = try { $null = Read-ScenarioOutput $run 100; '' } catch { "$_" }
+        Check ($said -like "*'held output' is not complete*") "and missing output is reported, never read as empty: $said"
+    } finally { Write-Text (Join-Path $held 'release') '' }
+    while (-not (Test-ScenarioDone $run) -and $run.Watch.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 50 }
+    $run = Complete-Scenario $run
+    Check ($run.Lines -contains 'early' -and $run.Lines -contains 'late') "then all of it is read: $($run.Text)"
 
     try {
         & git init --bare --quiet $repository
@@ -588,18 +826,55 @@ try {
         foreach ($name in $settings.Keys) { [Environment]::SetEnvironmentVariable($name, $settings[$name]) }
 
         # Nothing is run, built or written for a list, an unknown issue or a contradiction.
+        $refused = @(@('5'), 'no test is registered for issue #5'), @(@('26', '-Filter', 'aln-a'), 'cannot be used together'), @(@('26', '-Release'), 'cannot be used together'), @(@('26', '-Build', '-NoBuild'), 'cannot be used together'), @(@('GPU'), 'Issue'), @(@('0'), 'Issue'), @(@('26,5'), 'no test is registered for issue #5'), @(@('26,,27'), 'Issue'), @(@('26,27', '-Filter', 'aln-a'), 'cannot be used together')
+        Invoke-Scenarios -Apart (@(New-Scenario '-Issue', '26', '-List'
+                foreach ($case in $refused) { New-Scenario (@('-Issue') + $case[0]) }
+                foreach ($typed in '26,29', '29,26', '29,26,29') { New-Scenario '-Issue', $typed, '-List' }
+                New-Scenario '-Filter', 'issue #26', '-List'
+                New-Scenario '-Filter', 'crashes01', '-List'
+                New-Scenario '-Filter', 'Crashes01', '-Release'))
         $run = Invoke-Runner @('-Issue', '26', '-List')
         $listed = @($run.Lines | Where-Object { $_ -match '^  aln-' } | ForEach-Object { ($_ -replace '\)\s.*$', ')').Trim() }) -join '|'
         Check ($run.Code -eq 0 -and $run.Lines[0] -eq 'Issue #26: Stand-in' -and $listed -eq 'aln-a-tests (Windows)|aln-b-tests --part (Windows)|aln-a-tests (Linux)|aln-b-tests --part (Linux)' -and $run.Lines[-1] -eq '4 suites') "-List names the suites of both platforms and no other: $($run.Text)"
-        $quiet = -not $run.Ninja -and -not $run.Wsl -and -not $run.Ran.Windows
-        foreach ($case in @(@('5'), 'no test is registered for issue #5'), @(@('26', '-Filter', 'aln-a'), 'cannot be used together'), @(@('26', '-Release'), 'cannot be used together'), @(@('26', '-Build', '-NoBuild'), 'cannot be used together'), @(@('GPU'), 'Issue'), @(@('0'), 'Issue'), @(@('26,5'), 'no test is registered for issue #5'), @(@('26,,27'), 'Issue'), @(@('26,27', '-Filter', 'aln-a'), 'cannot be used together')) {
+        $quiet = -not $run.Ninja -and -not $run.Wsl -and -not $run.Ran.Windows -and -not $run.Wrote
+        foreach ($case in $refused) {
             $run = Invoke-Runner (@('-Issue') + $case[0])
             Check ($run.Code -ne 0 -and $run.Text.Contains($case[1])) "-Issue $($case[0] -join ' ') is refused with its reason: $($run.Text)"
-            $quiet = $quiet -and -not $run.Ninja -and -not $run.Wsl -and -not $run.Ran.Windows
+            $quiet = $quiet -and -not $run.Ninja -and -not $run.Wsl -and -not $run.Ran.Windows -and -not $run.Wrote
         }
-        $lists = @(foreach ($typed in '26,29', '29,26', '29,26,29') { $run = Invoke-Runner @('-Issue', $typed, '-List'); $quiet = $quiet -and -not $run.Ninja -and -not $run.Wsl; $run.Lines -join "`n" })
+        $lists = @(foreach ($typed in '26,29', '29,26', '29,26,29') { $run = Invoke-Runner @('-Issue', $typed, '-List'); $quiet = $quiet -and -not $run.Ninja -and -not $run.Wsl -and -not $run.Wrote; $run.Lines -join "`n" })
         Check (@($lists | Select-Object -Unique).Count -eq 1 -and $lists[0] -match '(?m)^Issue #26: Stand-in\nIssue #29: Shares$' -and $lists[0] -match 'aln-a-tests \(Windows\)\s+\[#26 #29\] first' -and $lists[0] -match 'aln-b-tests --part \(Linux\)\s+\[#26\] second' -and $lists[0].EndsWith('6 suites')) "several issues list their union once, whatever the order: $($lists[0])"
         Check ($quiet -and -not (Test-Path -LiteralPath $logs)) 'and none of these runs, builds or writes anything'
+
+        # The runs others are compared with come first, one after another.
+        foreach ($seed in (New-Scenario '-Issue', '26' 'stale'), (New-Scenario '-Issue', '29,26,29'), (New-Scenario '-Filter', 'crashes01' 'stale')) { Invoke-Scenarios @($seed) }
+        $programs = @(@('PASS', 'echo 10 checks, 0 failures'), @('FAIL', 'echo log tests passed'), @('FAIL', 'echo 0 checks, 0 failures'), @('NOT RUN', "echo skipped CUSA00062-1.06: not prepared`r`necho 0 checks, 0 failures"),
+            @('PASS', "echo skipped CUSA00062-1.06: not prepared`r`necho 4 checks, 0 failures"), @('FAIL', "echo 10 checks, 0 failures`r`nexit /b 3"), @('FAIL', "echo FAIL: seats stay assigned`r`necho 10 checks, 1 failures"), @('FAIL', "echo the first part`r`nexit /b -1073741819"))
+        foreach ($place in -1..($programs.Count - 1)) {
+            $folder = Join-Path $tree $(if ($place -lt 0) { 'build\empty' } else { "build\program-$place" })
+            $null = New-Item -ItemType Directory -Path (Join-Path $folder 'bin')
+            Write-Text (Join-Path $folder 'build.ninja') "# stand-in`n"
+            if ($place -ge 0) { Write-Text (Join-Path $folder 'bin\aln-log-tests.cmd') "@echo off`r`n$($programs[$place][1])`r`n" }
+        }
+        Invoke-Scenarios -Apart (@(New-Scenario '-Issue', '26', '-NoBuild'
+                New-Scenario '-Issue', '26', '-NoBuild' 'stale' 'stale'
+                New-Scenario '-Issue', '27', '-NoBuild', '-BuildDir', 'build\empty'
+                New-Scenario '-Issue', '26', '-Detail' '' 'fails'
+                foreach ($pair in @('fails', 'slow'), @('baseline', 'survives'), @('forgets', ''), @('silent', 'silent'), @('', 'none'), @('', 'broken'), @('broken', '')) { New-Scenario '-Issue', '26' $pair[0] $pair[1] }
+                foreach ($place in 0..($programs.Count - 1)) { New-Scenario '-Filter', 'aln-log-tests', '-NoBuild', '-BuildDir', "build\program-$place" }
+                foreach ($pair in @('stale', ''), @('stale', 'nonode'), @('', 'none')) { New-Scenario '-Filter', 'League01' $pair[0] $pair[1] }
+                New-Scenario '-Filter', 'League01', '-Build' '' 'nonode'
+                New-Scenario '-Filter', 'Python01'
+                New-Scenario '-Filter', 'Python01' '' 'nopython'
+                New-Scenario '-Issue', '28', '-Build', '-Jobs', '2'
+                New-Scenario '-Issue', '28', '-SkipGameData'
+                New-Scenario '-Issue', '26,29', '-NoBuild' '' 'fails'
+                New-Scenario '-Issue', '27,26' 'fails'
+                foreach ($linux in 'survives', 'broken', 'none') { New-Scenario '-Issue', '26,27' '' $linux }
+                New-Scenario '-Issue', '27,28'
+                New-Scenario '-Filter', 'Crashes01', '-NoBuild' '' 'survives'
+                New-Scenario '-Filter', 'Crashes01' '' 'none'
+                New-Scenario '-Filter', 'ALN-AAAAAA'))
 
         # Both platforms pass: three lines, one report.
         $run = Invoke-Runner @('-Issue', '26') 'stale'
@@ -613,15 +888,13 @@ try {
 
         # -NoBuild compiles nothing on either side, and nothing that is not current runs.
         $run = Invoke-Runner @('-Issue', '26', '-NoBuild')
-        Check ($run.Code -eq 0 -and $run.Lines[0] -ceq 'PASS  Issue #26 | Windows PASS | Linux PASS' -and $run.Wsl -match 'sh check aln-a-tests aln-b-tests' -and $run.Wsl -notmatch 'sh build' -and -not (Test-Path -LiteralPath (Join-Path $marks 'compiled'))) "-NoBuild runs current binaries: $($run.Text)"
+        Check ($run.Code -eq 0 -and $run.Lines[0] -ceq 'PASS  Issue #26 | Windows PASS | Linux PASS' -and $run.Wsl -match 'sh check aln-a-tests aln-b-tests' -and $run.Wsl -notmatch 'sh build' -and -not $run.Compiled) "-NoBuild runs current binaries: $($run.Text)"
         Check ($run.Log.Contains('Previous comparable run:')) 'and is compared with the last run of the same issue'
         $run = Invoke-Runner @('-Issue', '26', '-NoBuild') 'stale' 'stale'
         Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Issue #26 | Windows FAIL | Linux FAIL' -and (Get-Statuses $run) -eq 'FAIL PASS FAIL PASS' -and $run.Json.suites[0].reason -like '*older than its sources*' -and $run.Json.suites[2].reason -like 'the Linux binary is older than its sources*') "a stale binary fails on both: $($run.Text)"
-        Check ($run.Ran.Windows -notmatch 'aln-a-tests' -and $run.Ran.Linux -notmatch 'aln-a-tests' -and $run.Wsl -notmatch 'sh build' -and -not (Test-Path -LiteralPath (Join-Path $marks 'compiled'))) 'and neither is run nor built'
-        Get-ChildItem -LiteralPath $built | Remove-Item
-        $run = Invoke-Runner @('-Issue', '27', '-NoBuild')
+        Check ($run.Ran.Windows -notmatch 'aln-a-tests' -and $run.Ran.Linux -notmatch 'aln-a-tests' -and $run.Wsl -notmatch 'sh build' -and -not $run.Compiled) 'and neither is run nor built'
+        $run = Invoke-Runner @('-Issue', '27', '-NoBuild', '-BuildDir', 'build\empty')
         Check ($run.Code -eq 1 -and $run.Lines[0] -ceq 'FAIL  Issue #27 | Windows FAIL | Linux PASS' -and $run.Json.suites[0].reason -like 'no test binary*') "a missing Windows binary fails its platform: $($run.Text)"
-        Write-Binaries
 
         # A failure of either platform, a time limit and a counter-proof nobody noticed each fail the issue.
         $run = Invoke-Runner @('-Issue', '26', '-Detail') '' 'fails'
@@ -641,10 +914,9 @@ try {
         $program = Join-Path $built 'aln-log-tests.cmd'
         $rules = Join-Path $tree 'tools\_validation.ps1'
         $rule = Read-Text $rules
-        foreach ($case in @(@('PASS', 'echo 10 checks, 0 failures'), @('FAIL', 'echo log tests passed'), @('FAIL', 'echo 0 checks, 0 failures'), @('NOT RUN', "echo skipped CUSA00062-1.06: not prepared`r`necho 0 checks, 0 failures"),
-                @('PASS', "echo skipped CUSA00062-1.06: not prepared`r`necho 4 checks, 0 failures"), @('FAIL', "echo 10 checks, 0 failures`r`nexit /b 3"), @('FAIL', "echo FAIL: seats stay assigned`r`necho 10 checks, 1 failures"), @('FAIL', "echo the first part`r`nexit /b -1073741819"))) {
-            Write-Text $program "@echo off`r`n$($case[1])`r`n"
-            $run = Invoke-Runner @('-Filter', 'aln-log-tests', '-NoBuild')
+        foreach ($place in 0..($programs.Count - 1)) {
+            $case = $programs[$place]
+            $run = Invoke-Runner @('-Filter', 'aln-log-tests', '-NoBuild', '-BuildDir', "build\program-$place")
             Check ((Get-Statuses $run) -ceq $case[0] -and $run.Code -eq $(if ($case[0] -eq 'PASS') { 0 } else { 1 })) "'$($case[1])' is $($case[0]): $($run.Text)"
         }
         $condition = "if (`$Kind -in 'exe', 'hle', 'linux' -and `$Checks -le 0) {"
@@ -676,6 +948,12 @@ try {
         Check ($run.Code -eq 0 -and $run.Wsl -match 'sh nodejs --fetch') "-Build may prepare it: $($run.Text)"
         $run = Invoke-Runner @('-Filter', 'League01') '' 'none'
         Check ($run.Code -eq 1 -and $run.Json.totals.failures -eq 1 -and $run.Lines -contains 'Failed  Linux' -and (Get-Statuses $run) -eq 'PASS NOT RUN NOT RUN NOT RUN') "no Linux at all stays one problem: $($run.Text)"
+
+        # The Python of Linux is looked at before any suite, and a missing one names what prepares it.
+        $run = Invoke-Runner @('-Filter', 'Python01')
+        Check ($run.Code -eq 0 -and (Get-Statuses $run) -eq 'PASS PASS PASS' -and $run.Wsl -match '(?s)sh ready python\s.*sh python \d+ tests/made_tests\.py\s.*sh shell \d+ tests/ubuntubuild_tests\.sh\s.*sh workerd \d+ tests/worker_do_migration_tests\.mjs') "Python, shell and workerd files run in Linux: $($run.Wsl) $($run.Text)"
+        $run = Invoke-Runner @('-Filter', 'Python01') '' 'nopython'
+        Check ($run.Code -eq 1 -and (Get-Statuses $run) -eq 'NOT RUN PASS PASS' -and $run.Lines -contains 'Failed  Python in UbuntuBuild' -and $run.Log.Contains('packaging/linux/test-deps.sh --wrangler') -and $run.Wsl -notmatch 'sh python ') "without it the Python suites do not run, and the command that prepares it is given: $($run.Text)"
 
         # A target that does not build is one failure, and its suite is not run.
         $run = Invoke-Runner @('-Issue', '26') '' 'broken'
@@ -711,9 +989,32 @@ try {
         $run = Invoke-Runner @('-Issue', '27,28')
         Check ($run.Code -eq 1 -and (Get-Results $run) -eq '#27 PASS PASS/PASS 2/2 14 0/0 | #28 FAIL PASS/PASS 2/2 14 0/0' -and $run.Lines -contains 'Failed  prepared game builds') "a missing game build fails the issue that needs it: $($run.Text)"
 
-        $history = Read-Text $historyFile | ConvertFrom-Json
-        $keys = @($history.runs.PSObject.Properties | ForEach-Object { $_.Name })
-        Check (@($keys | Where-Object { $_ -match '^(issue=(26|28|26\+29|27\+28)|filter=(League01|aln-log-tests))\|' }).Count -eq $keys.Count -and @($history.suites.PSObject.Properties | Where-Object { $_.Name -notmatch ' \((Windows|Linux)\)' -and $_.Name -ne 'aln-log-tests' }).Count -eq 0) "each selection and platform has its own history: $($keys -join ', ')"
+        $files = @(Get-ChildItem -LiteralPath (Split-Path $historyFile) -Filter '*.json' | ForEach-Object {
+                $data = Read-Text $_.FullName | ConvertFrom-Json
+                [pscustomobject]@{ Name = $_.BaseName; Suites = @($data.suites.PSObject.Properties | ForEach-Object { $_.Name })
+                    Runs = @($data.runs.PSObject.Properties | ForEach-Object { $key = $_.Name; @($_.Value) | ForEach-Object { $key } }) }
+            })
+        $seeds = 'issue=26|4 suites', 'issue=26+29|6 suites', 'filter=Crashes01|4 suites'
+        $selections = $seeds + @('issue=27+28|2 suites', 'issue=28|2 suites', 'issue=28|2 suites [no game data]', 'filter=League01|4 suites', 'filter=Python01|3 suites', 'filter=ALN-AAAAAA|2 suites', 'filter=aln-log-tests|1 suites')
+        $timed = 'aln-a-tests (Windows)', 'aln-a-tests (Linux)', 'aln-b-tests --part (Windows)', 'aln-b-tests --part (Linux)', 'tests\made_tests.py (Linux)', 'tests\ubuntubuild_tests.sh (Linux)', 'tests\worker_do_migration_tests.mjs (Linux)'
+        $problems = @(Get-HistoryProblems $files $selections $seeds $timed)
+        Check ($problems.Count -eq 0) "each selection and platform has its own history: $($problems -join '; ')"
+
+        $python = 'filter=Python01|3 suites'
+        $own = @($files | Where-Object { $_.Name -cne 'timings' -and $_.Runs -ccontains $python } | ForEach-Object { $_.Name })[0]
+        $changed = { param([scriptblock]$Change) @($files | ForEach-Object { $file = [pscustomobject]@{ Name = $_.Name; Runs = $_.Runs; Suites = $_.Suites }; & $Change $file; $file }) }
+        $harmed = @(
+            @((& $changed { param($file) $file.Runs = @($file.Runs | Where-Object { $_ -cne $python }) }), "no history of $python"),
+            @((& $changed { param($file) if ($file.Name -ceq 'timings') { $file.Runs = @($file.Runs | Where-Object { $_ -cne $seeds[0] }) } }), "the shared file lost $($seeds[0])"),
+            @((& $changed { param($file) if ($file.Name -ceq $own) { $file.Runs = @($file.Runs | Where-Object { $_ -cne $seeds[0] }) } }), "$own lost the seeded $($seeds[0])"),
+            @((& $changed { param($file) if ($file.Name -ceq $own) { $file.Runs = @($file.Runs) + 'filter=League01|4 suites' } }), "$own records more than its own run"),
+            @((& $changed { param($file) if ($file.Name -ceq $own) { $file.Runs = @($file.Runs) + $python } }), "$own records more than its own run"),
+            @((& $changed { param($file) if ($file.Name -ceq 'timings') { $file.Runs = @($file.Runs) + 'issue=99|1 suites' } }), 'unexpected history of issue=99|1 suites'),
+            @((& $changed { param($file) $file.Suites = @($file.Suites | ForEach-Object { $_ -replace ' \(Linux\)$' }) }), 'suite without a platform: aln-a-tests'))
+        foreach ($case in $harmed) {
+            $problems = @(Get-HistoryProblems $case[0] $selections $seeds $timed)
+            Check ($problems -ccontains $case[1]) "a lost or mixed history is noticed: $($case[1]): $($problems -join '; ')"
+        }
 
         # -Filter still selects by text in the whole table, and never the Linux half.
         $run = Invoke-Runner @('-Filter', 'issue #26', '-List')
@@ -736,12 +1037,18 @@ try {
         $run = Invoke-Runner @('-Filter', 'Crashes01', '-Release')
         Check ($run.Code -ne 0 -and $run.Text.Contains('cannot be used together') -and -not $run.Ninja -and -not $run.Wsl) "-Release is another run: $($run.Text)"
 
-        $everything = @(Get-ChildItem -LiteralPath $logs -Recurse -File | ForEach-Object { Read-Text $_.FullName }) -join "`n"
+        Check ($script:ready.Count -eq 0) "every run made ahead was looked at: $($script:ready.Keys -join ', ')"
+        $everything = @(Get-ChildItem -LiteralPath (Split-Path $logs) -Recurse -File | ForEach-Object { Read-Text $_.FullName }) -join "`n"
         Check (-not $everything.Contains($work)) 'no report names this folder'
     } finally { foreach ($name in $before.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name]) } }
+} catch {
+    $original = $_
+    try { Get-FailureReport $original $script:current | ForEach-Object { Write-Host $_ } } catch { Write-Host "the failure could not be described: $_" }
+    throw $original
 } finally {
     Remove-TestTempDirectory $fixture
 }
 
+Write-Host ('{0,6:N1} s | whole test' -f $clock.Elapsed.TotalSeconds)
 Write-Host "$script:checks checks, $script:failures failed"
 exit $(if ($script:failures) { 1 } else { 0 })

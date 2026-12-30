@@ -21,6 +21,7 @@
 #endif
 
 #include "exit_game_script.h"
+#include "game_build_run.h"
 
 class GameButtons {
 public:
@@ -149,6 +150,7 @@ private:
         file.seekg(-static_cast<std::streamoff>(length), std::ios::end);
         if (!file.read(reinterpret_cast<char*>(image_), static_cast<std::streamsize>(length)))
             throw std::runtime_error("boot.bin is cut short");
+        GameBuildRead(build);
     }
 
     uint32_t Word(size_t at) const {

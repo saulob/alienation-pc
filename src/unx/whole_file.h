@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -11,10 +12,15 @@
 #include <iterator>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
+#include "disk_sync.h"
 #include "file_lock.h"
+#ifdef _WIN32
+#include <fcntl.h>
+#endif
 
 namespace aln::unx {
 
@@ -22,6 +28,8 @@ namespace aln::unx {
 inline std::atomic<bool> g_flush_records{false};
 // Tests: false makes the named step ("read", "write", "flush", "close", "replace") of a file fail as the system would.
 inline std::function<bool(const char* step, const std::filesystem::path& file)> g_file_step;
+// Tests: what the system answers to a flush (0, or -1 with errno).
+inline DiskSyncCall g_sync_call = nullptr;
 
 namespace {
 
@@ -30,14 +38,15 @@ namespace {
 [[maybe_unused]] bool FlushToDisk(const std::filesystem::path& file) {
     if (!StepWorks("flush", file)) return false;
 #ifdef _WIN32
-    const HANDLE handle = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return false;
-    const bool flushed = FlushFileBuffers(handle) != 0;
-    CloseHandle(handle);
+    const int handle = _wopen(file.c_str(), _O_WRONLY | _O_BINARY | _O_NOINHERIT);
 #else
     const int handle = open(file.c_str(), O_RDONLY | O_CLOEXEC);
+#endif
     if (handle < 0) return false;
-    const bool flushed = fsync(handle) == 0 || errno == EINVAL || errno == ENOSYS || errno == ENOTSUP; // a file system without it
+    const bool flushed = disk_sync_with(g_sync_call ? g_sync_call : disk_sync_call, handle) == 0;
+#ifdef _WIN32
+    _close(handle);
+#else
     close(handle);
 #endif
     return flushed;
@@ -48,7 +57,8 @@ namespace {
 #ifdef _WIN32
     (void)folder;
 #else
-    FlushToDisk(folder.empty() ? std::filesystem::path{"."} : folder);
+    if (!FlushToDisk(folder.empty() ? std::filesystem::path{"."} : folder))
+        std::printf("Files: the disk did not confirm a new name in '%s'\n", folder.filename().string().c_str());
 #endif
 }
 
@@ -64,6 +74,20 @@ namespace {
     return bytes;
 }
 
+[[maybe_unused]] std::error_code RenameWhenFree(const std::filesystem::path& from, const std::filesystem::path& to) {
+    std::error_code ec;
+    std::filesystem::rename(from, to, ec);
+#ifdef _WIN32
+    // A virus scanner or a backup has one of the two open for a moment.
+    for (int tries = 1; ec == std::errc::permission_denied && tries < 25; ++tries) {
+        Sleep(20);
+        ec.clear();
+        std::filesystem::rename(from, to, ec);
+    }
+#endif
+    return ec;
+}
+
 // In `temp` first, then over `file`: whoever reads it sees the old one or the new one.
 [[maybe_unused]] bool ReplaceWhole(const std::filesystem::path& file, const std::filesystem::path& temp, const void* data, size_t size, bool durable) {
     std::error_code ec;
@@ -75,7 +99,7 @@ namespace {
         if (!out || !StepWorks("close", temp)) return std::filesystem::remove(temp, ec), false;
     }
     if (durable && !FlushToDisk(temp)) return std::filesystem::remove(temp, ec), false;
-    if (StepWorks("replace", file)) std::filesystem::rename(temp, file, ec);
+    if (StepWorks("replace", file)) ec = RenameWhenFree(temp, file);
     else ec = std::make_error_code(std::errc::permission_denied);
     if (ec) {
         std::filesystem::remove(temp, ec);

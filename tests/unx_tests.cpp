@@ -1220,18 +1220,35 @@ void TestIntegrityLifecycle(const fs::path& scratch) {
     }
     lines.clear();
     {
-        // a cheating session's commit swapped in only by the next mount (the folder was in use): that mount marks it
+        // what a cheating session wrote and nobody could read then is marked by the next mount that reads it
         IntegrityStore store(scratch / "life_f.json");
         SessionTracker tracker(store, [&](const std::string& l) { lines.push_back(l); });
         tracker.mounted("s", std::vector<SaveCharacter>{});
         tracker.saved("s", std::vector<SaveCharacter>{{"hero", "h1"}});
         CHECK(store.flags("hero") == kIntegrityClean);
         tracker.cheat_used("cheat");
-        tracker.mounted("s", std::vector<SaveCharacter>{{"hero", "h2"}});
-        CHECK((store.flags("hero") & kIntegrityCheat) && said("marked modified"));
+        tracker.saved("s", std::nullopt, "in use");
+        CHECK(store.flags("hero") & kIntegrityCheat);
+        const std::vector<SaveCharacter> written = {{"hero", "h2"}, {"late", "l1"}};
+        tracker.mounted("s", written);
+        CHECK((store.flags("late") & kIntegrityCheat) && said("created in a session where a cheat took effect"));
         const size_t before = lines.size();
-        tracker.mounted("s", std::vector<SaveCharacter>{{"hero", "h2"}});
+        tracker.mounted("s", written);
         CHECK(lines.size() == before);
+    }
+    lines.clear();
+    {
+        // another game of the profile, without a cheat, saves between two mounts of this one: its characters are nobody's to mark
+        IntegrityStore store(scratch / "life_g.json");
+        SessionTracker tracker(store, [&](const std::string& l) { lines.push_back(l); });
+        tracker.mounted("s", std::vector<SaveCharacter>{});
+        tracker.saved("s", std::vector<SaveCharacter>{{"mine", "m1"}, {"theirs", "t1"}});
+        tracker.cheat_used("cheat");
+        tracker.saved("s", std::vector<SaveCharacter>{{"mine", "m2"}, {"theirs", "t1"}});
+        tracker.mounted("s", std::vector<SaveCharacter>{{"mine", "m2"}, {"theirs", "t2"}, {"guest", "g1"}});
+        CHECK((store.flags("mine") & kIntegrityCheat) && store.flags("theirs") == kIntegrityClean && store.flags("guest") == -1);
+        tracker.saved("s", std::vector<SaveCharacter>{{"mine", "m2"}, {"theirs", "t3"}, {"guest", "g1"}});
+        CHECK((store.flags("theirs") & kIntegrityCheat) && store.flags("guest") == -1);
     }
     lines.clear();
     {

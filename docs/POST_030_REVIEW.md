@@ -6,7 +6,8 @@ Reviews `POST-030-FULL-CODE-REVIEW-E7B4D9`, `POST-030-FINAL-REVIEW-SECOND-PASS-B
 
 By reading only. Nothing of the project was built, started or tested by the reviews. The first run of the tests (run_132) found one more
 defect of the fixes, copies of damaged saves named after the work copy, and four mistakes in the tests. The second (run_133) passed 88 of 92
-suites and 1228 of 1230 counter-proofs; the two mistakes of tests it showed are corrected and have not run yet.
+suites and 1228 of 1230 counter-proofs; the two mistakes of tests it showed were corrected, and the third (run_134)
+passed all 92 suites and 1230 counter-proofs, 50 suites on Windows and 42 on Linux.
 "Reviewed" means the change was read against the code around it; it is not a proof that the area has no defect.
 
 ## What was read
@@ -23,8 +24,8 @@ no checkout here; most of the script values of CUSA04430, checked by structure o
 
 | Area | State |
 | --- | --- |
-| Saves of 1.00 and 1.06, save layer, several games at once | reviewed, S1 to S16 fixed |
-| Integrity record, recovery of characters marked by 0.3.0 | reviewed, I1 to I5 fixed |
+| Saves of 1.00 and 1.06, save layer, several games at once | reviewed, S1 to S18 fixed |
+| Integrity record, recovery of characters marked by 0.3.0 | reviewed, I1 to I6 fixed |
 | Worker: rankings, leagues, recovery, missions, invasions | reviewed, W1 to W3 fixed. `bounties`, `metrics`, `incidents`, `relay`, `edge`, `admin`, `sha256` have no change since 0.3.0 |
 | Online protocols 1 to 4 | reviewed, no defect |
 | Script patches, layout, texts, native hooks | reviewed, T1 fixed; every edit compared with the three installed `stream.dat` by a read-only script |
@@ -76,6 +77,8 @@ SP is `aln-shared-profile-tests`, whose games are processes of their own.
 | S14 | P2 | A save reached by two paths, one of them a link, had two locks | the link is followed and there is one lock | SP `link-not-followed` |
 | S15 | P1 | Version 0.3.0, which takes no lock, could write into this version's work copy, and what it saved meanwhile was written over | the work copy has a name 0.3.0 does not touch; what the other program saved is kept as `<save>.other-game-1..4.aln-kept`, and without that copy nothing is written over it | SP `other-writer-lost`, `other-writer-written-over` |
 | S16 | P2 | The game could end on one thread while another was saving, before the save was in place or its characters marked | the end waits up to three seconds for them | SP `end-does-not-wait` |
+| S17 | P1 | Windows: a virus scanner or a backup that had a file of the finished copy open for a moment stopped its folder from moving, and the finished save was thrown away. Made after 0.3.0 | half a second of tries, then the save is copied to its place; the same wait before a save that cannot be read for a moment, or a character file that cannot be replaced, counts as failed | SP `blocked-move-loses-save`; `aln-savedata-tests` with a file held open on Windows |
+| S18 | P3 | A save that could not be deleted was reported to the game as deleted. In 0.3.0 too | the same tries, then the game gets an error and nothing else of the save goes | SP `failed-deletion-is-done`; `aln-savedata-tests` on Windows |
 
 The fourth damage of a kind, left without a copy after the first review, now gets one: past four copies the oldest but the first makes
 room, and only once the new one is there.
@@ -90,6 +93,7 @@ room, and only once the new one is there.
 
 | I4 | P2 | A mark made while another game held the record for more than a second stayed in memory: the game's end lost it, and until then the other game called the character verified | it goes at once to a file of its own, `unx_integrity_pending-<16 digits>.json`; every game reads those, and the next one with a turn writes the record and only then removes them | SP `pending-mark-not-written`, `nothing-read-without-a-turn`, `pending-mark-removed-unwritten`, `damaged-pending-mark-removed`, `no-last-try`, `record-written-without-a-lock` |
 | I5 | P2 | A save that was finished but could not take its place yet was not looked at for marks | it is read where it waits | SP `waiting-save-not-told`, `aln-cheat-integrity-tests` |
+| I6 | P2 | With a cheat used in this game, characters another game of the profile had played honestly were marked at the next mount, for good: every change since the last save was taken for this game's. In 0.3.0 too | the next mount marks only when nobody could read what the cheating game saved | SP `other-game-marked`, `aln-unx-tests` |
 
 Only a mark with a cause waits in such a file, so an old mark of 0.3.0 never comes back after a recovery.
 
@@ -144,7 +148,7 @@ These need a deploy of the Worker.
 
 ## Builds and platforms
 
-By reading. The fixes have not run anywhere.
+By reading, and by the suites of run_134 on both platforms. No one has played with the fixes.
 
 | | CUSA00062 1.00 | CUSA00062 1.06 | CUSA04430 1.00 |
 | --- | --- | --- | --- |
@@ -165,7 +169,7 @@ first 22 seconds. Its three incidents (305, 607 and 173 ms) are loading and firs
 
 ## Tests
 
-`.\tools\test.ps1 -Filter Post030Review -Jobs 4` runs 48 suites with 609 counter-proofs on Windows and 42 with 621 on Linux. Windows
+`.\tools\test.ps1 -Filter Post030Review -Jobs 4` runs 48 suites with 642 counter-proofs on Windows and 42 with 654 on Linux. Windows
 alone has the crash guard, the log and five script suites (the runner, the packaging contract, the Linux build environment); Linux alone has the
 handler of a crash. Every compiled suite and Worker suite changed by these reviews is in it. `tests/feature_parity_tests.py` is not: the registry
 has no Python suites, so it runs with the whole of `test.ps1`.

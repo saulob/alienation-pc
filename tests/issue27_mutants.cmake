@@ -318,6 +318,7 @@ file(WRITE "${OUTPUT}" "// Written by tests/issue27_mutants.cmake.
 #include \"dlc_catalog.h\"
 #include \"dlc_diagnostics.h\"
 #include \"localization/ui_text.h\"
+#include \"long_path.h\"
 #include \"pkg_extract.h\"
 #include \"recomplauncher.h\"
 #include \"trg/platform.h\"

@@ -13,6 +13,9 @@
 #include <unistd.h>
 #ifdef _WIN32
 #include <direct.h>
+#include <fcntl.h>
+#include <io.h>
+#include <share.h>
 #define make_dir(path) _mkdir(path)
 #else
 #include <ftw.h>
@@ -674,6 +677,73 @@ static void test_commit_failures(void) {
     CHECK(save_umount(&r.point) == 0 && no_leftovers_of(user_a, "EXPLOSION"));
 }
 
+#ifdef _WIN32
+/* Another program has a file of the save open, as a virus scanner or a backup does: Windows then moves no folder around it. */
+static int held_file = -1;
+static pthread_t releaser;
+static void hold_written_file(const char *phase) {
+    if (held_file < 0 && !strcmp(phase, "file sync")) held_file = _sopen(sabotage_path, _O_RDONLY | _O_BINARY, _SH_DENYNO, 0);
+}
+static void *release_soon(void *unused) {
+    (void)unused;
+    pause_ms(150);
+    _close(held_file);
+    return NULL;
+}
+static void hold_last_save(const char *phase) {
+    if (held_file >= 0 || strcmp(phase, "lock wait")) return;
+    held_file = _sopen(sabotage_path, _O_RDONLY | _O_BINARY, _SH_DENYRW, 0);
+    if (held_file >= 0) CHECK(pthread_create(&releaser, NULL, release_soon, NULL) == 0);
+}
+static void test_files_in_use(void) {
+    char text[64], file[700];
+    MountResult r;
+    use_profile(user_a);
+    save_path(user_a, "SCANNED/savedata.dat", file, sizeof(file));
+    use_fake_clock(NULL, NULL);
+    CHECK(mount_save("SCANNED", MODE_RDWR | MODE_CREATE, &r) == 0);
+    guest_write(r.point.data, "first");
+    CHECK(save_umount(&r.point) == 0);
+
+    save_path(user_a, "SCANNED.in-use.aln-work/savedata.dat", sabotage_path, sizeof(sabotage_path));
+    CHECK(mount_save("SCANNED", MODE_RDWR, &r) == 0);
+    guest_write(r.point.data, "second");
+    use_fake_clock(NULL, hold_written_file);
+    CHECK(save_umount(&r.point) == 0);
+    CHECK(held_file >= 0);
+    read_text(file, text, sizeof(text));
+    CHECK(!strcmp(text, "second"));
+    if (held_file >= 0) _close(held_file);
+    held_file = -1;
+
+    snprintf(sabotage_path, sizeof(sabotage_path), "%s", file);
+    use_fake_clock(NULL, NULL);
+    CHECK(mount_save("SCANNED", MODE_RDWR, &r) == 0);
+    guest_write(r.point.data, "third");
+    use_fake_clock(NULL, hold_last_save);
+    CHECK(save_umount(&r.point) == 0);
+    CHECK(held_file >= 0);
+    if (held_file >= 0) pthread_join(releaser, NULL);
+    held_file = -1;
+    use_fake_clock(NULL, NULL);
+    read_text(file, text, sizeof(text));
+    CHECK(!strcmp(text, "third") && no_leftovers_of(user_a, "SCANNED"));
+
+    const DirName dir = {"SCANNED"};
+    Delete del;
+    memset(&del, 0, sizeof(del));
+    del.user = 1;
+    del.dir = &dir;
+    held_file = _sopen(file, _O_RDONLY | _O_BINARY, _SH_DENYNO, 0);
+    CHECK(held_file >= 0 && save_delete(&del) == ERR_INTERNAL);
+    read_text(file, text, sizeof(text));
+    CHECK(!strcmp(text, "third"));
+    if (held_file >= 0) _close(held_file);
+    held_file = -1;
+    CHECK(save_delete(&del) == 0 && save_delete(&del) == ERR_NOT_FOUND);
+}
+#endif
+
 /* Two threads: one commit stuck in a slow fsync holds the save lock while another save waits for it. The watchdog's
  * report never waits for that lock and shows both; the waiter's lock wait is measured; both finish (no deadlock). */
 static _Thread_local int contention_role;
@@ -956,6 +1026,9 @@ int main(void) {
     test_repeated_saves();
     test_slow_mount_line();
     test_commit_failures();
+#ifdef _WIN32
+    test_files_in_use();
+#endif
     test_lock_contention();
     runtime_savedata_set_test_hooks(NULL, NULL);
     test_root_guard();

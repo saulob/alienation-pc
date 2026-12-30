@@ -12,8 +12,15 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+
 #include "core/libraries/avplayer/avplayer_source.h"
 #include "core/memory.h"
+#include "game_build_run.h"
 #include "issue26_check.h"
 #include "mutant_switch.h"
 
@@ -25,6 +32,17 @@ extern "C" int runtime_file_translate(const char* path, char* out, std::size_t s
 
 extern "C" void aln_boot_diag_event(const char*, ...) {}
 void Core::MemoryManager::InvalidateMemory(VAddr, u64) {}
+
+#ifndef _WIN32
+std::atomic<long long> g_wall_step{0}, g_monotonic_step{0};
+
+// Replaces the C library's, so that the test can set the computer's clock for this process alone.
+extern "C" __attribute__((visibility("default"))) int clock_gettime(clockid_t clock, timespec* out) noexcept {
+    const int result = static_cast<int>(syscall(SYS_clock_gettime, clock, out));
+    if (!result) out->tv_sec += clock == CLOCK_REALTIME ? g_wall_step.load() : clock == CLOCK_MONOTONIC ? g_monotonic_step.load() : 0;
+    return result;
+}
+#endif
 
 namespace {
 
@@ -59,19 +77,24 @@ double Since(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
-/// Plays two seconds with `fps` frames of `steps` steps: every picture appears when its time has come.
-std::string Play(const std::string& path, double fps, int steps) {
-    Quiet state;
-    AvPlayerSource player{state};
+std::string Open(AvPlayerSource& player, const std::string& path) {
     AvPlayerInitData init{};
     init.memory_replacement = {nullptr, &Allocate, &Free, &Allocate, &Free};
     init.num_output_video_framebuffers = 4;
-    const std::string what = std::to_string(int(fps)) + " FPS";
     if (!player.Init(init, path) || !player.FindStreams()) return "the video does not open";
     for (s32 i = 0; i < player.GetStreamCount(); ++i) {
         if (!player.EnableStream(u32(i))) return "a stream does not open";
     }
     if (!player.Start()) return "the video does not start";
+    return {};
+}
+
+/// Plays two seconds with `fps` frames of `steps` steps: every picture appears when its time has come.
+std::string Play(const std::string& path, double fps, int steps) {
+    Quiet state;
+    AvPlayerSource player{state};
+    const std::string what = std::to_string(int(fps)) + " FPS";
+    if (std::string wrong = Open(player, path); !wrong.empty()) return wrong;
     std::jthread sound{[&player](std::stop_token stop) {
         auto next = Clock::now();
         while (!stop.stop_requested()) {
@@ -136,6 +159,29 @@ std::string PlayAll(const std::string& path) {
     return all;
 }
 
+#ifndef _WIN32
+/// Sets the computer's clock forward and back while a video plays.
+std::string SetClockWhilePlaying(const std::string& path) {
+    Quiet state;
+    AvPlayerSource player{state};
+    if (std::string wrong = Open(player, path); !wrong.empty()) return wrong;
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const bool followed = MutantOn("video-follows-the-computers-clock");
+    for (const long long step : {3ll, -3ll}) {
+        if (followed && step < 0) break; // a monotonic clock never goes back
+        const auto wall = std::chrono::system_clock::now();
+        const double before = double(player.CurrentTime());
+        g_wall_step += step;
+        if (followed) g_monotonic_step += step;
+        const double moved = double(player.CurrentTime()) - before;
+        const double set = std::chrono::duration<double>(std::chrono::system_clock::now() - wall).count();
+        if (std::abs(set - double(step)) > 1.0) return "the computer's clock was not set in the test";
+        if (std::abs(moved) > 150.0) return "the video jumps " + std::to_string(int(moved)) + " ms when the computer's clock is set";
+    }
+    return {};
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -150,15 +196,29 @@ int main(int argc, char** argv) {
         if (report && std::strcmp(build, "CUSA00062-1.06")) continue;
         const CheckedInput input{build};
         const std::string path = std::string{ALN_SOURCE_DIR} + "/game/prepared/" + build + "/video/splash.mp4";
-        const std::string seen = CheckProperty(Claim, [&] { return PlayAll(path); });
+        GameBuildRead(build);
+        const auto played = [&] {
+            const std::string wrong = PlayAll(path);
+            return wrong.empty() ? wrong : std::string{build} + ": " + wrong;
+        };
+        const std::string seen = CheckProperty(Claim, played);
         const CounterProof proofs[] = {{"video-held-by-extra-steps", "", "the video's clock is"}};
         for (CounterProof proof : proofs) {
             proof.property = Claim;
             CheckMutant(proof, seen, [&] {
                 const ActiveMutant mutant{proof.mutant};
-                return PlayAll(path);
+                return played();
             });
         }
+#ifndef _WIN32
+        // On Windows the player's earlier clock was already monotonic, and setting the computer's clock needs an administrator.
+        constexpr const char* Set = "setting the computer's clock moves no video";
+        const std::string moved = CheckProperty(Set, [&] { return SetClockWhilePlaying(path); });
+        CheckMutant({"video-follows-the-computers-clock", Set, "the video jumps"}, moved, [&] {
+            const ActiveMutant mutant{"video-follows-the-computers-clock"};
+            return SetClockWhilePlaying(path);
+        });
+#endif
     }
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

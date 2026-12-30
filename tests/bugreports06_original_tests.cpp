@@ -282,7 +282,7 @@ void Videos() {
     std::ifstream in{std::string{ALN_SOURCE_DIR} + "/gpu/shadps4/core/libraries/avplayer/avplayer_source.cpp", std::ios::binary};
     std::stringstream text;
     text << in.rdbuf();
-    CHECK(text.str().find("std::chrono::high_resolution_clock::now()") != std::string::npos);
+    CHECK(text.str().find("PlaybackClock::now()") != std::string::npos);
     for (const char* word : {"stepper", "step_recovery", "runtime_tsc"}) CHECK_SEEN(text.str().find(word) == std::string::npos, word);
 }
 

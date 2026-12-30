@@ -300,7 +300,8 @@ bool SeparateGameProcess(const AlnLauncherConfig& config, const LauncherSettings
 bool StartGameProcess(const AlnLauncherConfig& config, const LauncherSettings& settings, std::string& error) {
     Log("starting overlay-compatible game process");
     std::vector<std::string> arguments =
-        GameProcessArguments(trg::update::CurrentProcessArguments(), config.log_file ? config.log_file : "");
+        GameProcessArguments(trg::update::CurrentProcessArguments(), config.log_file ? config.log_file : "",
+                             install_failed_in_session);
     const std::vector<std::string> session = SessionCheatArguments(settings);
     arguments.insert(arguments.end(), session.begin(), session.end());
     if (!CreateGameProcess(trg::update::CurrentExecutablePath(), arguments, error)) {

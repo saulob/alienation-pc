@@ -113,6 +113,10 @@ What the later builds changed and means the same in the older one:
 | Combat music | any target with a configuration | any target with a configuration | aliens | aliens |
 | Reward room outside a UFO mission | gives no reward | gives no reward | gives its reward | gives its reward |
 | Poison cloud | hurts at every step of the game | hurts at every step of the game | hurts every 0.25 seconds | hurts every 0.25 seconds, as much in a second |
+| Toxic pool, how far below and above it a player is hurt | 0.3 and 0.3 | 0.3 and 0.3 | 0.6 and 0.3 | 0.6 and 0.3 |
+| A lasting toxic pool far from the players | goes on working | goes on working | sleeps from 40 away, its effect shows within 30 | sleeps from 40 away, its effect shows within 30 |
+| Recoil of another player's weapon | not seen | not seen | seen | seen |
+| Rewards of the second level of the Ark Ship | those of the first | those of the first | its own | its own |
 | Flame and smoke of the mortar boss's shells | the effect's own colours | the effect's own colours | red and dark grey | red and dark grey |
 | What the executable keeps of a player who left | stays in its list of remote objects | stays | is taken out | is taken out |
 | When the Arch Vile can end its attack early | after half of it | after a quarter | after a quarter | after a quarter, or 0.2 seconds after the target is back in range |
@@ -240,7 +244,7 @@ console; 1.00 has 15 languages.
 | Weekly missions | 1.06 | they need data from PlayStation's servers; not available in 1.06 either |
 | Communication messages, ammo colours, laser weapons | 1.06 | menu, texts and assets are missing |
 | Shield of a respawn beacon | CUSA04430, 1.06 | see below; the explosion of the old beacon does not need it and is in place |
-| Harder Ark Ship layouts | 1.06 | at its second difficulty 1.06 asks for layouts named `dreadnought_difficult`, which the scripts of the older builds do not know. Whether their data has them is not proved, so the added levels keep the build's own layouts |
+| Harder Ark Ship layouts | 1.06 | at its second difficulty 1.06 builds the Ark Ship with four rooms, `fire_hazard_room_05` to `08`, whose outline, gameplay and geometry are in no data block of the older builds. They keep the normal layouts |
 | Vortex grenade | 1.06 | a weapon of the add-ons. CUSA04430 has an earlier form of it with other values, 1.00 only an unfinished definition no player can get |
 
 **The shield of a beacon.** In the later builds the active beacon opens a dome of 5 metres: who stands in it cannot be hurt or seen and
@@ -252,7 +256,7 @@ cannot shoot, a ring of one-way walls keeps aliens out, and a held button switch
   is full and would have to move;
 - any use of the two collision layers of the walls, so it is not known what they stop there. A wrong answer locks players in or out.
 
-A shield without the dome, or one that leaves out the ban on shooting, would be an advantage no build has. It stays out until those points are proved.
+The room left in the scripts is not what blocks it. A shield without the dome, or one that leaves out the ban on shooting, would be an advantage no build has. It stays out until those points are proved.
 
 Two settings the older scripts also hold stay off on purpose: `enable_global_missions` (its server data does not exist for any build) and
 `enable_suit_colors` of CUSA04430 (an unfinished form of the armor paint of 1.04, whose colours carry perks; no released build switched it on).
@@ -269,7 +273,8 @@ Two settings the older scripts also hold stay off on purpose: `enable_global_mis
 | STATUS counters of 1.00 | the known scripts and the boxes of the status page | the page as released |
 | Squads on BATTLES of 1.00 | Online Play, the known scripts, "Create Squad" in every language | a squad is made with a mission only |
 | Hosting Preferences in those squads | the squads, the sites of the preferences | the game's saved options |
-| Entries of a player who left | the known function in the executable | they stay in the list |
+| Rarity of gear in the added difficulties | the known function in the executable | gear as rare as on the third level; the online protocol stays |
+| Entries of a player who left | the known function in the executable | they stay in the list; the online protocol stays |
 | Saves of 1.00 and 1.06, integrity of characters, timing, mouse, cheats, ultrawide | nothing of the above | |
 
 The official fixes are one group on purpose. They change enemies, damage and rewards, and two players may meet only if all of them are equal; the
@@ -292,7 +297,40 @@ the map, the reason is known from what the code is for, not from every single va
 | The same thing written another way: save every 30 seconds, sound of a hit, warning for low ammunition, list positions below zero | menus, enemies, weapons | not needed |
 | Debug output and renamed fields | most | no effect |
 
-This is a reading of the code, not a proof that nothing was overlooked.
+This is a reading of the code, not a proof that nothing was overlooked. Later comparisons found the height of the toxic pool, the recoil seen by others
+and the rewards of the Ark Ship, now in the table above; see
+[what was read last](RELEASE_040_PARITY_AUDIT.md#what-was-read-last).
+
+## Numbers of enemies, hazards and gear
+
+These are not in the scripts but in tables of their own. The port changes the older build's own table in memory, by the curves of 1.06; no file is written.
+
+| What | 1.00 | CUSA04430 | 1.06 | With the port |
+|---|---|---|---|---|
+| Health of hazards, turrets, spawners and beacons above level 34 | 25% more each level, without an end | the same | grows by a fixed amount a level | as 1.06 |
+| XP of enemies above level 30 | another curve | another curve | own curve, whole points | as 1.06 |
+| Damage of a toxic pool a second, at most | 160 | 8 | 8 | 8 |
+| Damage of the Sniper, first level | 45 | 27 | 27 | 27 |
+| Health and damage of Brutes, Xenohumans, Blobs, mortar plants | other values | as 1.06 | | as 1.06 |
+| Damage of a whole Arch Vile attack, first level | about 70 in 3.4 seconds | 69 in 5.4 | 69 in 5.4 | 69 in 5.4 |
+| Waves of a massive horde from level 15 | 4 | 5 | 5 | 5 |
+| Soldiers put in place of others in some missions | a weak one and a Sniper | a flame and a strong one | a flame and a strong one | a flame and a strong one |
+| Rooms with a reward in a battleship | 0 | 0 | 1 | 1 |
+| Rarity of gear at difficulties 4 to 6 | no such levels | no such levels | better with each | as 1.06 |
+
+The tables go in together with the official fixes: if one is not the known one, neither they nor the fixes are used, and the online protocol says so. The
+rarity is given where the game picks it, because its table has no room for three more rows.
+
+| Table | Room in 1.00 | Left | Room in CUSA04430 | Left |
+|---|---|---|---|---|
+| Aliens | 64,016 | 5,063 | 67,088 | 6,056 |
+| Hazards | 17,296 | 1,711 | 19,920 | 2,044 |
+| Rooms | 1,360 | 9 | 1,360 | 9 |
+| Soldiers put in place of others | 1,360 | 49 | not changed | |
+
+These were worked out with zlib 1.3.2 outside of the port. The 9 bytes do not vary: the original table is checked by its CRC and the port carries its own zlib, also on
+Linux. `aln-balance-parity-tests` packs the tables as the port does, prints what is left and fails if one does not fit. If a table did not go in although the
+scripts did, the game does not start and says why.
 
 ## Room for the changes
 
@@ -303,8 +341,8 @@ middle, and none of the port's hooks lies in it. Every patch together then leave
 
 | | Block | Free |
 |---|---|---|
-| 1.00 | 2,673,496 | about 1,960 (1,973 measured before the calls were numbered) |
-| CUSA04430 | 2,701,656 | about 3,350 (3,356 measured before the calls were numbered) |
+| 1.00 | 2,673,496 | 1,973, measured before the calls were numbered and before the toxic pools, the recoil and the Ark Ship rewards |
+| CUSA04430 | 2,701,656 | 3,356, measured before the same changes |
 | 1.06 (nothing had to be shared) | 2,800,920 | 136 (measured) |
 
 If a block still did not fit, nothing would be changed and the log would say so.
@@ -318,6 +356,7 @@ declares. The new code lies behind that, so the port writes the instruction itse
 ```
 tools\test.ps1 -Filter GameBuildParity       # everything on this page, Windows and Linux
 tools\test.ps1 -Filter LeagueBuildParity     # the leagues alone
+tools\test.ps1 -Filter Release040Parity      # every change since v0.3.0 that differs by build or platform
 ```
 
 They run without a window on the scripts of the prepared builds. `aln-build-parity-tests` reads every value above through the game's own code before and after the port's

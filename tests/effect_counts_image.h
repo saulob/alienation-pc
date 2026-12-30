@@ -15,6 +15,7 @@
 
 #include "aln_renderer.h"
 #include "effect_counts.h"
+#include "game_build_run.h"
 #include "game_heap.h"
 
 #ifdef _WIN32
@@ -189,8 +190,11 @@ inline std::vector<std::uint8_t> ReadImage(const std::filesystem::path& path) {
     }
     std::vector<std::uint8_t> image(size);
     file.seekg(total - std::streamoff(size));
-    file.read(reinterpret_cast<char*>(image.data()), std::streamsize(size));
-    return file ? image : std::vector<std::uint8_t>{};
+    if (!file.read(reinterpret_cast<char*>(image.data()), std::streamsize(size))) {
+        return {};
+    }
+    GameBuildFileRead(path);
+    return image;
 }
 
 /// The part of an image that holds code, where the loader looks for the sites.

@@ -19,6 +19,7 @@
 #include "aim_camera.h"
 #include "aim_player.h"
 #include "effect_counts.h"
+#include "game_build_run.h"
 #include "ultrawide_camera.h"
 
 namespace {
@@ -306,6 +307,7 @@ void TestRealImages(const std::filesystem::path &folder) {
             std::printf("skipped %s: no boot image\n", build);
             continue;
         }
+        GameBuildRead(build);
         TestInstalled(image, build);
         // True Ultrawide's hooks and these go into the same functions, side by side.
         std::vector<uint8_t> both = image;
@@ -319,6 +321,17 @@ void TestRealImages(const std::filesystem::path &folder) {
         stubs = particles.data() + image.size();
         CHECK(effect_counts_install(particles.data(), image.size(), stubs, effect_counts_stub_bytes(), NewBuffer, OwnPages) == 1);
         CHECK(aim_camera_install(particles.data(), image.size(), build, stubs + effect_counts_stub_bytes(), aim_camera_stub_bytes()) == 1);
+        // The places of another build are other code here, and nothing is written.
+        for (const char *other : kBuilds) {
+            if (other == build) continue;
+            std::vector<uint8_t> untouched = image;
+            untouched.resize(image.size() + ultrawide_camera_stub_bytes() + aim_camera_stub_bytes());
+            const std::vector<uint8_t> before = untouched;
+            stubs = untouched.data() + image.size();
+            CHECK(ultrawide_camera_install(untouched.data(), image.size(), other, 1.1, stubs, ultrawide_camera_stub_bytes()) == 0);
+            CHECK(aim_camera_install(untouched.data(), image.size(), other, stubs + ultrawide_camera_stub_bytes(), aim_camera_stub_bytes()) == 0);
+            CHECK(untouched == before);
+        }
         std::printf("%s: camera hooks verified, installed and run\n", build);
     }
 }

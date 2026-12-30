@@ -419,6 +419,7 @@ static void test_build(const char *build) {
         free(patched.data);
         return;
     }
+    printf("GAME BUILD %s read\n", build);
     const char *why = "";
     CHECK(exit_game_script_patch(patched.data, patched.size, site, &why) != 0);
     if (*why) printf("%s: %s\n", build, why);

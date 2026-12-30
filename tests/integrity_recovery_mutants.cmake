@@ -53,8 +53,8 @@ switched(unreadable-record-vouches
     "if (!writable_) return false; // a verdict"
     "if (!writable_ && !::MutantOn(\"unreadable-record-vouches\")) return false; // a verdict")
 switched(unreadable-save-ignored
-    "if (cheated_) store_.mark_all_known_cheat();"
-    "if (cheated_ && !::MutantOn(\"unreadable-save-ignored\")) store_.mark_all_known_cheat();")
+    "            store_.mark_all_known_cheat();\n"
+    "            if (!::MutantOn(\"unreadable-save-ignored\")) store_.mark_all_known_cheat();\n")
 switched(unknown-verified-by-playing
     "if (known) continue;"
     "if (known && !::MutantOn(\"unknown-verified-by-playing\")) continue;")

@@ -196,7 +196,8 @@ void runtime_services_set_score_hooks(const NpScoreHooks *hooks);
 int runtime_np_signed_in(void);
 uintptr_t runtime_np_resolve(const char *name);
 void runtime_file_report(void);
-void runtime_file_configure(const char *app0, const char *user);
+/* -1 with nothing changed when a folder is longer than ALN_FOLDER_PATH_MAX (long_path.h). */
+int runtime_file_configure(const char *app0, const char *user);
 int runtime_file_mount(const char *guest, const char *host);
 void runtime_file_unmount(const char *guest);
 typedef struct {
@@ -263,6 +264,8 @@ uintptr_t runtime_savedata_resolve(const char *name);
 void runtime_savedata_report(void);
 /* Tests only: a controlled clock (NULL restores the host clock) and a callback as each save phase begins. */
 void runtime_savedata_set_test_hooks(uint64_t (*clock)(void), void (*phase)(const char *));
+/* Tests only: what the system answers to a flush (0, or -1 with errno). NULL restores the system. */
+void runtime_savedata_set_test_sync(int (*sync)(int fd));
 /* OrbisSaveDataParam (1328 bytes) of a save directory of the current title. */
 #define RUNTIME_SAVE_PARAM_SIZE 1328
 int runtime_savedata_param(int32_t user, const char *dir, void *param);

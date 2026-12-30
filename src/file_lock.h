@@ -2,6 +2,8 @@
 #pragma once
 #include <errno.h>
 #include <stdint.h>
+
+#include "interrupted.h"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -10,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "long_path.h"
 typedef HANDLE FileLock;
 #define NO_FILE_LOCK INVALID_HANDLE_VALUE
 #else
@@ -37,12 +40,12 @@ enum { FILE_LOCK_HELD, FILE_LOCK_BUSY, FILE_LOCK_NONE };
 
 static inline int file_lock_try(const char *path, FileLock *held) {
 #ifdef _WIN32
-    *held=CreateFileA(path,GENERIC_WRITE,0,NULL,OPEN_ALWAYS,FILE_FLAG_DELETE_ON_CLOSE,NULL);
+    *held=long_path_open(path,GENERIC_WRITE,0,OPEN_ALWAYS,FILE_FLAG_DELETE_ON_CLOSE);
     if (*held!=INVALID_HANDLE_VALUE) return FILE_LOCK_HELD;
     const DWORD e=GetLastError();
     if (e==ERROR_SHARING_VIOLATION) return FILE_LOCK_BUSY;
     if (e==ERROR_ACCESS_DENIED) {
-        const DWORD attributes=GetFileAttributesA(path);
+        const DWORD attributes=long_path_attributes(path);
         if (attributes==INVALID_FILE_ATTRIBUTES ? GetLastError()!=ERROR_FILE_NOT_FOUND /* on its way out */
                                                 : !(attributes & (FILE_ATTRIBUTE_READONLY|FILE_ATTRIBUTE_DIRECTORY))) return FILE_LOCK_BUSY;
     }
@@ -57,8 +60,8 @@ static inline int file_lock_try(const char *path, FileLock *held) {
         errno=refused;
         if (*held<0) return FILE_LOCK_NONE;
     }
-    int failed;
-    while ((failed=flock(*held,LOCK_EX|LOCK_NB)) && errno==EINTR) {}
+    int failed, interruptions=0;
+    while ((failed=flock(*held,LOCK_EX|LOCK_NB)) && interrupted_again(&interruptions)) {}
 #ifdef F_OFD_SETLK
     if (failed && (errno==EINVAL || errno==ENOSYS || errno==EOPNOTSUPP)) { /* a file system that has only the other kind */
         struct flock whole;
@@ -76,7 +79,7 @@ static inline int file_lock_try(const char *path, FileLock *held) {
     close(*held);
     *held=NO_FILE_LOCK;
     errno=error;
-    return error==EWOULDBLOCK ? FILE_LOCK_BUSY : FILE_LOCK_NONE;
+    return error==EWOULDBLOCK || error==EINTR ? FILE_LOCK_BUSY : FILE_LOCK_NONE;
 #endif
 }
 

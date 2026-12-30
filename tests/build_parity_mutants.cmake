@@ -215,3 +215,71 @@ switched(level-in-one-byte
     "        Put32(out, uint32_t(v.integer));"
     "        Put32(out, ::MutantOn(\"level-in-one-byte\") ? uint32_t(v.integer) & 0xff : uint32_t(v.integer));")
 write_switched(${OUTPUT_DIR}/unx_value.cpp)
+
+switched_source(launcher/balance_tables.cpp)
+switched(which-tables
+    "        if (build == table.build) tables.push_back(&table);"
+    "        if (build == table.build && !(build == \"CUSA04430-1.00\" && ::MutantOn(\"numbers-left-in-KR\")) && !(build == \"CUSA00062-1.00\" && ::MutantOn(\"numbers-left-in-1.00\"))
+            && !(table.content == Content::Hazards && ::MutantOn(\"hazards-left-out\"))) tables.push_back(&table);")
+switched(first-number-of-the-older-build
+    "values.push_back(own[level].value * rule.factor);"
+    "values.push_back(own[level].value * (::MutantOn(\"first-number-of-the-older-build\") ? 1 : rule.factor));")
+switched(growth-without-an-end
+    "values.back() + start * run.by);"
+    "::MutantOn(\"growth-without-an-end\") ? values.back() * 1.25 : values.back() + start * run.by);")
+switched(number-of-every-owner
+    "(rule.owner && name.first != rule.owner)) continue;"
+    "(rule.owner && name.first != rule.owner && !::MutantOn(\"number-of-every-owner\"))) continue;")
+switched(parts-of-a-point
+    "Written(values.at(level), rule.whole)}"
+    "Written(values.at(level), rule.whole && !::MutantOn(\"parts-of-a-point\"))}")
+switched(size-of-the-released-file
+    "out[kFileSizeAt + i] = static_cast<unsigned char>(out.size() >> (8 * i));"
+    "if (!::MutantOn(\"size-of-the-released-file\")) out[kFileSizeAt + i] = static_cast<unsigned char>(out.size() >> (8 * i));")
+switched(table-not-recognised
+    "crc32(0L, compressed.data(), static_cast<uInt>(compressed.size())) != table.crc)"
+    "((crc32(0L, compressed.data(), static_cast<uInt>(compressed.size())) ^ ::OtherTable(int(table.content))) != table.crc && !::MutantOn(\"table-not-recognised\")))")
+switched(soldiers-of-the-older-build
+    "        std::copy(later.begin(), later.end(), file.begin()"
+    "        if (!::MutantOn(\"soldiers-of-the-older-build\")) std::copy(later.begin(), later.end(), file.begin()")
+switched(room-of-a-table
+    "static_cast<size_t>(table.units) * kUnit - kPayload, packed.payload)"
+    "::RoomOf(int(table.content), static_cast<size_t>(table.units) * kUnit - kPayload), packed.payload)")
+switched(packing-stops
+    "    const int result = deflate(&stream, Z_FINISH);"
+    "    const int result = ::PackingStops() ? Z_BUF_ERROR : deflate(&stream, Z_FINISH);")
+switched(unpacking-stops
+    "    if (uncompress(inflated.data(), &size,"
+    "    if (::UnpackingStops() || uncompress(inflated.data(), &size,")
+switched(one-byte-over-the-room
+    "out.size() <= capacity;"
+    "out.size() <= capacity + (::MutantOn(\"one-byte-over-the-room\") ? 1 : 0);")
+switched(tables-before-the-refused-one
+    "    g_packed.clear();\n    if (detail && size)"
+    "    if (::MutantOn(\"tables-before-the-refused-one\")) g_packed.pop_back();\n    else g_packed.clear();\n    if (detail && size)")
+switched(scripts-without-their-numbers
+    "!corrected || aln_balance_install();"
+    "!corrected || aln_balance_install() || ::MutantOn(\"scripts-without-their-numbers\");")
+switched(battleship-without-a-reward
+    "file[at + rooms.size() - 2] = '1';"
+    "if (!::MutantOn(\"battleship-without-a-reward\")) file[at + rooms.size() - 2] = '1';")
+switched(reward-in-another-ship
+    "text.find(\"debug_name = 'Long Mainpath'\");"
+    "text.find(::MutantOn(\"reward-in-another-ship\") ? \"debug_name = 'Basic'\" : \"debug_name = 'Long Mainpath'\");")
+set(SWITCHED "#include <cstdint>\n#include <cstddef>\nuint32_t OtherTable(int content);\nsize_t RoomOf(int content, size_t room);\nbool PackingStops();\nbool UnpackingStops();\n${SWITCHED}")
+write_switched(${OUTPUT_DIR}/balance_tables.cpp)
+
+switched_source(src/loot_rarity.c)
+switched(rarity-of-the-third-difficulty
+    "    if (group < 0 || kind < 0 || difficulty < FIRST_ADDED) return NULL;"
+    "    if (group < 0 || kind < 0 || difficulty < FIRST_ADDED || ::MutantOn(\"rarity-of-the-third-difficulty\")) return NULL;")
+switched(rarity-of-the-fourth-for-all
+    "[row < ADDED ? row : ADDED - 1];"
+    "[::MutantOn(\"rarity-of-the-fourth-for-all\") ? 0 : row < ADDED ? row : ADDED - 1];")
+switched(rarity-of-another-kind
+    "[kind > 1 ? 1 : kind]"
+    "[::MutantOn(\"rarity-of-another-kind\") ? kind == 0 : kind > 1 ? 1 : kind]")
+switched(rarity-in-other-code
+    "!memcmp(image + from, pieces[i].bytes, pieces[i].length)) continue;"
+    "(::MutantOn(\"rarity-in-other-code\") || !memcmp(image + from, pieces[i].bytes, pieces[i].length))) continue;")
+write_switched(${OUTPUT_DIR}/loot_rarity.cpp)

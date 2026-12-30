@@ -1227,6 +1227,7 @@ void CheckReportedSpawners(const char* build, const Codes& codes) {
 void CheckWrittenRecords(const char* build, const Codes& codes) {
     const auto writer_code = codes.find(0x4855a58e);
     const auto reader_code = codes.find(0x2d04be9f);
+    CHECK_SEEN(writer_code != codes.end() && reader_code != codes.end(), fmt::format("a shader of {} is absent", build));
     if (writer_code == codes.end() || reader_code == codes.end()) {
         return;
     }
@@ -1385,12 +1386,25 @@ void CheckPad(const char* build, const Pad& pad, const std::vector<u32>& code) {
 
 void CheckPads(const char* build, const Codes& codes) {
     for (const Pad& pad : Pads) {
-        if (const auto it = codes.find(pad.hash); it != codes.end()) {
+        const auto it = codes.find(pad.hash);
+        CHECK_SEEN(it != codes.end(), fmt::format("{} cs {:#010x}: absent", build, pad.hash));
+        if (it != codes.end()) {
             CheckPad(build, pad, it->second);
-        } else {
-            std::printf("  %s cs %#010x: absent\n", build, pad.hash);
         }
     }
+}
+
+// The wanted shaders of a build under the hashes of 1.06, which comes first and fills `reference`.
+Codes CollectFrom(std::string_view build, const std::filesystem::path& stream, const std::set<u64>& wanted,
+                  Codes& reference) {
+    if (build == "CUSA00062-1.00") {
+        return CollectSameShaders(stream, reference);
+    }
+    Codes codes = CollectShaders(stream, wanted);
+    if (build == "CUSA00062-1.06") {
+        reference = codes;
+    }
+    return codes;
 }
 
 void TestRealListEnds() {
@@ -1398,13 +1412,14 @@ void TestRealListEnds() {
     for (const Pad& pad : Pads) {
         wanted.insert(pad.hash);
     }
-    for (const char* build : {"CUSA00062-1.06", "CUSA04430-1.00"}) {
+    Codes reference;
+    for (const char* build : {"CUSA00062-1.06", "CUSA04430-1.00", "CUSA00062-1.00"}) {
         const auto stream = std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared" / build / "stream.dat";
         if (!std::filesystem::exists(stream)) {
             std::printf("  SKIPPED %s: no prepared stream.dat\n", build);
             continue;
         }
-        const Codes codes = CollectShaders(stream, wanted);
+        const Codes codes = CollectFrom(build, stream, wanted, reference);
         CHECK_SEEN(codes.size() == std::size(Pads), fmt::format("{} list ends in {}", codes.size(), build));
         CheckPads(build, codes);
     }
@@ -1425,15 +1440,16 @@ void TestRealShaders() {
         u32 present;
         bool reported;
     };
+    Codes reference;
     for (const Build& build : {Build{"CUSA00062-1.06", 40, true}, Build{"CUSA04430-1.00", 36, false},
-                               Build{"CUSA00062-1.00", 0, false}}) {
+                               Build{"CUSA00062-1.00", 36, false}}) {
         const auto stream =
             std::filesystem::path{ALN_SOURCE_DIR} / "game" / "prepared" / build.name / "stream.dat";
         if (!std::filesystem::exists(stream)) {
             std::printf("  SKIPPED %s: no prepared stream.dat\n", build.name);
             continue;
         }
-        const Codes codes = CollectShaders(stream, wanted);
+        const Codes codes = CollectFrom(build.name, stream, wanted, reference);
         u32 present = 0;
         for (const IssueShader& shader : IssueShaders) {
             const auto it = codes.find(shader.hash);
@@ -1457,8 +1473,8 @@ void TestRealShaders() {
         CheckPads(build.name, codes);
         for (const u32 hash : Issue10Shaders) {
             const auto it = codes.find(hash);
+            CHECK_SEEN(it != codes.end(), fmt::format("{} cs {:#010x} (issue #10): absent", build.name, hash));
             if (it == codes.end()) {
-                std::printf("  %s cs %#010x (issue #10): absent\n", build.name, hash);
                 continue;
             }
             const auto translated = Translate(it->second, hash, true, false, 64, 1024);
